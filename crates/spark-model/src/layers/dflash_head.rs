@@ -32,6 +32,7 @@ mod draft_conf;
 pub mod dspine;
 pub mod dual;
 mod fp8_m32;
+pub mod inkling;
 mod paged_attn_modules;
 pub mod product_policy;
 pub mod selector;
@@ -266,6 +267,8 @@ pub struct DflashScratch {
     pub dflash2_selector_scratch: DevicePtr,
     /// DSpine bridge/tail buffers for this lane's γ rows (`None` off DSpine).
     pub dspine: Option<dspine::DspineScratch>,
+    /// Inkling 2 DSpark buffers (`inkling`), when the drafter is one.
+    pub inkling: Option<inkling::InklingScratch>,
 }
 
 /// Drafter-side weight precision. Defaults to BF16. **Phase G (2026-05-28)**
@@ -647,6 +650,12 @@ pub struct BlockDiffusionDraftHead {
     /// DSpine code bridge and serial-table tail (`dspine`), when the drafter
     /// is a DSpine checkpoint.
     pub dspine: Option<dspine::Dspine>,
+    /// Inkling 2's DSpark variant (`inkling`): tap mix context, anchor and
+    /// mask input, recurrent Markov tail.
+    pub inkling: Option<inkling::InklingDspark>,
+    /// A DFlash2 drafter on an Inkling 2 target: the target's final norm for
+    /// the last tap (`inkling_taps`).
+    pub inkling_taps: Option<inkling_taps::InklingTapNorm>,
     /// `--draft-model-alt`: the second drafter, routed per request (`dual`).
     pub alt: Option<Box<BlockDiffusionDraftHead>>,
     /// Sequence states alive (`alloc_state` .. `free_state`): past two every
@@ -911,6 +920,7 @@ pub use lifecycle::{
     CaptureDescriptor, CaptureStatus, DflashGraphIdentity, DsparkLifecycleError, SequenceGeneration,
 };
 mod first_append;
+mod inkling_taps;
 pub use first_append::FirstAppend;
 pub(crate) use first_append::{keep_own_capture, note_own_capture, own_capture_row};
 #[cfg(test)]
@@ -1359,6 +1369,14 @@ impl DraftProposer for BlockDiffusionDraftHead {
             self.lane_count() > 1,
             self.batch_capacity,
         )
+    }
+
+    fn group_begin(&self, members: usize, drafts: usize) -> bool {
+        self.alt.is_none() && self.inkling_group_begin(members, drafts)
+    }
+
+    fn group_finish(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<Vec<Vec<u32>>> {
+        self.inkling_group_finish(gpu, stream)
     }
 
     fn propose_batch_min(&self) -> usize {

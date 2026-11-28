@@ -20,8 +20,8 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, GraphHandle, KernelHandle};
 use spark_runtime::kv_cache::PagedKvCache;
 
 use super::super::block_mgmt::{
-    apply_evicted_blocks, ensure_blocks_through_decode, ensure_blocks_through_prefill,
-    extract_layer_refs, reuse_prefix_match_disk_ids,
+    apply_evicted_blocks, ensure_blocks_through_decode, extract_layer_refs,
+    reuse_prefix_match_disk_ids,
 };
 use super::super::prefix_share::adopt_prefix_match;
 use super::super::ssm_pool::SsmStatePool;
@@ -114,15 +114,7 @@ impl TransformerModel {
                 cap
             );
         }
-        ensure_blocks_through_prefill(
-            seq,
-            blocks_needed - 1,
-            &mut kv_cache,
-            self.prefix_cache.as_ref(),
-            self.gpu.as_ref(),
-            stream,
-            self.levers.kv_poison,
-        )?;
+        self.ensure_prefill_blocks(seq, blocks_needed - 1, &mut kv_cache, stream)?;
 
         // ── Marconi: try to restore SSM state and skip cached prefix ──
         // With intermediate checkpoints, ssm_snapshot_tokens may be less than
@@ -210,7 +202,7 @@ impl TransformerModel {
                 false
             }
         } else {
-            let has_ssm_layers = self.config.num_ssm_layers() > 0;
+            let has_ssm_layers = self.config.snapshot_prefix_state();
             if kv_write_start > 0 && has_ssm_layers {
                 // SSM models: can't reuse KV without SSM snapshot — the SSM state
                 // is recomputed from scratch, producing different hidden states than

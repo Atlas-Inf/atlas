@@ -165,7 +165,9 @@ impl TransformerModel {
         // aliasing: all streams' first token collapsed to one). Verify/decode
         // callers pass `self.buffers.logits()` (base) — unchanged behaviour.
         let logits = logits_dst;
-        if let Some(ref fp8) = self.lm_head_fp8 {
+        if self.inkling_head_passes(hidden, logits, num_tokens as usize, stream)? {
+            // Inkling 2's verify rows past 8: passes of the batch GEMV tiers.
+        } else if let Some(ref fp8) = self.lm_head_fp8 {
             // FP8 E4M3 LM head. The dual-GEMV (batch=2) reads the FP8 weight
             // once for both K=2 verify tokens — bit-identical to two M=1 GEMVs
             // but halves the full-vocab weight bandwidth. Falls back to the
@@ -337,6 +339,21 @@ impl TransformerModel {
                 num_tokens,
                 v,
                 h,
+                stream,
+            )?;
+        } else if self.batched_head_gemv(num_tokens as usize) {
+            // Inkling 2's BF16 head over a DSpark verify block (8 rows): one
+            // weight pass instead of the tile GEMM (11.5 ms a step, GB10 nsys).
+            ops::dense_gemv_batchm(
+                self.gpu.as_ref(),
+                self.dense_gemv_batchm_kernel,
+                hidden,
+                &self.lm_head_weight,
+                logits,
+                num_tokens,
+                v,
+                h,
+                v,
                 stream,
             )?;
         } else if self.config.model_type == "ricursive" {

@@ -39,6 +39,11 @@ pub(crate) fn lm_head_batch_gemv_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_NO_LM_HEAD_BATCH_GEMV").as_deref() != Ok("1"))
 }
 
+/// Rows up to which Inkling 2's verify head runs in passes of the batch GEMV
+/// tiers ([`TransformerModel::inkling_head_passes`]): eight sequences of a
+/// whole DSpark block.
+const INKLING_EXACT_HEAD_ROWS: usize = 64;
+
 #[derive(Debug, Clone, Copy)]
 enum LmHeadNvfp4Route {
     BatchGemv(KernelHandle),
@@ -73,6 +78,30 @@ impl TransformerModel {
     /// same number at both call sites and a parameter would be a second place
     /// for it to be wrong.
     pub(in crate::model) fn lm_head_project_batched(
+        &self,
+        normed: DevicePtr,
+        padded_n: usize,
+        h: usize,
+        bf16: usize,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let logits = self.lm_head_project_batched_raw(normed, padded_n, h, bf16, stream)?;
+        // The single-row head and the verify head (`lm_head_batched`) cap
+        // their logits; the batched decode rows must too, or a softcapped
+        // model (Gemma, Inkling 2) samples its C>=2 rows from uncapped logits.
+        if self.logit_softcap_kernel.0 != 0 {
+            let cap = self.config.final_logit_softcapping;
+            self.apply_logit_softcap(
+                logits,
+                (padded_n * self.config.vocab_size) as u32,
+                cap,
+                stream,
+            )?;
+        }
+        Ok(logits)
+    }
+
+    fn lm_head_project_batched_raw(
         &self,
         normed: DevicePtr,
         padded_n: usize,
@@ -212,6 +241,22 @@ impl TransformerModel {
                     stream,
                 )?,
             }
+        } else if self.batched_head_gemv(padded_n) {
+            // One pass over the BF16 head for every row: on Inkling 2's
+            // 201K x 2304 head `dense_gemm` took 11.4 ms at 2 rows (2026-11-21
+            // nsys, GB10) for bytes a GEMV reads in ~3.6 ms.
+            ops::dense_gemv_batchm(
+                self.gpu.as_ref(),
+                self.dense_gemv_batchm_kernel,
+                normed,
+                &self.lm_head_weight,
+                logits,
+                padded_n as u32,
+                v as u32,
+                h as u32,
+                v as u32,
+                stream,
+            )?;
         } else {
             ops::dense_gemm(
                 self.gpu.as_ref(),
@@ -226,6 +271,88 @@ impl TransformerModel {
             )?;
         }
         Ok(logits)
+    }
+
+    /// Inkling 2's head over 9..=[`INKLING_EXACT_HEAD_ROWS`] verify rows, in
+    /// passes of the batch GEMV tiers (8 rows a BF16 pass, 16 an NVFP4 one):
+    /// each row the single-row decode head's bytes, where the tile GEMM it
+    /// replaces sums in another order and could turn a tie the verify then
+    /// accepts differently from serial decode. `false`: another model or row
+    /// count, or no tier; nothing launched.
+    pub(in crate::model) fn inkling_head_passes(
+        &self,
+        normed: DevicePtr,
+        logits: DevicePtr,
+        rows: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        if self.config.model_type != "inkling2_loop"
+            || !(9..=INKLING_EXACT_HEAD_ROWS).contains(&rows)
+            || self.lm_head_fp8.is_some()
+        {
+            return Ok(false);
+        }
+        let (h, v, bf16) = (self.config.hidden_size, self.config.vocab_size, 2usize);
+        // one call when `ATLAS_SKINNY_MMA` takes them all (its rows do not
+        // depend on the call's width): the head is read once
+        let width = match self.lm_head_nvfp4 {
+            Some(_)
+                if crate::layers::inkling2::glue::skinny_takes(rows, self.config.hidden_size) =>
+            {
+                rows
+            }
+            Some(_) => 16,
+            None => 8,
+        };
+        let kernel = match self.lm_head_nvfp4 {
+            Some(_) => self.w4a16_gemv_batch16_kernel,
+            None => self.dense_gemv_batchm_kernel,
+        };
+        if kernel.0 == 0 {
+            return Ok(false);
+        }
+        for first in (0..rows).step_by(width) {
+            let part = (rows - first).min(width) as u32;
+            let (x, y) = (
+                normed.offset(first * h * bf16),
+                logits.offset(first * v * bf16),
+            );
+            match self.lm_head_nvfp4.as_ref() {
+                Some(nvfp4) => ops::w4a16_gemv_batchm(
+                    self.gpu.as_ref(),
+                    kernel,
+                    x,
+                    nvfp4,
+                    y,
+                    part,
+                    v as u32,
+                    h as u32,
+                    stream,
+                )?,
+                None => ops::dense_gemv_batchm(
+                    self.gpu.as_ref(),
+                    kernel,
+                    x,
+                    &self.lm_head_weight,
+                    y,
+                    part,
+                    v as u32,
+                    h as u32,
+                    v as u32,
+                    stream,
+                )?,
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a batched BF16 head of `rows` rows runs the batch GEMV (one
+    /// weight pass, at most 8 rows) instead of the tile GEMM. Inkling 2 only:
+    /// the other models keep the path they were measured on.
+    pub(in crate::model) fn batched_head_gemv(&self, rows: usize) -> bool {
+        self.config.model_type == "inkling2_loop"
+            && self.dense_gemv_batchm_kernel.0 != 0
+            && (1..=ops::DENSE_GEMV_BATCHM_MAX_M as usize).contains(&rows)
     }
 }
 
