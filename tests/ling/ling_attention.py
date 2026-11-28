@@ -438,13 +438,13 @@ def mla(
     all_value = torch.cat((past_value, value), dim=0)
 
     scale = cfg.qk_head_dim**-0.5
-    scores = torch.einsum("thd,shd->ths", query.float(), all_key.float()) * scale
+    scores = torch.einsum("qhd,khd->qhk", query.float(), all_key.float()) * scale
     allowed = torch.arange(all_key.shape[0], device=x.device).view(1, -1)
     allowed = allowed <= (past_tokens + torch.arange(tokens, device=x.device)).view(-1, 1)
     scores = scores.masked_fill(~allowed.unsqueeze(1), float("-inf"))
     probabilities = torch.softmax(scores, dim=-1).to(dtype=query.dtype)
     attention = torch.einsum(
-        "ths,shv->thv", probabilities.float(), all_value.float()
+        "qhk,khv->qhv", probabilities.float(), all_value.float()
     ).to(dtype=value.dtype)
 
     if cfg.gated_attention_proj_granularity_type == "head_wise":

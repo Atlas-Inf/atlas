@@ -147,6 +147,9 @@ impl TransformerModel {
     pub(super) fn ling_verify_bit_exact(&self) -> bool {
         self.config.model_type == "bailing_moe_v3_vl"
             && !self.layers.is_empty()
-            && !self.layers.iter().any(|l| l.multi_seq_decode_graph_unsupported())
+            && !self
+                .layers
+                .iter()
+                .any(|l| l.multi_seq_decode_graph_unsupported())
     }
 }
