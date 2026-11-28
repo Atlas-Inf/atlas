@@ -774,19 +774,29 @@ impl VisionEncoder {
     }
 }
 
-/// Whether the ViT runs its fused kernels (`ATLAS_VISION_FUSED=1`): the
-/// all-head flash attention and the bias / GELU / residual GEMM epilogues. They
-/// round differently from the separate passes (one BF16 rounding per output,
-/// a different softmax accumulation order), so vision outputs change; off by
-/// default, which keeps every target's vision tower on its existing kernels.
-fn vit_fused_opt_in() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATLAS_VISION_FUSED").is_ok_and(|v| v == "1"))
+/// Parsed `ATLAS_VISION_FUSED` opt-in mode:
+/// - unset / anything else: off (keeps every target's vision tower on its
+///   existing bit-exact kernels).
+/// - `1`: fused all-head flash attention and bias / GELU / residual GEMM
+///   epilogues (CUDA).
+/// - `lt`: fused kernels with fused-epilogue GEMMs routed through cuBLASLt.
+fn vit_fused_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("ATLAS_VISION_FUSED").ok().as_deref() {
+            Some("1") => 1,
+            Some("lt") => 2,
+            _ => 0,
+        },
+    )
 }
 
-/// Whether the ViT's fused-epilogue GEMMs go to cuBLASLt (`ATLAS_VISION_LT=1`,
-/// with `ATLAS_VISION_FUSED=1`).
+/// Whether the ViT runs its fused kernels (`ATLAS_VISION_FUSED=1` or `lt`).
+fn vit_fused_opt_in() -> bool {
+    vit_fused_mode() > 0
+}
+
+/// Whether the ViT's fused-epilogue GEMMs go to cuBLASLt (`ATLAS_VISION_FUSED=lt`).
 fn vit_lt() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATLAS_VISION_LT").is_ok_and(|v| v == "1"))
+    vit_fused_mode() == 2
 }

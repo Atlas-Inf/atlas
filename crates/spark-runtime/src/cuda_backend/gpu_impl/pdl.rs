@@ -404,6 +404,7 @@ pub(super) const QWEN38_PDL_KERNELS: &[&str] = &[
     "dense_w8a8_fp8",
     "dense_w8a8_fp8t",
     "dl_quant_nvfp4",
+    "dl_quant_nvfp4_kt",
     "dl_quant_fp8",
     "gdn_ba_gates_prefill",
     "gdn_ba_gates_prefill_small",

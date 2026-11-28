@@ -125,16 +125,17 @@ impl Inner {
 #[derive(Default)]
 pub(in crate::model) struct ScoreStore(parking_lot::Mutex<Inner>);
 
+/// Parse `ATLAS_SCORE_STORE_GB` in bytes (unset / 0 / invalid: 0 = store OFF,
+/// packs stay held at their built precision).
+fn parse_budget(raw: Option<&str>) -> usize {
+    let gb: f64 = raw.and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    (gb.max(0.0) * (1u64 << 30) as f64) as usize
+}
+
 /// `ATLAS_SCORE_STORE_GB` in bytes (0: no store).
 fn budget() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let gb: f64 = std::env::var("ATLAS_SCORE_STORE_GB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0);
-        (gb.max(0.0) * (1u64 << 30) as f64) as usize
-    })
+    *BYTES.get_or_init(|| parse_budget(std::env::var("ATLAS_SCORE_STORE_GB").ok().as_deref()))
 }
 
 /// `ATLAS_SCORE_TRACE=1`: say each disk move and its time.
@@ -418,15 +419,7 @@ impl TransformerModel {
                 "score store: {blocks} KV blocks for a restore, {} free",
                 kv.num_free_blocks()
             );
-            super::super::super::block_mgmt::ensure_blocks_through_prefill(
-                &mut seq,
-                blocks - 1,
-                &mut kv,
-                self.prefix_cache.as_ref(),
-                self.gpu.as_ref(),
-                stream,
-                self.levers.kv_poison,
-            )?;
+            self.ensure_prefill_blocks(&mut seq, blocks - 1, &mut kv, stream)?;
             let parts = self.store_parts(&seq, &kv)?;
             drop(kv);
             self.store_move(&parts, src, false, stream)?;
@@ -458,5 +451,19 @@ impl TransformerModel {
         }
         st.used = 0;
         first
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_budget;
+
+    #[test]
+    fn store_is_opt_in_by_default() {
+        assert_eq!(parse_budget(None), 0);
+        assert_eq!(parse_budget(Some("0")), 0);
+        assert_eq!(parse_budget(Some("-1")), 0);
+        assert_eq!(parse_budget(Some("bad")), 0);
+        assert_eq!(parse_budget(Some("1")), 1usize << 30);
     }
 }

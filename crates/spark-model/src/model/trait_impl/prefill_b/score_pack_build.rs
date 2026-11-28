@@ -127,9 +127,7 @@ impl TransformerModel {
                             hashes: hashes[i].clone(),
                         };
                         Self::clear_seq_vision_state(&mut seq);
-                        let kept = self
-                            .score_pack_roundtrip(&seq, stream)
-                            .and_then(|()| self.store_insert(ids[i], &meta, &seq, stream));
+                        let kept = self.store_insert(ids[i], &meta, &seq, stream);
                         out[i] = Some(match kept {
                             Ok(()) => self
                                 .hold_pack(&mut guard, ids[i], meta, seq, limit)

@@ -53,7 +53,6 @@ mod score_capacity;
 pub(in crate::model) mod score_head;
 pub(in crate::model) mod score_pack;
 mod score_pack_build;
-mod score_pack_roundtrip;
 mod score_plan;
 mod score_profile;
 mod score_ssm;
