@@ -36,6 +36,11 @@ pub(crate) enum Linear {
     Nvfp4 {
         q: QuantizedWeight,
         prefill: DevicePtr,
+        /// AMD only: `q.weight`/`q.weight_scale` repacked into the WMMA tile
+        /// replay `w4a16_wmma` reads (same bytes, permuted); NULL elsewhere or
+        /// when the kernel is absent.
+        wmma_packed: DevicePtr,
+        wmma_scales: DevicePtr,
     },
 }
 
@@ -78,8 +83,9 @@ pub(crate) struct PhysicalWeights {
     pub wv: Linear,
     pub wr: Linear,
     pub rel_proj: DevicePtr,
-    /// `rel_proj` transposed to F32 `[rel_extent, d_rel]` (the prefill attention reads
-    /// one distance's weights as 16-byte loads)
+    /// `rel_proj` by distance for the prefill attention: on AMD (`atlas_scale`) F32
+    /// `[rel_extent, d_rel]`, read as 16-byte loads; on gb10 the BF16 lanes of
+    /// [`bias_lanes`], one 8-byte load per bias MMA fragment
     pub rel_proj_t: DevicePtr,
     pub q_scale: DevicePtr,
     pub rel_scale: DevicePtr,
@@ -110,7 +116,6 @@ pub(crate) struct PhysicalWeights {
 /// Model-level queries.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GlobalWeights {
-    pub embed_norm: DevicePtr,
     pub output_query: DevicePtr,
     /// `[2 * core, H]`: per loop layer the (q, mlp) message queries
     pub cross_pass_queries: DevicePtr,
@@ -120,7 +125,6 @@ pub(crate) struct GlobalWeights {
 
 pub(crate) fn global(store: &WeightStore) -> Result<GlobalWeights> {
     Ok(GlobalWeights {
-        embed_norm: ptr(store, &format!("{PREFIX}.embed_norm.weight"))?,
         output_query: ptr(store, &format!("{PREFIX}.attn_res.output_query"))?,
         cross_pass_queries: ptr(store, &format!("{PREFIX}.middle_cycle_cross_pass_queries"))?,
         cross_pass_kv_queries: ptr(
@@ -151,6 +155,47 @@ fn transposed_f32(store: &WeightStore, gpu: &dyn GpuBackend, name: &str) -> Resu
     let dev = gpu
         .alloc(out.len())
         .with_context(|| format!("allocate {name} transposed"))?;
+    gpu.copy_h2d(&out, dev)?;
+    Ok(dev)
+}
+
+/// `inkling2_flash_prefill`'s bias weights: BF16 `proj [16, extent]` regrouped by
+/// distance, row `d` holding lane quad `q`'s m16n8k16 B fragment (`proj[2q][d]`,
+/// `proj[2q + 1][d]`, `proj[2q + 8][d]`, `proj[2q + 9][d]`) for q = 0..4, then a zero
+/// row at `extent` for the distances past the bias's reach.
+pub(crate) fn bias_lanes(raw: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>> {
+    ensure!(
+        rows == 16 && raw.len() == rows * cols * 2,
+        "inkling2 bias lanes: proj [{rows}, {cols}]"
+    );
+    let mut out = vec![0u8; (cols + 1) * rows * 2];
+    for d in 0..cols {
+        for q in 0..4 {
+            for (i, k) in [2 * q, 2 * q + 1, 2 * q + 8, 2 * q + 9]
+                .into_iter()
+                .enumerate()
+            {
+                let (src, dst) = ((k * cols + d) * 2, (d * rows + q * 4 + i) * 2);
+                out[dst..dst + 2].copy_from_slice(&raw[src..src + 2]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lanes_bf16(store: &WeightStore, gpu: &dyn GpuBackend, name: &str) -> Result<DevicePtr> {
+    let t = store
+        .get(name)
+        .with_context(|| format!("inkling2 tensor {name}"))?;
+    let [rows, cols] = t.shape[..] else {
+        anyhow::bail!("inkling2 {name}: shape {:?}", t.shape);
+    };
+    let mut raw = vec![0u8; rows * cols * 2];
+    gpu.copy_d2h(t.ptr, &mut raw)?;
+    let out = bias_lanes(&raw, rows, cols).with_context(|| name.to_string())?;
+    let dev = gpu
+        .alloc(out.len())
+        .with_context(|| format!("allocate {name} lanes"))?;
     gpu.copy_h2d(&out, dev)?;
     Ok(dev)
 }
@@ -263,6 +308,50 @@ fn spark_experts(
     }))
 }
 
+/// AMD only: repack an NVFP4 projection into the `w4a16_wmma` tile replay
+/// (N%128 and K%64 required; NULL,NULL otherwise or when the kernel is
+/// absent). The pretile is the same bytes permuted, so it adds
+/// `N*K/2 + N*K/16` device bytes beside `q`.
+fn wmma_pretile(
+    store: &WeightStore,
+    gpu: &dyn GpuBackend,
+    q: &str,
+) -> Result<(DevicePtr, DevicePtr)> {
+    if !cfg!(atlas_scale) {
+        return Ok((DevicePtr::NULL, DevicePtr::NULL));
+    }
+    let w = store
+        .get(&format!("{q}.weight"))
+        .with_context(|| format!("inkling2 tensor {q}.weight"))?;
+    let s = store
+        .get(&format!("{q}.weight_scale"))
+        .with_context(|| format!("inkling2 tensor {q}.weight_scale"))?;
+    let n = w.shape[0];
+    let k = w.shape[1] * 2;
+    let kernel = crate::layers::try_kernel(gpu, "inkling2_w4a16_wmma", "w4a16_wmma_pretile");
+    if kernel.0 == 0 || !n.is_multiple_of(128) || !k.is_multiple_of(64) {
+        return Ok((DevicePtr::NULL, DevicePtr::NULL));
+    }
+    let pk = gpu
+        .alloc(n * k / 2)
+        .with_context(|| format!("allocate {q} wmma packed"))?;
+    let sc = gpu
+        .alloc(n * k / 16)
+        .with_context(|| format!("allocate {q} wmma scales"))?;
+    KernelLaunch::new(gpu, kernel)
+        .grid([u32::try_from(n / 128 * (k / 64))?, 1, 1])
+        .block([128, 1, 1])
+        .arg_ptr(w.ptr)
+        .arg_ptr(s.ptr)
+        .arg_ptr(pk)
+        .arg_ptr(sc)
+        .arg_u32(u32::try_from(n)?)
+        .arg_u32(u32::try_from(k)?)
+        .launch(0)?;
+    gpu.synchronize(0)?;
+    Ok((pk, sc))
+}
+
 /// Handles for physical layer `l` (layout already checked by the plan).
 pub(crate) fn physical(
     store: &WeightStore,
@@ -295,9 +384,12 @@ pub(crate) fn physical(
         let q = format!("{SPARK}.layers.{l}.self_attn.{spark}");
         let bf16 = p(&format!("{a}.{ckpt}.weight"))?;
         Ok(if store.contains(&format!("{q}.weight")) {
+            let (wmma_packed, wmma_scales) = wmma_pretile(store, gpu, &q)?;
             Linear::Nvfp4 {
                 q: crate::weight_map::quantized(store, &q, gpu)?,
                 prefill: bf16,
+                wmma_packed,
+                wmma_scales,
             }
         } else {
             Linear::Bf16(bf16)
@@ -333,7 +425,11 @@ pub(crate) fn physical(
         wv: linear("wv_dv", "v_proj.linear")?,
         wr: linear("wr_du", "relative_position_bias.linear")?,
         rel_proj: p(&format!("{a}.rel_logits_proj.proj"))?,
-        rel_proj_t: transposed_f32(store, gpu, &format!("{a}.rel_logits_proj.proj"))?,
+        rel_proj_t: if cfg!(atlas_scale) {
+            transposed_f32(store, gpu, &format!("{a}.rel_logits_proj.proj"))?
+        } else {
+            lanes_bf16(store, gpu, &format!("{a}.rel_logits_proj.proj"))?
+        },
         q_scale: p(&format!("{a}.q_l2_clip.scale"))?,
         rel_scale: p(&format!("{a}.rel_l2_clip.scale"))?,
         gate: linear("gate_attn", "o_proj.gate_proj")?,
@@ -358,3 +454,7 @@ pub(crate) fn physical(
         mlp_query: p(&format!("{PREFIX}.attn_res.mlp_queries.{l}"))?,
     })
 }
+
+#[cfg(test)]
+#[path = "weights_tests.rs"]
+mod tests;

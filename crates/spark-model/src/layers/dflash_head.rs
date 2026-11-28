@@ -653,6 +653,9 @@ pub struct BlockDiffusionDraftHead {
     /// Inkling 2's DSpark variant (`inkling`): tap mix context, anchor and
     /// mask input, recurrent Markov tail.
     pub inkling: Option<inkling::InklingDspark>,
+    /// A DFlash2 drafter on an Inkling 2 target: the target's final norm for
+    /// the last tap (`inkling_taps`).
+    pub inkling_taps: Option<inkling_taps::InklingTapNorm>,
     /// `--draft-model-alt`: the second drafter, routed per request (`dual`).
     pub alt: Option<Box<BlockDiffusionDraftHead>>,
     /// Sequence states alive (`alloc_state` .. `free_state`): past two every
@@ -917,6 +920,7 @@ pub use lifecycle::{
     CaptureDescriptor, CaptureStatus, DflashGraphIdentity, DsparkLifecycleError, SequenceGeneration,
 };
 mod first_append;
+mod inkling_taps;
 pub use first_append::FirstAppend;
 pub(crate) use first_append::{keep_own_capture, note_own_capture, own_capture_row};
 #[cfg(test)]
@@ -1354,10 +1358,6 @@ impl DraftProposer for BlockDiffusionDraftHead {
         _buffers: &spark_runtime::buffers::BufferArena,
         _config: &atlas_core::config::ModelConfig,
     ) -> usize {
-        // Inkling 2 DSpark proposes one sequence at a time for now.
-        if self.inkling.is_some() {
-            return 1;
-        }
         batch_plan::propose_batch_width(
             self.startup.native_batch_authoritative,
             self.startup.diagnostics.batch_parity,
@@ -1369,6 +1369,14 @@ impl DraftProposer for BlockDiffusionDraftHead {
             self.lane_count() > 1,
             self.batch_capacity,
         )
+    }
+
+    fn group_begin(&self, members: usize, drafts: usize) -> bool {
+        self.alt.is_none() && self.inkling_group_begin(members, drafts)
+    }
+
+    fn group_finish(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<Vec<Vec<u32>>> {
+        self.inkling_group_finish(gpu, stream)
     }
 
     fn propose_batch_min(&self) -> usize {
