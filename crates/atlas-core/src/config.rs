@@ -905,9 +905,10 @@ pub use parsers::{
 };
 pub use parsers::{INKLING2_IMAGE_TOKEN, INKLING2_IMAGE_TOKEN_ID};
 pub(crate) use parsers::{
-    parse_deepseek_v4, parse_deepseek_v41, parse_gemma4_params, parse_glm5_next,
-    parse_glm5_vision_config, parse_inkling2_loop, parse_laguna, parse_longcat_ngram,
-    parse_minimax_m2, parse_qwen4_exp, parse_ricursive, parse_step3p7, parse_vision_config,
+    parse_bailing_moe_v3_vl, parse_deepseek_v4, parse_deepseek_v41, parse_gemma4_params,
+    parse_glm5_next, parse_glm5_vision_config, parse_inkling2_loop, parse_laguna,
+    parse_longcat_ngram, parse_minimax_m2, parse_qwen4_exp, parse_ricursive, parse_step3p7,
+    parse_vision_config,
 };
 pub use vision::{OmniVisionConfig, PixelBounds, VisionConfig, VisionTokenBudgets};
 

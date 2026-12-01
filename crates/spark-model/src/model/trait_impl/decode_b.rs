@@ -74,12 +74,13 @@ impl TransformerModel {
             || (padded_n_guard + n_prefill) > self.buffers.max_batch_tokens()
             || n_decode == 0
         {
-            let decode_logits = if !decode_tokens.is_empty() {
-                self.decode_batch(decode_tokens, decode_seqs, stream)?
-            } else {
-                DevicePtr::NULL
-            };
-            let prefill_logits = self.prefill_chunk(
+            let default_stream = self.gpu.default_stream();
+            if !decode_tokens.is_empty() && stream != default_stream {
+                // Retire any in-flight decode-stream work before `prefill_chunk`
+                // reuses the shared arena/scratch buffers on `stream`.
+                self.gpu.synchronize(default_stream)?;
+            }
+            let mut prefill_logits = self.prefill_chunk(
                 prefill_tokens,
                 prefill_seq,
                 prefill_chunk_start,
@@ -87,6 +88,35 @@ impl TransformerModel {
                 prefill_is_last,
                 stream,
             )?;
+            let decode_logits = if !decode_tokens.is_empty() {
+                // `decode_batch` writes rows `0..decode_rows` of the shared
+                // logits buffer on `default_stream` (n==1 writes 1 row; n>=2
+                // pads to `padded_n_guard`). Move a finishing prefill's logits
+                // row above those lanes before `decode_batch` overwrites row 0.
+                if prefill_is_last && !prefill_logits.is_null() && !self.use_fp32_logits {
+                    let row_bytes = self.config.vocab_size * 2;
+                    let logits_rows = self.buffers.sizes().logits / row_bytes;
+                    let decode_rows = if n_decode == 1 { 1 } else { padded_n_guard };
+                    if decode_rows < logits_rows {
+                        let dst = self.buffers.logits().offset(decode_rows * row_bytes);
+                        self.gpu
+                            .copy_d2d_async(prefill_logits, dst, row_bytes, stream)?;
+                        prefill_logits = dst;
+                    }
+                }
+                // #110: `prefill_chunk` ran on `stream` (`prefill_stream`)
+                // while `decode_batch` hardcodes `default_stream` and reuses
+                // the same shared arena/scratch buffers (`hidden_states`,
+                // `residual`, `scratch`, `LingLatentScratch`). Synchronize
+                // `stream` before `decode_batch` launches so the two streams
+                // never race on the GPU (`CUDA_ERROR_ILLEGAL_ADDRESS`).
+                if stream != default_stream {
+                    self.gpu.synchronize(stream)?;
+                }
+                self.decode_batch(decode_tokens, decode_seqs, stream)?
+            } else {
+                DevicePtr::NULL
+            };
             return Ok(crate::traits::MixedForwardResult {
                 decode_logits,
                 prefill_logits,

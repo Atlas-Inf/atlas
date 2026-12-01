@@ -14,6 +14,7 @@
 
 mod forward;
 pub(crate) mod init;
+pub(crate) mod init_ling;
 mod merger;
 mod patch_embed;
 mod pos_embed;

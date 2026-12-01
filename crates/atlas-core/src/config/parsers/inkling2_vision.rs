@@ -53,6 +53,7 @@ pub(crate) fn parse_inkling2_vision(
     Ok(Some(VisionConfig {
         is_glm5_next: false,
         is_qwen3vl_video: false,
+        is_bailing_vl: false,
         is_inkling2: true,
         in_channels: 3,
         depth: n("num_hidden_layers")?,

@@ -3,6 +3,7 @@
 //! Per-model-family JSON parsers, split out of `config.rs` for file-size
 //! budget.
 
+mod bailing_moe_v3_vl;
 mod deepseek_v4;
 mod deepseek_v41;
 mod exl3;
@@ -22,6 +23,7 @@ mod ricursive;
 mod step3p7;
 mod vision;
 
+pub(crate) use bailing_moe_v3_vl::parse_bailing_moe_v3_vl;
 pub(crate) use deepseek_v4::parse_deepseek_v4;
 pub(crate) use deepseek_v41::parse_deepseek_v41;
 pub use exl3::Exl3QuantConfig;

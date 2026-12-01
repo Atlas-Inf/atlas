@@ -105,16 +105,24 @@ pub(crate) fn tokenizer_vocab_size(model_dir: &Path) -> Option<usize> {
 /// Cap `config.vocab_size` to the tokenizer's (from
 /// [`tokenizer_vocab_size`]) when the tokenizer's is smaller.
 pub(crate) fn cap_vocab_size_to_tokenizer(tok_vocab: Option<usize>, config: &mut ModelConfig) {
-    if let Some(tok_vocab) = tok_vocab
-        && tok_vocab > 0
-        && tok_vocab < config.vocab_size
+    if let Some(tok_vocab) = tok_vocab {
+        cap_vocab_size(config, tok_vocab);
+    }
+}
+
+pub(super) fn cap_vocab_size(config: &mut ModelConfig, tokenizer_vocab: usize) {
+    // Ling's reference scores all 157184 checkpoint rows, including five
+    // padding IDs beyond the last entry in tokenizer.json.
+    if config.model_type != "bailing_moe_v3_vl"
+        && tokenizer_vocab > 0
+        && tokenizer_vocab < config.vocab_size
     {
         tracing::info!(
             "Capping vocab_size from {} to {} (tokenizer)",
             config.vocab_size,
-            tok_vocab,
+            tokenizer_vocab,
         );
-        config.vocab_size = tok_vocab;
+        config.vocab_size = tokenizer_vocab;
     }
 }
 

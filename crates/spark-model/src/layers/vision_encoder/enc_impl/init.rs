@@ -204,6 +204,7 @@ impl VisionEncoder {
             deepstack,
             deepstack_indexes,
             merger,
+            raw_spatial_merge: false,
             k_gemm: gpu.kernel("vision_encoder", "vision_gemm_bias")?,
             // Tensor-core pipelined matmul (~40× the scalar vision_gemm_bias on
             // the ViT's large-M GEMMs) + a row-broadcast bias add. Both gated to
@@ -211,6 +212,11 @@ impl VisionEncoder {
             k_gemm_pipelined: crate::layers::try_kernel(gpu, "gemm", "dense_gemm_bf16_pipelined"),
             k_add_bias: crate::layers::try_kernel(gpu, "vision_encoder", "vision_add_bias"),
             k_norm: gpu.kernel("vision_encoder", "vision_layer_norm")?,
+            k_norm_to: crate::layers::try_shipped_kernel(
+                gpu,
+                "vision_encoder",
+                "vision_layer_norm_to",
+            ),
             k_add: gpu.kernel("vision_encoder", "vision_add_inplace")?,
             k_gelu: gpu.kernel("vision_encoder", "vision_gelu")?,
             // Legacy warp-per-query ViT attention — present in EVERY vision
@@ -225,6 +231,8 @@ impl VisionEncoder {
             k_rope_deint: crate::layers::try_kernel(gpu, "vision_encoder", "vit_rope_deinterleave"),
             k_softmax: crate::layers::try_kernel(gpu, "vision_encoder", "vit_softmax_rows"),
             k_scatter_head: crate::layers::try_kernel(gpu, "vision_encoder", "vit_scatter_head"),
+            k_flash72: crate::layers::try_kernel(gpu, "vision_encoder", "vit_flash_attention_d72"),
+            k_gemm_epi: crate::layers::try_kernel(gpu, "gemm", "dense_gemm_bf16_pipelined_epi"),
             // f32-out dense GEMM for raw QKᵀ scores (GEMM-ViT path only). SOFT,
             // paired with the kernels above.
             k_gemm_f32: crate::layers::try_kernel(gpu, "gemm", "dense_gemm_bf16_f32out"),
@@ -276,7 +284,6 @@ impl VisionEncoder {
             rope_inv_freq,
         })
     }
-
     /// Construct the distinct GLM-5.3 visual tower while retaining the
     /// historical `VisionEncoder` wrapper used by model prefill/splicing.
     pub(crate) fn new_glm(
@@ -341,16 +348,20 @@ impl VisionEncoder {
                 fc2_w: super::super::VitWeight::Bf16(DevicePtr::NULL),
                 fc2_b: DevicePtr::NULL,
             },
+            raw_spatial_merge: false,
             k_gemm: KernelHandle(0),
             k_gemm_pipelined: KernelHandle(0),
             k_add_bias: KernelHandle(0),
             k_norm: KernelHandle(0),
+            k_norm_to: KernelHandle(0),
             k_add: KernelHandle(0),
             k_gelu: KernelHandle(0),
             k_attn: KernelHandle(0),
             k_rope_deint: KernelHandle(0),
             k_softmax: KernelHandle(0),
             k_scatter_head: KernelHandle(0),
+            k_flash72: KernelHandle(0),
+            k_gemm_epi: KernelHandle(0),
             k_gemm_f32: KernelHandle(0),
             k_merge: KernelHandle(0),
             k_f32_bf16: KernelHandle(0),

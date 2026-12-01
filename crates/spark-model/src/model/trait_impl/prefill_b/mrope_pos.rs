@@ -167,6 +167,10 @@ pub(crate) fn build_qwen3vl(
         i += 1;
     }
 }
+#[path = "mrope_pos/ling.rs"]
+mod ling;
+
+pub(crate) use ling::{build_ling, ling_rope_delta};
 
 /// GLM-5 position walk for the checkpoint's expanded prompt form. Images use
 /// one image marker triple. Videos use
@@ -307,6 +311,8 @@ pub(crate) enum Walk {
     Generic,
     /// [`build_qwen3vl`]: one timestamp-separated `t=1` plane per group.
     Qwen3vl,
+    /// [`build_ling`]: Ling 3.2's body-diagonal video/image positions.
+    Ling,
     /// [`build_glm5`]: per-frame image markers; the four marker ids.
     Glm5 {
         image_start: u32,
@@ -370,6 +376,9 @@ pub(crate) fn walk_rows(
             &mut t,
             &mut h,
             &mut w,
+        ),
+        Walk::Ling => build_ling(
+            tokens, grids, grid_base, grid_hi, 0, image_pad, video_pad, &mut t, &mut h, &mut w,
         ),
     }
     if rows.end > t.len().min(h.len()).min(w.len()) {
