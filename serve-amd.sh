@@ -35,16 +35,11 @@ BIN="${ATLAS_BIN:-$TARGET_DIR/release/spark}"
 
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
 # Small-M FFN GEMMs (M <= 64: DFlash / MTP verify blocks) take the m128 dispatch, which on
-# gfx1151 strix-hip routes to the bit-identical-to-m128_f16a m32 / m64 twins (#354, #359, #367),
-# instead of the GB10-tuned BF16 w4a16_gemm_t / _k64 small-M arm. DevLab runner, 27B DFlash2 C4:
-# 26.1 -> 30.7 tok/s (runs 43649011843 / 43649009330). On `strix` (SCALE), m128 is the CUDA
-# kernel which spills heavily on gfx1151, so default to small-M=1 there (12.0s -> 7.8s TTFT).
-# Explicit ATLAS_FFN_SMALLM always wins.
-if [ "$HW" = "strix" ]; then
-  export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-1}"
-else
-  export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-0}"
-fi
+# gfx1151 uses the zero-spill AMD-WMMA m128 kernel (and its bit-identical m32 / m64 `_f16a`
+# twins on strix-hip, #354/#359/#367) instead of the GB10-tuned BF16 w4a16_gemm_t / _k64
+# small-M arm. DevLab runner, 27B DFlash2 C4: 26.1 -> 30.7 tok/s (runs 43649011843 /
+# 43649009330). Explicit ATLAS_FFN_SMALLM=1 restores the small-M arm.
+export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-0}"
 export ATLAS_W4A16_VARIANT=v1     # BF16-MMA NVFP4 GEMM (SCALE device FP8 encode is broken on gfx1151)
 # ATLAS_W4A16_DP4A is ON BY DEFAULT in current source (the int8-DP4A decode
 # GEMV arm is accuracy-validated: 995-row bfcl-subset 83.02/80.41, 511/511
