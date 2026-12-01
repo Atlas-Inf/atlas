@@ -155,7 +155,7 @@ pub const MAX_RATIO: usize = 8;
 /// gigabyte of scratch.
 const SCORES: usize = 1 << 25;
 
-/// Working buffers for a batch of up to [`ROWS`] rows, shared by every block
+/// Working buffers for a batch of up to `ROWS` rows, shared by every block
 /// of a model: blocks run one after another. Unless it says otherwise a
 /// buffer is `[rows, ..]`, and those of the parts `[PARTS, rows, ..]`.
 pub struct Scratch {

@@ -56,7 +56,7 @@ pub struct Block {
     pub freqs: DevicePtr,
     pub weights: BlockWeights,
     /// The FP8 projections as GEMM operands, for batches of
-    /// [`GEMM_ROWS`](super::gemm::GEMM_ROWS) rows or more; without them
+    /// [`GEMM_ROWS`] rows or more; without them
     /// every batch goes eight rows a launch.
     pub gemm: Option<GemmWeights>,
     /// The attention on tensor cores at every row count (`ops::sparse_attn`'s
@@ -320,7 +320,7 @@ impl Block {
     /// `[rows, copies]` FP32: the coefficients this block's attention is
     /// collapsed with on entry, the ones the next block's is on return.
     /// With `own`, the stream and `pre` are this rank's for its rows of the
-    /// batch alone ([`Owned`]), on entry and on return.
+    /// batch alone (`Owned`), on entry and on return.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_rows(
         &self,

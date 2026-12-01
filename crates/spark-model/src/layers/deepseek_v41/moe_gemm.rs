@@ -44,7 +44,7 @@ pub fn expert_gemm_rows() -> usize {
         .unwrap_or(EXPERT_GEMM_ROWS)
 }
 
-/// A plan's pairs as the tiles of a launch: up to [`TILE`] of an expert's
+/// A plan's pairs as the tiles of a launch: up to `TILE` of an expert's
 /// run of pairs each.
 pub struct Runs {
     /// `[tiles, 3]` u32: expert, first pair, pairs.

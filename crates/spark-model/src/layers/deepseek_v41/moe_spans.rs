@@ -47,7 +47,7 @@ impl Runs {
 
     /// The tiles in two spans, the first of about `eighths` eighths of the
     /// pairs: cut at the tile nearest that which starts on a pair that is
-    /// a multiple of [`SPAN_PAIRS`]. None where no tile inside does.
+    /// a multiple of `SPAN_PAIRS`. None where no tile inside does.
     pub fn halves(&self, eighths: usize) -> Option<[Span; 2]> {
         let want = self.pairs * eighths / 8;
         let (tile, pair) = (1..self.tile_count())

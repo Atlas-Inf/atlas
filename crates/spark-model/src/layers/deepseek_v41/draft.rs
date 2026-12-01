@@ -15,7 +15,7 @@
 //! split it as they split a layer: each holds its parts of the stages
 //! (`BlockWeights`), a quarter of the rows of the projection in front, and
 //! a quarter of the head. The rank that serves the request starts a pass
-//! and tells the others (`draft_propose.rs`); all then run [`Draft::pass`].
+//! and tells the others (`draft_propose.rs`); all then run `Draft::pass`.
 
 use anyhow::{Result, ensure};
 use spark_comm::CommBackend;

@@ -104,7 +104,7 @@ pub struct AttentionWeights {
     pub kv_norm: DevicePtr,
     pub wq_a: Fp8Proj,
     /// A part is a quarter of the heads' rows, and a rank has the rows of
-    /// the parts it holds ([`fp8_held`]).
+    /// the parts it holds (`fp8_held`).
     pub wq_b: Fp8Proj,
     pub wkv: Fp8Proj,
     /// The same: a part is a quarter of the groups.
