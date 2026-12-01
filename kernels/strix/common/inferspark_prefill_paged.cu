@@ -1,1 +1,1 @@
-../../gb10/common/inferspark_prefill_paged.cu
+../../strix-hip/common/inferspark_prefill_paged.cu

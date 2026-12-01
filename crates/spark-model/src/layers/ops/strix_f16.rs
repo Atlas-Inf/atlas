@@ -29,10 +29,18 @@ fn f16_twin(gpu: &dyn GpuBackend, module: &str, func: &str) -> KernelHandle {
     }
 }
 
+fn f16_twin_scale(gpu: &dyn GpuBackend, module: &str, func: &str) -> KernelHandle {
+    if cfg!(atlas_scale) {
+        try_kernel(gpu, module, &format!("{func}_f16a"))
+    } else {
+        KernelHandle(0)
+    }
+}
+
 /// `w4a16_gemm_t_m128`, or its F16 twin on gfx1151. Optional (0 if absent).
 #[track_caller]
 pub fn w4a16_m128_kernel(gpu: &dyn GpuBackend) -> KernelHandle {
-    let h = f16_twin(gpu, "w4a16", "w4a16_gemm_t_m128");
+    let h = f16_twin_scale(gpu, "w4a16", "w4a16_gemm_t_m128");
     let base = try_kernel(gpu, "w4a16", "w4a16_gemm_t_m128");
     if h.0 != 0 && base.0 != 0 {
         record_m128_pair(h, base);
@@ -131,7 +139,7 @@ pub(crate) fn m128_for_shape(kernel: KernelHandle, n: u32, k: u32) -> KernelHand
 /// [`w4a16_m128_kernel`] for callers that require the kernel.
 #[track_caller]
 pub fn w4a16_m128_kernel_required(gpu: &dyn GpuBackend) -> Result<KernelHandle> {
-    let h = f16_twin(gpu, "w4a16", "w4a16_gemm_t_m128");
+    let h = f16_twin_scale(gpu, "w4a16", "w4a16_gemm_t_m128");
     let base = gpu.kernel("w4a16", "w4a16_gemm_t_m128")?;
     if h.0 != 0 {
         record_m128_pair(h, base);
