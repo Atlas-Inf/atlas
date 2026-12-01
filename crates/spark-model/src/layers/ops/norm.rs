@@ -274,7 +274,7 @@ pub fn residual_add_rms_norm(
 /// unset, launches keep 1024 threads. One model a process.
 static ROW_NORM_ANY_BLOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// Resolve [`ROW_NORM_ANY_BLOCK`] for the loaded kernels (model load only).
+/// Resolve `ROW_NORM_ANY_BLOCK` for the loaded kernels (model load only).
 pub fn resolve_row_norm_any_block(gpu: &dyn GpuBackend) {
     let marked = crate::layers::try_shipped_kernel(gpu, "norm", "rms_norm_rows_any_block").0 != 0;
     if ROW_NORM_ANY_BLOCK.set(marked).is_ok() {

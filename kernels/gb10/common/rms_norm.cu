@@ -1700,17 +1700,22 @@ __device__ __forceinline__ void gated_rms_norm_prefill_warp_body(
     ((unsigned long long*)out)[lane] = ((unsigned long long)hi << 32) | (unsigned long long)lo;
 }
 
-#define GATED_RMS_NORM_PREFILL_WARP(NAME, SIGMOID)                                          \
-    extern "C" __global__ void __launch_bounds__(256) NAME(                                  \
-        const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ gate,     \
-        const __nv_bfloat16* __restrict__ weight, __nv_bfloat16* __restrict__ output,        \
-        unsigned int head_dim, float eps, unsigned int input_token_stride,                   \
-        unsigned int gate_token_stride, unsigned int heads, unsigned int tokens) {           \
-        gated_rms_norm_prefill_warp_body<SIGMOID>(input, gate, weight, output, head_dim, eps, \
-            input_token_stride, gate_token_stride, heads, tokens);                           \
-    }
-GATED_RMS_NORM_PREFILL_WARP(gated_rms_norm_prefill_warp, false)
-GATED_RMS_NORM_PREFILL_WARP(gated_rms_norm_prefill_warp_sigmoid, true)
+extern "C" __global__ void __launch_bounds__(256) gated_rms_norm_prefill_warp(
+    const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ weight, __nv_bfloat16* __restrict__ output,
+    unsigned int head_dim, float eps, unsigned int input_token_stride,
+    unsigned int gate_token_stride, unsigned int heads, unsigned int tokens) {
+    gated_rms_norm_prefill_warp_body<false>(input, gate, weight, output, head_dim, eps,
+        input_token_stride, gate_token_stride, heads, tokens);
+}
+extern "C" __global__ void __launch_bounds__(256) gated_rms_norm_prefill_warp_sigmoid(
+    const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ weight, __nv_bfloat16* __restrict__ output,
+    unsigned int head_dim, float eps, unsigned int input_token_stride,
+    unsigned int gate_token_stride, unsigned int heads, unsigned int tokens) {
+    gated_rms_norm_prefill_warp_body<true>(input, gate, weight, output, head_dim, eps,
+        input_token_stride, gate_token_stride, heads, tokens);
+}
 
 
 // L2 Normalization (in-place): x[i] = x[i] / sqrt(sum(x^2) + eps)
