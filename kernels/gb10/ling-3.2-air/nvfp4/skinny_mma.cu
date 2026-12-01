@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-#include "../../qwen3.6-27b/nvfp4/skinny_mma.cu"
+#include "../../common/skinny_mma.cu"
 
 // The expert plan maps MMA columns back to independent token/slot pairs.
 // Gate and up read the original token row; down reads the routed slot row.
