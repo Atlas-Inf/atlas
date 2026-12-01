@@ -101,7 +101,11 @@ impl TransformerModel {
         // full-arena zero (~1.7GB memset/step, sized for max prefill tokens) is
         // unnecessary — skip it for V4 to reclaim that decode-step memset
         // bandwidth. (Other MLA models keep the zero.)
-        if self.config.kv_lora_rank > 0 && self.config.o_lora_rank == 0 {
+        // Ling expands K/V directly and overwrites each of its layer-owned scratch buffers.
+        if self.config.kv_lora_rank > 0
+            && self.config.o_lora_rank == 0
+            && self.config.model_type != "bailing_moe_v3_vl"
+        {
             self.buffers.zero_all(self.gpu.as_ref(), stream)?;
         }
 
@@ -118,7 +122,7 @@ impl TransformerModel {
         let meta_base = self.buffers.scratch().offset(32768);
         let max_blocks = seq.block_table.len() as u32;
 
-        let pos_val = seq.seq_len as u32;
+        let pos_val = self.decode_position(seq);
         self.gpu
             .copy_h2d_async(&pos_val.to_le_bytes(), meta_base, stream)?;
 
@@ -126,12 +130,14 @@ impl TransformerModel {
             .physical_block_for(seq.seq_len / bs)
             .unwrap_or(self.dummy_kv_block);
         let global_slot = (block_idx as i64) * (bs as i64) + ((seq.seq_len % bs) as i64);
+        let slot_ptr = meta_base.offset(8);
         self.gpu
-            .copy_h2d_async(&global_slot.to_le_bytes(), meta_base.offset(8), stream)?;
+            .copy_h2d_async(&global_slot.to_le_bytes(), slot_ptr, stream)?;
 
         let actual_seq_len = (seq.seq_len + 1) as i32;
+        let seq_len_ptr = meta_base.offset(16);
         self.gpu
-            .copy_h2d_async(&actual_seq_len.to_le_bytes(), meta_base.offset(16), stream)?;
+            .copy_h2d_async(&actual_seq_len.to_le_bytes(), seq_len_ptr, stream)?;
 
         let bt_i32: Vec<i32> = seq.block_table.iter().map(|&b| b as i32).collect();
         // SAFETY: length derived from `bt_i32` itself — `len() * size_of::<i32>()` over the `collect`ed Vec above.
@@ -174,8 +180,8 @@ impl TransformerModel {
             positions: meta_base,
             positions_h: meta_base,
             positions_w: meta_base,
-            slot: meta_base.offset(8),
-            seq_len: meta_base.offset(16),
+            slot: slot_ptr,
+            seq_len: seq_len_ptr,
             block_table: meta_base.offset(256),
             max_blocks_per_seq: max_blocks,
             num_seqs: 1,

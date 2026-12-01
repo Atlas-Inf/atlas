@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[build]
+extra_nvcc_flags = ["--fmad=false"]
+
+[modules]
+ling_vision = "ling_vision"

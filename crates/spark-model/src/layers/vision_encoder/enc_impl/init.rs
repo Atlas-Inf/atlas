@@ -204,6 +204,7 @@ impl VisionEncoder {
             deepstack,
             deepstack_indexes,
             merger,
+            raw_spatial_merge: false,
             k_gemm: gpu.kernel("vision_encoder", "vision_gemm_bias")?,
             // Tensor-core pipelined matmul (~40× the scalar vision_gemm_bias on
             // the ViT's large-M GEMMs) + a row-broadcast bias add. Both gated to
@@ -276,7 +277,6 @@ impl VisionEncoder {
             rope_inv_freq,
         })
     }
-
     /// Construct the distinct GLM-5.3 visual tower while retaining the
     /// historical `VisionEncoder` wrapper used by model prefill/splicing.
     pub(crate) fn new_glm(
@@ -341,6 +341,7 @@ impl VisionEncoder {
                 fc2_w: super::super::VitWeight::Bf16(DevicePtr::NULL),
                 fc2_b: DevicePtr::NULL,
             },
+            raw_spatial_merge: false,
             k_gemm: KernelHandle(0),
             k_gemm_pipelined: KernelHandle(0),
             k_add_bias: KernelHandle(0),

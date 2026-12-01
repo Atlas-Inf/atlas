@@ -29,6 +29,7 @@ mod decode_b2;
 mod decode_canonical;
 mod decode_checkpoint;
 mod decode_graph_key;
+mod decode_position;
 mod drafter_anchor;
 pub(super) mod drafter_prefill;
 mod entry;
@@ -621,13 +622,15 @@ impl Model for TransformerModel {
         super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), layers)
     }
     fn verify_bit_exact(&self) -> bool {
-        super::exact_verify::verify_bit_exact(&self.levers)
+        super::exact_verify::verify_bit_exact(&self.levers) || self.ling_verify_bit_exact()
     }
     fn batch_verify_bit_exact(&self) -> bool {
         // qwen4_exp's exact batching lane, or qwen3_5's batch lever
-        // (`exact_verify.rs`, "Several sequences").
+        // (`exact_verify.rs`, "Several sequences"), or Ling A16 whose verify
+        // rows run the same row-independent arithmetic as decode.
         self.levers.qwen4exp_exact_verify && self.levers.qwen4exp_batch_fast
             || self.levers.dense_batch_exact
+            || self.ling_verify_bit_exact()
     }
     fn has_proposer(&self) -> bool {
         self.has_proposer_dispatch()

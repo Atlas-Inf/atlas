@@ -334,7 +334,8 @@ fn run_qwen3vl(
     );
     (t, h, w)
 }
-
+#[path = "mrope_pos_tests/ling.rs"]
+mod ling;
 /// HF's get_rope_index truth for a 2-group video at gh=gw=2, spatial_merge=2:
 /// each group is a t=1 plane (T=base), H/W carry the grid, pos advances by
 /// max(gh,gw) per plane, and timestamp + inner/outer boundary tokens are

@@ -29,6 +29,11 @@ pub(crate) fn quant_multiplier(config: &ModelConfig) -> Option<f64> {
         Some(1.05)
     } else if config.model_type == "minimax_m2" || config.model_type == "step3p7" {
         Some(1.02)
+    } else if config.model_type == "bailing_moe_v3_vl" {
+        // Ling-3.2-air NVFP4A16 on GB10 (2026-11-25): 72.51 GB on disk, 73.75
+        // GB in use after the last shard (1.02). The generic 1.3 projected a
+        // 94.3 GB peak and refused to load beside 20 GB of other work.
+        Some(1.05)
     } else if config
         .quantization_config
         .as_ref()
@@ -115,6 +120,15 @@ pub(crate) fn load_weight_store(
         && config.tp_world_size <= 1
         && config.ep_world_size <= 1;
 
+    let ling = config.model_type == "bailing_moe_v3_vl"
+        && config
+            .quantization_config
+            .as_ref()
+            .is_none_or(|quant| quant.quant_method == "fp8");
+    anyhow::ensure!(
+        !ling || use_fast_load(args),
+        "Ling routed experts require the fast loader for demand paging"
+    );
     let store = if use_fast_load(args) {
         #[cfg(unix)]
         {
@@ -142,6 +156,7 @@ pub(crate) fn load_weight_store(
                     );
                 }
             }
+            loader.defer_ling_experts = ling;
             loader.peak_memory_multiplier = mult;
             loader.expert_tp = config.expert_tp;
             loader.demand_paged_patterns = demand_paged_patterns(config);
