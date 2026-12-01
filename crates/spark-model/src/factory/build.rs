@@ -31,6 +31,8 @@ mod kv_nvme;
 mod kv_summary;
 mod kv_window;
 
+pub(crate) use kv_nvme::usable_disk_dir;
+
 pub fn build_model(
     mut config: ModelConfig,
     // BY VALUE. Every reader below still takes `&WeightStore` — the change is
