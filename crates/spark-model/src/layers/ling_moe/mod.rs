@@ -28,6 +28,7 @@ const GROUP: usize = 128;
 mod a16;
 #[path = "ling_moe_fast.rs"]
 mod fast;
+mod forward;
 #[path = "ling_moe_load.rs"]
 mod load;
 
@@ -362,121 +363,6 @@ impl LingMoeFfn {
         stream: u64,
     ) -> Result<()> {
         self.forward_prefill(input, num_tokens, ctx, stream)
-    }
-
-    pub fn forward_token_major_decode(
-        &self,
-        input: DevicePtr,
-        num_tokens: usize,
-        ctx: &ForwardContext<'_>,
-        stream: u64,
-    ) -> Result<()> {
-        self.forward_prefill(input, num_tokens, ctx, stream)
-    }
-
-    pub fn forward_atomic_c4_decode(
-        &self,
-        input: DevicePtr,
-        num_tokens: usize,
-        ctx: &ForwardContext<'_>,
-        stream: u64,
-    ) -> Result<()> {
-        self.forward_prefill(input, num_tokens, ctx, stream)
-    }
-
-    pub fn forward_k2(
-        &self,
-        _input: DevicePtr,
-        _ctx: &ForwardContext<'_>,
-        _stream: u64,
-    ) -> Result<()> {
-        bail!("Ling native FFN does not support K=2 verify yet")
-    }
-
-    pub fn forward_k3(
-        &self,
-        _input: DevicePtr,
-        _ctx: &ForwardContext<'_>,
-        _stream: u64,
-    ) -> Result<()> {
-        bail!("Ling native FFN does not support K=3 verify yet")
-    }
-
-    fn gemm(
-        &self,
-        ctx: &ForwardContext<'_>,
-        weight: &Fp8Weight,
-        input: DevicePtr,
-        scale: DevicePtr,
-        output: DevicePtr,
-        stream: u64,
-    ) -> Result<()> {
-        ops::fp8_gemm_t_blockscaled(
-            ctx.gpu,
-            self.kernels.gemm,
-            input,
-            scale,
-            weight.weight,
-            weight.row_scale,
-            output,
-            1,
-            weight.n,
-            weight.k,
-            stream,
-        )
-    }
-
-    fn stage_projection(
-        &self,
-        ctx: &ForwardContext<'_>,
-        source: &LingProjection,
-        stream: u64,
-    ) -> Result<Fp8Weight> {
-        if let Some(weight) = source.resident() {
-            return Ok(weight);
-        }
-        let LingProjection::Paged {
-            weight,
-            scale,
-            n,
-            k,
-        } = source
-        else {
-            unreachable!()
-        };
-        let mut reader = self
-            .reader
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Ling paging reader poisoned"))?;
-        let weight_page = reader.e4m3_weight(weight)?;
-        ensure!(weight_page.len() == n * k && weight_page.len() <= self.stage.weight_bytes);
-        ctx.gpu.copy_h2d(weight_page.bytes(), self.stage.weight)?;
-        let scale_page = reader.page(scale)?;
-        let input_dtype = match scale.dtype {
-            WeightDtype::BF16 => 0,
-            WeightDtype::FP32 => 1,
-            other => bail!("Ling deferred scale has unsupported dtype {other:?}"),
-        };
-        ensure!(scale_page.len() <= self.stage.raw_scale_bytes);
-        ctx.gpu.copy_h2d(scale_page.bytes(), self.stage.raw_scale)?;
-        let scale_elements = (n / GROUP) * (k / GROUP);
-        ensure!(scale_elements == self.stage.scale_elements);
-        ops::widen_block_scale_f32(
-            ctx.gpu,
-            self.kernels.widen,
-            self.stage.raw_scale,
-            self.stage.scale_f32,
-            scale_elements as u32,
-            input_dtype,
-            stream,
-        )?;
-        Ok(Fp8Weight {
-            weight: self.stage.weight,
-            row_scale: self.stage.scale_f32,
-            n: (*n).try_into()?,
-            k: (*k).try_into()?,
-            scale_format: WeightQuantFormat::Fp8BlockScaled,
-        })
     }
 }
 

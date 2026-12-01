@@ -29,6 +29,7 @@ mod decode_b2;
 mod decode_canonical;
 mod decode_checkpoint;
 mod decode_graph_key;
+mod decode_position;
 mod drafter_anchor;
 pub(super) mod drafter_prefill;
 mod entry;
