@@ -132,7 +132,23 @@ impl TransformerModel {
         Ok(())
     }
 
+    /// Whether a verify of K tokens is one pass of K rows through every
+    /// layer's own batched decode (`decode_batched_is_native`), with no
+    /// per-width graph or per-row staging: the eager verify then serves
+    /// every width.
+    pub(super) fn verifies_in_one_pass(&self) -> bool {
+        self.layers
+            .first()
+            .is_some_and(|l| l.decode_batched_is_native())
+    }
+
     pub(super) fn supports_chunked_mla_impl(&self) -> bool {
+        // DeepSeek-V4.1 keeps a sequence's window, compressed keys and
+        // Engram history in its layers' own state, which a later chunk reads
+        // as a decode step does.
+        if self.config.model_type == "deepseek_v41" {
+            return true;
+        }
         // Ling's MLA prompt kernel reads the paged keys and values written
         // by earlier chunks. Its KDA state also persists across those chunks.
         self.config.model_type == "bailing_moe_v3_vl"
