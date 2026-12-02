@@ -2,7 +2,8 @@
 # inclusionAI Ling-3.2-air (model_type bailing_moe_v3_vl) on AMD Strix Halo (gfx1151), text only.
 # The model and its Rust layers are the gb10 target's (kernels/gb10/ling-3.2-air, kernel_source
 # glm-5.3-flash). This target's nvfp4/ links the Ling kernels, GLM-5.3-Flash's KDA (kda.cu,
-# kda_recurrent_body.cuh) and DeepSeek's absorbed-MLA helpers (mla_absorbed.cu); every other stem
+# kda_recurrent_body.cuh) and DeepSeek's absorbed-MLA helpers (mla_absorbed.cu) and gb10/common's moe_expert_gemv_wide.cu
+# (already AMD-branched; the A16 batched prefill needs it); every other stem
 # resolves to strix-hip/common. No kernel_source on this hardware: GLM-5.3's sparse attention,
 # indexer and hyper-connection kernels are NVIDIA PTX that Ling never calls.
 # The Ling kernels that are NVIDIA warp PTX have AMD branches: ling_mla_prefill (prompt MLA),
@@ -105,3 +106,13 @@ ling_expert_mma = "Opt-in tensor expert union (ATLAS_LING_EXPERT_UNION=tensor); 
 
 [expected_absent.vision_encoder]
 vision_gemm_bias = "Ling's vision tower is skipped on strix-hip (ling_vision.rs load_ling_vision): vision_encoder.cu is NVIDIA PTX. Text only."
+
+[expected_absent.ssm_h_dtype]
+ssm_h_state_f16_to_f32 = "FP16 SSM h-state converter (model/ssm_snapshot.rs:269), used only under ATLAS_SSM_H_FP16 by the Qwen GDN path; Ling's KDA state stays FP32."
+ssm_h_state_f32_to_f16 = "Same, reverse direction (ssm_snapshot.rs:270)."
+
+[expected_absent.token_overlay]
+embed_rowdiff_bf16 = "Routed-token overlay feature (ops/token_overlay.rs:47); every hook guards kernel.0 == 0, feature unused here."
+embed_overlay_routed_bf16 = "Same feature (token_overlay.rs:48)."
+lmhead_overlay_routed_bf16 = "Same feature (token_overlay.rs:49)."
+lmhead_overlay_routed_f32 = "Same feature (token_overlay.rs:50)."
