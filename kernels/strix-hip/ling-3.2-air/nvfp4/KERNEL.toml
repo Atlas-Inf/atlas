@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Ling-3.2-air on strix-hip: the gb10 Ling kernels plus GLM-5.3-Flash KDA (symlinked) over strix-hip/common.
+[build]
+# head_dim 128: the inherited paged decode / prefill bodies size per-lane vectors from HDIM
+# (default 256), which would read past each 128-wide head silently.
+extra_nvcc_flags = ["-DHDIM=128"]
+
+[modules]
+ling_vision = "ling_vision"

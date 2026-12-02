@@ -24,6 +24,9 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <math_constants.h>
+#if defined(__HIP_PLATFORM_AMD__)
+#include "atlas_ptx_emu.h"
+#endif
 
 #define LING_HEADS 32u
 #define LING_LATENT 512u
@@ -229,9 +232,17 @@ extern "C" __global__ void __launch_bounds__(256) ling_v_up_nvfp4(
 // 16-byte units) so ldmatrix rows fall in different banks.
 #define DEC_STRIDE (LING_ROW + 8u)
 #define DEC_P_STRIDE (DEC_TILE + 8u)
-// Dynamic shared memory: two key tiles, two partial score halves, P, and
+// Key tiles in flight. AMD (strix-hip) has 64 KB of LDS a workgroup, which two
+// 37 KB tiles overflow, so it loads one tile at a time (DECODE_SMEM on the host
+// follows, cfg!(atlas_hip)).
+#if defined(__HIP_PLATFORM_AMD__)
+#define DEC_BUFS 1u
+#else
+#define DEC_BUFS 2u
+#endif
+// Dynamic shared memory: DEC_BUFS key tiles, two partial score halves, P, and
 // per-head running max, sum and correction.
-#define LING_DECODE_SMEM (2u * DEC_TILE * DEC_STRIDE * 2u + 2u * LING_HEADS * DEC_TILE * 4u + \
+#define LING_DECODE_SMEM (DEC_BUFS * DEC_TILE * DEC_STRIDE * 2u + 2u * LING_HEADS * DEC_TILE * 4u + \
                           LING_HEADS * DEC_P_STRIDE * 2u + 3u * LING_HEADS * 4u)
 
 // Keys per split, from the sequence length alone.
@@ -242,6 +253,20 @@ __device__ __forceinline__ unsigned ling_decode_chunk(unsigned len) {
 }
 
 
+#if defined(__HIP_PLATFORM_AMD__)
+// AMD (strix-hip): synchronous copies and lane-exact ldmatrix / mma stand-ins
+// (crates/atlas-kernels/hip/compat/atlas_ptx_emu.h). ldmatrix takes the
+// generic shared pointer there, not a 32-bit shared address.
+__device__ __forceinline__ void ling_cp16(void* dst, const void* src, bool valid) {
+    atlas_emu::cp16(dst, src, valid);
+}
+__device__ __forceinline__ void ling_mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+    atlas_emu::mma_m16n8k16<false>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+}
+#define LING_CP_COMMIT()
+#define LING_LDSM_X4(r, p) atlas_emu::ldmatrix_x4(r, p)
+#define LING_LDSM_X4_T(r, p) atlas_emu::ldmatrix_x4_trans(r, p)
+#else
 __device__ __forceinline__ void ling_cp16(void* dst, const void* src, bool valid) {
     const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(valid ? 16 : 0));
@@ -252,6 +277,8 @@ __device__ __forceinline__ void ling_mma(float* c, const unsigned* a, unsigned b
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#define LING_CP_COMMIT() asm volatile("cp.async.commit_group;\n")
+#endif
 
 // grid (DEC_SPLITS, rows), block 256, LING_DECODE_SMEM dynamic shared bytes.
 // Tensor-core absorbed attention over one split of one row's latent cache:
@@ -284,7 +311,7 @@ extern "C" __global__ void __launch_bounds__(256) ling_latent_decode(
 
     extern __shared__ __align__(16) unsigned char smem[];
     __nv_bfloat16* tiles = reinterpret_cast<__nv_bfloat16*>(smem);
-    float* part = reinterpret_cast<float*>(smem + 2u * DEC_TILE * DEC_STRIDE * 2u);  // [2][32][32]
+    float* part = reinterpret_cast<float*>(smem + DEC_BUFS * DEC_TILE * DEC_STRIDE * 2u);  // [2][32][32]
     __nv_bfloat16* P = reinterpret_cast<__nv_bfloat16*>(part + 2u * LING_HEADS * DEC_TILE);
     float* run_m = reinterpret_cast<float*>(P + LING_HEADS * DEC_P_STRIDE);
     float* run_l = run_m + LING_HEADS;
@@ -324,9 +351,17 @@ extern "C" __global__ void __launch_bounds__(256) ling_latent_decode(
                 static_cast<unsigned long long>(table[tt / block_size]) * block_size + tt % block_size;
             ling_cp16(dst + k * DEC_STRIDE + c, pool + slot * LING_ROW + c, valid);
         }
-        asm volatile("cp.async.commit_group;\n");
+        LING_CP_COMMIT();
     };
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // One tile at a time: the previous tile's last barrier (end of the loop
+    // body) frees the buffer before this load overwrites it.
+    for (unsigned t0 = begin; t0 < end; t0 += DEC_TILE) {
+        load(0, t0);
+        __syncthreads();
+        const __nv_bfloat16* K = tiles;
+#else
     load(0, begin);
     unsigned buf = 0;
     for (unsigned t0 = begin; t0 < end; t0 += DEC_TILE, buf ^= 1u) {
@@ -338,6 +373,7 @@ extern "C" __global__ void __launch_bounds__(256) ling_latent_decode(
         }
         __syncthreads();
         const __nv_bfloat16* K = tiles + buf * DEC_TILE * DEC_STRIDE;
+#endif
 
         // Scores: two key tiles of 8 per warp, half the channels.
         float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
@@ -346,11 +382,15 @@ extern "C" __global__ void __launch_bounds__(256) ling_latent_decode(
             const unsigned kb = (kh * 18u + ks) * 16u;
             const unsigned mi = lane / 8u, r = lane % 8u;
             const unsigned key = n0 + (mi >> 1) * 8u + r;
+            unsigned b[4];
+#if defined(__HIP_PLATFORM_AMD__)
+            LING_LDSM_X4(b, K + key * DEC_STRIDE + kb + (mi & 1u) * 8u);
+#else
             const unsigned addr = static_cast<unsigned>(
                 __cvta_generic_to_shared(K + key * DEC_STRIDE + kb + (mi & 1u) * 8u));
-            unsigned b[4];
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];\n"
                          : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(addr));
+#endif
             ling_mma(s[0], qa[ks], b[0], b[1]);
             ling_mma(s[1], qa[ks], b[2], b[3]);
         }
@@ -417,18 +457,26 @@ extern "C" __global__ void __launch_bounds__(256) ling_latent_decode(
             for (unsigned ks = 0; ks < DEC_TILE / 16u; ++ks) {
                 const unsigned mi = lane / 8u, r = lane % 8u;
                 unsigned a[4];
+#if defined(__HIP_PLATFORM_AMD__)
+                LING_LDSM_X4(a, P + (m0 + (mi & 1u) * 8u + r) * DEC_P_STRIDE + ks * 16u + (mi >> 1) * 8u);
+#else
                 const unsigned pa = static_cast<unsigned>(__cvta_generic_to_shared(
                     P + (m0 + (mi & 1u) * 8u + r) * DEC_P_STRIDE + ks * 16u + (mi >> 1) * 8u));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];\n"
                              : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(pa));
+#endif
 #pragma unroll
                 for (unsigned np = 0; np < 8; ++np) {
                     const unsigned key = ks * 16u + (mi & 1u) * 8u + r;
                     const unsigned dim = d0 + (np * 2u + (mi >> 1)) * 8u;
-                    const unsigned va = static_cast<unsigned>(__cvta_generic_to_shared(K + key * DEC_STRIDE + dim));
                     unsigned b[4];
+#if defined(__HIP_PLATFORM_AMD__)
+                    LING_LDSM_X4_T(b, K + key * DEC_STRIDE + dim);
+#else
+                    const unsigned va = static_cast<unsigned>(__cvta_generic_to_shared(K + key * DEC_STRIDE + dim));
                     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];\n"
                                  : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(va));
+#endif
                     ling_mma(acc[np * 2u], a, b[0], b[1]);
                     ling_mma(acc[np * 2u + 1u], a, b[2], b[3]);
                 }

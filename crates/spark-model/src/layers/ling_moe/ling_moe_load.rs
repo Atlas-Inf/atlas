@@ -240,7 +240,13 @@ impl LingMoeFfn {
             },
             router: gpu.kernel("ling_router", "ling_grouped_top8")?,
             quant: gpu.kernel("per_token_group_quant_fp8", "per_token_group_quant_fp8")?,
-            gemm: gpu.kernel("fp8_gemm_t_blockscaled", "fp8_gemm_t_blockscaled")?,
+            // Only the FP8 checkpoint's experts use it. strix-hip has no block-scaled
+            // FP8 GEMM (expected_absent there), so an A16 load does not ask for it.
+            gemm: if a16 && cfg!(atlas_hip) {
+                crate::layers::try_kernel(gpu, "fp8_gemm_t_blockscaled", "fp8_gemm_t_blockscaled")
+            } else {
+                gpu.kernel("fp8_gemm_t_blockscaled", "fp8_gemm_t_blockscaled")?
+            },
             widen: gpu.kernel("widen_block_scale_f32", "widen_block_scale_f32")?,
             silu_quant: gpu.kernel("ling_ffn", "ling_silu_mul_quant_fp8")?,
             fp8_gate_up: (fp8_gate_up.0 != 0).then_some(fp8_gate_up),

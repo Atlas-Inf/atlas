@@ -23,6 +23,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
+#if defined(__HIP_PLATFORM_AMD__)
+#include "atlas_ptx_emu.h"
+#endif
 
 namespace ling_prefill {
 constexpr unsigned HEADS = 32, NOPE = 128, QK = 192, VD = 128;
@@ -34,6 +37,16 @@ constexpr unsigned NT_O = VD / 8;             // output n-tiles a warp
 constexpr unsigned K_CHUNKS = BC * QK / 8, V_CHUNKS = BC * VD / 8;
 static_assert(K_CHUNKS % 256 == 0 && V_CHUNKS % 256 == 0, "whole rounds of 256 threads");
 
+#if defined(__HIP_PLATFORM_AMD__)
+// AMD (strix-hip): synchronous copies and lane-exact ldmatrix / mma stand-ins
+// (crates/atlas-kernels/hip/compat/atlas_ptx_emu.h); the fragments are the
+// PTX's, so the body below is shared.
+__device__ __forceinline__ void cp16(void* dst, const void* src) { atlas_emu::cp16(dst, src); }
+__device__ __forceinline__ void cp_commit() {}
+__device__ __forceinline__ void cp_wait() {}
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) { atlas_emu::ldmatrix_x4(r, p); }
+__device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) { atlas_emu::ldmatrix_x4_trans(r, p); }
+#else
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     const unsigned s = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(s), "l"(src));
@@ -50,6 +63,7 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
+#endif
 // The BR=64 kernel's bf16 pair -> fp16 pair, through float.
 __device__ __forceinline__ uint32_t bf16w_to_f16x2(uint32_t w) {
     const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&w);
@@ -172,12 +186,17 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ Q, const 
 #pragma unroll
                 for (unsigned nt = 0; nt < 4; nt++) {
                     const uint32_t b0 = kf[nt >> 1][(nt & 1) * 2], b1 = kf[nt >> 1][(nt & 1) * 2 + 1];
+#if defined(__HIP_PLATFORM_AMD__)
+                    atlas_emu::mma_m16n8k16<false>(acc_s[nt][0], acc_s[nt][1], acc_s[nt][2], acc_s[nt][3],
+                                                   qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+#else
                     asm volatile(
                         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
                         : "=f"(acc_s[nt][0]), "=f"(acc_s[nt][1]), "=f"(acc_s[nt][2]), "=f"(acc_s[nt][3])
                         : "r"(qa[ks][0]), "r"(qa[ks][1]), "r"(qa[ks][2]), "r"(qa[ks][3]), "r"(b0), "r"(b1),
                           "f"(acc_s[nt][0]), "f"(acc_s[nt][1]), "f"(acc_s[nt][2]), "f"(acc_s[nt][3]));
+#endif
                 }
             }
 
@@ -257,12 +276,17 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ Q, const 
 #pragma unroll
                     for (unsigned h = 0; h < 2; h++) {
                         const unsigned nt = 2 * np + h;
+#if defined(__HIP_PLATFORM_AMD__)
+                        atlas_emu::mma_m16n8k16<true>(acc_o[nt][0], acc_o[nt][1], acc_o[nt][2], acc_o[nt][3], a0, a1,
+                                                      a2, a3, vf[2 * h], vf[2 * h + 1]);
+#else
                         asm volatile(
                             "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
                             : "=f"(acc_o[nt][0]), "=f"(acc_o[nt][1]), "=f"(acc_o[nt][2]), "=f"(acc_o[nt][3])
                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(vf[2 * h]), "r"(vf[2 * h + 1]),
                               "f"(acc_o[nt][0]), "f"(acc_o[nt][1]), "f"(acc_o[nt][2]), "f"(acc_o[nt][3]));
+#endif
                     }
                 }
             }

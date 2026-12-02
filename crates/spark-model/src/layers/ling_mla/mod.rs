@@ -249,9 +249,12 @@ pub(crate) const LATENT_ROW: usize = 512 + 64;
 const DECODE_ROWS: usize = 32;
 /// Key splits per decode row (`DEC_SPLITS` in the kernel).
 const DECODE_SPLITS: usize = 64;
-/// `LING_DECODE_SMEM`: two 32-key tiles at a 584-value stride, two score
-/// halves, P and per-head softmax state.
-const DECODE_SMEM: u32 = 2 * 32 * 584 * 2 + 2 * 32 * 32 * 4 + 32 * 40 * 2 + 3 * 32 * 4;
+/// `DEC_BUFS` in the kernel: AMD's 64 KB of LDS a workgroup holds one key
+/// tile, not two.
+const DECODE_BUFS: u32 = if cfg!(atlas_hip) { 1 } else { 2 };
+/// `LING_DECODE_SMEM`: DECODE_BUFS 32-key tiles at a 584-value stride, two
+/// score halves, P and per-head softmax state.
+const DECODE_SMEM: u32 = DECODE_BUFS * 32 * 584 * 2 + 2 * 32 * 32 * 4 + 32 * 40 * 2 + 3 * 32 * 4;
 /// Keys a prompt tile rebuilds from the latent before attending them. The
 /// last tile also holds the prompt's own rows, up to MLA_PROMPT_TILE_ROWS.
 const PROMPT_KEY_TILE: usize = 8192;

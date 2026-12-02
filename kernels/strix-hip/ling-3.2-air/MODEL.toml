@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# inclusionAI Ling-3.2-air (model_type bailing_moe_v3_vl) on AMD Strix Halo (gfx1151), text only.
+# The model and its Rust layers are the gb10 target's (kernels/gb10/ling-3.2-air, kernel_source
+# glm-5.3-flash). This target's nvfp4/ links the Ling kernels, GLM-5.3-Flash's KDA (kda.cu,
+# kda_recurrent_body.cuh) and DeepSeek's absorbed-MLA helpers (mla_absorbed.cu); every other stem
+# resolves to strix-hip/common. No kernel_source on this hardware: GLM-5.3's sparse attention,
+# indexer and hyper-connection kernels are NVIDIA PTX that Ling never calls.
+# The Ling kernels that are NVIDIA warp PTX have AMD branches: ling_mla_prefill (prompt MLA),
+# ling_latent_decode (absorbed MLA decode, one key tile at a time for the 64 KB LDS) and
+# ling_a16_grouped (A16 expert prefill) swap mma.sync / ldmatrix / cp.async for the lane-exact
+# stand-ins in crates/atlas-kernels/hip/compat/atlas_ptx_emu.h.
+# Served with the NVFP4A16 checkpoint (primitive-ai/Ling-3.2-air-NVFP4A16). The original FP8
+# checkpoint needs fp8_gemm_t_blockscaled, which strix-hip does not build.
+[model]
+name = "ling-3.2-air"
+hf_id = "inclusionAI/Ling-3.2-air"
+architecture = "Bailing MoE v3 VL"
+layers_total = 42
+layers_linear_attention = 35
+layers_full_attention = 7
+hidden_dim = 2560
+head_dim = 128
+q_heads = 32
+kv_heads = 32
+moe_experts = 512
+moe_topk = 8
+moe_intermediate = 768
+vocab_size = 157184
+max_position_embeddings = 262144
+vision = false
+mtp_layers = 1
+
+[[model_types]]
+model_type = "bailing_moe_v3_vl"
+hidden_size = 2560
+
+[behavior]
+# The published envelope uses an unquoted tool name and arg_key/arg_value tags.
+tool_call_parser = "poolside_v1"
+thinking_default = true
+thinking_in_tools = true
+disable_cwd_hint_injection = true
+default_kv_dtype = "bf16"
+min_reasoning_floor_tokens = 0
+max_thinking_budget = 0
+enable_stream_loop_guards = false
+enable_loop_watchdog = false
+confidence_early_stop = false
+
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+
+[sampling.non_thinking]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+
+[sampling.tools]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+
+[expected_absent.w4a16_gemv]
+w4a16_gemv_qg_batch4 = "Only the optional skinny kernel handle registry probes the interleaved Qwen query-plus-gate path. Ling loads separate query and gate projections."
+
+[expected_absent.w4a16]
+w4a16_gemm_t_p3 = "The optional NVFP4 vocabulary head uses the resolved two-stage w4a16_gemm_t on Ling."
+
+[expected_absent.fp8_gemm_t_blockscaled]
+fp8_gemm_t_blockscaled = "FP8 expert and projection GEMM of the original FP8 checkpoint; strix-hip does not build it, and the A16 load takes it through try_kernel (ling_moe_load.rs)."
+
+[expected_absent.ling_fp8_linear]
+ling_fp8_linear = "FP8 projection of the original FP8 checkpoint only (ling_projection.rs); not linked, so an FP8 load fails at load rather than decode with the AMD compat E4M3 conversion."
+
+[expected_absent.ling_w4a4]
+ling_w4a4 = "Opt-in NVFP4-activation expert prefill (ATLAS_LING_W4A4_PREFILL=1); W4A4 is NVIDIA FP4 MMA."
+inkling2_quant_fp4 = "Same opt-in path (ling_moe_load.rs)."
+inkling2_moe_tiles = "Same opt-in path (ling_moe_load.rs)."
+
+[expected_absent.skinny_mma]
+ling_expert_mma = "Opt-in tensor expert union (ATLAS_LING_EXPERT_UNION=tensor); NVIDIA mma.sync with ld.global.nc PTX."
+
+[expected_absent.vision_encoder]
+vision_gemm_bias = "Ling's vision tower is skipped on strix-hip (ling_vision.rs load_ling_vision): vision_encoder.cu is NVIDIA PTX. Text only."

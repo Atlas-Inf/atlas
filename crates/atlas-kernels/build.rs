@@ -774,6 +774,19 @@ fn hip_mirror_source(
     // (avoids collisions between e.g. common/ and qwen3.6-27b/nvfp4/).
     let dir_key = content_hash(&src_dir.to_string_lossy());
     let mirror_dir = mirror_root.join(dir_key);
+    // Each directory is mirrored once per build script run. This also stops
+    // the recursion through anchored `../` includes (hip_mirror_include) when
+    // two directories include each other.
+    static MIRRORED: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+        std::sync::Mutex::new(None);
+    if !MIRRORED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(mirror_dir.clone())
+    {
+        return mirror_dir.join(src.file_name().unwrap());
+    }
     std::fs::create_dir_all(&mirror_dir)
         .unwrap_or_else(|e| panic!("create hip mirror subdir: {e}"));
 
@@ -794,7 +807,8 @@ fn hip_mirror_source(
             let dst = mirror_dir.join(name);
             let text = std::fs::read_to_string(&p)
                 .unwrap_or_else(|e| panic!("read {} for HIP mirror: {e}", p.display()));
-            let widened = anchor_relative_includes(&widen_warp_masks(&text), src_dir);
+            let widened =
+                anchor_relative_includes(&widen_warp_masks(&text), &p, mirror_root, source_ext);
             // Only rewrite when content changed (keeps mtimes stable across
             // incremental builds → no needless hipcc recompiles).
             let needs_write = match std::fs::read_to_string(&dst) {
@@ -812,6 +826,29 @@ fn hip_mirror_source(
     mirror_dir.join(src.file_name().unwrap())
 }
 
+/// Mirror the directory holding an anchored `../` include and return the
+/// mirrored copy of that file. The directory is normalized first, so
+/// `common/x.cuh` reached through different `../` paths shares one mirror.
+fn hip_mirror_include(
+    found: &std::path::Path,
+    mirror_root: &std::path::Path,
+    source_ext: &str,
+) -> PathBuf {
+    let name = found.file_name().expect("include has no file name");
+    let mirrored_kind = found
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e == source_ext || e == "cuh" || e == "h");
+    if !mirrored_kind {
+        return found.to_path_buf();
+    }
+    let dir = found
+        .parent()
+        .and_then(|d| std::fs::canonicalize(d).ok())
+        .unwrap_or_else(|| found.parent().unwrap().to_path_buf());
+    hip_mirror_source(&dir.join(name), mirror_root, source_ext)
+}
+
 /// Rewrite every `#include "../…"` to the absolute path it names from the
 /// ORIGINAL source directory, which is how clang resolves it on the unmirrored
 /// file. The mirror lives under OUT_DIR, so a parent-relative include names
@@ -820,15 +857,39 @@ fn hip_mirror_source(
 /// both from compiling. Sibling includes (`"foo.cuh"`) are left alone, since
 /// the whole directory is mirrored; an include whose target does not exist is
 /// left as written so the compiler reports it.
-fn anchor_relative_includes(src: &str, src_dir: &std::path::Path) -> String {
+///
+/// The include is resolved from the including file's own directory first. A
+/// target that links a kernel from another hardware tree (a symlinked `.cu`)
+/// falls back to the link's real directory, where the kernel's author wrote
+/// the path (e.g. strix-hip/ling-3.2-air linking gb10/ling-3.2-air's
+/// `#include "../../glm-5.3-flash/nvfp4/kda_recurrent_body.cuh"`).
+///
+/// The included file is itself mirrored (mask-widened and anchored) and the
+/// include points at that mirror: an anchored file compiled raw keeps
+/// NVIDIA's 32-bit warp masks, which ROCm 7.13's `__shfl_*_sync` rejects at
+/// compile time.
+fn anchor_relative_includes(
+    src: &str,
+    src_file: &std::path::Path,
+    mirror_root: &std::path::Path,
+    source_ext: &str,
+) -> String {
+    let src_dir = src_file.parent().expect("kernel source has no parent dir");
+    let real_dir = std::fs::canonicalize(src_file)
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .filter(|d| d.as_path() != src_dir);
     let mut out = String::with_capacity(src.len());
     for line in src.split_inclusive('\n') {
         let t = line.trim_start();
         if let Some(rest) = t.strip_prefix("#include \"../")
             && let Some(end) = rest.find('"')
-            && let abs = src_dir.join(format!("../{}", &rest[..end]))
-            && abs.exists()
+            && let Some(found) = std::iter::once(src_dir)
+                .chain(real_dir.as_deref())
+                .map(|d| d.join(format!("../{}", &rest[..end])))
+                .find(|p| p.exists())
         {
+            let abs = hip_mirror_include(&found, mirror_root, source_ext);
             let indent = &line[..line.len() - t.len()];
             out.push_str(&format!(
                 "{indent}#include \"{}\"{}",
