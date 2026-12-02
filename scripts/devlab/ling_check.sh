@@ -4,16 +4,20 @@
 # check it: ling_check.py (coherence, determinism, batching, long-context recall), then decode_h2h.py and
 # prefill_h2h.py for speed.
 #
-#   scripts/devlab/ling_check.sh [util=0.85] [seq=32768] [batch=4] [legs=check,speed]
+#   scripts/devlab/ling_check.sh [util=0.85] [seq=32768] [batch=4] [legs=check,speed,prof]
+#                                [env=ATLAS_X=1,ATLAS_Y=2]   (exported for the server)
 #
 # The bench job builds every strix-hip target first; this script serves the binary it left in target/release.
 set -uo pipefail
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib_engines.sh"; pyhf
 UTIL=0.85; SEQ=32768; BATCH=4; LEGS=check,speed
-for a in "$@"; do case $a in util=*) UTIL=${a#util=} ;; seq=*) SEQ=${a#seq=} ;; batch=*) BATCH=${a#batch=} ;; legs=*) LEGS=${a#legs=} ;; esac; done
+SENV=()
+for a in "$@"; do case $a in util=*) UTIL=${a#util=} ;; seq=*) SEQ=${a#seq=} ;; batch=*) BATCH=${a#batch=} ;; legs=*) LEGS=${a#legs=} ;;
+  env=*) IFS=, read -r -a SENV <<< "${a#env=}" ;; esac; done
+for kv in "${SENV[@]}"; do [[ "$kv" =~ ^ATLAS_[A-Z0-9_]+=[A-Za-z0-9_.:-]*$ ]] || { echo "bad env entry: $kv"; exit 1; }; done
 PORT=18093
-log "ref $(git rev-parse --short=9 HEAD) host $(hostname) util=$UTIL seq=$SEQ batch=$BATCH legs=$LEGS"
+log "ref $(git rev-parse --short=9 HEAD) host $(hostname) util=$UTIL seq=$SEQ batch=$BATCH legs=$LEGS env=${SENV[*]:-none}"
 free -g | head -2 | tee -a "$RES"
 for d in /sys/class/drm/card*/device; do [ -r "$d/mem_info_vram_total" ] && echo "$d vram=$(( $(cat $d/mem_info_vram_total) / 1073741824 )) GiB gtt=$(( $(cat $d/mem_info_gtt_total) / 1073741824 )) GiB" | tee -a "$RES"; done
 
@@ -33,7 +37,7 @@ if [[ ",$LEGS," == *,prof,* ]]; then
     log "no rocprofv3 on this runner; prof leg skipped"
   fi
 fi
-env RUST_LOG=${RUST_LOG:-info} ATLAS_KV_EXTERNAL_RESERVE_GB=0 ATLAS_OOM_WATCHDOG_MB=400 \
+env RUST_LOG=${RUST_LOG:-info} ATLAS_KV_EXTERNAL_RESERVE_GB=0 ATLAS_OOM_WATCHDOG_MB=400 "${SENV[@]}" \
   LD_LIBRARY_PATH="$SHIM_DIR:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   "${PROF[@]}" target/release/spark serve "$MD" --model-name ling-3.2-air --bind 127.0.0.1 --port $PORT --no-tui \
   --max-seq-len "$SEQ" --max-batch-size "$BATCH" --max-num-seqs "$BATCH" --kv-cache-dtype bf16 \
