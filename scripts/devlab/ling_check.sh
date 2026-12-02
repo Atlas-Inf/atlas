@@ -34,9 +34,8 @@ if [[ ",$LEGS," == *,prof,* ]]; then
   fi
 fi
 env RUST_LOG=${RUST_LOG:-info} ATLAS_KV_EXTERNAL_RESERVE_GB=0 ATLAS_OOM_WATCHDOG_MB=400 \
-  "${PROF[@]}" \
   LD_LIBRARY_PATH="$SHIM_DIR:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  target/release/spark serve "$MD" --model-name ling-3.2-air --bind 127.0.0.1 --port $PORT --no-tui \
+  "${PROF[@]}" target/release/spark serve "$MD" --model-name ling-3.2-air --bind 127.0.0.1 --port $PORT --no-tui \
   --max-seq-len "$SEQ" --max-batch-size "$BATCH" --max-num-seqs "$BATCH" --kv-cache-dtype bf16 \
   --gpu-memory-utilization "$UTIL" --max-prefill-tokens 4096 > "$OUT/serve.log" 2>&1 &
 SPID=$!
