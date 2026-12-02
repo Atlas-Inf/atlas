@@ -113,9 +113,12 @@ impl LingMoeFfn {
                     .arg_u32(k as u32)
                     .launch(stream);
             }
+            // strix-hip's ling_a16_grouped is a WMMA tile of 64 rows x 128 outputs at
+            // 256 threads (ling_a16_grouped.cu); gb10's covers 32 outputs at 128.
+            let (cols, threads) = if cfg!(atlas_hip) { (128, 256) } else { (32, 128) };
             KernelLaunch::new(ctx.gpu, gemm)
-                .grid([n.div_ceil(32) as u32, chunks, EXPERTS as u32])
-                .block([128, 1, 1])
+                .grid([n.div_ceil(cols) as u32, chunks, EXPERTS as u32])
+                .block([threads, 1, 1])
                 .arg_ptr(x)
                 .arg_ptr(table.packed_ptrs)
                 .arg_ptr(table.scale_ptrs)
