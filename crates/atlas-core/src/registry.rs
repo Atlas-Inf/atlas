@@ -1,22 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Global kernel registry — load PTX once, cache modules/functions/streams.
-//!
-//! Eliminates ~0.06-0.26ms overhead per kernel call from:
-//! - CudaContext::new (driver init)
-//! - CudaContext::load_module (PTX JIT compilation)
-//! - CudaContext::new_stream (stream creation)
-//! - cuModuleGetFunction (function lookup) — now cached after first call
-//!
-//! Usage:
-//!   let reg = AtlasRegistry::get_or_init(ordinal, &[("gemm", PTX_SRC), ...])?;
-//!   let func = reg.function("gemm", "dense_gemm_tc_bf16")?;
-//!   unsafe { reg.stream.launch_builder(&func).arg(&ptr).launch(cfg)?; }
-//!   reg.stream.synchronize()?;
+//! Model-scoped CUDA kernel registry — loads kernel blobs once into the
+//! process context and caches raw `CUmodule` / `CUfunction` handles.
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaStream};
 use cudarc::nvrtc::Ptx;
@@ -90,20 +79,10 @@ pub fn cuda_error_text(status: i32) -> String {
     format!("{name} ({status}): {msg}")
 }
 
-/// `CUDA_ERROR_DEINITIALIZED`. The driver tears the primary context down in its
-/// own `atexit` handler, which can run before our `Drop` impls do. Every
-/// module unload and every host free then reports this code.
-///
-/// It is **not a failure**: a module cannot leak out of a context that no
-/// longer exists, and the memory it occupied went with it. Reporting 158 of
-/// them at exit is pure noise that buries anything real.
+/// `CUDA_ERROR_DEINITIALIZED` — driver `atexit` already tore down the context.
 pub const CUDA_ERROR_DEINITIALIZED: i32 = 4;
 
-/// Whether a CUresult means "the context is already gone, nothing to do".
-///
-/// Also covers `CUDA_ERROR_INVALID_CONTEXT` (201) and
-/// `CUDA_ERROR_CONTEXT_IS_DESTROYED` (709), which arrive by the same route
-/// depending on how far the driver got before we ran.
+/// Whether a CUresult means the CUDA context is already gone (4, 201, or 709).
 pub fn is_teardown_noop(status: i32) -> bool {
     matches!(status, CUDA_ERROR_DEINITIALIZED | 201 | 709)
 }
@@ -111,29 +90,19 @@ pub fn is_teardown_noop(status: i32) -> bool {
 /// Wrapper for raw CUfunction handle (Send+Sync safe — handles are context-wide).
 #[derive(Clone, Copy)]
 pub struct RawCudaFunc(pub *mut c_void);
-// SAFETY: CUfunction handles returned by `cuModuleGetFunction` remain valid
-// for the lifetime of the owning CUcontext (the Atlas registry binds the
-// process-wide context once at startup and never destroys it). The handle
-// itself is opaque metadata — actual kernel launches go through cuLaunchKernel
-// with caller-supplied stream synchronisation, so `Sync` does not imply
-// concurrent execution, only concurrent reads of an immutable pointer.
+// SAFETY: CUfunction handles remain valid for the lifetime of the owning
+// CUcontext; launches synchronize via caller-supplied streams.
 unsafe impl Send for RawCudaFunc {}
 unsafe impl Sync for RawCudaFunc {}
 
-/// The PTX/CUBIN modules for **one** loaded model.
-///
-/// Model-scoped: the blob set comes from `atlas_kernels::ptx_for_model`, so it
-/// changes with the checkpoint. Previously this was fused into a process
-/// `OnceLock` singleton whose `get_or_init(ordinal, kernel_blobs)` silently
-/// discarded the second caller's blobs — a swapped-in model would have run the
-/// *previous* model's kernels with no error at all.
-///
-/// Obtain one with [`AtlasRegistry::load`] and propagate it (`Arc<AtlasRegistry>`);
-/// there is deliberately no global accessor. Dropping the last handle unloads
-/// the modules.
+/// The kernel modules for **one** loaded model (`AtlasRegistry::load`).
+/// Dropping the last `Arc` unloads every module.
 pub struct AtlasRegistry {
     host: Arc<CudaHost>,
-    modules: HashMap<&'static str, Arc<CudaModule>>,
+    /// Retained blobs for lazy cudarc `CudaModule` creation when `function()`
+    /// is called; production launches use `raw_modules` directly.
+    blobs: HashMap<&'static str, &'static [u8]>,
+    modules: Mutex<HashMap<&'static str, Arc<CudaModule>>>,
     /// Raw CUmodule handles for direct cuLaunchKernel access.
     raw_modules: HashMap<&'static str, *mut c_void>,
 }
@@ -160,46 +129,25 @@ impl Drop for AtlasRegistry {
 /// Threads loading kernel modules at registry init.
 const MODULE_LOAD_THREADS: usize = 8;
 
-/// One blob's two modules: cudarc's, and the raw `CUmodule` (as an address,
-/// so it crosses the loader threads).
-type LoadedBlob = (&'static str, Arc<CudaModule>, usize);
+/// One loaded raw `CUmodule` (as a `usize` so it crosses the loader threads).
+type LoadedRawBlob = (&'static str, &'static [u8], usize);
 
-/// Load one kernel blob into `ctx` twice: through cudarc (backs `function()`
-/// lookups) and through the raw driver API (backs `launch_on_stream` —
-/// avoids cudarc layout issues). Binds `ctx` to the calling thread.
-fn load_blob(
-    ctx: &Arc<CudaContext>,
-    name: &'static str,
-    blob: &'static [u8],
-) -> Result<(Arc<CudaModule>, *mut c_void)> {
-    // NVIDIA emits PTX (ASCII text); SCALE/AMD (gfx1151) and HIP emit a
-    // binary code object (ELF / clang offload bundle). `cuModuleLoadData`
-    // accepts either, but PTX must arrive NUL-terminated (the driver JIT
-    // parses it as a C string) while a binary object is self-describing.
-    // Sniff per blob.
-    let is_binary = blob.starts_with(b"\x7fELF")
+fn is_binary_blob(blob: &[u8]) -> bool {
+    blob.starts_with(b"\x7fELF")
         || blob.starts_with(b"\x50\xed\x55\xba")
         || blob.starts_with(b"__CLANG_OFFLOAD_BUNDLE__")
-        || std::str::from_utf8(&blob[..blob.len().min(64)]).is_err();
+        || std::str::from_utf8(&blob[..blob.len().min(64)]).is_err()
+}
 
-    let ptx = if is_binary {
-        Ptx::from_binary(blob.to_vec())
-    } else {
-        let src = std::str::from_utf8(blob)
-            .map_err(|e| AtlasError::ModuleLoad(format!("{name}: PTX not valid UTF-8: {e}")))?;
-        Ptx::from_src(src)
-    };
-    // `load_module` makes `ctx` current on this thread, which the raw load
-    // below relies on.
-    let module = ctx
-        .load_module(ptx)
-        .map_err(|e| AtlasError::ModuleLoad(format!("{name}: {e}")))?;
-
+/// Load one kernel blob through the raw CUDA driver API (`cuModuleLoadData`).
+/// Caller must have bound the target context to the current thread.
+fn load_raw_blob(name: &'static str, blob: &'static [u8]) -> Result<*mut c_void> {
     let mut raw_mod: *mut c_void = std::ptr::null_mut();
-    let status = if is_binary {
-        // Self-describing binary object: pass the bytes directly.
+    let status = if is_binary_blob(blob) {
+        // Self-describing binary object (fatbin / ELF / offload bundle).
         unsafe { cuModuleLoadData(&mut raw_mod, blob.as_ptr() as *const c_void) }
     } else {
+        // ASCII PTX must arrive NUL-terminated for the driver JIT parser.
         let src_nul = CString::new(blob)
             .map_err(|e| AtlasError::ModuleLoad(format!("{name}: CString: {e}")))?;
         unsafe { cuModuleLoadData(&mut raw_mod, src_nul.as_ptr() as *const c_void) }
@@ -210,7 +158,24 @@ fn load_blob(
             cuda_error_text(status)
         )));
     }
-    Ok((module, raw_mod))
+    Ok(raw_mod)
+}
+
+/// Lazily load a cudarc `CudaModule` for callers of [`AtlasRegistry::function`].
+fn load_cudarc_module(
+    ctx: &Arc<CudaContext>,
+    name: &str,
+    blob: &'static [u8],
+) -> Result<Arc<CudaModule>> {
+    let ptx = if is_binary_blob(blob) {
+        Ptx::from_binary(blob.to_vec())
+    } else {
+        let src = std::str::from_utf8(blob)
+            .map_err(|e| AtlasError::ModuleLoad(format!("{name}: PTX not valid UTF-8: {e}")))?;
+        Ptx::from_src(src)
+    };
+    ctx.load_module(ptx)
+        .map_err(|e| AtlasError::ModuleLoad(format!("{name}: {e}")))
 }
 
 // SAFETY: Same rationale as `RawCudaFunc`: the `raw_modules` map holds
@@ -249,7 +214,7 @@ impl AtlasRegistry {
 
     /// Module names this registry loaded, for diagnostics.
     pub fn module_names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.modules.keys().copied()
+        self.raw_modules.keys().copied()
     }
 
     fn init(
@@ -258,33 +223,39 @@ impl AtlasRegistry {
     ) -> Result<AtlasRegistry> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let ctx = &host.ctx;
-        // The loads below run on worker threads; the caller still expects the
-        // context current on its own thread afterwards, as a serial
-        // `load_module` left it (`AtlasCudaBackend::new` reads it back).
+        // Keep the context current on the calling thread (`AtlasCudaBackend::new`
+        // reads it back after `init` returns).
         ctx.bind_to_thread()
             .map_err(|e| AtlasError::ModuleLoad(format!("bind context: {e}")))?;
 
-        // The blobs are independent and each costs the driver a JIT (or a
-        // JIT-cache lookup), twice: serially, Qwen3.8-27B's 220 took ~1 s of
-        // startup. Load them on a few threads, stop them all at the first
-        // failure, and build the maps in blob order after.
+        // Load each blob once via `cuModuleLoadData` across worker threads;
+        // cudarc `CudaModule` wrappers are created lazily only if `function()`
+        // is called, avoiding duplicate loads and per-blob `Vec<u8>` copies.
         let next = AtomicUsize::new(0);
         let threads = MODULE_LOAD_THREADS.min(kernel_blobs.len()).max(1);
-        let mut loaded: Vec<(usize, Result<LoadedBlob>)> = std::thread::scope(|s| {
+        let mut loaded: Vec<(usize, Result<LoadedRawBlob>)> = std::thread::scope(|s| {
             let workers: Vec<_> = (0..threads)
                 .map(|_| {
                     s.spawn(|| {
                         let mut out = Vec::new();
+                        if let Err(e) = ctx.bind_to_thread() {
+                            next.store(kernel_blobs.len(), Ordering::Relaxed);
+                            out.push((
+                                0,
+                                Err(AtlasError::ModuleLoad(format!("bind context: {e}"))),
+                            ));
+                            return out;
+                        }
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&(name, blob)) = kernel_blobs.get(i) else {
                                 break;
                             };
-                            let r = load_blob(ctx, name, blob);
+                            let r = load_raw_blob(name, blob);
                             if r.is_err() {
                                 next.store(kernel_blobs.len(), Ordering::Relaxed);
                             }
-                            out.push((i, r.map(|(module, raw)| (name, module, raw as usize))));
+                            out.push((i, r.map(|raw| (name, blob, raw as usize))));
                         }
                         out
                     })
@@ -304,27 +275,49 @@ impl AtlasRegistry {
         });
         loaded.sort_by_key(|(i, _)| *i);
 
-        let mut modules = HashMap::new();
-        let mut raw_modules = HashMap::new();
-        for (_, blob) in loaded {
-            let (name, module, raw) = blob?;
-            modules.insert(name, module);
-            raw_modules.insert(name, raw as *mut c_void);
+        let mut blobs = HashMap::with_capacity(kernel_blobs.len());
+        let mut raw_modules = HashMap::with_capacity(kernel_blobs.len());
+        let mut first_err: Option<AtlasError> = None;
+        for (_, item) in loaded {
+            match item {
+                Ok((name, blob, raw)) => {
+                    blobs.insert(name, blob);
+                    raw_modules.insert(name, raw as *mut c_void);
+                }
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
+            }
         }
-
-        Ok(AtlasRegistry {
+        let registry = AtlasRegistry {
             host,
-            modules,
+            blobs,
+            modules: Mutex::new(HashMap::new()),
             raw_modules,
-        })
+        };
+        if let Some(err) = first_err {
+            drop(registry);
+            return Err(err);
+        }
+        Ok(registry)
     }
 
     /// Look up a cached function handle (cudarc safe API).
     pub fn function(&self, module_name: &str, func_name: &str) -> Result<CudaFunction> {
-        let module = self
+        let mut guard = self
             .modules
-            .get(module_name)
-            .ok_or_else(|| AtlasError::ModuleLoad(format!("Module '{module_name}' not loaded")))?;
+            .lock()
+            .map_err(|_| AtlasError::ModuleLoad("module map lock poisoned".into()))?;
+        let module = if let Some(m) = guard.get(module_name) {
+            m.clone()
+        } else {
+            let (&key, &blob) = self.blobs.get_key_value(module_name).ok_or_else(|| {
+                AtlasError::ModuleLoad(format!("Module '{module_name}' not loaded"))
+            })?;
+            let m = load_cudarc_module(&self.host.ctx, module_name, blob)?;
+            guard.insert(key, m.clone());
+            m
+        };
+        drop(guard);
         module
             .load_function(func_name)
             .map_err(|e| AtlasError::ModuleLoad(format!("{module_name}::{func_name}: {e}")))
