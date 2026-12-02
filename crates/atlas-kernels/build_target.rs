@@ -80,7 +80,7 @@ impl ComputeTarget for NvidiaTarget {
         "cu"
     }
     fn output_extension(&self) -> &str {
-        "ptx"
+        "fatbin"
     }
     fn uses_cuda_module_api(&self) -> bool {
         true
@@ -93,7 +93,25 @@ impl ComputeTarget for NvidiaTarget {
         arch: &str,
         extra_flags: &[String],
     ) -> Result<(), String> {
-        let mut args = vec!["--ptx".into(), format!("-arch={arch}"), "-O3".into()];
+        // Embed native SASS (zero runtime JIT on matching GPUs) + compressed
+        // PTX fallback. Family targets (`sm_XXf`) cap static smem at 48 KiB in
+        // ptxas, so assemble the SASS slice for `sm_XXa` off the same PTX.
+        let mut args: Vec<String> = if let Some(ver) = arch.strip_prefix("sm_") {
+            let compute = format!("compute_{ver}");
+            let sass = ver
+                .strip_suffix('f')
+                .map_or_else(|| arch.to_string(), |b| format!("sm_{b}a"));
+            vec![
+                "--fatbin".into(),
+                "-gencode".into(),
+                format!("arch={compute},code={sass}"),
+                "-gencode".into(),
+                format!("arch={compute},code={compute}"),
+                "-O3".into(),
+            ]
+        } else {
+            vec!["--ptx".into(), format!("-arch={arch}"), "-O3".into()]
+        };
         // The MSVC host compiler defaults to C++14, so nvcc on Windows rejects
         // the kernels' C++17 fold expressions and structured bindings. Force the
         // dialect there (nvcc -std=c++17 sets device + cl.exe host std). Gated to
@@ -102,16 +120,7 @@ impl ComputeTarget for NvidiaTarget {
             args.push("-std=c++17".into());
         }
         args.extend(extra_flags.iter().cloned());
-        // Strict kernel-compile validation — "clippy for kernels". Promote every
-        // nvcc/cudafe warning (unused variables #550-D, reorder, deprecated
-        // declarations, …) to a hard error so latent kernel-quality issues fail
-        // the build instead of silently accruing — the Windows/MSVC nvcc leg of
-        // the release matrix first surfaced a pile of these that the Linux build
-        // tolerated. On by default; set ATLAS_KERNEL_NO_STRICT=1 to disable
-        // locally (only the literal "1" disables, so ATLAS_KERNEL_NO_STRICT=0
-        // still means strict-on and never silently opts out). A clean compile
-        // emits byte-identical PTX — `--Werror` only changes behaviour when a
-        // warning actually fires — so this never alters kernel output.
+        // Promote nvcc/cudafe warnings to errors unless ATLAS_KERNEL_NO_STRICT=1.
         if std::env::var("ATLAS_KERNEL_NO_STRICT").as_deref() != Ok("1") {
             args.push("--Werror".into());
             args.push("all-warnings".into());
@@ -120,12 +129,7 @@ impl ComputeTarget for NvidiaTarget {
                 args.push(format!("--diag_suppress={num}"));
             }
         }
-        // ATLAS_EXTRA_NVCC_FLAGS — global override for kernel bisection
-        // tests. Whitespace-separated list of additional nvcc args
-        // (typically `-D<MACRO>=1` to flip `#ifdef`-gated kernel paths).
-        // Phase 2c day 2: used with `-DATLAS_FAST_SOFTMAX_EXP=1` to
-        // re-enable the pre-Phase-2b sw_exp polynomial and bench the
-        // `__expf` regression hypothesis.
+        // Global override for kernel bisection (`-D<MACRO>=1`, etc.).
         if let Ok(s) = std::env::var("ATLAS_EXTRA_NVCC_FLAGS") {
             for tok in s.split_whitespace() {
                 args.push(tok.to_string());
@@ -142,7 +146,7 @@ impl ComputeTarget for NvidiaTarget {
         if status.success() {
             Ok(())
         } else {
-            Err(format!("nvcc --ptx failed for {}", source.display()))
+            Err(format!("nvcc failed for {}", source.display()))
         }
     }
 }

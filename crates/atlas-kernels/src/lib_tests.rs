@@ -14,14 +14,15 @@ fn all_ptx_modules_non_empty() {
             !blob.is_empty(),
             "PTX module '{name}' is empty — nvcc compilation may have failed"
         );
-        // Blobs are `&[u8]` (uniform across backends). For the NVIDIA
-        // build under test the bytes are ASCII PTX, so decode and check
-        // the `.version` directive; on a non-text backend this lossily
-        // decodes to "" and the assert would (correctly) not apply.
-        let ptx = std::str::from_utf8(blob).unwrap_or("");
+        // Blobs are `&[u8]` (uniform across backends): NVIDIA builds emit
+        // fatbins (`0xBA55ED50`, carrying SASS + PTX) or ASCII PTX (`.version`).
+        let is_fatbin = blob.starts_with(b"\x50\xed\x55\xba");
+        let is_ptx = std::str::from_utf8(blob)
+            .map(|s| s.contains(".version"))
+            .unwrap_or(false);
         assert!(
-            ptx.contains(".version"),
-            "PTX module '{name}' doesn't contain .version directive"
+            is_fatbin || is_ptx,
+            "kernel module '{name}' is neither a CUDA fatbin nor ASCII PTX (.version)"
         );
     }
 }

@@ -178,6 +178,7 @@ fn load_blob(
     // parses it as a C string) while a binary object is self-describing.
     // Sniff per blob.
     let is_binary = blob.starts_with(b"\x7fELF")
+        || blob.starts_with(b"\x50\xed\x55\xba")
         || blob.starts_with(b"__CLANG_OFFLOAD_BUNDLE__")
         || std::str::from_utf8(&blob[..blob.len().min(64)]).is_err();
 
