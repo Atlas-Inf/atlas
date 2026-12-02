@@ -344,7 +344,9 @@ pub(crate) fn load_ling_vision(
     // strix-hip does not build the vision GEMMs yet (vision_encoder.cu is
     // NVIDIA PTX); serve text only rather than fail the whole load.
     if cfg!(atlas_hip) && super::try_kernel(gpu, "vision_encoder", "vision_gemm_bias").0 == 0 {
-        tracing::warn!("Ling vision tower skipped: this build has no vision_encoder kernels (strix-hip); text only");
+        tracing::warn!(
+            "Ling vision tower skipped: this build has no vision_encoder kernels (strix-hip); text only"
+        );
         return Ok(None);
     }
     Ok(Some(super::VisionTower::Ling(Box::new(
