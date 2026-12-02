@@ -85,6 +85,9 @@ if [[ ",$LEGS," == *,verify,* ]]; then
   log "$($PY -c 'import torch,transformers,kernels;print("torch",torch.__version__,"arch",torch.cuda.get_device_properties(0).gcnArchName,"transformers",transformers.__version__,"kernels",kernels.__version__)' 2>&1 | tail -1)"
   KDIR=$OUT  # LocalLayerRepository wants the directory that holds build/<variant>
   export TRITON_CACHE_DIR=$WORK/triton
+  # The shared HF_HOME hub cache has kernel snapshots owned by other runner users (PermissionError on
+  # kernels-community/fla); give the verify its own hub cache.
+  export HF_HUB_CACHE=$WORK/hub; mkdir -p "$HF_HUB_CACHE"
   IFS=, read -r -a MS <<< "$MODELS"
   for model in "${MS[@]}"; do
     log "== $model: verify_reenable"
