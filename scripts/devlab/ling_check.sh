@@ -23,7 +23,18 @@ log "checkpoint primitive-ai/Ling-3.2-air-NVFP4A16@$(basename "$MD") $(du -sh -L
 SHIM_DIR=$(ls -dt target/release/build/atlas-kernels-*/out 2>/dev/null | while read -r d; do [ -f "$d/libcuda.so" ] && { echo "$d"; break; }; done)
 [ -x target/release/spark ] && [ -n "$SHIM_DIR" ] || { log "no strix-hip build in target/release (run with job=bench)"; exit 1; }
 log "binary $(sha256sum target/release/spark | cut -c1-12)"
+# legs=prof: run the server under rocprofv3 kernel tracing, send one ~4K-token prefill and one 256-token decode,
+# then print each phase's top kernels by total GPU time (ling_prof.py).
+PROF=()
+if [[ ",$LEGS," == *,prof,* ]]; then
+  if command -v rocprofv3 >/dev/null || [ -x /opt/rocm/bin/rocprofv3 ]; then
+    PROF=("$(command -v rocprofv3 || echo /opt/rocm/bin/rocprofv3)" --kernel-trace --output-format csv -d "$OUT/prof" -o ling --)
+  else
+    log "no rocprofv3 on this runner; prof leg skipped"
+  fi
+fi
 env RUST_LOG=${RUST_LOG:-info} ATLAS_KV_EXTERNAL_RESERVE_GB=0 ATLAS_OOM_WATCHDOG_MB=400 \
+  "${PROF[@]}" \
   LD_LIBRARY_PATH="$SHIM_DIR:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   target/release/spark serve "$MD" --model-name ling-3.2-air --bind 127.0.0.1 --port $PORT --no-tui \
   --max-seq-len "$SEQ" --max-batch-size "$BATCH" --max-num-seqs "$BATCH" --kv-cache-dtype bf16 \
@@ -48,6 +59,11 @@ fi
 if [[ ",$LEGS," == *,speed,* ]]; then
   python3 "$HERE/decode_h2h.py" $PORT atlas-ling 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
   python3 "$HERE/prefill_h2h.py" $PORT atlas-ling 2>&1 | tail -3 | tee -a "$RES"
+fi
+if [ ${#PROF[@]} -gt 0 ]; then
+  python3 "$HERE/ling_prof.py" send $PORT "$OUT/prof-marks.json" 2>&1 | tee -a "$RES"
+  ENGINE_DOWN; trap - EXIT; sleep 5
+  python3 "$HERE/ling_prof.py" report "$OUT/prof" "$OUT/prof-marks.json" 2>&1 | tee -a "$RES"
 fi
 grep -aiE "panic|illegal|fault|nan" "$OUT/serve.log" | head -5 | cut -c1-200 | sed 's/^/serve.log: /' | tee -a "$RES"
 log "DONE rc=$rc"
