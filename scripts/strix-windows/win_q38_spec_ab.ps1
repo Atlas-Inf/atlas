@@ -27,6 +27,9 @@ param(
     [int]$Port = 8081
 )
 $ErrorActionPreference = 'Stop'
+# `-File` hands a comma list over as one string: split it.
+$Arms = @($Arms | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Legs = @($Legs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if (-not $Bin -or -not (Test-Path $Bin)) { throw "spark.exe not found (build with build-amd.ps1 or pass -Bin)" }
 if (-not (Test-Path $ModelDir)) { throw "no weights at $ModelDir (hf download nvidia/Qwen3.8-27B-NVFP4 --local-dir `"$ModelDir`")" }
 if (-not $env:HIP_PATH) { if (Test-Path 'C:\TheRock\10.0.0') { $env:HIP_PATH = 'C:\TheRock\10.0.0' } }
@@ -77,6 +80,7 @@ foreach ($arm in $Arms) {
     $common = @('serve', $ModelDir, '--no-fast-load', '--no-tui', '--model-name', 'm', '--host', '127.0.0.1', '--port', "$Port",
         '--max-seq-len', "$Ctx", '--max-prefill-tokens', '2048', '--gpu-memory-utilization', $Util,
         '--kv-cache-dtype', 'bf16', '--lm-head-dtype', 'bf16', '--max-batch-size', '1', '--disable-thinking')
+    $skip = $false; $args2 = @()
     switch ($arm) {
         { $_ -like 'win-*' } {
             foreach ($k in $FirstRunEnv.Keys) { Set-Item "env:$k" $FirstRunEnv[$k] }
@@ -85,7 +89,7 @@ foreach ($arm in $Arms) {
             $mtp = @('--speculative', '--num-drafts', '3', '--mtp-quantization', 'bf16', '--mtp-vocab', '100000')
             if ($arm -eq 'win-mtp') { $args2 += $mtp }
             elseif ($arm -eq 'win-mtp-exact') { $env:ATLAS_EXACT_VERIFY = '1'; $args2 += $mtp + @('--exact-verify') }
-            elseif ($arm -ne 'win-plain') { Say "$arm unknown arm, skipped"; continue }
+            elseif ($arm -ne 'win-plain') { Say "$arm unknown arm, skipped"; $skip = $true }
         }
         { $_ -like 'linux-*' } {
             foreach ($k in $LinuxEnv.Keys) { Set-Item "env:$k" $LinuxEnv[$k] }
@@ -97,21 +101,23 @@ foreach ($arm in $Arms) {
                 '--disable-thinking', '--request-timeout', '0', '--enable-prefix-caching')
             if ($arm -eq 'linux-mtp') { $args2 += @('--speculative', '--num-drafts', '3') }
             elseif ($arm -eq 'linux-dflash2') {
-                if (-not (Test-Path $DraftDir)) { Say "linux-dflash2 skipped: no drafter at $DraftDir"; continue }
+                if (-not (Test-Path $DraftDir)) { Say "linux-dflash2 skipped: no drafter at $DraftDir"; $skip = $true }
                 $env:ATLAS_DFLASH_OPTION_B = '1'; $env:ATLAS_DFLASH_CTX_WINDOW = "$Ctx"
                 $args2 += @('--dflash', '--draft-model', $DraftDir)
             }
-            elseif ($arm -ne 'linux-plain') { Say "$arm unknown arm, skipped"; continue }
+            elseif ($arm -ne 'linux-plain') { Say "$arm unknown arm, skipped"; $skip = $true }
         }
         'dflash2' {
-            if (-not (Test-Path $DraftDir)) { Say "dflash2 skipped: no drafter at $DraftDir"; continue }
+            if (-not (Test-Path $DraftDir)) { Say "dflash2 skipped: no drafter at $DraftDir"; $skip = $true }
             $env:ATLAS_DFLASH_OPTION_B = '1'; $env:ATLAS_DFLASH_CTX_WINDOW = "$Ctx"; $env:ATLAS_MTP_ACCEPT_DEBUG = '1'
             $env:ATLAS_KV_EXTERNAL_RESERVE_GB = '0'
             $args2 = $common + @('--dflash', '--draft-model', $DraftDir, '--dflash-gamma', '8', '--dflash-window-size', '0',
                 '--ssm-cache-slots', '64', '--ssm-checkpoint-interval', '16', '--enable-prefix-caching', '--request-timeout', '900')
         }
-        default { Say "$arm unknown arm, skipped"; continue }
+        default { Say "$arm unknown arm, skipped"; $skip = $true }
     }
+    # `continue` inside a switch only leaves the switch, hence the flag.
+    if ($skip -or $args2.Count -eq 0) { continue }
     Get-Process spark -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Seconds 8
     Say "$arm serve: spark $($args2 -join ' ')"
     $proc = Start-Process -FilePath $Bin -ArgumentList $args2 -RedirectStandardOutput $Log -RedirectStandardError "$Log.err" -PassThru -NoNewWindow
