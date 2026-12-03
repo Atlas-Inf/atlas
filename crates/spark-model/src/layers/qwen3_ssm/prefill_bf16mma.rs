@@ -57,6 +57,7 @@ impl Qwen3SsmLayer {
             },
             codes: ctx.buffers.ffn_act_a(),
             scales: ctx.buffers.ffn_act_scale(),
+            reuse_input: false,
         };
         if let Some(w) = w {
             if !self

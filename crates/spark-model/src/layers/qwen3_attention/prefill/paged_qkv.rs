@@ -79,6 +79,12 @@ impl Qwen3AttentionLayer {
                 Ok(a8)
             })
             .transpose()?;
+        let q_fp8_bf16mma = self
+            .q_weight
+            .as_ref()
+            .and_then(|w| w.as_fp8())
+            .and_then(|w| self.fp8_bf16mma_slot(w, n, ctx.levers))
+            .is_some();
         let qg_out = ctx.buffers.qkv_output();
         self.prefill_one_proj(
             Proj::Q,
@@ -88,6 +94,7 @@ impl Qwen3AttentionLayer {
             q_proj_dim as u32,
             h,
             (a4, a8),
+            false,
             ctx,
             stream,
         )?;
@@ -115,6 +122,7 @@ impl Qwen3AttentionLayer {
             nkv * hd,
             h,
             (a4, a8),
+            q_fp8_bf16mma,
             ctx,
             stream,
         )?;
@@ -138,6 +146,7 @@ impl Qwen3AttentionLayer {
             nkv * hd,
             h,
             (a4, a8),
+            q_fp8_bf16mma && v_in == normed,
             ctx,
             stream,
         )?;
@@ -163,6 +172,7 @@ impl Qwen3AttentionLayer {
         out_dim: u32,
         h: u32,
         (a4, a8): (Option<(DevicePtr, DevicePtr)>, Option<DevicePtr>),
+        reuse_lowp_input: bool,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
@@ -213,7 +223,9 @@ impl Qwen3AttentionLayer {
             return Ok(());
         }
         // Native MXFP8 / keep-packed Q2_0: not GEMM-ready as stored.
-        if let Some(r) = self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, stream) {
+        if let Some(r) =
+            self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, reuse_lowp_input, stream)
+        {
             return r;
         }
 
@@ -382,6 +394,7 @@ impl Qwen3AttentionLayer {
                         group: crate::layers::ops::LowpMix::ATTN_QKV,
                         codes: ctx.buffers.ffn_act_a(),
                         scales: ctx.buffers.ffn_act_scale(),
+                        reuse_input: false,
                     },
                     normed,
                     nvfp4_t,
