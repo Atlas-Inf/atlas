@@ -8,7 +8,7 @@
 //! each backing file is `posix_fadvise(DONTNEED)`ed and closed so its page
 //! cache does not eat unified memory.
 
-use std::os::unix::fs::FileExt;
+use crate::pread::FileExt;
 use std::path::PathBuf;
 
 #[cfg(all(unix, not(target_os = "macos")))]
