@@ -14,6 +14,8 @@
 #   mtp-exact    mtp + --exact-verify + ATLAS_EXACT_VERIFY=1 (verify rows take serial decode's arithmetic)
 #   mtp-nocache  mtp without prefix caching and with SSM snapshot slots 0
 #   dflash2      DFLASH=1 (incoai/Qwen3.8-27B-DFlash2)
+#   win-plain / win-mtp / win-mtp-exact   the Windows first_run.ps1 recipe (FP8 GDN, BF16 head, mtp-vocab 100000,
+#                tool grammar off, 64 SSM slots) without MTP / with MTP / with MTP + exact verify
 set -uo pipefail
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib_engines.sh"; pyhf
@@ -34,10 +36,28 @@ case $ARM in
   mtp-exact) ENV+=(ATLAS_EXACT_VERIFY=1); XA+=(--exact-verify) ;;
   mtp-nocache) ENV+=(SSM_SLOTS=0); XA=() ;;
   dflash2) DD=$(hf_get incoai/Qwen3.8-27B-DFlash2 "") || { log "drafter download failed"; exit 1; }; ENV+=(DFLASH=1 DRAFT_MODEL="$DD") ;;
+  win-*) ;;
   *) log "unknown arm $ARM"; exit 1 ;;
 esac
-( exec env RUST_LOG=info ATLAS_BIN="$PWD/target/release/spark" PORT=$PORT HOST=127.0.0.1 MODEL_NAME=m "${ENV[@]}" \
-    ./serve-amd.sh "$MD" --disable-thinking --request-timeout 0 "${XA[@]}" ) > "$OUT/serve.log" 2>&1 &
+case $ARM in
+  win-*)
+    # scripts/strix-windows/first_run.ps1's serve, verbatim (the fp8d recipe AMD's Windows run used) except context and
+    # util: FP8 GDN weights + decode, BF16 lm_head, MTP vocab 100000, tool grammar off, 64 SSM slots.
+    WENV=(ATLAS_W4A16_DP4A=1 ATLAS_W4A16_VARIANT=v1 ATLAS_FORCE_GLOBAL_GDN=1 ATLAS_GDN_FP8_WEIGHTS=1 ATLAS_GDN_FP8_DECODE=1
+          ATLAS_SSM_TAIL_PROTECT=1 ATLAS_SSM_TAIL_LEASE_TTL=128 ATLAS_SSM_TAIL_MIDCHUNK=0 ATLAS_MTP_GATE_REPROBE=64
+          ATLAS_MTP_ACCEPT_DEBUG=1 ATLAS_KV_EXTERNAL_RESERVE_GB=0)
+    WSPEC=(--speculative --num-drafts 3 --mtp-quantization bf16 --mtp-vocab 100000)
+    case $ARM in win-plain) WSPEC=() ;; win-mtp) ;; win-mtp-exact) WENV+=(ATLAS_EXACT_VERIFY=1); WSPEC+=(--exact-verify) ;;
+      *) log "unknown arm $ARM"; exit 1 ;; esac
+    ( exec env RUST_LOG=info "${WENV[@]}" LD_LIBRARY_PATH="$SHIM_DIR:/opt/rocm/lib" target/release/spark serve "$MD" --no-fast-load \
+        --model-name m --host 127.0.0.1 --port $PORT --max-seq-len "$CTX" --max-prefill-tokens 2048 \
+        --gpu-memory-utilization 0.88 --kv-cache-dtype bf16 --lm-head-dtype bf16 --max-batch-size 1 --vision-max-pixels 262144 \
+        "${WSPEC[@]}" --disable-tool-grammar true --ssm-cache-slots 64 --ssm-checkpoint-interval 16 --request-timeout 0 \
+        --disable-thinking --no-tui ) > "$OUT/serve.log" 2>&1 & ;;
+  *)
+    ( exec env RUST_LOG=info ATLAS_BIN="$PWD/target/release/spark" PORT=$PORT HOST=127.0.0.1 MODEL_NAME=m "${ENV[@]}" \
+        ./serve-amd.sh "$MD" --disable-thinking --request-timeout 0 "${XA[@]}" ) > "$OUT/serve.log" 2>&1 & ;;
+esac
 APID=$!
 ENGINE_ALIVE() { kill -0 "$APID" 2>/dev/null; }
 ENGINE_DOWN() { kill -INT "$APID" 2>/dev/null; for _ in $(seq 1 90); do kill -0 "$APID" 2>/dev/null || break; sleep 2; done; kill -9 "$APID" 2>/dev/null; true; }
