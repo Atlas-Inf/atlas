@@ -11,6 +11,9 @@
 #   win-mtp        --speculative --num-drafts 3 --mtp-quantization bf16 --mtp-vocab 100000 (what AMD measured)
 #   win-mtp-exact  win-mtp + --exact-verify + ATLAS_EXACT_VERIFY=1 (verify rows take serial decode's arithmetic)
 #   dflash2        win_serve_dflash2_nvfp4.ps1's DFlash2 (gamma 8, Option B), same sizing
+#   linux-plain / linux-mtp / linux-dflash2   serve-amd.sh's settings on main, verbatim (the Linux-validated Qwen3.8 and
+#                  DFlash2 levers: small-M FFN verify twins, W4A16 v1 + DP4A, mid-chunk SSM tail, NVFP4 lm_head, 8 SSM
+#                  slots, prefix caching) -- the candidates for the Windows default
 # Results: $env:USERPROFILE\q38ab-<stamp>\<arm>\ and SUMMARY.txt. A dead GPU yields a plausible score table, so every
 # arm greps its bench output for inference errors and the server log for 719 faults and marks itself INVALID.
 param(
@@ -46,6 +49,11 @@ $FirstRunEnv = [ordered]@{
     ATLAS_GDN_FP8_DECODE = '1'; ATLAS_SSM_TAIL_PROTECT = '1'; ATLAS_SSM_TAIL_LEASE_TTL = '128'; ATLAS_SSM_TAIL_MIDCHUNK = '0'
     ATLAS_MTP_GATE_REPROBE = '64'; ATLAS_MTP_ACCEPT_DEBUG = '1'; ATLAS_TRACKED_MEMINFO = '1'; ATLAS_KV_EXTERNAL_RESERVE_GB = '0'
 }
+# serve-amd.sh on main (lines 'export ...'): the Linux recipe.
+$LinuxEnv = [ordered]@{
+    ATLAS_FFN_SMALLM = '0'; ATLAS_W4A16_VARIANT = 'v1'; ATLAS_W4A16_DP4A = '1'; ATLAS_SSM_TAIL_MIDCHUNK = '1'
+    ATLAS_MTP_GATE_REPROBE = '64'; ATLAS_KV_EXTERNAL_RESERVE_GB = '0'
+}
 $Greedy = @(
     'Explain how a bloom filter works and when false positives happen.',
     'Write a Python function that merges overlapping intervals, with tests.',
@@ -65,7 +73,7 @@ function Chat($content, $maxTokens) {
 foreach ($arm in $Arms) {
     $Dir = Join-Path $Root $arm; New-Item -ItemType Directory -Force $Dir | Out-Null
     $Log = Join-Path $Dir 'serve.log'
-    foreach ($k in @($FirstRunEnv.Keys) + @('ATLAS_EXACT_VERIFY', 'ATLAS_DFLASH_OPTION_B', 'ATLAS_DFLASH_CTX_WINDOW')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in @($FirstRunEnv.Keys) + @($LinuxEnv.Keys) + @('ATLAS_EXACT_VERIFY', 'ATLAS_DFLASH_OPTION_B', 'ATLAS_DFLASH_CTX_WINDOW')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
     $common = @('serve', $ModelDir, '--no-fast-load', '--no-tui', '--model-name', 'm', '--host', '127.0.0.1', '--port', "$Port",
         '--max-seq-len', "$Ctx", '--max-prefill-tokens', '2048', '--gpu-memory-utilization', $Util,
         '--kv-cache-dtype', 'bf16', '--lm-head-dtype', 'bf16', '--max-batch-size', '1', '--disable-thinking')
@@ -78,6 +86,22 @@ foreach ($arm in $Arms) {
             if ($arm -eq 'win-mtp') { $args2 += $mtp }
             elseif ($arm -eq 'win-mtp-exact') { $env:ATLAS_EXACT_VERIFY = '1'; $args2 += $mtp + @('--exact-verify') }
             elseif ($arm -ne 'win-plain') { Say "$arm unknown arm, skipped"; continue }
+        }
+        { $_ -like 'linux-*' } {
+            foreach ($k in $LinuxEnv.Keys) { Set-Item "env:$k" $LinuxEnv[$k] }
+            $lu = if ($arm -eq 'linux-dflash2') { '0.80' } else { '0.88' }
+            $args2 = @('serve', $ModelDir, '--no-fast-load', '--no-tui', '--model-name', 'm', '--host', '127.0.0.1', '--port', "$Port",
+                '--max-seq-len', "$Ctx", '--max-prefill-tokens', '2048', '--gpu-memory-utilization', $lu,
+                '--kv-cache-dtype', 'bf16', '--lm-head-dtype', 'nvfp4', '--max-batch-size', '1',
+                '--ssm-cache-slots', '8', '--ssm-checkpoint-interval', '16', '--dangerously-allow-unresolved-kernel-lookups',
+                '--disable-thinking', '--request-timeout', '0', '--enable-prefix-caching')
+            if ($arm -eq 'linux-mtp') { $args2 += @('--speculative', '--num-drafts', '3') }
+            elseif ($arm -eq 'linux-dflash2') {
+                if (-not (Test-Path $DraftDir)) { Say "linux-dflash2 skipped: no drafter at $DraftDir"; continue }
+                $env:ATLAS_DFLASH_OPTION_B = '1'; $env:ATLAS_DFLASH_CTX_WINDOW = "$Ctx"
+                $args2 += @('--dflash', '--draft-model', $DraftDir)
+            }
+            elseif ($arm -ne 'linux-plain') { Say "$arm unknown arm, skipped"; continue }
         }
         'dflash2' {
             if (-not (Test-Path $DraftDir)) { Say "dflash2 skipped: no drafter at $DraftDir"; continue }
