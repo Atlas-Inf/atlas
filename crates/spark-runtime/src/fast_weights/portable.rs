@@ -25,7 +25,12 @@ pub fn with_deferred_bytes<T>(
     let (mut done, at) = (0usize, d.offset + start as u64);
     while done < len {
         let n = file.seek_read(&mut buf[done..], at + done as u64)?;
-        anyhow::ensure!(n > 0, "{}: short read at {}", d.path.display(), at + done as u64);
+        anyhow::ensure!(
+            n > 0,
+            "{}: short read at {}",
+            d.path.display(),
+            at + done as u64
+        );
         done += n;
     }
     f(&buf)
