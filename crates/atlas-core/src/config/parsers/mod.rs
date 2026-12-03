@@ -9,6 +9,7 @@ mod deepseek_v41;
 mod exl3;
 mod gemma4;
 mod glm5_next;
+pub(crate) mod hy4;
 mod inkling2;
 mod inkling2_vision;
 pub use inkling2_vision::{INKLING2_IMAGE_TOKEN, INKLING2_IMAGE_TOKEN_ID};
