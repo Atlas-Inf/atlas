@@ -9,6 +9,16 @@
 
 use super::*;
 
+fn gdn_bf16_weights_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_GDN_BF16_WEIGHTS").ok().as_deref() == Some("1"))
+}
+
+fn fp8_rowwise_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_FP8_ROWWISE").ok().as_deref() == Some("1"))
+}
+
 impl Qwen3SsmLayer {
     /// QKVZ projection GEMM (+ deinterleave when QKVZ is interleaved).
     ///
@@ -55,7 +65,7 @@ impl Qwen3SsmLayer {
                 self.w8a16_gemm_t_k.0,
                 self.w8a16_gemm_pipelined_k.0,
                 self.w4a16_gemm_t_k.0,
-                std::env::var("ATLAS_GDN_BF16_WEIGHTS").ok().as_deref() == Some("1"),
+                gdn_bf16_weights_requested(),
                 ctx.dispatch.cutlass_nvfp4_qkvz,
                 ctx.dispatch.cutlass_gemm,
                 ctx.dispatch.cublas_fp8,
@@ -82,10 +92,7 @@ impl Qwen3SsmLayer {
         // paths. Tests whether weight-quantization noise on qkvz (esp.
         // the W_z slice that feeds gnorm's silu gate) is the dominant
         // source of long-context layer-1+ drift.
-        let force_bf16 = matches!(
-            std::env::var("ATLAS_GDN_BF16_WEIGHTS").ok().as_deref(),
-            Some("1")
-        );
+        let force_bf16 = gdn_bf16_weights_requested();
         // PER-ROW FP8 straight from a mixed-precision checkpoint
         // (`ATLAS_FP8_ROWWISE=1`), dequantised ONCE to BF16 and multiplied by
         // cuBLASLt. Ahead of every arm below because it is the only one that
@@ -105,10 +112,7 @@ impl Qwen3SsmLayer {
         // keeps working. The rowwise field is also populated by
         // ATLAS_GDN_FP8_DECODE for DECODE-only use — gate on the prefill
         // opt-in env so that install can't pull prefill into cuBLASLt.
-        let fp8_rowwise_prefill = matches!(
-            std::env::var("ATLAS_FP8_ROWWISE").ok().as_deref(),
-            Some("1")
-        );
+        let fp8_rowwise_prefill = fp8_rowwise_requested();
         if !force_bf16
             && fp8_rowwise_prefill
             && let Some(ref fp8w) = self.qkvz_fp8w_rowwise

@@ -49,19 +49,6 @@ impl Qwen3SsmLayer {
         let d_conv = ctx.config.linear_conv_kernel_dim;
         let qkvz_size = ctx.config.ssm_qkvz_size();
 
-        // Diagnostic: sync at entry to catch prior-layer errors — ONLY for the
-        // long sequences (>4096) where the historical crash occurred. For
-        // normal-size requests this unconditional full-device drain serialized
-        // the per-request varlen Phase-1 loop (4 reqs × 30 SSM layers = 120
-        // stalls/forward), collapsing batched prefill 3-4×. Gate it like the
-        // sibling syncs below.
-        if k > 4096 {
-            tracing::info!("ssm phase1 ENTRY: k={k} h={h} qkvz={qkvz_size}");
-            ctx.gpu.synchronize(stream).map_err(|e| {
-                anyhow::anyhow!("ssm phase1 ENTRY: stream broken BEFORE we start (M={k}): {e}")
-            })?;
-        }
-
         // ── 1. RMS norm + residual for N tokens ──
         let normed = ctx.buffers.norm_output();
         ops::rms_norm_residual(
@@ -76,15 +63,6 @@ impl Qwen3SsmLayer {
             eps,
             stream,
         )?;
-        if k > 4096 {
-            ctx.gpu.synchronize(stream).map_err(|e| {
-                anyhow::anyhow!(
-                    "ssm phase1 L{}: SYNC after rms_norm (M={k}): {e}",
-                    0 /*SSM*/
-                )
-            })?;
-        }
-
         // ── 2+3. QKVZ GEMM + deinterleave ──
         // Route through the SHARED single-stream dispatch `prefill_qkvz_proj`,
         // which tries CUTLASS-NVFP4 (from nvfp4_t or the fp8-packed weight)
@@ -131,11 +109,6 @@ impl Qwen3SsmLayer {
             stream,
         )?;
 
-        if k > 4096 {
-            ctx.gpu
-                .synchronize(stream)
-                .map_err(|e| anyhow::anyhow!("ssm phase1: SYNC after BA+gates (M={k}): {e}"))?;
-        }
         // ── 6. Batched conv1d for all N tokens ──
         let conv_out_buf = ctx.buffers.ssm_qkvz();
         ops::conv1d_update_prefill(
@@ -154,12 +127,6 @@ impl Qwen3SsmLayer {
             conv_dim as u32,
             stream,
         )?;
-        if k > 4096 {
-            ctx.gpu
-                .synchronize(stream)
-                .map_err(|e| anyhow::anyhow!("ssm phase1: SYNC after conv1d (M={k}): {e}"))?;
-        }
-
         // ── 7. Batched L2 norm on Q,K for all N tokens ──
         ops::l2_norm(
             ctx.gpu,

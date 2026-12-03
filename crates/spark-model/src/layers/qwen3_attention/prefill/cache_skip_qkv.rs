@@ -173,8 +173,10 @@ impl Qwen3AttentionLayer {
             return r;
         }
 
-        let use_t_pipelined =
-            std::env::var("ATLAS_ATTN_PREFILL_T_PIPE").ok().as_deref() == Some("1");
+        static T_PIPELINED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_t_pipelined = *T_PIPELINED.get_or_init(|| {
+            std::env::var("ATLAS_ATTN_PREFILL_T_PIPE").ok().as_deref() == Some("1")
+        });
         if ctx.dispatch.cutlass_nvfp4_attn_qkv(label)
             && let Some(nvfp4_t) = nvfp4_t
         {
