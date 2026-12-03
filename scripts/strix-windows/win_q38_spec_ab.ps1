@@ -142,12 +142,12 @@ foreach ($arm in $Arms) {
         if (Select-String -Path (Join-Path $Dir 'bfcl.stderr'), $bj -Pattern 'Error during inference|forcibly closed|actively refused' -Quiet) { Say "$arm BFCL INVALID (inference errors)" }
     }
     if ($Legs -contains 'speed') {
-        foreach ($p in @(
-            @{ k = 'prose'; c = 'Write a calm, detailed essay about how lighthouses were staffed and maintained in the 1800s. Plain paragraphs only.' },
-            @{ k = 'code'; c = 'Write a Python module implementing an LRU cache with TTL expiry, thread safety, and unit tests using unittest. Code only.' })) {
-            $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Chat $p.c 512; $sw.Stop()
-            Say ("$arm SPEED {0}: {1} tokens in {2:N1} s = {3:N1} tok/s (wall, incl. prefill)" -f $p.k, $r.usage.completion_tokens, $sw.Elapsed.TotalSeconds, ($r.usage.completion_tokens / $sw.Elapsed.TotalSeconds))
-        }
+        # AMD's speed table (decode C1; cold prefill 2K / 8K / 16K), scripts/devlab/q38_speed.py, stdlib python.
+        $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+        if ($py) {
+            & $py (Join-Path $PSScriptRoot '..\devlab\q38_speed.py') $Port $arm m 2>&1 | Out-File (Join-Path $Dir 'speed.txt') -Encoding utf8
+            Get-Content (Join-Path $Dir 'speed.txt') | Where-Object { $_ -like 'TABLE*' } | ForEach-Object { Say "$arm $_" }
+        } else { Say "$arm speed skipped: no python on PATH" }
     }
     if (Select-String -Path $Log, "$Log.err" -Pattern 'status 719|hipErrorLaunchFailure|context is destroyed|panicked' -Quiet) { Say "$arm SERVER FAULT logged: results INVALID" }
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 10
