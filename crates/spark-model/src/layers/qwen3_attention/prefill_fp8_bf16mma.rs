@@ -47,6 +47,27 @@ impl Qwen3AttentionLayer {
         Ok(())
     }
 
+    /// The q/k/v/o slot whose native FP8 weight this BF16-tensor-core path
+    /// serves for `m` rows, or `None` when another prefill arm owns it.
+    pub(super) fn fp8_bf16mma_slot(
+        &self,
+        w: &Fp8Weight,
+        m: u32,
+        levers: &crate::layers::ops::ModelLevers,
+    ) -> Option<usize> {
+        if !levers.dense_prefill_bf16mma {
+            return None;
+        }
+        // The slot by weight identity: each projection owns its device bytes.
+        let slot = self
+            .fp8_slots()
+            .iter()
+            .position(|s| s.is_some_and(|s| s.weight == w.weight))?;
+        self.bf16mma
+            .serves_fp8(w, self.fp8_bf16mma_ok[slot], m, levers)
+            .then_some(slot)
+    }
+
     /// The projection whose native FP8 weight is `weight`, on BF16 tensor
     /// cores, when this path serves `m` rows of it. `None`: not FP8, the
     /// lever off, or shapes / scale grid it does not take.
@@ -57,23 +78,11 @@ impl Qwen3AttentionLayer {
         input: DevicePtr,
         out: DevicePtr,
         m: u32,
+        reuse_input: bool,
         stream: u64,
     ) -> Option<Result<()>> {
         let w = weight?.as_fp8()?;
-        if !ctx.levers.dense_prefill_bf16mma {
-            return None;
-        }
-        // The slot by weight identity: each projection owns its device bytes.
-        let slot = self
-            .fp8_slots()
-            .iter()
-            .position(|s| s.is_some_and(|s| s.weight == w.weight))?;
-        if !self
-            .bf16mma
-            .serves_fp8(w, self.fp8_bf16mma_ok[slot], m, ctx.levers)
-        {
-            return None;
-        }
+        let slot = self.fp8_bf16mma_slot(w, m, ctx.levers)?;
         let wt = [
             &self.q_fp8w_t,
             &self.k_fp8w_t,
@@ -88,6 +97,7 @@ impl Qwen3AttentionLayer {
             },
             codes: ctx.buffers.ffn_act_a(),
             scales: ctx.buffers.ffn_act_scale(),
+            reuse_input,
         };
         Some(
             self.bf16mma

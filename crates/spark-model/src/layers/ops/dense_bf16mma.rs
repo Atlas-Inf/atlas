@@ -242,7 +242,11 @@ impl DenseBf16mma {
                     }
                     None => (kernel, smem, false),
                 };
-                let token_scales = self.quantize(gpu, nvfp4, tiled, input, lowp, [m, k], stream)?;
+                let token_scales = if lowp.reuse_input {
+                    Self::token_scales(nvfp4, lowp, [m, k])
+                } else {
+                    self.quantize(gpu, nvfp4, tiled, input, lowp, [m, k], stream)?
+                };
                 let launch = KernelLaunch::new(gpu, kernel)
                     .shared_mem(smem)
                     .arg_ptr(lowp.codes);

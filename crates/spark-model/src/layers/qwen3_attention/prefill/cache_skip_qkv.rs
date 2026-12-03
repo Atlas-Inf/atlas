@@ -172,7 +172,7 @@ impl Qwen3AttentionLayer {
         // from every fp8 arm so prefill keeps the BF16 GEMMs.
         let weight_opt = weight_opt.filter(|_| !self.fp8w_decode_only);
         // Native MXFP8 / keep-packed Q2_0: not GEMM-ready as stored.
-        if let Some(r) = self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, stream) {
+        if let Some(r) = self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, false, stream) {
             return r;
         }
 
@@ -353,6 +353,7 @@ impl Qwen3AttentionLayer {
                         group: crate::layers::ops::LowpMix::ATTN_QKV,
                         codes: ctx.buffers.ffn_act_a(),
                         scales: ctx.buffers.ffn_act_scale(),
+                        reuse_input: false,
                     },
                     normed,
                     nvfp4_t,
