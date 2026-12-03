@@ -194,3 +194,5 @@ mod tests {
         assert_eq!(ssm_tail_boundary(100, 0), None, "no division by zero");
     }
 }
+
+pub mod timing;
