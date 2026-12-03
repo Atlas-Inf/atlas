@@ -18,6 +18,7 @@ pub mod glm_sp;
 pub mod glm_sp_moe_seam;
 pub mod glm_sp_overlap;
 pub mod glm_sp_uneven;
+pub mod hy4;
 pub(crate) mod inkling2;
 pub mod ling_decoder;
 pub mod ling_kda;

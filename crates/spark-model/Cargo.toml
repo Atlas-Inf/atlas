@@ -26,7 +26,7 @@ metal = [
 # Pulls in the host-side example deps (tokenizers, memmap2, safetensors).
 # Kept off the bare `metal` feature so a metal-feature library build
 # doesn't drag in the tokenizer crate.
-metal-example = ["metal", "dep:tokenizers", "dep:memmap2", "dep:safetensors"]
+metal-example = ["metal", "dep:tokenizers", "dep:safetensors"]
 # Opt-in gate for the GPU kernel microtest examples. NOT in `default`, so the
 # no-GPU CI `cargo test --workspace` skips building them (they link CUDA
 # driver symbols — cuGraph*/cuStream*/cuMem* — that aren't available on the
@@ -67,12 +67,13 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # compiles the C library with cmake and nasm).
 turbojpeg = { version = "1.5.1", optional = true }
 parking_lot = { workspace = true }
+self_cell = "1.2.2"
 
 # Used by the `metal_qwen35_inference` example only — gated by
 # `required-features = ["metal-example"]` on the `[[example]]` block
 # below so default Linux builds don't pull these in.
 tokenizers = { version = "0.23", optional = true, default-features = false, features = ["onig"] }
-memmap2 = { version = "0.9", optional = true }
+memmap2 = "0.9"
 safetensors = { version = "0.8", optional = true }
 
 # End-to-end Qwen3.5-4B-MLX-8bit decode driver. Loads weights via
@@ -93,6 +94,11 @@ required-features = ["metal-example"]
 spark-runtime = { path = "../spark-runtime", default-features = false, features = ["test-utils"] }
 # GPU parity test against SparkGLM's own FlashKDA library (glm5_kda).
 libloading = "0.8"
+
+[[example]]
+name = "hy4_dfly_offline"
+path = "examples/hy4_dfly_offline/main.rs"
+required-features = ["cuda", "gpu-examples", "nccl"]
 
 [lints]
 workspace = true

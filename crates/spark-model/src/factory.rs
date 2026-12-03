@@ -139,6 +139,7 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
         "deepseek_v4" => Ok(Box::new(DeepSeekV4WeightLoader)),
         // DeepSeek-V4.1: its own attention cache, Engram and carried mHC mix.
         "deepseek_v41" => Ok(Box::new(DeepSeekV41WeightLoader)),
+        "hy_v4_flash" => Ok(Box::new(crate::weight_loader::hy4::Hy4WeightLoader)),
         "glm5_next" => Ok(Box::new(Glm5WeightLoader)),
         // Ling 3.2 air: parse and layout-check only until its native forward
         // kernels land. Never alias this to a Qwen/DeepSeek loader.
@@ -164,6 +165,9 @@ mod m2_setup;
 
 pub use build::build_model;
 pub(crate) use build::usable_disk_dir;
+
+#[cfg(test)]
+mod hy4_tests;
 
 #[cfg(test)]
 mod tests {
