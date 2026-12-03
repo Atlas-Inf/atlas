@@ -10,6 +10,18 @@ use atlas_core::config::ModelConfig;
 
 use crate::cli;
 
+pub(crate) fn configure_attn_projection(config: &mut ModelConfig, dtype: &str) -> Result<()> {
+    anyhow::ensure!(
+        dtype != "fp8" || config.model_type == "hy_v4_flash",
+        "--attn-proj-dtype fp8 is currently supported only by HY4"
+    );
+    config.attn_proj_bf16 = dtype == "bf16";
+    if let Some(hy4) = &mut config.hy4 {
+        hy4.attention_projection_fp8 = dtype == "fp8";
+    }
+    Ok(())
+}
+
 pub(crate) fn merge_sidecar_quant_config(model_dir: &Path, config: &mut ModelConfig) {
     if config.quantization_config.is_some() {
         return;

@@ -10,10 +10,12 @@ use crate::cli;
 
 mod glm_chain;
 mod gpu_init;
+mod hy4;
 mod independent;
 mod native_mtp;
 mod ssm_h_fp16;
 pub(crate) use gpu_init::{init_gpu_backend, post_load_memory_audit};
+pub(crate) use hy4::validate as validate_hy4_speculation;
 pub(crate) use independent::prepare_reserve;
 use ssm_h_fp16::ssm_h_fp16_preconditions;
 

@@ -399,6 +399,7 @@ pub enum ToolCallFormat {
     DeepseekV41,
     BareJson,
     PoolsideV1,
+    Hy4,
 }
 
 #[path = "tool_parser/tail.rs"]

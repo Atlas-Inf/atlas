@@ -23,7 +23,8 @@ pub(super) use build::{
 };
 pub(super) use config::{
     apply_model_default_dflash_gamma, apply_model_default_num_drafts, cap_vocab_size_to_tokenizer,
-    load_model_config, merge_sidecar_quant_config, resolve_model_dir, tokenizer_vocab_size,
+    configure_attn_projection, load_model_config, merge_sidecar_quant_config, resolve_model_dir,
+    tokenizer_vocab_size,
 };
 pub(super) use fp4_local_precision::warn_if_native_precision_unset;
 pub(super) use kernel_gate::audit_and_gate;
@@ -32,6 +33,7 @@ pub(super) use kv_cache::{
 };
 pub(super) use preflight::{
     ReservePreflight, init_gpu_backend, post_load_memory_audit, prepare_reserve,
+    validate_hy4_speculation,
 };
 pub(super) use runtime::{
     SamplingDefaults, load_eos_tokens, load_sampling_defaults, log_behavior_audit,
