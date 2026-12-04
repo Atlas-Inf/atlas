@@ -184,6 +184,25 @@ impl TransformerModel {
                     h,
                     stream,
                 )?;
+            } else if num_tokens > 2 && self.dense_gemv_fp8w_batchm_kernel.0 != 0 {
+                // M<=8 passes, bit-identical per row to `dense_gemv_fp8w`.
+                let mut row = 0usize;
+                while row < num_tokens as usize {
+                    let rows = (num_tokens as usize - row).min(8);
+                    ops::dense_gemv_fp8w_batchm(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_fp8w_batchm_kernel,
+                        hidden.offset(row * h as usize * bf16),
+                        fp8,
+                        logits.offset(row * v as usize * bf16),
+                        rows as u32,
+                        v,
+                        h,
+                        v,
+                        stream,
+                    )?;
+                    row += rows;
+                }
             } else {
                 for i in 0..num_tokens as usize {
                     ops::dense_gemv_fp8w(
