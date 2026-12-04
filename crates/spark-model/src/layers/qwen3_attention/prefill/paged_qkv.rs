@@ -79,12 +79,16 @@ impl Qwen3AttentionLayer {
                 Ok(a8)
             })
             .transpose()?;
-        let q_fp8_bf16mma = self
-            .q_weight
-            .as_ref()
-            .and_then(|w| w.as_fp8())
-            .and_then(|w| self.fp8_bf16mma_slot(w, n, ctx.levers))
-            .is_some();
+        // The producer must actually reach `try_fp8_bf16mma`: the row-invariant
+        // arms above return before it. Reusing scratch those arms never wrote
+        // would read stale activations.
+        let q_fp8_bf16mma = !crate::layers::ops::qwen4exp_rowinv::active()
+            && self
+                .q_weight
+                .as_ref()
+                .and_then(|w| w.as_fp8())
+                .and_then(|w| self.fp8_bf16mma_slot(w, n, ctx.levers))
+                .is_some();
         let qg_out = ctx.buffers.qkv_output();
         self.prefill_one_proj(
             Proj::Q,
