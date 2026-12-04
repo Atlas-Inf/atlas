@@ -23,7 +23,7 @@
 //! Inside the graph (recorded once): draft 0 gathers its embedding from
 //! `draft_token_id_dev` via `embed_from_argmax`; every draft then runs the
 //! same `forward_one` kernel sequence on its own slab, and the device-chain
-//! branch (`chain_slot`, already the ATLAS_MTP_DEVICE_CHAIN mechanism)
+//! branch (`chain_slot`)
 //! gathers the next draft's embedding and parks the id at
 //! `draft_token_id_dev[4*(i+1)]`. The captured block-table bound is the
 //! slab's fixed capacity (`slab_max_blocks`) — the kernels bound their reads
@@ -215,7 +215,7 @@ impl MtpHead {
     /// The recorded kernel sequence: `embed_from_argmax` for draft 0, then a
     /// `forward_one` per draft whose argmax either gathers the next embed or
     /// (last draft) copies the id out — the `chain_slot` branch of
-    /// `forward_one` does both exactly as `ATLAS_MTP_DEVICE_CHAIN`.
+    /// `forward_one` does both for the graphed chain.
     fn capture_body(
         &self,
         num_drafts: usize,
