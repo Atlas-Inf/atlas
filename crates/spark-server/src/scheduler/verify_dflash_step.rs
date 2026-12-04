@@ -555,7 +555,19 @@ pub(super) fn propose_after_verify(
         if defer_propose && _mtp_grammar_mask.is_none() {
             return Some(next_num_drafts);
         }
-        let proposal: anyhow::Result<Vec<u32>> =
+        // ATLAS_DFLASH_COPY_SKIP_PROPOSE=1: a prompt-lookup copy replaces
+        // this round's propose entirely (the drafter never runs; the copy
+        // carries COPY_CONF confidences so `settle` books it as a copy
+        // round). Unified ctx is required: commit_ctx above keeps the ctx
+        // tail fed while proposes are skipped.
+        let copied = dflash_verify_raw_argmax
+            && !native_mtp
+            && sched.levers.dflash_unified_ctx
+            && _mtp_grammar_mask.is_none()
+            && copy_drafts::skip::propose_dflash(a, 15);
+        let proposal: anyhow::Result<Vec<u32>> = if copied {
+            Ok(Vec::new())
+        } else {
             if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {
                 let one_token = [a.last_token];
                 let one_position = [a.seq.seq_len];
@@ -589,8 +601,12 @@ pub(super) fn propose_after_verify(
                     0,
                     _mtp_grammar_mask.as_deref(),
                 )
-            };
+            }
+        };
         match proposal {
+            // A copy already installed this round's drafts (skip-propose);
+            // its COPY_CONF confidences must survive to `settle`.
+            Ok(_) if copied => {}
             Ok(d) if !d.is_empty() => a.set_proposed_drafts(d),
             Ok(_) => {
                 if native_mtp {
