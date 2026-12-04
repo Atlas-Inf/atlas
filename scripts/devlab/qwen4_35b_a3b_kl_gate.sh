@@ -289,6 +289,45 @@ if [ "$MODE" = kl ]; then
   exit 0
 fi
 
+if [ "$MODE" = kl2 ]; then
+  # Bisect FP8_GDN=1 vs MTP1(FP8_GDN=0) vs DFlash2(FP8_GDN=0) vs DFlash2(exact_verify)
+  if start_arm golden NUM_DRAFTS=0 DFLASH=0 LM_HEAD=bf16 \
+       ATLAS_QWEN4EXP_FP8_GDN=0 ATLAS_QWEN4EXP_HC_FAST=0 \
+       ATLAS_QWEN4EXP_DECODE_GRAPH=0 ATLAS_QWEN4EXP_DECODE_FUSE=0 \
+       ATLAS_PLE_FAULT_POOL=0; then
+    capture_kl_probe golden "$OUT/kl-golden.json"
+    ENGINE_DOWN
+  else
+    log "GOLDEN SERVE FAILED"; exit 1
+  fi
+
+  if start_arm fp8-gdn-only NUM_DRAFTS=0 DFLASH=0 LM_HEAD=bf16 ATLAS_QWEN4EXP_FP8_GDN=1; then
+    capture_kl_probe fp8-gdn-only "$OUT/kl-fp8-gdn-only.json"
+    compare_vs_golden "$OUT/kl-golden.json" "$OUT/kl-fp8-gdn-only.json"
+    ENGINE_DOWN
+  fi
+
+  if start_arm mtp1-nofp8 NUM_DRAFTS=1 DFLASH=0 LM_HEAD=bf16 ATLAS_QWEN4EXP_FP8_GDN=0; then
+    capture_kl_probe mtp1-nofp8 "$OUT/kl-mtp1-nofp8.json"
+    compare_vs_golden "$OUT/kl-golden.json" "$OUT/kl-mtp1-nofp8.json"
+    ENGINE_DOWN
+  fi
+
+  if start_arm dflash2-nofp8 DFLASH=1 LM_HEAD=bf16 ATLAS_QWEN4EXP_FP8_GDN=0; then
+    capture_kl_probe dflash2-nofp8 "$OUT/kl-dflash2-nofp8.json"
+    compare_vs_golden "$OUT/kl-golden.json" "$OUT/kl-dflash2-nofp8.json"
+    ENGINE_DOWN
+  fi
+
+  if start_arm dflash2-nofp8-exact DFLASH=1 LM_HEAD=bf16 ATLAS_QWEN4EXP_FP8_GDN=0 ATLAS_QWEN4EXP_EXACT_VERIFY=1; then
+    capture_kl_probe dflash2-nofp8-exact "$OUT/kl-dflash2-nofp8-exact.json"
+    compare_vs_golden "$OUT/kl-golden.json" "$OUT/kl-dflash2-nofp8-exact.json"
+    ENGINE_DOWN
+  fi
+  log "KL2 BISECT DONE"
+  exit 0
+fi
+
 if [ "$MODE" = bfcl ]; then
   ARM_ENV=()
   case "$ARM" in
