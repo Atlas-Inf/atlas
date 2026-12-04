@@ -378,9 +378,10 @@ fn lone_step_ms() -> Option<&'static [f32; 7]> {
         .as_ref()
 }
 
+// ',' or ':' separated (':' survives launchers that split K=V lists on commas).
 fn parse_step_ms(spec: Option<&str>) -> Option<[f32; 7]> {
     let v: Vec<f32> = spec?
-        .split(',')
+        .split([',', ':'])
         .map(|x| x.trim().parse::<f32>())
         .collect::<Result<_, _>>()
         .ok()?;

@@ -193,6 +193,10 @@ fn lone_step_ms_table_parses_seven_positive_costs_only() {
         super::parse_step_ms(Some("60, 62,64,70,75,71,73")),
         Some([60.0, 62.0, 64.0, 70.0, 75.0, 71.0, 73.0])
     );
+    assert_eq!(
+        super::parse_step_ms(Some("60:62:64:70:75:71:73")),
+        Some([60.0, 62.0, 64.0, 70.0, 75.0, 71.0, 73.0])
+    );
     assert_eq!(super::parse_step_ms(Some("60,62,64")), None);
     assert_eq!(super::parse_step_ms(Some("60,62,64,70,75,71,0")), None);
     assert_eq!(super::parse_step_ms(Some("a,62,64,70,75,71,73")), None);

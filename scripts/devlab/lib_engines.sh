@@ -38,13 +38,14 @@ hf_get() { # repo pattern [rev] -> prints the snapshot dir; 3 tries (the runner'
     { python3 -m pip install -q --user --break-system-packages hf_xet || { python3 -m venv "$V" && "$V/bin/pip" install -q huggingface_hub hf_xet && PY="$V/bin/python"; }; } >>"$OUT/download.log" 2>&1
     "${PY:-python3}" -c 'import hf_xet' 2>>"$OUT/download.log" || echo "hf_get: no hf_xet (see pip output above)" >> "$OUT/download.log"
   fi
-  local i; for i in 1 2 3; do
-    "${PY:-python3}" -c 'import sys; from huggingface_hub import snapshot_download as s; print(s(sys.argv[1], revision=(sys.argv[3] or None), allow_patterns=([sys.argv[2]] if sys.argv[2] else None)))' "$1" "$2" "${3:-}" 2>>"$OUT/download.log" && return 0
+  # hf_xet logs to stdout when its log dir is not writable: keep only the last stdout line (the snapshot dir).
+  local i p; for i in 1 2 3; do
+    p=$("${PY:-python3}" -c 'import sys; from huggingface_hub import snapshot_download as s; print(s(sys.argv[1], revision=(sys.argv[3] or None), allow_patterns=([sys.argv[2]] if sys.argv[2] else None)))' "$1" "$2" "${3:-}" 2>>"$OUT/download.log") && [ -d "${p##*$'\n'}" ] && { echo "${p##*$'\n'}"; return 0; }
     echo "hf_get $1: try $i failed" >> "$OUT/download.log"
     # Some hosts' shared cache holds this repo's directory under another uid (PermissionError on the lock): use a
     # private hub cache for the remaining tries rather than failing the arm.
     if tail -5 "$OUT/download.log" | grep -q PermissionError && [ "${HF_HUB_CACHE:-}" != "$HOME/.cache/hf-private/hub" ]; then
-      export HF_HUB_CACHE=$HOME/.cache/hf-private/hub; mkdir -p "$HF_HUB_CACHE"
+      export HF_HUB_CACHE=$HOME/.cache/hf-private/hub HF_XET_CACHE=$HOME/.cache/hf-private/xet; mkdir -p "$HF_HUB_CACHE"
       echo "hf_get $1: shared cache not writable, using $HF_HUB_CACHE" >> "$OUT/download.log"; continue
     fi
     sleep 30
