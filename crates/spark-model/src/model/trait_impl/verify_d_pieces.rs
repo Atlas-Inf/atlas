@@ -91,6 +91,19 @@ impl TransformerModel {
         Ok(true)
     }
 
+    /// qwen4_exp piecewise graphs on the K=γ verify (`model::decode_pieces`):
+    /// admitted unless the step must stay eager — `eager_only` folds the
+    /// caller's eager reasons, as [`admitted`]'s does.
+    pub(super) fn qwen_kgamma_pieces_admitted(
+        &self,
+        use_graphs: bool,
+        kv_cache: &PagedKvCache,
+        ctx: &ForwardContext,
+        eager_only: bool,
+    ) -> bool {
+        !eager_only && self.decode_pieces_admitted(use_graphs, kv_cache, ctx)
+    }
+
     /// DFlash intermediate hidden capture: snapshot each capture layer's
     /// output rows into dflash_hidden_save[slot] while hidden_states still
     /// holds this layer's activation — mirrors verify_b.rs for K=2. Must be
@@ -104,7 +117,7 @@ impl TransformerModel {
     /// with ATLAS_DFLASH_CAPTURE_LAST_ONLY=1 for ablation only: product
     /// Lightning serves never arm it (the admitted policy freezes the
     /// diagnostic surface).
-    pub(super) fn kgamma_dflash_capture(
+    pub(in crate::model) fn kgamma_dflash_capture(
         &self,
         layer_idx: usize,
         k: usize,

@@ -104,6 +104,67 @@ impl TransformerModel {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<bool> {
+        self.verify_rows_piece_run(
+            layer_idx,
+            k,
+            wide,
+            seq,
+            kv_cache,
+            seq_lens,
+            block_tables,
+            ctx,
+            stream,
+            PieceStep::Verify,
+            false,
+        )
+    }
+
+    /// [`Self::verify_piece_run`] for the K=γ verify (`verify_d`): keyed
+    /// `VerifyKgamma` because it records EVERY row's DFlash hidden
+    /// (`kgamma_dflash_capture`), where `Verify` records only row k-1.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::model) fn verify_d_piece_run(
+        &self,
+        layer_idx: usize,
+        k: usize,
+        wide: bool,
+        seq: &mut SequenceState,
+        kv_cache: &mut PagedKvCache,
+        seq_lens: &[usize],
+        block_tables: &[Vec<u32>],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        self.verify_rows_piece_run(
+            layer_idx,
+            k,
+            wide,
+            seq,
+            kv_cache,
+            seq_lens,
+            block_tables,
+            ctx,
+            stream,
+            PieceStep::VerifyKgamma,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_rows_piece_run(
+        &self,
+        layer_idx: usize,
+        k: usize,
+        wide: bool,
+        seq: &mut SequenceState,
+        kv_cache: &mut PagedKvCache,
+        seq_lens: &[usize],
+        block_tables: &[Vec<u32>],
+        ctx: &ForwardContext,
+        stream: u64,
+        step: PieceStep,
+        capture_all: bool,
+    ) -> Result<bool> {
         let Some(slot) = seq.ssm_slot_idx() else {
             return Ok(false);
         };
@@ -111,7 +172,7 @@ impl TransformerModel {
         let row_owner = vec![0usize; k];
         self.piece_run(
             layer_idx,
-            PieceStep::Verify,
+            step,
             wide,
             &[slot as u32],
             k,
@@ -148,7 +209,11 @@ impl TransformerModel {
                         stream,
                     )?;
                 }
-                self.try_dflash_capture(li, k - 1, stream)
+                if capture_all {
+                    self.kgamma_dflash_capture(li, k, stream)
+                } else {
+                    self.try_dflash_capture(li, k - 1, stream)
+                }
             },
         )
     }

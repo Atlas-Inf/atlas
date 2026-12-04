@@ -2,9 +2,7 @@
 
 //! K=γ (DFlash) verify path.
 //! H2D POD byte slices follow the safety contract documented in `verify_c.rs`.
-
 #![allow(unused_imports, dead_code, clippy::too_many_arguments)]
-
 use anyhow::Result;
 use atlas_core::config::LayerType;
 use std::time::Instant;
@@ -13,7 +11,6 @@ use super::super::types::TransformerModel;
 use crate::layer::{AttnMetadataDev, ForwardContext, LayerState};
 use crate::layers::ops;
 use crate::traits::{Model, SequenceState};
-
 #[path = "verify_d_graph_policy.rs"]
 mod graph_policy;
 #[path = "verify_d_meta.rs"]
@@ -22,7 +19,6 @@ mod meta;
 mod oracle;
 #[path = "verify_d_pieces.rs"]
 mod pieces;
-
 impl TransformerModel {
     pub(super) fn decode_verify_graphed_kgamma_dispatch(
         &self,
@@ -35,7 +31,6 @@ impl TransformerModel {
     ) -> Result<Vec<u32>> {
         self.decode_verify_graphed_kgamma_dispatch_with(tokens, seq, _stream, allow, None)
     }
-
     /// [`Self::decode_verify_graphed_kgamma_dispatch`]; with `tree`, the rows
     /// of an exact tree verify (`verify_tree.rs`): its per-row metadata, its
     /// layers' tree arms (`draft_tree::enter`) and its own graphs.
@@ -67,26 +62,19 @@ impl TransformerModel {
         let h = self.config.hidden_size;
         let bf16 = 2usize;
         let fp32 = 2usize;
-
         // Canonical h_state is rewound in place by commit_accepted_prefix.
-
         let hidden = self.buffers.hidden_states();
         let residual = self.buffers.residual();
-
         let mut kv_cache = self.kv_cache.lock();
-
         // ── Phase 1: Pre-graph (varies per step, NOT captured) ──
-
         // 1a/1b. Embed K tokens, allocate KV blocks for all K positions.
         let bs = kv_cache.block_size();
         self.kgamma_embed_reserve(tokens, seq, hidden, h * fp32, &mut kv_cache, stream)?;
-
         // 1c. Upload K-entry attention metadata (see `kgamma_upload_meta`).
         let metadata = match tree {
             Some(plan) => self.kgamma_upload_meta_tree(seq, plan, stream)?,
             None => self.kgamma_upload_meta(seq, k, bs, stream)?,
         };
-
         // Phase 6.2.c — HSS host I/O is illegal under CUDA graph capture.
         let hss_engaged = kv_cache.config().cache_blocks_per_seq.is_some();
         // ATLAS_DFLASH_DEBUG_NO_GRAPH=1 forces eager (no graph capture) so
@@ -137,7 +125,6 @@ impl TransformerModel {
         let verify_profile = std::env::var("ATLAS_GLM_VERIFY_PROFILE").ok().as_deref() == Some("1")
             && self.config.model_type == "glm5_next"
             && !use_graphs;
-
         // PLE's host half (n-gram hash + NVMe fault-in + slot upload) for the
         // WHOLE draft window, hoisted before capture/replay exactly as
         // `decode_a` hoists the single decode token. Without it the verify
@@ -152,7 +139,6 @@ impl TransformerModel {
                 stream,
             )?;
         }
-
         let ctx = ForwardContext {
             ssm_batch: None,
             buffers: &self.buffers,
@@ -173,7 +159,6 @@ impl TransformerModel {
             midchunk_capture: None,
             moe_lora_route: self.decode_moe_route(), // route-aware: base(Skip) decodes; adapter refuses
         };
-
         // GLM DFlash lane: a verify block is an ordinary causal prefill chunk
         // of k rows continuing at seq_len, so full-attention (MLA) layers take
         // the multi-row prefill path (batched projections, row-tiled index
@@ -208,15 +193,12 @@ impl TransformerModel {
             midchunk_capture: None,
             ..ctx
         });
-
         // ── Phase 2: CUDA graph capture / replay ──
-
         let mut graph_cache = if use_graphs {
             Some(self.verify_kgamma_graph.lock())
         } else {
             None
         };
-
         let cache_key = (
             seq.slot_idx,
             if tree.is_some() {
@@ -247,11 +229,9 @@ impl TransformerModel {
                     vec![seq.block_table.clone(); k],
                 ),
             };
-
             if use_graphs {
                 self.gpu.begin_capture(stream)?;
             }
-
             let mut attn_us = 0u128;
             let mut kda_us = 0u128;
             let mut attn_layers = 0usize;
@@ -283,7 +263,6 @@ impl TransformerModel {
                     || super::verify_layer_trace::enabled()
                     || pieces::diagnostics_sync(),
             );
-
             // ATLAS_GLM_DET_TRACE: this block is the chunk at its first row
             // (eager only: a tap synchronizes the stream).
             let rank = self.comm.as_ref().map_or(0, |c| c.rank());
@@ -292,6 +271,17 @@ impl TransformerModel {
                 .flatten();
             let det_on = _det.is_some();
             let det = crate::det_trace::on_stream(self.gpu.as_ref(), stream);
+            // qwen4_exp piecewise runs (`model::decode_pieces`), keyed VerifyKgamma.
+            let qwen_eager = force_eager
+                || verify_profile
+                || time_layers
+                || hss_engaged
+                || tree.is_some()
+                || det_on
+                || super::verify_layer_trace::enabled();
+            let qwen_pieces =
+                self.qwen_kgamma_pieces_admitted(use_graphs, &kv_cache, &ctx, qwen_eager);
+            let qwen_wide = self.decode_piece_wide(qwen_pieces, seq, k);
             if det_on {
                 tracing::warn!("DETV r={rank} c={} k={k} tokens={tokens:?}", seq.seq_len);
             }
@@ -300,6 +290,21 @@ impl TransformerModel {
                     crate::det_trace::set_layer(layer_idx);
                 }
                 if pieces && self.kgamma_kda_run(layer_idx, k, seq, &mut kv_cache, &ctx, stream)? {
+                    continue;
+                }
+                if qwen_pieces
+                    && self.verify_d_piece_run(
+                        layer_idx,
+                        k,
+                        qwen_wide,
+                        seq,
+                        &mut kv_cache,
+                        &seq_lens_vec,
+                        &block_tables_vec,
+                        &ctx,
+                        stream,
+                    )?
+                {
                     continue;
                 }
                 let layer_type = self.config.layer_type(layer_idx);
@@ -313,7 +318,6 @@ impl TransformerModel {
                     self.gpu.synchronize(stream)?;
                 }
                 let t0 = Instant::now();
-
                 if layer_type == LayerType::FullAttention
                     && let Some(ref prefill_ctx) = glm_prefill_ctx
                 {
@@ -413,7 +417,9 @@ impl TransformerModel {
                     }
                 }
             }
-
+            if qwen_wide {
+                self.qsa_commit_staged_seq(seq, k, stream)?;
+            }
             if verify_profile {
                 tracing::info!(
                     "GLM Kgamma layer profile K={k}: kda={:.2}ms({}L) mla={:.2}ms({}L)",
@@ -431,7 +437,6 @@ impl TransformerModel {
                     t_lin as f64 / 1000.0
                 );
             }
-
             // Final norm [K, H]
             let normed = self.buffers.norm_output();
             self.final_norm_rows(hidden, normed, k as u32, stream)?;
@@ -439,7 +444,6 @@ impl TransformerModel {
                 crate::det_trace::set_layer(self.layers.len());
                 det.tap("v_final", normed, (0, k), h * bf16);
             }
-
             // LM head + argmax for K tokens, inside the graph (fixed scratch
             // addresses — graph-safe).
             let argmax_out = self.buffers.scratch();
@@ -475,7 +479,6 @@ impl TransformerModel {
                     )?;
                 }
             }
-
             if use_graphs {
                 let graph = self.gpu.end_capture(stream)?;
                 if graph.0 != 0 {
@@ -491,7 +494,6 @@ impl TransformerModel {
                 }
             }
         }
-
         // ── Phase 3: Post-graph (D2H copy only) ──
         self.kgamma_finish(tokens, seq, allow, stream)
     }

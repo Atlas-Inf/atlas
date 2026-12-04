@@ -169,6 +169,26 @@ impl MoeLayer {
                 )?;
                 true
             }
+            // BF16 gate (Qwen4-35B-A3B leaves the router unquantized): one
+            // weight pass for all rows, same per-row arithmetic as dense_gemv.
+            None if self.dense_gemv_batchm.0 != 0
+                && self.weights.router_pre_norm.is_none()
+                && (1..=8).contains(&rows) =>
+            {
+                ops::dense_gemv_batchm(
+                    ctx.gpu,
+                    self.dense_gemv_batchm,
+                    input,
+                    &self.weights.gate,
+                    gate_logits,
+                    rows as u32,
+                    router_n,
+                    h,
+                    router_n,
+                    stream,
+                )?;
+                true
+            }
             _ => false,
         };
         for r in (0..rows).filter(|_| !router_once) {

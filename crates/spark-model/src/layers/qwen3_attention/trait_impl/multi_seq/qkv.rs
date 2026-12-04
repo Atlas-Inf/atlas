@@ -78,8 +78,7 @@ impl Qwen3AttentionLayer {
         } else if let Some(plan) = self.ms_qkv_fp8_plan(fwd, n) {
             // Native FP8 q/k/v (`qkv_fp8.rs`): exact rows up to 4.
             self.ms_qkv_batchm_fp8(c, &plan)?;
-        } else if (2..=8).contains(&n)
-            && !self.gated
+        } else if n >= 2
             && self.dense_gemv_batchm_k.0 != 0
             && self.qkv_is_dense_bf16()
             && bf16_batchm_enabled()
@@ -155,8 +154,7 @@ impl Qwen3AttentionLayer {
 
     pub(crate) fn qkv_is_dense_bf16(&self) -> bool {
         let dense = |w: &Option<crate::weight_map::QuantWeight>| {
-            w.as_ref()
-                .is_none_or(|w| w.as_nvfp4().is_none() && w.as_fp8().is_none())
+            matches!(w, None | Some(crate::weight_map::QuantWeight::Dense(_)))
         };
         dense(&self.q_weight) && dense(&self.k_weight) && dense(&self.v_weight)
     }
@@ -176,6 +174,7 @@ impl Qwen3AttentionLayer {
             n,
             stream,
             h,
+            nq,
             nkv,
             hd,
             bf16,
@@ -194,28 +193,54 @@ impl Qwen3AttentionLayer {
         let kv_dim = nkv * hd;
         let kv_bytes = kv_dim as usize * bf16;
 
-        let gemv = |w, out, n_out| {
-            ops::dense_gemv_batchm(
-                fwd.gpu,
-                self.dense_gemv_batchm_k,
-                normed,
-                w,
-                out,
-                n as u32,
-                n_out,
-                h as u32,
-                out_stride,
-                stream,
-            )
-        };
+        // The kernel caps rows at MAX_M=8 (`dense_gemv_batchm` refuses more),
+        // so wide verify (n up to 32) is chunked in slices of 8.
+        let mut c0 = 0usize;
+        while c0 < n {
+            let m = (n - c0).min(8);
+            let normed_c = normed.offset(c0 * h * bf16);
+            let qkv_c = qkv_buf.offset(c0 * per_seq_qkv);
+            let gemv = |w, out, n_out| {
+                ops::dense_gemv_batchm(
+                    fwd.gpu,
+                    self.dense_gemv_batchm_k,
+                    normed_c,
+                    w,
+                    out,
+                    m as u32,
+                    n_out,
+                    h as u32,
+                    out_stride,
+                    stream,
+                )
+            };
+            gemv(&self.attn.q_proj, qkv_c, q_proj_dim)?;
+            gemv(&self.attn.k_proj, qkv_c.offset(q_proj_bytes), kv_dim)?;
+            gemv(
+                &self.attn.v_proj,
+                qkv_c.offset(q_proj_bytes + kv_bytes),
+                kv_dim,
+            )?;
+            c0 += m;
+        }
 
-        gemv(&self.attn.q_proj, qkv_buf, q_proj_dim)?;
-        gemv(&self.attn.k_proj, qkv_buf.offset(q_proj_bytes), kv_dim)?;
-        gemv(
-            &self.attn.v_proj,
-            qkv_buf.offset(q_proj_bytes + kv_bytes),
-            kv_dim,
-        )?;
+        // Gated Q: the projection emitted RAW interleaved [Q|gate]; split it
+        // per row unless a q adapter defers the split past the LoRA fold
+        // (`ms_qkv_deinterleave_q`), matching `ms_qkv_seq_q`.
+        if self.gated && !self.q_lora_active() {
+            for i in 0..n {
+                ops::deinterleave_qg(
+                    fwd.gpu,
+                    self.deinterleave_qg_k,
+                    qkv_buf.offset(i * per_seq_qkv),
+                    1,
+                    nq,
+                    hd,
+                    q_proj_dim,
+                    stream,
+                )?;
+            }
+        }
         Ok(())
     }
 

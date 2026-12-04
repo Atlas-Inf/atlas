@@ -358,7 +358,8 @@ impl BlockDiffusionDraftHead {
     ) -> Result<()> {
         let (vocab, h) = (self.vocab_size as u32, self.hidden_size as u32);
         if let Some(q4) = self.twins.lm_head_q4.as_ref()
-            && self.nvfp4_tc_rows(gpu, q4, input, out, rows, vocab, h, stream)?
+            && (self.nvfp4_tc_rows(gpu, q4, input, out, rows, vocab, h, stream)?
+                || self.project_head_q4_batchm(gpu, q4, input, out, rows, vocab, h, stream)?)
         {
             return Ok(());
         }

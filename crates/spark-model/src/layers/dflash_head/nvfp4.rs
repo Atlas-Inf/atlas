@@ -293,6 +293,50 @@ impl BlockDiffusionDraftHead {
         }
         self.drafter_dense_gemm(gpu, src, w_bf16, dst, m, n_out, k_in, stream)
     }
+
+    /// `project_head`'s scalar-tier fallback for targets without the
+    /// tensor-core tiers (`ATLAS_DFLASH_NVFP4_HEAD=1` on strix-hip): `rows`
+    /// in pieces of up to 16 through `w4a16_gemv_batch{4,8,16}`. `Ok(false)`
+    /// (nothing launched) when any piece's kernel is not resolved.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_head_q4_batchm(
+        &self,
+        gpu: &dyn GpuBackend,
+        q4: &QuantizedWeight,
+        input: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        vocab: u32,
+        h: u32,
+        stream: u64,
+    ) -> Result<bool> {
+        let kernel = |m: u32| match m {
+            1..=4 => self.kernels.w4a16_gemv_batch4,
+            5..=8 => self.kernels.w4a16_gemv_batch8,
+            _ => self.kernels.w4a16_gemv_batch16,
+        };
+        let chunks: Vec<(u32, u32)> = (0..rows)
+            .step_by(16)
+            .map(|first| (first, (rows - first).min(16)))
+            .collect();
+        if chunks.iter().any(|&(_, m)| kernel(m).0 == 0) {
+            return Ok(false);
+        }
+        for (first, m) in chunks {
+            ops::w4a16_gemv_batchm(
+                gpu,
+                kernel(m),
+                input.offset(first as usize * h as usize * 2),
+                q4,
+                out.offset(first as usize * vocab as usize * 2),
+                m,
+                vocab,
+                h,
+                stream,
+            )?;
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
