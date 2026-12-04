@@ -33,7 +33,7 @@ start_arm() { # label extra_env...
   t_boot=$(date +%s)
   ( exec env RUST_LOG=info ATLAS_BIN="$PWD/target/release/spark" PORT=$PORT HOST=127.0.0.1 \
       MODEL_NAME=qwen4-35b-a3b GPU_UTIL=0.70 MAX_BATCH=8 MAX_SEQ_LEN=40960 \
-      ATLAS_KV_EXTERNAL_RESERVE_GB=0 SSM_SLOTS=8 SSM_CKPT_INTERVAL=512 "$@" \
+      LM_HEAD=bf16 ATLAS_KV_EXTERNAL_RESERVE_GB=0 SSM_SLOTS=8 SSM_CKPT_INTERVAL=512 "$@" \
       ./serve-amd.sh "$CK" --request-timeout 0 ) > "$logfile" 2>&1 &
   SPID=$!
   ENGINE_ALIVE() { kill -0 $SPID 2>/dev/null; }
@@ -71,6 +71,12 @@ r1 = post({"model": MODEL, "temperature": 0, "max_tokens": 256,
            "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}]})
 m1 = r1["choices"][0]["message"]
 print(f"  [{label}] think-on: content={m1.get('content')!r:.120} reasoning_len={len(m1.get('reasoning_content') or '')} usage={r1.get('usage')}", flush=True)
+
+# 1b. Longer thinking-on coding/math prompt (measures DFlash2 acceptance length in <think> + answer)
+r1b = post({"model": MODEL, "temperature": 0, "max_tokens": 512,
+            "messages": [{"role": "user", "content": "Solve step by step: find all integers n such that n^2 + 3n + 2 is divisible by n + 4, then verify your answer in Python."}]})
+m1b = r1b["choices"][0]["message"]
+print(f"  [{label}] think-on-512: content_len={len(m1b.get('content') or '')} reasoning_len={len(m1b.get('reasoning_content') or '')} usage={r1b.get('usage')}", flush=True)
 
 # 2. Thinking OFF via reasoning_effort='none' (tests effort_uses_off translation)
 r2 = post({"model": MODEL, "temperature": 0, "max_tokens": 64, "reasoning_effort": "none",
@@ -116,6 +122,7 @@ for arm in "${ARMS[@]}"; do
         sanity_and_greedy base "$OUT/greedy-base.json"
         python3 "$HERE/decode_h2h.py" $PORT base 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
         python3 "$HERE/prefill_h2h.py" $PORT base 2>&1 | tail -4 | tee -a "$RES"
+        grep -iE "unresolved|audit|DFlash" "$OUT/serve-base.log" | cut -c1-220 | sed "s/^/  [base-audit] /" | tee -a "$RES" || true
         ENGINE_DOWN
       fi ;;
     mtp1)
@@ -127,10 +134,11 @@ for arm in "${ARMS[@]}"; do
       fi ;;
     dflash2)
       [ -z "$DF" ] && { log "skipping dflash2 (download failed)"; continue; }
-      if start_arm dflash2 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8; then
+      if start_arm dflash2 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 ATLAS_DFLASH_SPEC_THINK=1; then
         sanity_and_greedy dflash2 "$OUT/greedy-dflash2.json" "$OUT/greedy-base.json"
         python3 "$HERE/decode_h2h.py" $PORT dflash2 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
-        grep "mtp_accept_debug: Done:" "$OUT/serve-dflash2.log" | tail -8 | cut -c1-220 | sed "s/^/  [dflash2] /" | tee -a "$RES" || true
+        grep -iE "unresolved|audit|DFlash" "$OUT/serve-dflash2.log" | cut -c1-220 | sed "s/^/  [dflash2-audit] /" | tee -a "$RES" || true
+        grep "mtp_accept_debug: Done:" "$OUT/serve-dflash2.log" | cut -c1-220 | sed "s/^/  [dflash2] /" | tee -a "$RES" || true
         ENGINE_DOWN
       fi ;;
     *) log "unknown arm: $arm" ;;
