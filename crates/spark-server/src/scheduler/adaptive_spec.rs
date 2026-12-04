@@ -34,6 +34,8 @@ use crate::scheduler::ActiveSeq;
 pub(crate) struct AdaptState {
     /// Per-position draft acceptance for the verify width choice.
     pub(crate) survival: super::dflash_width::DraftSurvival,
+    /// HY4 width-0 speculative-off/probe policy state.
+    pub(crate) hy4_width: super::hy4_width::WidthState,
     /// Copy drafts' index and outcomes (`ATLAS_DFLASH_COPY_DRAFTS`,
     /// `ATLAS_QWEN_COPY_DRAFTS`).
     pub(crate) copy: super::copy_drafts::CopyState,

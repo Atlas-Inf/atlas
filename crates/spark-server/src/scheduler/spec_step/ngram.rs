@@ -13,6 +13,67 @@
 
 use super::*;
 
+fn draft_count(max: usize, limit: Option<usize>, position: usize) -> usize {
+    limit.map_or(max, |limit| {
+        max.min(limit.saturating_sub(position.saturating_add(1)))
+    })
+}
+
+fn finish_proposal(
+    count: usize,
+    native: anyhow::Result<Option<Vec<u32>>>,
+    fallback: impl FnOnce() -> Vec<u32>,
+) -> anyhow::Result<Vec<u32>> {
+    if let Some(tokens) = native? {
+        anyhow::ensure!(tokens.len() == count, "native eager draft count mismatch");
+        return Ok(tokens);
+    }
+    let mut chain = fallback();
+    chain.truncate(count);
+    Ok(chain)
+}
+
+#[path = "ngram_width.rs"]
+mod width;
+
+fn propose(
+    model: &dyn Model,
+    a: &mut ActiveSeq,
+    proposer: &mut NgramProposer,
+    lanes: usize,
+) -> anyhow::Result<Vec<u32>> {
+    let count = width::planned_width(model, a, proposer.max_chain(), lanes);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let native = if model.eager_prompt_lookup() {
+        let started = Instant::now();
+        let native = model.eager_draft(a.last_token, count, &mut a.seq, 0);
+        if let Ok(Some(_)) = &native {
+            crate::scheduler::hy4_width::record_propose_cost(
+                count,
+                1,
+                started.elapsed().as_micros() as f64 / 1000.0,
+            );
+        }
+        native
+    } else {
+        Ok(None)
+    };
+    finish_proposal(count, native, || {
+        let mut context = a.seq.tokens.clone();
+        context.push(a.last_token);
+        proposer.propose_chain(&context)
+    })
+}
+
+#[path = "ngram_batch.rs"]
+mod batch;
+
+#[cfg(test)]
+#[path = "ngram_tests.rs"]
+mod tests;
+
 /// N-gram speculative step: CPU proposer + CUDA-graphed K=2 verify.
 ///
 /// Two-phase pipeline (same as MTP but with N-gram proposer instead):
@@ -26,6 +87,31 @@ pub fn step_ngram(
     adaptive_sampling: bool,
     verify_ctx: &crate::scheduler::logit_processors::LogitsContext,
 ) {
+    if active.len() > 1 && model.eager_prompt_lookup() {
+        let max_drafts = model.verify_max_drafts().unwrap_or(0);
+        if active.iter().all(|a| !a.pending_drafts.is_empty()) {
+            let ks: Vec<usize> = active
+                .iter()
+                .map(|a| a.pending_drafts.len().min(max_drafts) + 1)
+                .collect();
+            if model.can_batch_verify(&ks) {
+                batch::step_ngram_verify_batch(model, active, &ks, sched, proposer, verify_ctx);
+                return;
+            }
+        }
+        for i in 0..active.len() {
+            step_ngram(
+                model,
+                &mut active[i..=i],
+                sched,
+                proposer,
+                adaptive_sampling,
+                verify_ctx,
+            );
+        }
+        return;
+    }
+
     let a = &mut active[0];
 
     if !a.pending_drafts.is_empty() {
@@ -94,17 +180,27 @@ pub fn step_ngram(
         // the graphed verifies top out at K=4.
         // `a.last_token` is sampled-but-not-pushed (verify_b comment): the
         // searchable context ends at the emitted token, not tokens.last().
-        let mut ngram_ctx = a.seq.tokens.clone();
-        ngram_ctx.push(a.last_token);
-        let chain = proposer.propose_chain(&ngram_ctx);
+        let chain = match propose(model, a, proposer, 1) {
+            Ok(chain) => chain,
+            Err(error) => {
+                a.engine_error = Some(format!("{error:#}"));
+                a.finished = true;
+                return;
+            }
+        };
         if !chain.is_empty() {
             a.pending_drafts = chain;
 
             // Checkpoint SSM for potential rollback during verify
             if let Err(e) = model.start_checkpoint_async(&mut a.seq) {
                 tracing::error!("ngram start_checkpoint_async: {e:#}");
+                if model.eager_prompt_lookup() {
+                    a.engine_error = Some(format!("{e:#}"));
+                    a.finished = true;
+                }
             }
         }
+        a.last_token_time = Instant::now();
         // If no proposal: next iteration will be another bootstrap (regular decode)
     }
 }
@@ -128,7 +224,11 @@ pub fn step_ngram_verify(
     let sync_us = t_sync.elapsed().as_micros();
 
     // Verify width k = drafts + 1; the graphed verifies top out at K=4.
-    let nd = drafts.len().min(3);
+    let nd = drafts.len().min(if model.eager_prompt_lookup() {
+        model.verify_max_drafts().unwrap_or(0)
+    } else {
+        3
+    });
     let k = nd + 1;
     let ep_cmd = match k {
         2 => 0xFFFFFFF2u32,
@@ -156,16 +256,24 @@ pub fn step_ngram_verify(
     }
 
     let t_verify = Instant::now();
-    let verified_raw: Vec<u32> = match k {
-        2 => model
-            .decode_verify_graphed(&[tokens[0], tokens[1]], &mut a.seq, 0)
-            .map(|r| r.to_vec()),
-        3 => model
-            .decode_verify_graphed_k3(&[tokens[0], tokens[1], tokens[2]], &mut a.seq, 0)
-            .map(|r| r.to_vec()),
-        _ => model
-            .decode_verify_graphed_k4(&[tokens[0], tokens[1], tokens[2], tokens[3]], &mut a.seq, 0)
-            .map(|r| r.to_vec()),
+    let verified_raw: Vec<u32> = if model.eager_prompt_lookup() {
+        model.decode_verify(&tokens, &mut a.seq, 0)
+    } else {
+        match k {
+            2 => model
+                .decode_verify_graphed(&[tokens[0], tokens[1]], &mut a.seq, 0)
+                .map(|r| r.to_vec()),
+            3 => model
+                .decode_verify_graphed_k3(&[tokens[0], tokens[1], tokens[2]], &mut a.seq, 0)
+                .map(|r| r.to_vec()),
+            _ => model
+                .decode_verify_graphed_k4(
+                    &[tokens[0], tokens[1], tokens[2], tokens[3]],
+                    &mut a.seq,
+                    0,
+                )
+                .map(|r| r.to_vec()),
+        }
     }
     .unwrap_or_else(|e| {
         tracing::error!("ngram decode_verify_graphed (k={k}): {e:#}");
@@ -178,21 +286,68 @@ pub fn step_ngram_verify(
     }
     let verify_us = t_verify.elapsed().as_micros();
     a.last_token_time = Instant::now();
-
-    // Pipeline picks per verify row (penalties/masks honored).
-    let processed = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+    finish_ngram_verify_row(
         model,
-        &verified_raw,
         a,
-        verify_ctx,
+        sched,
+        &drafts[..nd],
+        &verified_raw,
         0,
+        sync_us,
+        verify_us,
+        proposer,
+        verify_ctx,
+        true,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ngram_verify_row(
+    model: &dyn Model,
+    a: &mut ActiveSeq,
+    sched: &crate::scheduler::sched_ctx::SchedCtx,
+    drafts: &[u32],
+    verified_raw: &[u32],
+    row_base: usize,
+    sync_us: u128,
+    verify_us: u128,
+    proposer: &mut NgramProposer,
+    verify_ctx: &crate::scheduler::logit_processors::LogitsContext,
+    repropose: bool,
+) {
+    let nd = drafts.len();
+    let k = nd + 1;
+    // Pipeline picks per verify row (penalties/masks honored).
+    let processed = if model.eager_prompt_lookup() {
+        match crate::scheduler::verify_pipeline_helper::verify_pick_eager_fp32_at(
+            model,
+            verified_raw,
+            a,
+            verify_ctx,
+            row_base,
+        ) {
+            Ok(picks) => picks,
+            Err(e) => {
+                a.engine_error = Some(format!("{e:#}"));
+                a.finished = true;
+                return;
+            }
+        }
+    } else {
+        crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+            model,
+            verified_raw,
+            a,
+            verify_ctx,
+            row_base,
+        )
+    };
     let v: Vec<u32> = (0..k)
         .map(|i| processed.get(i).copied().unwrap_or(verified_raw[i]))
         .collect();
 
     let verify_lps = if let Some(top_logprobs) = a.top_logprobs {
-        crate::scheduler::logprobs::extract_verify_logprobs(model, &v, top_logprobs, 0)
+        crate::scheduler::logprobs::extract_verify_logprobs(model, &v, top_logprobs, row_base)
     } else {
         Vec::new()
     };
@@ -201,6 +356,15 @@ pub fn step_ngram_verify(
     let mut na = 0usize;
     while na < nd && drafts[na] == v[na] {
         na += 1;
+    }
+    if model.eager_prompt_lookup() {
+        a.spec_adapt.survival.record(nd, na);
+        if repropose {
+            // Solo verify: this row's step is the whole pass, so its timing
+            // prices the adaptive-width cost fit directly. Batched verifies
+            // record once per joint pass in `step_ngram_verify_batch`.
+            crate::scheduler::hy4_width::record_verify_cost(k, verify_us as f64 / 1000.0);
+        }
     }
 
     // EP: broadcast accept count to worker
@@ -220,20 +384,29 @@ pub fn step_ngram_verify(
             a.seq.tokens.pop();
         }
     }
+    let commit_started = Instant::now();
     if let Err(e) = model.commit_accepted_prefix(&mut a.seq, na + 1, k) {
         tracing::error!("ngram commit_accepted_prefix (k={k} na={na}): {e:#}");
         a.engine_error = Some(format!("{e:#}"));
         a.finished = true;
         return;
     }
-    if na < nd {
-        // Keep a fresh SSM checkpoint for the next verify — the commit above
-        // already re-checkpointed after the rewind, matching the K-paths.
-    } else {
+    if na == nd {
         // Full accept: commit was a no-op; checkpoint for the next verify.
         if let Err(e) = model.start_checkpoint_async(&mut a.seq) {
             tracing::error!("ngram accept checkpoint: {e:#}");
+            if model.eager_prompt_lookup() {
+                a.engine_error = Some(format!("{e:#}"));
+                a.finished = true;
+                return;
+            }
         }
+    }
+    if model.eager_prompt_lookup() {
+        tracing::info!(
+            "HY4_LOOKUP_VERIFY proposed={nd} accepted={na} verify_us={verify_us} commit_us={}",
+            commit_started.elapsed().as_micros()
+        );
     }
 
     // Learn each accepted draft with its true preceding context — the
@@ -263,13 +436,19 @@ pub fn step_ngram_verify(
         proposer.rejects += 1;
     }
 
-    // Propose next chain — same off-by-one: last_token is emitted but not
-    // yet pushed to seq.tokens.
-    let mut ngram_ctx = a.seq.tokens.clone();
-    ngram_ctx.push(a.last_token);
-    let chain = proposer.propose_chain(&ngram_ctx);
-    if !chain.is_empty() {
-        a.pending_drafts = chain;
+    if repropose {
+        let chain = match propose(model, a, proposer, 1) {
+            Ok(chain) => chain,
+            Err(error) => {
+                a.engine_error = Some(format!("{error:#}"));
+                a.finished = true;
+                return;
+            }
+        };
+        if !chain.is_empty() {
+            a.pending_drafts = chain;
+        }
+        a.last_token_time = Instant::now();
     }
 
     tracing::debug!(

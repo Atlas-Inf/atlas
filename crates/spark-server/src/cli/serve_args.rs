@@ -425,7 +425,9 @@ pub struct ServeArgs {
     /// load), `bf16` = keep checkpoint BF16 (the BF16 Q/K/V are resident
     /// anyway; O keeps a BF16 copy; decode/prefill use the dense GEMV/GEMM
     /// arms), `nvfp4` = force the quantized arms (today identical to
-    /// `default`). Quality lever in the spirit of --lm-head-dtype: 4-bit q/k
+    /// `default`), `fp8` = HY4-only load-time E4M3 with FP32 per-row scales.
+    /// HY4 serving defaults to BF16 attention projections; pass `fp8` to opt in.
+    /// Quality lever in the spirit of --lm-head-dtype: 4-bit q/k
     /// perturbations reroute attention on long prompts (see the
     /// ATLAS_ATTN_W4A4 note in the prefill path). Quality-gate per model.
     #[arg(long, default_value = "default")]
@@ -584,6 +586,11 @@ pub struct ServeArgs {
     /// with CUDA-graphed K=2 verification. No extra weights needed.
     #[arg(long, default_value_t = false)]
     pub ngram_speculative: bool,
+
+    /// Enable HY4's TP2 DFly drafter with native greedy verification.
+    #[arg(long, default_value_t = false, requires = "num_drafts",
+        conflicts_with_all = ["speculative", "self_speculative", "ngram_speculative", "dflash"])]
+    pub dfly_speculative: bool,
 
     /// Enable DFlash block-diffusion speculative decoding (Z Lab,
     /// arXiv 2602.06036). Pairs the target with a small Qwen3-architecture
@@ -768,7 +775,7 @@ pub struct ServeArgs {
     /// Supported: "hermes" (JSON `<tool_call>`, Qwen3-VL / Qwen3-Next),
     /// "qwen3_coder" (Qwen3-Coder XML `<function=...>`, Qwen3.5 family +
     /// Nemotron-H), "qwen3_xml", "gemma4", "mistral", "minimax_xml",
-    /// "bare_json", "poolside_v1". See the `FromStr for ToolCallFormat` in
+    /// "bare_json", "poolside_v1", "hy4". See the `FromStr for ToolCallFormat` in
     /// tool_parser.rs.
     /// When set, tool definitions in requests are injected into the system
     /// prompt and model output is parsed for tool_call tags.
@@ -1221,6 +1228,9 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
+    pub fn uses_lookup_verifier(&self) -> bool {
+        self.ngram_speculative || self.dfly_speculative
+    }
     /// Effective speculative draft count. Valid only AFTER
     /// `serve_phases::apply_model_default_num_drafts` has resolved the
     /// CLI → MODEL.toml → engine-default precedence into `num_drafts` (it
