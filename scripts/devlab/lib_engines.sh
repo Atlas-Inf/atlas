@@ -40,7 +40,14 @@ hf_get() { # repo pattern [rev] -> prints the snapshot dir; 3 tries (the runner'
   fi
   local i; for i in 1 2 3; do
     "${PY:-python3}" -c 'import sys; from huggingface_hub import snapshot_download as s; print(s(sys.argv[1], revision=(sys.argv[3] or None), allow_patterns=([sys.argv[2]] if sys.argv[2] else None)))' "$1" "$2" "${3:-}" 2>>"$OUT/download.log" && return 0
-    echo "hf_get $1: try $i failed" >> "$OUT/download.log"; sleep 30
+    echo "hf_get $1: try $i failed" >> "$OUT/download.log"
+    # Some hosts' shared cache holds this repo's directory under another uid (PermissionError on the lock): use a
+    # private hub cache for the remaining tries rather than failing the arm.
+    if tail -5 "$OUT/download.log" | grep -q PermissionError && [ "${HF_HUB_CACHE:-}" != "$HOME/.cache/hf-private/hub" ]; then
+      export HF_HUB_CACHE=$HOME/.cache/hf-private/hub; mkdir -p "$HF_HUB_CACHE"
+      echo "hf_get $1: shared cache not writable, using $HF_HUB_CACHE" >> "$OUT/download.log"; continue
+    fi
+    sleep 30
   done; return 1
 }
 first_gguf() { ls "$1"/$2 2>/dev/null | sort | head -1; }
