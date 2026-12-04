@@ -144,13 +144,13 @@ impl TransformerModel {
         // kernels/strix-hip/common, so other builds issue no lookup (handle 0,
         // no boot-gate row) and the float ladder runs.
         let lm_head_dp4a_gemv_kernel = crate::layers::try_kernel_gated(
-            cfg!(atlas_hip),
+            cfg!(atlas_scale),
             gpu.as_ref(),
             "w4a16_gemv_dp4a",
             "w4a16_gemv_dp4a_batch4_d4",
         );
         let lm_head_dp4a_quant_kernel = crate::layers::try_kernel_gated(
-            cfg!(atlas_hip),
+            cfg!(atlas_scale),
             gpu.as_ref(),
             "w4a16_gemv_dp4a",
             "quantize_act_int8_g16_batch4_d4",

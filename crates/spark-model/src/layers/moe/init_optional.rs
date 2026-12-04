@@ -347,7 +347,8 @@ impl OptionalKernels {
                 "moe_silu_mul",
                 "silu_mul_quant_fp8",
             ),
-            fp8_gemm_t_blockscaled_k: super::super::try_kernel(
+            fp8_gemm_t_blockscaled_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "fp8_gemm_t_blockscaled",
                 "fp8_gemm_t_blockscaled",
@@ -378,7 +379,8 @@ impl OptionalKernels {
                 "moe_expert_silu_down_shared_bf16_batch2",
             ),
             w8a16_gemm_k: super::super::try_kernel(gpu, "w8a16_gemm", "w8a16_gemm"),
-            w8a16_gemm_pipelined_k: super::super::try_kernel(
+            w8a16_gemm_pipelined_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_pipelined",
                 "w8a16_gemm_pipelined",

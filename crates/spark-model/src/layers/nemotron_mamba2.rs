@@ -170,13 +170,14 @@ impl NemotronMamba2Layer {
             residual_add_k: gpu.kernel("residual_add", "bf16_residual_add")?,
             w4a16_gemm_k: gpu.kernel("w4a16", "w4a16_gemm")?,
             w8a16_gemm_k: super::try_kernel(gpu, "w8a16_gemm", "w8a16_gemm"),
-            w8a16_gemm_pipelined_k: super::try_kernel(
+            w8a16_gemm_pipelined_k: super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_pipelined",
                 "w8a16_gemm_pipelined",
             ),
             w8a16_gemm_n_m128_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_n_m128",
                 "w8a16_gemm_n_m128",
