@@ -181,7 +181,6 @@ thread_local! {
     static REUSE_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
-
 /// Scoped guard that keeps the full `[m, k]` MXFP8 activation image reusable
 /// across consecutive projections sharing the same input (e.g. attention Q/K/V).
 /// Dropping the guard restores the prior reuse flag and clears `PENDING` so

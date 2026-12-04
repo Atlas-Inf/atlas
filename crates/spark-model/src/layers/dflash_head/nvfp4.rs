@@ -370,7 +370,6 @@ impl BlockDiffusionDraftHead {
                 .unwrap_or(64)
         })
     }
-
 }
 
 #[cfg(test)]

@@ -29,7 +29,11 @@ use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use crate::layers::ops::{Mxfp8Proj, Mxfp8ProjKernels, Mxfp8Scratch};
 use crate::layers::{FfnComponent, MoeLayer};
-use crate::weight_map::{Mxfp8Weight, Nvfp4Variant, load_moe_qwen35, quantize_to_nvfp4};
+use crate::weight_map::{
+    Fp8ExpertWeight, Fp8Weight, Mxfp8Weight, Nvfp4Variant, WeightQuantFormat, dense_auto,
+    load_moe_qwen35, load_moe_qwen35_fp8_experts, quantize_to_nvfp4,
+};
+use spark_runtime::gpu::DevicePtr;
 
 use super::mx8_common;
 
@@ -81,6 +85,12 @@ pub(super) fn build_moe(
     let stream = gpu.default_stream();
     let inter = config.shared_expert_intermediate_size;
     let native_shared = mxfp8_shared(store, lp, inter, h)?;
+    let native_fp8_routed = store
+        .get(&format!("{lp}.mlp.experts.0.gate_proj.weight"))
+        .map(|w| w.dtype == WeightDtype::FP8E4M3)
+        .unwrap_or(false)
+        && store.contains(&format!("{lp}.mlp.experts.0.gate_proj.weight_scale_inv"))
+        && std::env::var("ATLAS_FORCE_NVFP4_MOE").as_deref() != Ok("1");
 
     let weights = load_moe_qwen35(
         store,
@@ -92,18 +102,18 @@ pub(super) fn build_moe(
         absmax_k,
         quantize_k,
         stream,
-        false,
-        native_shared,
+        native_fp8_routed,
+        native_shared || native_fp8_routed,
     )
     .with_context(|| format!("qwen4_exp: MoE block at {lp}"))?;
 
-    // FP4-Local ships mlp.gate as BF16 (it is absent from quantized_layers);
+    // FP4-Local and official FP8 checkpoints ship mlp.gate as BF16;
     // requantizing it to NVFP4 is a lossy detour. Route on the shipped BF16
     // gate unless ATLAS_QWEN4EXP_ROUTER_NVFP4=1 asks for the old path (logged
     // as lossy).
     let fp4_local = !crate::weight_map::modelopt_local::host_decode_modules(config).is_empty();
     let router_nvfp4 = std::env::var("ATLAS_QWEN4EXP_ROUTER_NVFP4").as_deref() == Ok("1");
-    let row_invariant_router = fp4_local && !router_nvfp4;
+    let row_invariant_router = (fp4_local || native_fp8_routed) && !router_nvfp4;
     let gate_nvfp4 = if row_invariant_router {
         tracing::info!("qwen4_exp: router gate on shipped BF16 weight (gate_nvfp4=None)");
         None
@@ -123,8 +133,34 @@ pub(super) fn build_moe(
     };
 
     let mut moe = MoeLayer::new(weights, config.num_experts, gate_nvfp4, gpu, config)?;
-    // The routed prefill's W4A4 activation scales (`moe::w4a4_scales`).
-    moe.load_w4a4_scales(store, &format!("{lp}.mlp"), config, gpu)?;
+    if native_fp8_routed {
+        let fp8_experts =
+            load_moe_qwen35_fp8_experts(store, lp, config.num_experts, gpu, config)
+                .with_context(|| format!("qwen4_exp: native FP8 routed experts at {lp}"))?;
+        let null_fw = Fp8Weight {
+            weight: DevicePtr::NULL,
+            row_scale: DevicePtr::NULL,
+            n: 0,
+            k: 0,
+            scale_format: WeightQuantFormat::Fp8BlockScaled,
+        };
+        let null_shared = Fp8ExpertWeight {
+            gate_proj: null_fw,
+            up_proj: null_fw,
+            down_proj: null_fw,
+        };
+        moe.set_fp8_experts(&fp8_experts, null_shared, gpu)?;
+        if !native_shared {
+            let sp = format!("{lp}.mlp.shared_expert");
+            let se_gate = dense_auto(store, &format!("{sp}.gate_proj.weight"), gpu)?;
+            let se_up = dense_auto(store, &format!("{sp}.up_proj.weight"), gpu)?;
+            let se_down = dense_auto(store, &format!("{sp}.down_proj.weight"), gpu)?;
+            moe.set_bf16_shared_expert(se_gate, se_up, se_down)?;
+        }
+    } else {
+        // The routed prefill's W4A4 activation scales (`moe::w4a4_scales`).
+        moe.load_w4a4_scales(store, &format!("{lp}.mlp"), config, gpu)?;
+    }
     if row_invariant_router {
         moe.set_row_invariant_bf16_router();
     }

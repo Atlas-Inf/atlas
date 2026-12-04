@@ -502,64 +502,77 @@ impl MoeLayer {
             &self.fp8_down_weight_ptrs,
             &self.fp8_shared_expert,
         ) {
-            // FP8 path: fused expert gate+up with FP8 weight/scale pointer tables
-            prof!("exp_gate_up_fp8", {
-                ops::moe_expert_gate_up_shared_fp8(
-                    ctx.gpu,
-                    self.moe_expert_gate_up_shared_fp8,
-                    expert_input,
-                    gp.weight_ptrs,
-                    gp.scale_ptrs,
-                    expert_gate_out,
-                    up.weight_ptrs,
-                    up.scale_ptrs,
-                    expert_up_out,
-                    indices_dev,
-                    &sh.gate_proj,
-                    shared_gate_scratch,
-                    &sh.up_proj,
-                    shared_up_scratch,
-                    inter,
-                    h,
-                    top_k,
-                    stream,
-                )
-            })?;
+            if self.qwen4exp_moe_rows.units_tc
+                && self.qwen4exp_moe_rows.units_fp8_ready()
+                && ops::Qwen4ExpMoeRows::shape_fits(h, inter)
+                && self.has_separate_shared_expert()
+                && self.lora.is_none()
+            {
+                // Persistent FP8 TC v3 (contract (b)): single-token decode takes
+                // the same kernel and MMA sequence as batched verify/decode rows.
+                prof!("exp_fp8_tc3", {
+                    self.units_experts_fp8(expert_input, indices_dev, (0, 1), ctx, stream)
+                })?;
+            } else {
+                // FP8 path: fused expert gate+up with FP8 weight/scale pointer tables
+                prof!("exp_gate_up_fp8", {
+                    ops::moe_expert_gate_up_shared_fp8(
+                        ctx.gpu,
+                        self.moe_expert_gate_up_shared_fp8,
+                        expert_input,
+                        gp.weight_ptrs,
+                        gp.scale_ptrs,
+                        expert_gate_out,
+                        up.weight_ptrs,
+                        up.scale_ptrs,
+                        expert_up_out,
+                        indices_dev,
+                        &sh.gate_proj,
+                        shared_gate_scratch,
+                        &sh.up_proj,
+                        shared_up_scratch,
+                        inter,
+                        h,
+                        top_k,
+                        stream,
+                    )
+                })?;
 
-            if single_seq_decode {
-                self.apply_expert_lora_decode_gateup(
-                    expert_gate_out,
-                    expert_up_out,
-                    expert_input,
-                    indices_dev,
-                    top_k,
-                    top_k,
-                    DevicePtr::NULL,
-                    ctx,
-                    stream,
-                )?;
+                if single_seq_decode {
+                    self.apply_expert_lora_decode_gateup(
+                        expert_gate_out,
+                        expert_up_out,
+                        expert_input,
+                        indices_dev,
+                        top_k,
+                        top_k,
+                        DevicePtr::NULL,
+                        ctx,
+                        stream,
+                    )?;
+                }
+                // FP8 path: fused silu+down
+                prof!("exp_silu_down_fp8", {
+                    ops::moe_expert_silu_down_shared_fp8(
+                        ctx.gpu,
+                        self.moe_expert_silu_down_shared_fp8,
+                        expert_gate_out,
+                        expert_up_out,
+                        dp.weight_ptrs,
+                        dp.scale_ptrs,
+                        expert_down_out,
+                        indices_dev,
+                        shared_gate_scratch,
+                        shared_up_scratch,
+                        &sh.down_proj,
+                        shared_out,
+                        h,
+                        inter,
+                        top_k,
+                        stream,
+                    )
+                })?;
             }
-            // FP8 path: fused silu+down
-            prof!("exp_silu_down_fp8", {
-                ops::moe_expert_silu_down_shared_fp8(
-                    ctx.gpu,
-                    self.moe_expert_silu_down_shared_fp8,
-                    expert_gate_out,
-                    expert_up_out,
-                    dp.weight_ptrs,
-                    dp.scale_ptrs,
-                    expert_down_out,
-                    indices_dev,
-                    shared_gate_scratch,
-                    shared_up_scratch,
-                    &sh.down_proj,
-                    shared_out,
-                    h,
-                    inter,
-                    top_k,
-                    stream,
-                )
-            })?;
         } else if self.nvfp4_mmq_layout {
             prof!("exp_mmq", {
                 self.dispatch_nvfp4_mmq_decode(

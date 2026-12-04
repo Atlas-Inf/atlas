@@ -73,6 +73,9 @@ pub struct Qwen4ExpMoeRows {
     /// TC v3's fused gate/up + down (`units_gate_up`/`units_down` unused
     /// then) and its persistent grid width.
     pub units_fused: KernelHandle,
+    /// Persistent FP8 block-128 TC v3 kernel for official FP8 routed experts
+    /// (`qwen4_moe_fp8_tc3[_nc]`, reuses `units_plan` with `has_shared = 0`).
+    pub units_fp8_fused: KernelHandle,
     pub units_ctas: u32,
     /// True when `units_plan` is the target-local 128-row no-shared plan.
     pub units_plan128: bool,
@@ -96,6 +99,7 @@ impl Qwen4ExpMoeRows {
         units_gate_up: KernelHandle(0),
         units_down: KernelHandle(0),
         units_fused: KernelHandle(0),
+        units_fp8_fused: KernelHandle(0),
         units_ctas: 0,
         units_plan128: false,
         units_tc: false,
@@ -146,6 +150,11 @@ impl Qwen4ExpMoeRows {
             Self::tc3_kernels(gpu, nc)
         } else {
             (off, off, 0, false)
+        };
+        let units_fp8_fused = if v3 {
+            Self::tc3_fp8_kernel(gpu, nc)
+        } else {
+            off
         };
         let tck = |v2: &'static str, v1n: &'static str| {
             try_kernel(gpu, "qwen4exp_moe_c8_tc", if v1 { v1n } else { v2 })
@@ -204,6 +213,7 @@ impl Qwen4ExpMoeRows {
             units_gate_up,
             units_down,
             units_fused: fused,
+            units_fp8_fused,
             units_ctas,
             units_plan128,
             units_tc: tc,
@@ -216,6 +226,12 @@ impl Qwen4ExpMoeRows {
     pub fn units_ready(&self) -> bool {
         self.units_plan.0 != 0
             && (self.units_fused.0 != 0 || (self.units_gate_up.0 != 0 && self.units_down.0 != 0))
+    }
+
+    /// Whether [`Self::units_tc3_fp8`] can run (persistent FP8 TC v3 for
+    /// official block-128 FP8 routed experts).
+    pub fn units_fp8_ready(&self) -> bool {
+        self.units_plan.0 != 0 && self.units_fp8_fused.0 != 0 && self.units_ctas > 0
     }
 
     pub fn ready(&self) -> bool {

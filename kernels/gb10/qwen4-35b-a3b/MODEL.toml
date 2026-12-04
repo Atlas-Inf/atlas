@@ -64,6 +64,7 @@ vision = true
 match_names = [
     "qwen4-35b-a3b",
     "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "Qwen/Qwen4-35B-A3B-FP8",
     "Qwen/Qwen4-35B-A3B",
 ]
 

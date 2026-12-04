@@ -99,6 +99,63 @@ impl Qwen4ExpMoeRows {
         (tc && tc_fit, units && units_fit)
     }
 
+    /// Target-local persistent FP8 TC v3 handle (`qwen4_moe_fp8_tc3[_nc]`).
+    pub(super) fn tc3_fp8_kernel(gpu: &dyn GpuBackend, nc: bool) -> KernelHandle {
+        crate::layers::try_shipped_kernel(
+            gpu,
+            "qwen4_moe_fp8_tc3",
+            if nc {
+                "qwen4_moe_fp8_tc3_nc"
+            } else {
+                "qwen4_moe_fp8_tc3"
+            },
+        )
+    }
+
+    /// Persistent FP8 TC v3: plans routed experts with `units_plan`
+    /// (`has_shared = 0`) and runs `qwen4_moe_fp8_tc3[_nc]` over `[1..=128]` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn units_tc3_fp8(
+        &self,
+        gpu: &dyn GpuBackend,
+        (input, expert_indices, ws, act): (DevicePtr, DevicePtr, DevicePtr, DevicePtr),
+        (gate_ptrs, up_ptrs, down_ptrs): (
+            (DevicePtr, DevicePtr),
+            (DevicePtr, DevicePtr),
+            (DevicePtr, DevicePtr),
+        ),
+        output: DevicePtr,
+        (top_k, rows): (u32, u32),
+        stream: u64,
+    ) -> Result<()> {
+        KernelLaunch::new(gpu, self.units_plan)
+            .grid([1, 1, 1])
+            .block([1024, 1, 1])
+            .arg_ptr(expert_indices)
+            .arg_ptr(gate_ptrs.0)
+            .arg_ptr(ws)
+            .arg_u32(top_k)
+            .arg_u32(rows)
+            .arg_u32(0u32)
+            .launch(stream)?;
+        KernelLaunch::new(gpu, self.units_fp8_fused)
+            .grid([self.units_ctas, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(input)
+            .arg_ptr(gate_ptrs.0)
+            .arg_ptr(gate_ptrs.1)
+            .arg_ptr(up_ptrs.0)
+            .arg_ptr(up_ptrs.1)
+            .arg_ptr(down_ptrs.0)
+            .arg_ptr(down_ptrs.1)
+            .arg_ptr(ws)
+            .arg_ptr(act)
+            .arg_ptr(output)
+            .arg_u32(top_k)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+
     /// [`Self::units`] on v3: the plan into `ws`, then the fused launch
     /// (BF16 activations in `act`).
     pub(super) fn units_tc3(

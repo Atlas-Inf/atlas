@@ -167,6 +167,21 @@ impl MoeLayer {
                 top_k,
                 stream,
             )?;
+            if self.has_separate_shared_expert() {
+                let shared_inter = ctx.config.shared_expert_intermediate_size as u32;
+                self.run_separate_shared_expert(
+                    input,
+                    3,
+                    h,
+                    shared_inter,
+                    shared_gate_scratch,
+                    shared_up_scratch,
+                    shared_down_out,
+                    ctx,
+                    true,
+                    stream,
+                )?;
+            }
             // EP fix: after silu_down, expert_gate_out is free — use as zero buffer
             let shared_for_blend = if is_ep && !shared_down_out.is_null() {
                 ctx.gpu

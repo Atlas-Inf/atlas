@@ -123,8 +123,13 @@ pub fn moe_expert_gate_up_shared_fp8_batch2(
     top_k: u32,
     stream: u64,
 ) -> Result<()> {
+    let grid_y = if sh_gate.weight.0 != 0 {
+        2 * (top_k + 1)
+    } else {
+        2 * top_k
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 8), 2 * (top_k + 1), 2])
+        .grid([div_ceil(n, 8), grid_y, 2])
         .block([128, 1, 1])
         .arg_ptr(input)
         .arg_ptr(gp_w)
@@ -167,8 +172,13 @@ pub fn moe_expert_silu_down_shared_fp8_batch2(
     top_k: u32,
     stream: u64,
 ) -> Result<()> {
+    let grid_y = if sh_down.weight.0 != 0 {
+        2 * (top_k + 1)
+    } else {
+        2 * top_k
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 8), 2 * (top_k + 1), 1])
+        .grid([div_ceil(n, 8), grid_y, 1])
         .block([128, 1, 1])
         .arg_ptr(gate_out)
         .arg_ptr(up_out)
@@ -210,8 +220,13 @@ pub fn moe_expert_gate_up_shared_fp8_batch3(
     top_k: u32,
     stream: u64,
 ) -> Result<()> {
+    let grid_y = if sh_gate.weight.0 != 0 {
+        3 * (top_k + 1)
+    } else {
+        3 * top_k
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 8), 3 * (top_k + 1), 2])
+        .grid([div_ceil(n, 8), grid_y, 2])
         .block([128, 1, 1])
         .arg_ptr(input)
         .arg_ptr(gp_w)
@@ -254,8 +269,13 @@ pub fn moe_expert_silu_down_shared_fp8_batch3(
     top_k: u32,
     stream: u64,
 ) -> Result<()> {
+    let grid_y = if sh_down.weight.0 != 0 {
+        3 * (top_k + 1)
+    } else {
+        3 * top_k
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 8), 3 * (top_k + 1), 1])
+        .grid([div_ceil(n, 8), grid_y, 1])
         .block([128, 1, 1])
         .arg_ptr(gate_out)
         .arg_ptr(up_out)
