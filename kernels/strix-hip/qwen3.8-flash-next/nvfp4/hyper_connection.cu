@@ -1097,13 +1097,13 @@ extern "C" __global__ void hc_contract_strided(
 #define HC_V_DOWN_CPT 2u
 #endif
 #ifndef HC_V_DOWN_UNROLL
-#define HC_V_DOWN_UNROLL 32u
+#define HC_V_DOWN_UNROLL 4u
 #endif
 #ifndef HC_V_FIN_DPT
 #define HC_V_FIN_DPT 4u
 #endif
 #ifndef HC_V_FIN_UNROLL
-#define HC_V_FIN_UNROLL 32u
+#define HC_V_FIN_UNROLL 4u
 #endif
 
 // N streamed bf16 (N = 2, 4, 8) as N/2 packed words: read-only path, no L1
@@ -1280,7 +1280,7 @@ __device__ __forceinline__ void qhc_down_vec(
 }
 
 #ifndef HC_V_DOWN_DN
-#define HC_V_DOWN_DN 16u
+#define HC_V_DOWN_DN 2u
 #endif
 template <unsigned int CPT, unsigned int U, unsigned int DN>
 __device__ __forceinline__ void qhc_down_vec_t(
@@ -1320,7 +1320,7 @@ __device__ __forceinline__ void qhc_down_vec_t8(
 // Grid: (ceil((rank + hc) * 32 / HC_V_DOWN_CPT / block), 1, 1), block a
 // multiple of 32. `inject_w == nullptr` (the model-level head) drops the
 // injection rows.
-extern "C" __global__ void hc_pre_down_vec(
+extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec(
     const float* __restrict__ normed,          // [T, hc*H]
     const __nv_bfloat16* __restrict__ down_w,  // [rank, hc*H]
     const __nv_bfloat16* __restrict__ inject_w,// [hc, hc*H] or null
@@ -1336,11 +1336,11 @@ extern "C" __global__ void hc_pre_down_vec(
 }
 
 #ifndef HC_V_DOWN_DN8
-#define HC_V_DOWN_DN8 4u
+#define HC_V_DOWN_DN8 1u
 #endif
 
 // `hc_pre_down_vec` for num_tokens 5..HC_V_MAX (host checks); same grid.
-extern "C" __global__ void hc_pre_down_vec8(
+extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec8(
     const float* __restrict__ normed,          // [T, hc*H]
     const __nv_bfloat16* __restrict__ down_w,  // [rank, hc*H]
     const __nv_bfloat16* __restrict__ inject_w,// [hc, hc*H] or null
@@ -1490,7 +1490,7 @@ __device__ __forceinline__ void qhc_finish_vec_t8(
 
 // Grid: (ceil(4 * H / HC_V_FIN_DPT / block), 1, 1), block a multiple of 32.
 // Dynamic shared: num_tokens * rank floats.
-extern "C" __global__ void hc_pre_finish_vec(
+extern "C" __global__ void __launch_bounds__(128) hc_pre_finish_vec(
     const float* __restrict__ normed,          // [T, 4*H]
     const float* __restrict__ low,             // [T, rank]
     const __nv_bfloat16* __restrict__ up_w,    // [rank, 4*H]
@@ -1505,12 +1505,12 @@ extern "C" __global__ void hc_pre_finish_vec(
 
 // A 16-row ring at T = 5..8 (the bench's pick: 48.5 vs 52 us at T = 8).
 #ifndef HC_V_FIN_UNROLL8
-#define HC_V_FIN_UNROLL8 16u
+#define HC_V_FIN_UNROLL8 4u
 #endif
 
 // `hc_pre_finish_vec` for num_tokens 5..HC_V_MAX (host checks); same grid
 // and dynamic shared (num_tokens * rank floats).
-extern "C" __global__ void hc_pre_finish_vec8(
+extern "C" __global__ void __launch_bounds__(128) hc_pre_finish_vec8(
     const float* __restrict__ normed,          // [T, 4*H]
     const float* __restrict__ low,             // [T, rank]
     const __nv_bfloat16* __restrict__ up_w,    // [rank, 4*H]
@@ -1538,7 +1538,7 @@ extern "C" __global__ void hc_pre_finish_vec8(
 #endif
 
 // Grid: (as `hc_pre_down_vec`, ceil(num_tokens / HC_V_MAX), 1).
-extern "C" __global__ void hc_pre_down_vec_rows(
+extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec_rows(
     const float* __restrict__ normed,          // [T, hc*H]
     const __nv_bfloat16* __restrict__ down_w,  // [rank, hc*H]
     const __nv_bfloat16* __restrict__ inject_w,// [hc, hc*H] or null
@@ -1573,7 +1573,7 @@ extern "C" __global__ void hc_pre_down_vec_rows(
 
 // Grid: (as `hc_pre_finish_vec`, ceil(num_tokens / HC_V_MAX), 1).
 // Dynamic shared: HC_V_MAX * rank floats (one group's `low`).
-extern "C" __global__ void hc_pre_finish_vec_rows(
+extern "C" __global__ void __launch_bounds__(128) hc_pre_finish_vec_rows(
     const float* __restrict__ normed,          // [T, 4*H]
     const float* __restrict__ low,             // [T, rank]
     const __nv_bfloat16* __restrict__ up_w,    // [rank, 4*H]
@@ -1622,14 +1622,14 @@ extern "C" __global__ void hc_pre_finish_vec_rows(
 #define HC_V_WIDE_DOWN_CPT 4u
 #endif
 #ifndef HC_V_WIDE_DOWN_UNROLL
-#define HC_V_WIDE_DOWN_UNROLL 16u
+#define HC_V_WIDE_DOWN_UNROLL 4u
 #endif
 #ifndef HC_V_WIDE_DOWN_DN
-#define HC_V_WIDE_DOWN_DN 2u
+#define HC_V_WIDE_DOWN_DN 1u
 #endif
 // Grid: (ceil((rank + hc) * 32 / HC_V_WIDE_DOWN_CPT / block),
 //        ceil(num_tokens / HC_V_WIDE_G), 1).
-extern "C" __global__ void hc_pre_down_vec_wide(
+extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec_wide(
     const float* __restrict__ normed,          // [64, hc*H] scratch, T live rows
     const __nv_bfloat16* __restrict__ down_w,  // [rank, hc*H]
     const __nv_bfloat16* __restrict__ inject_w,// [hc, hc*H] or null

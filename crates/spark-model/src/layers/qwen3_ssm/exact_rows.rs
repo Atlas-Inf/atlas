@@ -82,27 +82,81 @@ impl Qwen3SsmLayer {
             if fp8.scale_format != crate::weight_map::WeightQuantFormat::Fp8BlockScaled {
                 return Ok(false);
             }
-            // batch4 to 4 rows, batch16 past that: one template, each row
-            // `w8a16_gemv`'s bytes. Past 16 rows (the batch lever's
-            // multi-sequence steps) one call when the skinny kernels take it
-            // whole.
-            let (kernel, chunk) = if rows <= 4 || self.w8a16_gemv_batch16_k.0 == 0 {
-                (self.w8a16_gemv_batch4_k, 4)
-            } else if ops::skinny_mma::serves_rows(
-                ops::skinny_mma::Family::W8a16,
-                rows as u32,
-                k as u32,
-            ) {
-                (self.w8a16_gemv_batch16_k, rows)
-            } else {
-                (self.w8a16_gemv_batch16_k, 16)
+            // batch4 to 4 rows, the batch8/vl2/n2 tiers at 5..=8 — and on
+            // HIP past that when the n2 twin linked (w8a16_gemv_batch16's
+            // VGPR cost buys nothing on gfx1151) — batch16 otherwise: one
+            // template, each row `w8a16_gemv`'s bytes. Past 4 rows one call
+            // when the skinny kernels take it whole.
+            if rows > 4
+                && self.w8a16_gemv_batch16_k.0 != 0
+                && ops::skinny_mma::serves_rows(
+                    ops::skinny_mma::Family::W8a16,
+                    rows as u32,
+                    k as u32,
+                )
+            {
+                ops::w8a16_gemv_batch4_div(
+                    ctx.gpu,
+                    self.w8a16_gemv_batch16_k,
+                    input,
+                    fp8.weight,
+                    fp8.row_scale,
+                    output,
+                    rows as u32,
+                    n as u32,
+                    k as u32,
+                    4,
+                    stream,
+                )?;
+                return Ok(true);
+            }
+            let vl2 = ops::gemv_vl2_enabled();
+            let tier = |m: usize| {
+                ops::fp8_verify_gemv_tier(
+                    m,
+                    vl2,
+                    self.w8a16_gemv_batch8_k,
+                    self.w8a16_gemv_batch8_dyn_vl2_k,
+                    self.w8a16_gemv_batch8_dyn_vl2_n2_k,
+                    self.w8a16_gemv_batch16_k,
+                )
             };
-            if kernel.0 == 0 {
+            // (first row, rows, kernel, output-columns-per-block divisor).
+            let mut plan: Vec<(usize, usize, spark_runtime::gpu::KernelHandle, u32)> = Vec::new();
+            if rows <= 4 {
+                plan.push((0, rows, self.w8a16_gemv_batch4_k, 4));
+            } else if (5..=8).contains(&rows)
+                || (cfg!(atlas_hip) && self.w8a16_gemv_batch8_dyn_vl2_n2_k.0 != 0)
+            {
+                for first in (0..rows).step_by(8) {
+                    let m = (rows - first).min(8);
+                    plan.push(if m <= 4 && self.w8a16_gemv_batch4_k.0 != 0 {
+                        (first, m, self.w8a16_gemv_batch4_k, 4)
+                    } else {
+                        let (kernel, div) = tier(m);
+                        (first, m, kernel, div)
+                    });
+                }
+            } else {
+                let chunk = if self.w8a16_gemv_batch16_k.0 != 0 {
+                    16
+                } else {
+                    4
+                };
+                for first in (0..rows).step_by(chunk) {
+                    let k_ = if chunk == 16 {
+                        self.w8a16_gemv_batch16_k
+                    } else {
+                        self.w8a16_gemv_batch4_k
+                    };
+                    plan.push((first, (rows - first).min(chunk), k_, 4));
+                }
+            }
+            if plan.iter().any(|p| p.2.0 == 0) {
                 return Ok(false);
             }
-            for first in (0..rows).step_by(chunk) {
-                let m = (rows - first).min(chunk);
-                ops::w8a16_gemv_batch4(
+            for (first, m, kernel, div) in plan {
+                ops::w8a16_gemv_batch4_div(
                     ctx.gpu,
                     kernel,
                     input.offset(first * in_row),
@@ -112,6 +166,7 @@ impl Qwen3SsmLayer {
                     m as u32,
                     n as u32,
                     k as u32,
+                    div,
                     stream,
                 )?;
             }
