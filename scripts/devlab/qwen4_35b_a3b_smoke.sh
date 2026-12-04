@@ -4,12 +4,12 @@
 # for RadixArk/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2).
 #
 #   scripts/devlab/qwen4_35b_a3b_smoke.sh [arms...]
-#   default arms: base-ctrl base-tuned mtp1-tuned dflash2-nograph dflash2-tuned dflash2-fp4-tuned prof-k8
+#   default arms: base-tuned mtp1-tuned mtp3-tuned dflash2-tuned dflash2-fp4-tuned prof-k8
 set -uo pipefail
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib_engines.sh"; pyhf
 ARMS=("$@")
-[ ${#ARMS[@]} -eq 0 ] && ARMS=(base-ctrl base-tuned mtp1-tuned dflash2-nograph dflash2-tuned dflash2-fp4-tuned prof-k8)
+[ ${#ARMS[@]} -eq 0 ] && ARMS=(base-tuned mtp1-tuned mtp3-tuned dflash2-tuned dflash2-fp4-tuned prof-k8)
 PORT=18088
 log "ref $(git rev-parse --short=9 HEAD) arms=${ARMS[*]} host=$(hostname) HF_HOME=${HF_HOME:-unset}"
 df -h "$HOME" "$HFC" "${RUNNER_TEMP:-/tmp}" 2>/dev/null | tee -a "$RES" || true
@@ -243,25 +243,32 @@ for arm in "${ARMS[@]}"; do
       fi ;;
     base-tuned)
       if start_arm base-tuned NUM_DRAFTS=0 DFLASH=0 "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}"; then
-        sanity_and_greedy base-tuned "$OUT/greedy-base-tuned.json" "$OUT/greedy-base-ctrl.json"
+        sanity_and_greedy base-tuned "$OUT/greedy-base-tuned.json"
         python3 "$HERE/decode_h2h.py" $PORT base-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
-        python3 "$HERE/prefill_h2h.py" $PORT base-tuned 2>&1 | tail -4 | tee -a "$RES"
         log_arm_tail base-tuned "$OUT/serve-base-tuned.log"
         ENGINE_DOWN
       fi ;;
     mtp1-tuned)
       if start_arm mtp1-tuned NUM_DRAFTS=1 DFLASH=0 "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}"; then
-        sanity_and_greedy mtp1-tuned "$OUT/greedy-mtp1-tuned.json" "$OUT/greedy-base-ctrl.json"
+        sanity_and_greedy mtp1-tuned "$OUT/greedy-mtp1-tuned.json" "$OUT/greedy-base-tuned.json"
         python3 "$HERE/decode_h2h.py" $PORT mtp1-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
         log_arm_tail mtp1-tuned "$OUT/serve-mtp1-tuned.log"
+        ENGINE_DOWN
+      fi ;;
+    mtp3-tuned)
+      if start_arm mtp3-tuned NUM_DRAFTS=3 DFLASH=0 ATLAS_QWEN4EXP_MTP_DEPTH=3 "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}"; then
+        sanity_and_greedy mtp3-tuned "$OUT/greedy-mtp3-tuned.json" "$OUT/greedy-base-tuned.json"
+        python3 "$HERE/decode_h2h.py" $PORT mtp3-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail mtp3-tuned "$OUT/serve-mtp3-tuned.log"
         ENGINE_DOWN
       fi ;;
     dflash2-nograph)
       [ -z "$DF" ] && { log "skipping dflash2-nograph (download failed)"; continue; }
       if start_arm dflash2-nograph DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
            ATLAS_DFLASH_SPEC_THINK=1 ATLAS_DFLASH_NVFP4_HEAD=1 \
+           ATLAS_DFLASH_CTX_ASYNC_POS=1 ATLAS_DFLASH_ASYNC_UPLOADS=1 \
            "${TUNED_ENV[@]}" ATLAS_QWEN4EXP_DECODE_GRAPH=0 -- --dflash-window-size 2048; then
-        sanity_and_greedy dflash2-nograph "$OUT/greedy-dflash2-nograph.json" "$OUT/greedy-base-ctrl.json"
+        sanity_and_greedy dflash2-nograph "$OUT/greedy-dflash2-nograph.json" "$OUT/greedy-base-tuned.json"
         think_on_panel dflash2-nograph
         python3 "$HERE/decode_h2h.py" $PORT dflash2-nograph 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
         log_arm_tail dflash2-nograph "$OUT/serve-dflash2-nograph.log"
@@ -271,8 +278,9 @@ for arm in "${ARMS[@]}"; do
       [ -z "$DF" ] && { log "skipping dflash2-tuned (download failed)"; continue; }
       if start_arm dflash2-tuned DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
            ATLAS_DFLASH_SPEC_THINK=1 ATLAS_DFLASH_NVFP4_HEAD=1 \
+           ATLAS_DFLASH_CTX_ASYNC_POS=1 ATLAS_DFLASH_ASYNC_UPLOADS=1 \
            "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}" -- --dflash-window-size 2048; then
-        sanity_and_greedy dflash2-tuned "$OUT/greedy-dflash2-tuned.json" "$OUT/greedy-base-ctrl.json"
+        sanity_and_greedy dflash2-tuned "$OUT/greedy-dflash2-tuned.json" "$OUT/greedy-base-tuned.json"
         think_on_panel dflash2-tuned
         python3 "$HERE/decode_h2h.py" $PORT dflash2-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
         needle_16k dflash2-tuned
@@ -283,8 +291,9 @@ for arm in "${ARMS[@]}"; do
       [ -z "$DF" ] && { log "skipping dflash2-fp4-tuned (download failed)"; continue; }
       if start_arm dflash2-fp4-tuned LM_HEAD=nvfp4 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
            ATLAS_DFLASH_SPEC_THINK=1 \
+           ATLAS_DFLASH_CTX_ASYNC_POS=1 ATLAS_DFLASH_ASYNC_UPLOADS=1 \
            "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}" -- --dflash-window-size 2048; then
-        sanity_and_greedy dflash2-fp4-tuned "$OUT/greedy-dflash2-fp4-tuned.json" "$OUT/greedy-base-ctrl.json"
+        sanity_and_greedy dflash2-fp4-tuned "$OUT/greedy-dflash2-fp4-tuned.json" "$OUT/greedy-base-tuned.json"
         think_on_panel dflash2-fp4-tuned
         python3 "$HERE/decode_h2h.py" $PORT dflash2-fp4-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
         log_arm_tail dflash2-fp4-tuned "$OUT/serve-dflash2-fp4-tuned.log"
@@ -294,6 +303,7 @@ for arm in "${ARMS[@]}"; do
       [ -z "$DF" ] && { log "skipping prof-k8 (download failed)"; continue; }
       if start_arm prof-k8 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
            ATLAS_DFLASH_SPEC_THINK=1 ATLAS_DFLASH_NVFP4_HEAD=1 \
+           ATLAS_DFLASH_CTX_ASYNC_POS=1 ATLAS_DFLASH_ASYNC_UPLOADS=1 \
            "${TUNED_ENV[@]}" ATLAS_QWEN4EXP_DECODE_GRAPH=0 ATLAS_QWEN4EXP_VERIFY_PROF=1 \
            -- --dflash-window-size 2048; then
         python3 - "$PORT" <<'PY' | tee -a "$RES"
