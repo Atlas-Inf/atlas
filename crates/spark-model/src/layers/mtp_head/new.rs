@@ -4,10 +4,10 @@
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use spark_runtime::gpu::{GpuBackend, KernelHandle};
+use spark_runtime::gpu::GpuBackend;
 use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype, PagedKvCache};
 
-use super::{MtpFastArgmax, MtpHead, MtpQuantization, ProjectionWeight};
+use super::{MtpHead, MtpQuantization, ProjectionWeight};
 use crate::layers::MoeLayer;
 use crate::weight_map::{DenseWeight, MoeWeights, MtpWeights, QuantizedWeight, quantize_to_nvfp4};
 
@@ -427,34 +427,7 @@ impl MtpHead {
             bf16_concat_rows_k: crate::layers::try_kernel(gpu, "residual_add", "bf16_concat_rows"),
             batched_embed_k: crate::layers::try_kernel(gpu, "embed_from_argmax", "batched_embed"),
             argmax_k: gpu.kernel("argmax", "argmax_bf16")?,
-            fast_argmax: if std::env::var("ATLAS_FAST_ARGMAX").ok().as_deref() == Some("1") {
-                let sliced = gpu
-                    .kernel("argmax", "argmax_bf16_sliced")
-                    .unwrap_or(KernelHandle(0));
-                let merge = gpu
-                    .kernel("argmax", "argmax_bf16_sliced_merge")
-                    .unwrap_or(KernelHandle(0));
-                match gpu.alloc(128) {
-                    Ok(partials) if sliced.0 != 0 && merge.0 != 0 => {
-                        tracing::info!(
-                            "ATLAS_FAST_ARGMAX=1: 16-CTA sliced argmax for the MTP head"
-                        );
-                        Some(MtpFastArgmax {
-                            sliced,
-                            merge,
-                            partials,
-                        })
-                    }
-                    _ => {
-                        tracing::warn!(
-                            "ATLAS_FAST_ARGMAX=1 ignored: target lacks argmax_bf16_sliced"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            },
+            fast_argmax: Self::resolve_fast_argmax(gpu),
             embed_from_argmax_k: gpu.kernel("embed_from_argmax", "embed_from_argmax")?,
             // Slot 0: the deferred draft token; slots 1..=4: the propose
             // graph's per-draft chain ids.

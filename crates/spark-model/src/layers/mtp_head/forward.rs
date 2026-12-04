@@ -5,7 +5,7 @@
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
-use super::{MtpHead, MtpProposerState, MtpQuantization, ProjectionWeight};
+use super::{MtpFastArgmax, MtpHead, MtpProposerState, MtpQuantization, ProjectionWeight};
 use crate::layer::ForwardContext;
 use crate::layers::mtp_meta::{MTP_META_OFFSET, pack_mtp_attn_meta};
 use crate::layers::ops;
@@ -27,6 +27,26 @@ fn mtp_dbg_l2(gpu: &dyn spark_runtime::gpu::GpuBackend, p: DevicePtr, n: usize) 
 }
 
 impl MtpHead {
+    /// Argmax over `vocab` BF16 logits: the sliced 16-CTA pair when
+    /// `ATLAS_FAST_ARGMAX=1` resolved its kernels, else the single-CTA
+    /// `argmax_bf16`. Both write one u32 to `out`; the sliced pair is
+    /// graph-safe and produces the identical lowest-index max.
+    fn argmax(
+        &self,
+        gpu: &dyn GpuBackend,
+        logits: DevicePtr,
+        out: DevicePtr,
+        vocab: u32,
+        stream: u64,
+    ) -> Result<()> {
+        match &self.fast_argmax {
+            Some(f) => ops::argmax_bf16_sliced(
+                gpu, f.sliced, f.merge, logits, f.partials, out, vocab, stream,
+            ),
+            None => ops::argmax_bf16(gpu, self.argmax_k, logits, out, vocab, stream),
+        }
+    }
+
     /// MTP forward pass for a single token.
     ///
     /// When `draft_embed_target` is `Some(ptr)`, the draft token's embedding
@@ -742,6 +762,32 @@ impl MtpHead {
             state.last_pair_key = Some(position.saturating_sub(1));
         }
         Ok(token_id)
+    }
+    /// `ATLAS_FAST_ARGMAX`: resolve the sliced argmax pair, else `None`.
+    pub(super) fn resolve_fast_argmax(gpu: &dyn GpuBackend) -> Option<MtpFastArgmax> {
+        if std::env::var("ATLAS_FAST_ARGMAX").ok().as_deref() != Some("1") {
+            return None;
+        }
+        let sliced = gpu
+            .kernel("argmax", "argmax_bf16_sliced")
+            .unwrap_or(spark_runtime::gpu::KernelHandle(0));
+        let merge = gpu
+            .kernel("argmax", "argmax_bf16_sliced_merge")
+            .unwrap_or(spark_runtime::gpu::KernelHandle(0));
+        match gpu.alloc(128) {
+            Ok(partials) if sliced.0 != 0 && merge.0 != 0 => {
+                tracing::info!("ATLAS_FAST_ARGMAX=1: 16-CTA sliced argmax for the MTP head");
+                Some(MtpFastArgmax {
+                    sliced,
+                    merge,
+                    partials,
+                })
+            }
+            _ => {
+                tracing::warn!("ATLAS_FAST_ARGMAX=1 ignored: target lacks argmax_bf16_sliced");
+                None
+            }
+        }
     }
 }
 
