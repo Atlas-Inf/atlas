@@ -58,7 +58,9 @@
 #include "../../common/atlas_pdl.cuh"
 
 #define QDF_D 128
+#ifndef QDF_REPEAT
 #define QDF_REPEAT 3
+#endif
 #define QDF_DCONV 4
 
 // The conv kernel's SiLU and the conv window contraction, for one channel.

@@ -380,7 +380,12 @@ pub fn launch_ba_gates_rows(
     stream: u64,
 ) -> Result<bool> {
     let [m, n, k, k_stride, gate_stride, nv, vpg] = dims;
-    if n > QBA_MAX_OUTPUTS || !k.is_multiple_of(8) || m == 0 {
+    let max_outputs = if !cfg!(atlas_hip) && nv == 32 {
+        64
+    } else {
+        QBA_MAX_OUTPUTS
+    };
+    if n > max_outputs || !k.is_multiple_of(8) || m == 0 {
         return Ok(false);
     }
     let kernel = crate::layers::try_kernel(

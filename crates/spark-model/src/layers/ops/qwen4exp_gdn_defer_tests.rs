@@ -76,7 +76,7 @@ fn commit_refuses_what_the_staging_cannot_hold() {
     for n in [0, GDN_VERIFY_KMAX as u32 + 1] {
         assert!(gdn_commit_layers(&gpu, &layers, n, 8, 24, 128, 128, 4, 1e-6, 0).is_err());
     }
-    // A geometry the kernel does not serve is an error, never a skipped commit.
+    // A geometry the kernel does not serve (nv/nk = 4, not 2 or 3) is an error, never a skipped commit.
     assert!(gdn_commit_layers(&gpu, &layers, 2, 8, 32, 128, 128, 4, 1e-6, 0).is_err());
     assert_eq!(gpu.launch_count(), 0);
 }

@@ -218,7 +218,7 @@ fn load_fp8(
     gpu: &dyn GpuBackend,
 ) -> Result<Option<PleLayer>> {
     let scale_name = format!("{lp}.ple_embedding.ngram_embedding.weight_scale");
-    let scale = host::bf16_scalar(store, &scale_name, gpu)?;
+    let scale = host::bf16_or_f32_scalar(store, &scale_name, gpu)?;
     let rows_total = shards.len() as u64 * rows_per as u64;
     let t0 = std::time::Instant::now();
     let rows = gpu.alloc(rows_total as usize * head_dim)?;

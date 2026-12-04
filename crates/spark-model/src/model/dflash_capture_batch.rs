@@ -28,7 +28,7 @@ impl TransformerModel {
     /// release-binary churn ILA; see the wave-12 session evidence). `None`
     /// keeps the historical batch-position layout for the single-seq path.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_dflash_capture_batched_at(
+    pub(in crate::model) fn try_dflash_capture_batched_at(
         &self,
         layer_idx: usize,
         ks: &[usize],

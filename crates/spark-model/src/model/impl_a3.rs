@@ -168,6 +168,16 @@ impl TransformerModel {
         if self.inkling_head_passes(hidden, logits, num_tokens as usize, stream)? {
             // Inkling 2's verify rows past 8: passes of the batch GEMV tiers.
         } else if let Some(ref fp8) = self.lm_head_fp8 {
+            if self.qwen4exp_wide_rows.try_fp8_m32(
+                self.gpu.as_ref(),
+                hidden,
+                fp8,
+                logits,
+                (num_tokens, v, h),
+                stream,
+            )? {
+                return Ok(logits);
+            }
             // FP8 E4M3 LM head. The dual-GEMV (batch=2) reads the FP8 weight
             // once for both K=2 verify tokens — bit-identical to two M=1 GEMVs
             // but halves the full-vocab weight bandwidth. Falls back to the
@@ -217,6 +227,16 @@ impl TransformerModel {
                     )?;
                 }
             }
+        } else if self.lm_head_nvfp4.is_none()
+            && self.qwen4exp_wide_rows.try_bf16_m32(
+                self.gpu.as_ref(),
+                hidden,
+                &self.lm_head_weight,
+                logits,
+                (num_tokens, v, h, v),
+                stream,
+            )?
+        {
         } else if self.levers.exact_verify && num_tokens > 2 && self.lm_head_nvfp4.is_none() {
             // Exact verify (qwen4_exp, qwen3_5): serial decode's
             // `dense_gemv_bf16` per row (one `_batchm` pass), not the scalar
@@ -422,6 +442,18 @@ impl TransformerModel {
             (self.buffers.logits(), false)
         };
         if let Some(ref fp8) = self.lm_head_fp8 {
+            if !fp32
+                && self.qwen4exp_wide_rows.try_fp8_m32(
+                    self.gpu.as_ref(),
+                    hidden,
+                    fp8,
+                    logits,
+                    (1, v, h),
+                    stream,
+                )?
+            {
+                return Ok(logits);
+            }
             // FP8 E4M3 LM head (`--lm-head-dtype fp8`). `w8a16_gemv` has no
             // FP32-output variant — it writes to whichever buffer is passed.
             // `use_fp32_logits` is false in production, so `logits` is the
@@ -471,7 +503,14 @@ impl TransformerModel {
                 h,
                 stream,
             )?;
-        } else {
+        } else if !self.qwen4exp_wide_rows.try_bf16_m32(
+            self.gpu.as_ref(),
+            hidden,
+            &self.lm_head_weight,
+            logits,
+            (1, v, h, v),
+            stream,
+        )? {
             ops::dense_gemv(
                 self.gpu.as_ref(),
                 self.dense_gemv_kernel,

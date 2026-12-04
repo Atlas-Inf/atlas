@@ -268,13 +268,20 @@ impl TransformerModel {
         // hiddens. Eager forward still collapses the per-seq weight reads —
         // the scaling win — while a proper owner-in-key (or owner-in-entry)
         // replay is follow-up.
+        let dflash_trace =
+            dflash_save_slots.is_some() && super::verify_e2::dflash_capture_trace_enabled();
         let graphs_on = super::verify_e2::verify_graphs_enabled()
             && !k4_diag
             && !layer_veto
             && !time_layers
-            && dflash_save_slots.is_none();
+            && !dflash_trace;
         let graph_key = if graphs_on {
-            self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+            self.verify_batched_graph_key(
+                &*seqs,
+                ks,
+                wy_tables_base.is_null(),
+                dflash_save_slots.as_deref(),
+            )
         } else {
             None
         };
@@ -566,12 +573,14 @@ impl TransformerModel {
             // qwen4_exp piecewise graphs (`model::decode_pieces`): over a
             // parallel communicator the whole-step graph above is off, so the
             // GDN runs (and on an all-inert step the attention layers too)
-            // replay per slot/row vector. DFlash's owner-slot captures stay
-            // eager, as for the whole-step graph.
-            let piece_key = if dflash_save_slots.is_none()
-                && self.decode_pieces_admitted(capture, &kv_cache, &ctx)
-            {
-                self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+            // replay per slot/row/save-slot vector.
+            let piece_key = if self.decode_pieces_admitted(capture, &kv_cache, &ctx) {
+                self.verify_batched_graph_key(
+                    &*seqs,
+                    ks,
+                    wy_tables_base.is_null(),
+                    dflash_save_slots.as_deref(),
+                )
             } else {
                 None
             };
@@ -592,6 +601,8 @@ impl TransformerModel {
                         wide,
                         key,
                         ks,
+                        &off,
+                        dflash_save_slots.as_deref(),
                         &row_owner,
                         seqs,
                         &mut kv_cache,

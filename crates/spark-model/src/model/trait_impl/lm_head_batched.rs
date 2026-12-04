@@ -123,8 +123,9 @@ impl TransformerModel {
         }
         if let Some(ref fp8) = self.lm_head_fp8 {
             // Bit-identical per row to `dense_gemv_fp8w`: batch2 for a pair,
-            // else M<=8 passes of `dense_gemv_fp8w_batchm`, else the per-row
-            // loop when no batched kernel resolved.
+            // else the row-invariant `fp8_gemv_m32` tiers (Enntity/atlas
+            // 0d71e9941), else M<=8 passes of `dense_gemv_fp8w_batchm`, else
+            // the per-row loop when no batched kernel resolved.
             if padded_n == 2 && self.dense_gemv_fp8w_batch2_kernel.0 != 0 {
                 ops::dense_gemv_fp8w_batch2(
                     self.gpu.as_ref(),
@@ -136,6 +137,14 @@ impl TransformerModel {
                     h as u32,
                     stream,
                 )?;
+            } else if self.qwen4exp_wide_rows.try_fp8_m32(
+                self.gpu.as_ref(),
+                normed,
+                fp8,
+                logits,
+                (padded_n as u32, v as u32, h as u32),
+                stream,
+            )? {
             } else if padded_n >= 2 && self.dense_gemv_fp8w_batchm_kernel.0 != 0 {
                 for row in (0..padded_n).step_by(8) {
                     let rows = (padded_n - row).min(8);
@@ -166,6 +175,16 @@ impl TransformerModel {
                     )?;
                 }
             }
+        } else if self.lm_head_nvfp4.is_none()
+            && self.qwen4exp_wide_rows.try_bf16_m32(
+                self.gpu.as_ref(),
+                normed,
+                &self.lm_head_weight,
+                logits,
+                (padded_n as u32, v as u32, h as u32, v as u32),
+                stream,
+            )?
+        {
         } else if let Some(ref nvfp4) = self.lm_head_nvfp4 {
             // The batch4/8/16 GEMV tiers are byte-identical to M independent
             // scalar GEMVs and therefore own every admitted decode width through

@@ -60,13 +60,17 @@ pub(crate) fn applies(
         && commit.0 != 0
 }
 
-/// The GDN shape `q38_defer_arm` accepts.
+/// The GDN shape `q38_defer_arm` / `qwen4exp_gdn_defer` accepts.
 fn geometry_fits(c: &ModelConfig) -> bool {
+    let repeat_ok = c.linear_num_value_heads == 3 * c.linear_num_key_heads
+        || (!cfg!(atlas_hip)
+            && c.model_type == "qwen4_exp"
+            && c.linear_num_value_heads == 2 * c.linear_num_key_heads);
     c.linear_key_head_dim == 128
         && c.linear_value_head_dim == 128
         && c.linear_conv_kernel_dim == 4
         && c.linear_num_key_heads != 0
-        && c.linear_num_value_heads == 3 * c.linear_num_key_heads
+        && repeat_ok
 }
 
 #[cfg(test)]

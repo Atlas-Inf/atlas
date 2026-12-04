@@ -206,7 +206,7 @@ __device__ __forceinline__ Tc3Item tc3_item(unsigned i, unsigned L, unsigned R) 
     return {3u, 0u, 0u};
 }
 
-template <bool CLAMP, unsigned H, unsigned I>
+template <bool CLAMP, unsigned H = C8_H, unsigned I = C8_I>
 __device__ __forceinline__ void tc3_body(TC3_ARGS) {
     static_assert(H == 4u * I && I % 128u == 0u, "4:1 H:I, multiple of 128");
     constexpr unsigned SB = I / 128u;
@@ -360,10 +360,10 @@ __device__ __forceinline__ void tc3_body(TC3_ARGS) {
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) qwen4exp_moe_c8_tc3(TC3_ARGS) {
-    tc3_body<true, 2560u, 640u>(TC3_PASS);
+    tc3_body<true>(TC3_PASS);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) qwen4exp_moe_c8_tc3_nc(TC3_ARGS) {
-    tc3_body<false, 2560u, 640u>(TC3_PASS);
+    tc3_body<false>(TC3_PASS);
 }
 // Qwen4-35B-A3B: H=2048, I=512 (SB=4, G=64, D=32).
 extern "C" __global__ void __launch_bounds__(256, 2) qwen4exp_moe_c8_tc3_2048(TC3_ARGS) {

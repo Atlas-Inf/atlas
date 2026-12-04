@@ -73,7 +73,9 @@
 #define QU_RMAX 8u
 #endif
 #define QU_SLOTS_MAX 1024u
+#ifndef QU_INTER
 #define QU_INTER 640u
+#endif
 
 __device__ __constant__ float QR_E2M1_LUT[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,

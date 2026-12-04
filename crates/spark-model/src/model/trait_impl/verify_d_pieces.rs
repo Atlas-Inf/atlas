@@ -7,7 +7,7 @@ use atlas_core::config::LayerType;
 use spark_runtime::kv_cache::PagedKvCache;
 
 use super::super::super::types::TransformerModel;
-use crate::layer::ForwardContext;
+use crate::layer::{AttnMetadataDev, ForwardContext};
 use crate::traits::SequenceState;
 
 /// Admission of the piecewise path: the TP2 pair or the TP4 chain.
@@ -29,7 +29,138 @@ pub(super) fn diagnostics_sync() -> bool {
         || std::env::var("ATLAS_DFLASH_CAPTURE_TRACE").as_deref() == Ok("1")
 }
 
+/// Active piecewise-graph mode for a K=γ verify step.
+#[derive(Clone, Copy)]
+pub(super) enum KgammaPieces {
+    Off,
+    Kda,
+    Qwen4 { wide: bool },
+}
+
 impl TransformerModel {
+    /// GLM DFlash lane prefill context for full-attention (MLA) layers on a
+    /// K-row verify block (`verify_d.rs`).
+    pub(super) fn kgamma_glm_prefill_ctx<'a>(
+        &self,
+        k: usize,
+        hss_engaged: bool,
+        use_graphs: bool,
+        metadata: AttnMetadataDev,
+        ctx: &ForwardContext<'a>,
+    ) -> Option<ForwardContext<'a>> {
+        (self.config.model_type == "glm5_next"
+            && self.canonical_glm_target_enabled()
+            && (self.native_glm_mtp
+                || crate::speculative::glm_repair_policy::dflash_prefill_verify())
+            && !hss_engaged
+            && !use_graphs
+            && (k >= 2 || crate::layers::canonical_verify::enabled()))
+        .then(|| ForwardContext {
+            attn_metadata: Some(AttnMetadataDev {
+                positions: metadata.positions,
+                positions_h: metadata.positions,
+                positions_w: metadata.positions,
+                slot: metadata.slot,
+                seq_len: metadata.seq_len.offset((k - 1) * 4),
+                block_table: metadata.block_table,
+                max_blocks_per_seq: metadata.max_blocks_per_seq,
+                num_seqs: 1,
+                seq_slot: metadata.seq_slot,
+                moe_row_adapter: spark_runtime::gpu::DevicePtr::NULL,
+            }),
+            midchunk_capture: None,
+            ..*ctx
+        })
+    }
+
+    /// Resolve piecewise-graph mode for a K=γ verify step (GLM KDA pieces or
+    /// `qwen4_exp` decode pieces).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn kgamma_pieces_mode(
+        &self,
+        use_graphs: bool,
+        hss_engaged: bool,
+        force_eager: bool,
+        layer_veto: bool,
+        verify_profile: bool,
+        det_on: bool,
+        time_layers: bool,
+        has_tree: bool,
+        seq: &SequenceState,
+        k: usize,
+        kv_cache: &PagedKvCache,
+        ctx: &ForwardContext,
+    ) -> KgammaPieces {
+        let kda_suppress = (self
+            .suppress_graphs
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && kv_cache.latent_shard().is_none())
+            || crate::model::graph_flags::debug_no_graph();
+        let kda = admitted(
+            crate::model::verify_pieces::requested(),
+            &self.config.model_type,
+            self.config.tp_world_size,
+            use_graphs
+                || self.comm.is_none()
+                || self.lora.is_some()
+                || kda_suppress
+                || hss_engaged
+                || force_eager
+                || layer_veto
+                || verify_profile
+                || super::super::verify_layer_trace::enabled()
+                || diagnostics_sync(),
+        );
+        if kda {
+            return KgammaPieces::Kda;
+        }
+        let q4 = !force_eager
+            && !verify_profile
+            && !det_on
+            && !has_tree
+            && !time_layers
+            && self.decode_pieces_admitted(use_graphs, kv_cache, ctx);
+        if q4 {
+            KgammaPieces::Qwen4 {
+                wide: self.decode_piece_wide(true, seq, k),
+            }
+        } else {
+            KgammaPieces::Off
+        }
+    }
+
+    /// Dispatch a layer through the active piecewise-graph mode. Returns
+    /// `Ok(true)` if the layer was handled by a captured/replayed run.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn kgamma_piece_step(
+        &self,
+        mode: KgammaPieces,
+        layer_idx: usize,
+        k: usize,
+        seq: &mut SequenceState,
+        kv_cache: &mut PagedKvCache,
+        seq_lens: &[usize],
+        block_tables: &[Vec<u32>],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        match mode {
+            KgammaPieces::Off => Ok(false),
+            KgammaPieces::Kda => self.kgamma_kda_run(layer_idx, k, seq, kv_cache, ctx, stream),
+            KgammaPieces::Qwen4 { wide } => self.verify_dflash_piece_run(
+                layer_idx,
+                k,
+                wide,
+                seq,
+                kv_cache,
+                seq_lens,
+                block_tables,
+                ctx,
+                stream,
+            ),
+        }
+    }
+
     /// Run the maximal run of KDA layers starting at `layer_idx` through the
     /// piecewise graph cache. `Ok(true)` when `layer_idx` belongs to a run
     /// (handled now, or already handled with its run's first layer).
@@ -89,19 +220,6 @@ impl TransformerModel {
                 Ok(())
             })?;
         Ok(true)
-    }
-
-    /// qwen4_exp piecewise graphs on the K=γ verify (`model::decode_pieces`):
-    /// admitted unless the step must stay eager — `eager_only` folds the
-    /// caller's eager reasons, as [`admitted`]'s does.
-    pub(super) fn qwen_kgamma_pieces_admitted(
-        &self,
-        use_graphs: bool,
-        kv_cache: &PagedKvCache,
-        ctx: &ForwardContext,
-        eager_only: bool,
-    ) -> bool {
-        !eager_only && self.decode_pieces_admitted(use_graphs, kv_cache, ctx)
     }
 
     /// DFlash intermediate hidden capture: snapshot each capture layer's
