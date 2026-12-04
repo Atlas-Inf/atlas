@@ -44,7 +44,7 @@ param(
     [string]$Port = '8096',
     [string]$SeqLen = '49152',
     [string]$Util = '0.95',
-    [string]$Gamma = '8',
+    [string]$Gamma = '4',
     [string]$SsmSlots = '64',
     [string]$SsmInterval = '16',
     [string]$ModelDir = "$env:USERPROFILE\models\nvidia-Qwen3.8-27B-NVFP4",

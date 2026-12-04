@@ -212,7 +212,12 @@ hidden_size = 5120
 # "2026-09-15 — DFlash2 speculative decoding on gfx1151".
 [dflash]
 draft_model = "incoai/Qwen3.8-27B-DFlash2"
-gamma = 8
+# gamma 4, not gb10's 8: on gfx1151 the verify step cost is not monotone in
+# rows (DevLab FIXED_WIDTH sweep 2026-12-04: 111/124/122/156/169/181/161 ms
+# for 2..8 rows), so 8 drafts cost 31% more per step than 4 for little extra
+# acceptance on prose. C=1 decode 23.8 vs 22.6 tok/s (3-4 runs each), BFCL
+# 88.34/85.03 (995, two identical runs).
+gamma = 4
 window_size = 4096
 mask_token_id = 248070
 target_layer_ids = [5, 19, 33, 47, 61]
