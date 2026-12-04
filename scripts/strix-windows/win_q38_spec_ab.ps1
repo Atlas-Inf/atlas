@@ -29,6 +29,7 @@ param(
     # result directory and SUMMARY lines so screens of one arm sit side by side.
     [string]$SetEnv = '',
     [string]$DflashWindow = '0',
+    [string]$DflashGamma = '8',
     [string]$Tag = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -52,7 +53,7 @@ function Say([string]$m) { $l = "[{0}] {1}" -f (Get-Date).ToUniversalTime().ToSt
 Say ("binary {0} sha256 {1}" -f $Bin, (Get-FileHash -Algorithm SHA256 $Bin).Hash.Substring(0, 12))
 Say ("commit {0}" -f (git -C (Join-Path $PSScriptRoot '..\..') rev-parse --short=9 HEAD 2>$null))
 Get-CimInstance Win32_VideoController | ForEach-Object { Say ("gpu {0} driver {1}" -f $_.Name, $_.DriverVersion) }
-Say "hip_path $env:HIP_PATH ctx $Ctx util $Util arms $($Arms -join ',') legs $($Legs -join ',') setenv '$SetEnv' dflash_window $DflashWindow tag '$Tag'"
+Say "hip_path $env:HIP_PATH ctx $Ctx util $Util arms $($Arms -join ',') legs $($Legs -join ',') setenv '$SetEnv' dflash_window $DflashWindow gamma $DflashGamma tag '$Tag'"
 
 $FirstRunEnv = [ordered]@{
     ATLAS_W4A16_DP4A = '1'; ATLAS_W4A16_VARIANT = 'v1'; ATLAS_FORCE_GLOBAL_GDN = '1'; ATLAS_GDN_FP8_WEIGHTS = '1'
@@ -118,7 +119,7 @@ foreach ($arm in $Arms) {
             if (-not (Test-Path $DraftDir)) { Say "dflash2 skipped: no drafter at $DraftDir"; $skip = $true }
             $env:ATLAS_DFLASH_OPTION_B = '1'; $env:ATLAS_DFLASH_CTX_WINDOW = "$Ctx"; $env:ATLAS_MTP_ACCEPT_DEBUG = '1'
             $env:ATLAS_KV_EXTERNAL_RESERVE_GB = '0'
-            $args2 = $common + @('--dflash', '--draft-model', $DraftDir, '--dflash-gamma', '8', '--dflash-window-size', $DflashWindow,
+            $args2 = $common + @('--dflash', '--draft-model', $DraftDir, '--dflash-gamma', $DflashGamma, '--dflash-window-size', $DflashWindow,
                 '--ssm-cache-slots', '64', '--ssm-checkpoint-interval', '16', '--enable-prefix-caching', '--request-timeout', '900')
         }
         default { Say "$arm unknown arm, skipped"; $skip = $true }
