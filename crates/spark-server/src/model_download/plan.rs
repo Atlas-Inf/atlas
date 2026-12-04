@@ -24,6 +24,7 @@ const METADATA: &[&str] = &[
     "config.json",
     "params.json",
     "generation_config.json",
+    "hf_quant_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "tokenizer.model",

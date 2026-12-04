@@ -115,7 +115,9 @@ fn an_index_json_alone_is_not_weights() {
 #[test]
 fn nested_metadata_is_not_mistaken_for_the_models_own() {
     assert!(wanted("config.json"));
+    assert!(wanted("hf_quant_config.json"));
     assert!(!wanted("vision_tower/config.json"));
+    assert!(!wanted("vision_tower/hf_quant_config.json"));
     assert!(!wanted("original/params.json"));
 }
 
