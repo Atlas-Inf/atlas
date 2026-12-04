@@ -341,6 +341,7 @@ impl DenseBf16mma {
         input: DevicePtr,
         lowp: &LowpArgs,
         [m, k]: [u32; 2],
+        static_scale: f32,
         stream: u64,
     ) -> Result<DevicePtr> {
         let kernel = match (nvfp4, tiled) {
@@ -359,8 +360,12 @@ impl DenseBf16mma {
             false => launch,
         };
         let launch = launch.arg_ptr(token_scales).arg_u32(k);
-        match nvfp4 && tiled {
-            true => launch.arg_u32(m).launch(stream)?,
+        let launch = match nvfp4 && tiled {
+            true => launch.arg_u32(m),
+            false => launch,
+        };
+        match nvfp4 {
+            true => launch.arg_f32(static_scale).launch(stream)?,
             false => launch.launch(stream)?,
         }
         Ok(token_scales)
@@ -398,6 +403,9 @@ impl DenseBf16mma {
         }
     }
 }
+
+#[path = "dense_bf16mma_static_scale.rs"]
+pub(super) mod static_scale;
 
 #[cfg(test)]
 mod tests {
