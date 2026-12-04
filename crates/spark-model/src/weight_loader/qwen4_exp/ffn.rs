@@ -33,24 +33,38 @@ use crate::weight_map::{Mxfp8Weight, Nvfp4Variant, load_moe_qwen35, quantize_to_
 
 use super::mx8_common;
 
-/// `Some` when the shared expert sits in the store as checkpoint-native
-/// MXFP8 (FP4-Local): E4M3 `weight` + U8 E8M0 `weight_scale` per 32 inputs.
+/// `true` when the shared expert sits in the store as checkpoint-native MXFP8
+/// (FP4-Local) or as BF16 with opt-in `ATLAS_QWEN4EXP_BF16_TO_MXFP8` enabled.
 fn mxfp8_shared(store: &WeightStore, lp: &str, inter: usize, h: usize) -> Result<bool> {
     let key = format!("{lp}.mlp.shared_expert.gate_proj.weight");
     let Ok(w) = store.get(&key) else {
         return Ok(false);
     };
-    if w.dtype != WeightDtype::FP8E4M3 {
-        return Ok(false);
+    if w.dtype == WeightDtype::FP8E4M3 {
+        for (proj, n, k) in [
+            ("gate_proj", inter, h),
+            ("up_proj", inter, h),
+            ("down_proj", h, inter),
+        ] {
+            let [_, _] =
+                mx8_common::module(store, &format!("{lp}.mlp.shared_expert.{proj}"), n, k)?;
+        }
+        return Ok(true);
     }
-    for (proj, n, k) in [
-        ("gate_proj", inter, h),
-        ("up_proj", inter, h),
-        ("down_proj", h, inter),
-    ] {
-        let [_, _] = mx8_common::module(store, &format!("{lp}.mlp.shared_expert.{proj}"), n, k)?;
+    if mx8_common::bf16_to_mx8_gdn()
+        && crate::layers::moe::shared_mxfp8_requested()
+        && w.dtype == WeightDtype::BF16
+        && h.is_multiple_of(mx8_common::MX8_GROUP)
+        && inter.is_multiple_of(mx8_common::MX8_GROUP)
+    {
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            if !mx8_common::bf16_present(store, &format!("{lp}.mlp.shared_expert.{proj}")) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
-    Ok(true)
+    Ok(false)
 }
 
 pub(super) fn build_moe(

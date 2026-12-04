@@ -23,7 +23,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kv_cache::KvCacheDtype;
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
-use super::mx8_common::{self, module};
+use super::mx8_common::{self, module_or_quantize};
 use crate::layer::TransformerLayer;
 use crate::layers::ops::{Mxfp8ProjKernels, Mxfp8Scratch};
 use crate::layers::qwen3_attention::mx8::Mx8AttnRt;
@@ -34,13 +34,15 @@ use crate::weight_map::{
     load_kv_scales,
 };
 
-/// True when layer `lp`'s attention projections are MXFP8 in the store.
+/// True when layer `lp`'s attention projections are MXFP8 in the store, or
+/// BF16 with opt-in `ATLAS_QWEN4EXP_BF16_TO_MXFP8=1` enabled.
 pub(super) fn present(store: &WeightStore, lp: &str) -> bool {
     let q = format!("{lp}.self_attn.q_proj");
-    store
+    let native = store
         .get(&format!("{q}.weight"))
         .is_ok_and(|t| t.dtype == WeightDtype::FP8E4M3)
-        && store.contains(&format!("{q}.weight_scale"))
+        && store.contains(&format!("{q}.weight_scale"));
+    native || (mx8_common::bf16_to_mx8_attn() && mx8_common::bf16_present(store, &q))
 }
 
 /// Build full-attention layer `layer_idx` on its MXFP8 projections.
@@ -60,27 +62,26 @@ pub(super) fn build(
     let dims = TpAttentionDims::from_config(config);
     let tp = dims.tp_size;
     let p = format!("{lp}.self_attn");
+    let allow_bf16 = mx8_common::bf16_to_mx8_attn();
     let proj = |name: &str, n: usize, k: usize| -> Result<Mxfp8Proj> {
-        let full = module(store, &format!("{p}.{name}"), n, k)?;
+        let full = module_or_quantize(store, gpu, &format!("{p}.{name}"), n, k, allow_bf16)?;
         let kind = dims
             .proj_shape(name)
             .map(|(_, _, kind)| kind)
             .unwrap_or(TpShardKind::Replicated);
         let (local, ln, lk) = match kind {
             TpShardKind::RowParallel => {
-                let (l, lk) = shard_mxfp8_row_parallel(full, n, k, dims.tp_rank, tp, gpu)?;
+                let (l, lk) = shard_mxfp8_row_parallel(full.ptrs, n, k, dims.tp_rank, tp, gpu)?;
                 (l, n, lk)
             }
             _ => {
-                let (l, ln) = shard_mxfp8_rows(full, &[n], k, dims.tp_rank, tp, gpu)?;
+                let (l, ln) = shard_mxfp8_rows(full.ptrs, &[n], k, dims.tp_rank, tp, gpu)?;
                 (l, ln, k)
             }
         };
         if tp > 1 {
-            // The store's full module is dead once the local slice exists.
-            for t in ["weight", "weight_scale"] {
-                store.reclaim(gpu, &format!("{p}.{name}.{t}"))?;
-            }
+            // The full module is dead once the local slice exists.
+            full.release(store, gpu, &format!("{p}.{name}"))?;
         }
         Ok(Mxfp8Proj {
             w: Mxfp8Weight {

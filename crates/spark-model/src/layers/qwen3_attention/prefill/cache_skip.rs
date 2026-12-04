@@ -806,9 +806,21 @@ impl Qwen3AttentionLayer {
             )?;
         }
 
-        // ── 9. Sigmoid gate × attn_out (gated only) — single batched kernel ──
+        // ── 9. Sigmoid gate × attn_out (gated only) + 10. O projection ──
         if self.gated {
             let gate_base = qg_out.offset(q_dim * bf16);
+            if let Some(o_out) = self.try_fused_sigmoid_gate_mx8_oproj(
+                attn_out,
+                gate_base,
+                n,
+                nq * hd,
+                q_proj_dim as u32,
+                ctx,
+                stream,
+            )? {
+                aprof!("o_proj", t0);
+                return Ok(o_out);
+            }
             ops::sigmoid_gate_mul_batched(
                 ctx.gpu,
                 self.sigmoid_gate_mul_batched_k,

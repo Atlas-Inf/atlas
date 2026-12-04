@@ -109,6 +109,7 @@ fn up_mix_exact() -> bool {
 /// with it, or when the build lacks it.
 pub(super) struct HcFastKernels {
     post_stage: KernelHandle,
+    post_stage_inject: KernelHandle,
     up_mix: Option<KernelHandle>,
     up_mix_mx: Option<KernelHandle>,
 }
@@ -166,9 +167,17 @@ pub(super) fn prefill_arm(
     }
     let up_mix = crate::layers::try_kernel(gpu, "hyper_connection", "hc_up_mix_bf16_nt");
     let up_mix_mx = crate::layers::try_kernel(gpu, "hyper_connection", "hc_up_mix_bf16_nt_mx");
+    let post_stage_inject = if std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_FUSE_INJ").as_deref()
+        == Ok("0")
+    {
+        KernelHandle(0)
+    } else {
+        crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", "hc_post_stage_inject_bf16")
+    };
     let exact = up_mix_exact();
     let k = HcFastKernels {
         post_stage: crate::layers::try_kernel(gpu, "hyper_connection", "hc_post_stage_bf16"),
+        post_stage_inject,
         up_mix: exact.then_some(up_mix),
         up_mix_mx: (exact && up_mix_mx.0 != 0).then_some(up_mix_mx),
     };
@@ -255,8 +264,30 @@ pub(super) fn hc_slab_fast(
 fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -> Result<()> {
     let gpu = c.gpu;
     let ts = io.ts;
-    // 1. normed (and, folded, the previous sublayer's post into the highway).
+    let fused_inject = io.fold.is_some()
+        && c.inject
+        && k.up_mix.is_some()
+        && k.post_stage_inject.0 != 0
+        && c.hidden == 2048
+        && c.hc_mult == 4
+        && !c.w.inject_w.is_null();
+    // 1. normed (and, folded, the previous sublayer's post into the highway,
+    //    plus fused inject_w dot product into io.inj when available).
     match io.fold {
+        Some(f) if fused_inject => KernelLaunch::new(gpu, k.post_stage_inject)
+            .grid([ts, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(f.block_out)
+            .arg_ptr(io.streams)
+            .arg_ptr(f.inj)
+            .arg_ptr(c.w.norm_w)
+            .arg_ptr(c.w.inject_w)
+            .arg_ptr(c.normed)
+            .arg_ptr(io.inj)
+            .arg_u32(c.hidden)
+            .arg_u32(c.hc_mult)
+            .arg_f32(c.eps)
+            .launch(stream)?,
         Some(f) => KernelLaunch::new(gpu, k.post_stage)
             .grid([ts, 1, 1])
             .block([1024, 1, 1])
@@ -276,12 +307,14 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
     let Some(up_mix) = k.up_mix else {
         return hc_slab_tail(c, io, stream);
     };
-    hc_inject(
-        c,
-        gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
-        ts,
-        stream,
-    )?;
+    if !fused_inject {
+        hc_inject(
+            c,
+            gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
+            ts,
+            stream,
+        )?;
+    }
     // 3. y = mean_s sigmoid(low x up_w) * normed, inj, in one kernel; under
     // ATLAS_QWEN4EXP_PREFILL_W8A8 also y's MXFP8 image (`hc_up_mix_bf16_nt_mx`,
     // the same launch with three more arguments).
@@ -292,7 +325,11 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         .arg_ptr(c.low)
         .arg_ptr(c.up_wt)
         .arg_ptr(c.normed)
-        .arg_ptr(if c.inject { c.inj_pre } else { DevicePtr::NULL })
+        .arg_ptr(if c.inject && !fused_inject {
+            c.inj_pre
+        } else {
+            DevicePtr::NULL
+        })
         .arg_ptr(io.y)
         .arg_ptr(io.inj);
     let launch = match mx {

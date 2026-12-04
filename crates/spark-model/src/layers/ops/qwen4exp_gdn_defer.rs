@@ -35,7 +35,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::qwen4exp_decode_fuse::{
-    aligned, gdn_geometry_fits_repeat, gdn_grid_x_block, qwen4exp_gdn_repeat,
+    GDN_D, aligned, gdn_geometry_fits_repeat, gdn_grid_x_block, qwen4exp_gdn_repeat,
 };
 use super::qwen4exp_gdn_rows::{GDN_ROWS_MAX, GDN_VERIFY_KMAX};
 
@@ -162,6 +162,49 @@ pub fn gdn_verify_defer_rows(
         && aligned(&[b.qkvz.offset(conv_dim as usize * 2), b.norm_w, b.out], 8);
     if !fits {
         return Ok(false);
+    }
+    if b.seqs.len() > GDN_ROWS_MAX {
+        const GDN_ROWS_WIDE: usize = 48;
+        static K48: OnceLock<KernelHandle> = OnceLock::new();
+        let k48 = *K48.get_or_init(|| {
+            crate::layers::try_shipped_kernel(
+                gpu,
+                "qwen4_gdn_rows48",
+                "qwen4exp_gdn_verify_defer_rows48",
+            )
+        });
+        if k48.0 != 0 {
+            for seqs in b.seqs.chunks(GDN_ROWS_WIDE) {
+                let mut t = [0u64; 6 * GDN_ROWS_WIDE];
+                for (q, w) in seqs.iter().zip(t.chunks_mut(6)) {
+                    w.copy_from_slice(&[
+                        q.h.0,
+                        q.conv.0,
+                        q.stage_qkv.0,
+                        q.stage_gb.0,
+                        u64::from(q.row0) | u64::from(q.k) << 32,
+                        q.fuse_n.0,
+                    ]);
+                }
+                KernelLaunch::new(gpu, k48)
+                    .grid([nv, seqs.len() as u32, 1])
+                    .block([GDN_D, 1, 1])
+                    .arg_words(&t)
+                    .arg_ptr(b.qkvz)
+                    .arg_ptr(b.conv_w)
+                    .arg_ptr(b.gates)
+                    .arg_ptr(b.norm_w)
+                    .arg_ptr(b.out)
+                    .arg_u32(nk)
+                    .arg_u32(nv)
+                    .arg_u32(kd)
+                    .arg_u32(b.qkvz_stride)
+                    .arg_f32(l2_eps)
+                    .arg_f32(eps)
+                    .launch(stream)?;
+            }
+            return Ok(true);
+        }
     }
     let (grid_x, block) = gdn_grid_x_block(nv, repeat);
     for seqs in b.seqs.chunks(GDN_ROWS_MAX) {

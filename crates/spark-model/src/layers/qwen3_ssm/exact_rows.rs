@@ -55,6 +55,13 @@ impl Qwen3SsmLayer {
                 GdnProj::Qkvz => &mx8.qkvz,
                 GdnProj::Out => &mx8.out,
             };
+            if rows > ops::MXFP8_PROJ_MAX_GEMV_ROWS
+                && ops::qwen4exp_w8a8::wide_fast()
+                && let Some(w) = &mx8.w8a8
+                && w.project(ctx.gpu, ctx.buffers, p, input, output, rows, stream)?
+            {
+                return Ok(true);
+            }
             ops::mxfp8_proj_exact_rows(ctx.gpu, &mx8.kernels, p, input, output, rows, stream)?;
             return Ok(true);
         }

@@ -167,9 +167,7 @@ impl TransformerModel {
             return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), kernel)
                 .grid([rows as u32, 1, 1])
                 .block([256, 1, 1])
-                .arg_ptr(arena.hc_streams().offset(
-                    row0 * hc * h * crate::layers::ops::hc_elem_bytes(&self.config.model_type),
-                ))
+                .arg_ptr(arena.hc_streams().offset(row0 * hc * h * elem_bytes))
                 .arg_ptr(dst)
                 .arg_u32(h as u32)
                 .arg_u32(hc as u32)

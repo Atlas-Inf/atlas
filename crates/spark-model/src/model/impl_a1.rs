@@ -390,8 +390,8 @@ impl TransformerModel {
         // `proposer.is_some()` here is often false and used to leave the stash
         // NULL — which made can_batch_verify refuse N-seq DSpark. 32×H BF16
         // is ~168 KB.
-        let verify_hidden_stash =
-            gpu.alloc(crate::layer::VERIFY_WY_TABLE_SEQS * config.hidden_size * 2)?;
+        let stash_seqs = crate::layer::verify_batch_max_seqs();
+        let verify_hidden_stash = gpu.alloc(stash_seqs * config.hidden_size * 2)?;
         // Stream-highway twin of the stash above, for a drafter whose input
         // is the pre-mixer residual rather than the collapsed hidden
         // (qwen4_exp). `hc_streams` is [M, hc, H] FP32, so one slot is hc*H*4.
@@ -399,7 +399,7 @@ impl TransformerModel {
         // `has_mtp`, not `proposer.is_some()`: qwen4_exp's proposer is installed
         // after construction, so the latter is false exactly where this matters.
         let verify_stream_stash = if has_mtp && hc_for_stash > 0 {
-            gpu.alloc(crate::layer::VERIFY_WY_TABLE_SEQS * hc_for_stash * config.hidden_size * 4)?
+            gpu.alloc(stash_seqs * hc_for_stash * config.hidden_size * 4)?
         } else {
             DevicePtr::NULL
         };

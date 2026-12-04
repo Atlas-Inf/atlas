@@ -64,7 +64,7 @@ impl TransformerModel {
         }
         // One sequence only on the exact lane past its own 4-row verify
         // (`verify_batch_ks_ok`).
-        (1..=crate::layer::VERIFY_WY_TABLE_SEQS).contains(&n)
+        (1..=crate::layer::verify_batch_max_seqs()).contains(&n)
             && self.verify_batch_ks_ok(ks)
             && ks.iter().sum::<usize>() <= super::verify_e2::VERIFY_ROW_CAP
             && (self.comm.is_none() || self.batched_verify_under_comm())

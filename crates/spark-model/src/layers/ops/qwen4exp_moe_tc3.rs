@@ -35,23 +35,41 @@ impl Qwen4ExpMoeRows {
         (h == 2560 && inter == 640) || (!cfg!(atlas_hip) && h == 2048 && inter == 512)
     }
 
-    /// v3's (plan, fused) handles and its grid width, 2 CTAs a SM. The fused
-    /// kernel is per-shape: `_2048` for Qwen4-35B-A3B (H=2048, I=512), the
-    /// unsuffixed entry for Flash-Next (H=2560, I=640).
+    /// v3's (plan, fused) handles, grid width (2 CTAs a SM), and whether the
+    /// target ships the 128-row no-shared plan (`qwen4_moe_tc3_plan128`).
     pub(super) fn tc3_kernels(
         gpu: &dyn GpuBackend,
-        config: &atlas_core::config::ModelConfig,
         nc: bool,
-    ) -> (KernelHandle, KernelHandle, u32) {
-        let fused = match (config.hidden_size, config.moe_intermediate_size, nc) {
-            (2048, 512, true) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_nc_2048"),
-            (2048, 512, false) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_2048"),
-            (2560, 640, true) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_nc"),
-            (2560, 640, false) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3"),
-            _ => KernelHandle(0),
-        };
+    ) -> (KernelHandle, KernelHandle, u32, bool) {
+        let fused = try_kernel(
+            gpu,
+            M,
+            if nc {
+                "qwen4exp_moe_c8_tc3_nc"
+            } else {
+                "qwen4exp_moe_c8_tc3"
+            },
+        );
         let ctas = gpu.sm_count().unwrap_or(48).max(1) * CTAS_PER_SM;
-        (try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_plan"), fused, ctas)
+        let plan128 = if super::qwen4exp_w8a8::wide_fast() {
+            crate::layers::try_shipped_kernel(
+                gpu,
+                "qwen4_moe_tc3_plan128",
+                "qwen4_moe_c8_tc3_plan128",
+            )
+        } else {
+            KernelHandle(0)
+        };
+        if plan128.0 != 0 {
+            (plan128, fused, ctas, true)
+        } else {
+            (
+                try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_plan"),
+                fused,
+                ctas,
+                false,
+            )
+        }
     }
 
     /// The requested (tc, units) switches, both off with one warning when the
@@ -156,8 +174,14 @@ impl Qwen4ExpMoeRows {
         (h, inter, top_k, rows): (u32, u32, u32, u32),
         stream: u64,
     ) -> Result<()> {
+        let no_fused_shared = sh_gate.weight.0 == 0 && sh_up.weight.0 == 0 && sh_down.weight.0 == 0;
+        let max_rows = if self.units_fused.0 != 0 && self.units_plan128 && no_fused_shared {
+            128u32
+        } else {
+            QWEN4EXP_MOE_UNITS_MAX_ROWS as u32
+        };
         ensure!(
-            (1..=QWEN4EXP_MOE_UNITS_MAX_ROWS as u32).contains(&rows)
+            (1..=max_rows).contains(&rows)
                 && rows * top_k <= QWEN4EXP_MOE_ROWS_MAX_SLOTS as u32
                 && ((inter == QWEN4EXP_MOE_ROWS_SD_INTER && h == 2560)
                     || (self.units_fused.0 != 0 && inter == 512 && h == 2048))

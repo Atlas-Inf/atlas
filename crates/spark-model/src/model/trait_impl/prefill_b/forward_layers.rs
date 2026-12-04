@@ -303,9 +303,11 @@ impl TransformerModel {
         det.tap("emb", hidden, (0, proc_count), h * 2);
         let hc_elem = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
         let hc_row = self.config.hc_mult * h * hc_elem;
+        let dump_hyper_rms = std::env::var("ATLAS_DUMP_HYPER_RMS").as_deref() == Ok("1");
         let pending_dflash_cap = hc_elem == 4
             && passengers.is_none()
             && !probe_hp
+            && !dump_hyper_rms
             && self
                 .gpu
                 .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");

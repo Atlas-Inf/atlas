@@ -403,40 +403,45 @@ impl Qwen3SsmLayer {
             None
         };
         det.tap("x_core", gdn_out_buf, (0, num_tokens), value_dim * bf16);
-        // ── 9. Gated RMS norm (batched: all tokens × heads in one launch) ──
-        let normed_out_buf = conv_out_buf;
-        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
-        ops::gated_rms_norm_prefill(
-            ctx.gpu,
-            [
-                self.gated_rms_norm_prefill_k,
-                self.gated_rms_norm_prefill_warp_k,
-            ],
+        // ── 9+10. Fused Gated RMSNorm -> MXFP8 -> out_proj when W8A8 is active ──
+        let out_proj_buf = ctx.buffers.moe_output();
+        if self.prefill_fused_gnorm_out(
+            deinterleaved,
+            key_dim,
+            bf16,
             gdn_out_buf,
-            z_base,
-            &self.ssm.norm,
-            normed_out_buf,
+            out_proj_buf,
             nv as u32,
             vd as u32,
             eps,
-            k,
-            value_dim as u32,
-            qkvz_size as u32,
-            stream,
-        )?;
-        // ATLAS_GDN_DUMP hook #4: post-gated-RMSNorm. Downstream
-        // `prefill_out_proj_dispatch` (line ~411) consumes this buffer
-        // as `[num_tokens, value_dim]`, so the row stride is value_dim
-        // (= nv*vd = 4096 for A3B). normed_out_buf aliases conv_out_buf
-        // (in-place reuse — conv_out is dead by this point).
-        super::debug::maybe_dump_gdn_buf(
-            ctx.gpu,
-            normed_out_buf,
-            (num_tokens - 1) * value_dim * bf16,
+            num_tokens,
             value_dim,
+            qkvz_size as u32,
+            ctx,
+            stream,
+        )? {
+            prof!("out_proj", t0);
+            return Ok(out_proj_buf);
+        }
+
+        // ── 9. Gated RMS norm (batched: all tokens × heads in one launch) ──
+        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
+        let normed_out_buf = conv_out_buf;
+        // normed_out_buf aliases conv_out_buf (in-place reuse — conv_out is
+        // dead by this point).
+        self.prefill_gated_rms_norm(
+            gdn_out_buf,
+            z_base,
+            normed_out_buf,
+            num_tokens,
+            value_dim,
+            nv,
+            vd,
+            eps,
+            k,
+            qkvz_size as u32,
             ssm_layer_idx,
-            "gnorm",
-            &super::debug::DUMP_GNORM,
+            ctx,
             stream,
         )?;
         prof!("gated_rms_norm", t0);
@@ -457,39 +462,19 @@ impl Qwen3SsmLayer {
         );
 
         // ── 10. Output projection GEMM: [N, 4096] × [4096, 2048] → [N, 2048] ──
+        // Dispatch hoisted to trait_prefill_block_tail.rs to keep this file
+        // under the 500 LoC cap; behavior identical.
         let out_proj_buf = ctx.buffers.moe_output();
-        // ATLAS_QWEN4EXP_PREFILL_SP_RS_PIPE: under SP, out_proj by row
-        // ranges, the peer's window first, its reduce-scatter on the wire
-        // while the rest is projected (`layers::qwen4exp_sp_pipe`).
-        if !self.out_proj_reduce_scatter_piped(
-            ctx,
+        self.prefill_block_out_proj(
             normed_out_buf,
             out_proj_buf,
-            [num_tokens, value_dim],
-            stream,
-        )? {
-            self.prefill_out_proj_dispatch(
-                ctx,
-                normed_out_buf,
-                out_proj_buf,
-                k,
-                h,
-                value_dim,
-                stream,
-            )?;
-            // GDN HeadParallel: reduce the row-parallel partial out_proj across TP
-            // ranks (num_tokens × h BF16) before the residual add. No-op at tp=1.
-            self.ssm_tp_all_reduce(out_proj_buf, num_tokens, ctx, stream)?;
-        }
-        // ATLAS_GDN_DUMP hook: SSM out_proj output — drift attribution.
-        super::debug::maybe_dump_gdn_buf(
-            ctx.gpu,
-            out_proj_buf,
-            (num_tokens - 1) * h * bf16,
+            num_tokens,
+            value_dim,
             h,
+            k,
             ssm_layer_idx,
-            "out_proj",
-            &super::debug::DUMP_GDN,
+            bf16,
+            ctx,
             stream,
         )?;
 

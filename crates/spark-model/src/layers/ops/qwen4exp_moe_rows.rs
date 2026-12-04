@@ -74,6 +74,8 @@ pub struct Qwen4ExpMoeRows {
     /// then) and its persistent grid width.
     pub units_fused: KernelHandle,
     pub units_ctas: u32,
+    /// True when `units_plan` is the target-local 128-row no-shared plan.
+    pub units_plan128: bool,
     /// The units are the tensor-core kernels (`ATLAS_QWEN4EXP_MOE_TC=1`,
     /// contract (b)): serial decode must take them too.
     pub units_tc: bool,
@@ -95,6 +97,7 @@ impl Qwen4ExpMoeRows {
         units_down: KernelHandle(0),
         units_fused: KernelHandle(0),
         units_ctas: 0,
+        units_plan128: false,
         units_tc: false,
         units_y_cap: u32::MAX,
     };
@@ -139,10 +142,10 @@ impl Qwen4ExpMoeRows {
             });
             v3 = true;
         }
-        let (plan3, fused, units_ctas) = if v3 {
-            Self::tc3_kernels(gpu, config, nc)
+        let (plan3, fused, units_ctas, units_plan128) = if v3 {
+            Self::tc3_kernels(gpu, nc)
         } else {
-            (off, off, 0)
+            (off, off, 0, false)
         };
         let tck = |v2: &'static str, v1n: &'static str| {
             try_kernel(gpu, "qwen4exp_moe_c8_tc", if v1 { v1n } else { v2 })
@@ -202,6 +205,7 @@ impl Qwen4ExpMoeRows {
             units_down,
             units_fused: fused,
             units_ctas,
+            units_plan128,
             units_tc: tc,
             units_y_cap: if tc && !v1 { UNITS_TC_Y_CAP } else { u32::MAX },
         }

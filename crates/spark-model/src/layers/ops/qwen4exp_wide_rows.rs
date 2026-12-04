@@ -243,12 +243,57 @@ impl Qwen4ExpWideRows {
         if self.fp8_m32.0 == 0 || m == 0 || !k.is_multiple_of(512) {
             return Ok(false);
         }
+        let (k_wide, max_m, bn) = if m > 64 {
+            static K128: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+            let k128 = *K128.get_or_init(|| {
+                crate::layers::try_shipped_kernel(gpu, "fp8_gemv_wide", "fp8_gemv_m128")
+            });
+            if k128.0 != 0 {
+                (k128, 128u32, 8u32)
+            } else {
+                static K64: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+                let k64 = *K64.get_or_init(|| {
+                    crate::layers::try_shipped_kernel(gpu, "fp8_gemv_wide", "fp8_gemv_m64")
+                });
+                if k64.0 != 0 {
+                    (k64, 64u32, 16u32)
+                } else {
+                    (self.fp8_m32, super::BF16_GEMV_MAX_M, 16u32)
+                }
+            }
+        } else if m > super::BF16_GEMV_MAX_M {
+            static K64: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+            let k64 = *K64.get_or_init(|| {
+                crate::layers::try_shipped_kernel(gpu, "fp8_gemv_wide", "fp8_gemv_m64")
+            });
+            if k64.0 != 0 {
+                (k64, 64u32, 16u32)
+            } else {
+                (self.fp8_m32, super::BF16_GEMV_MAX_M, 16u32)
+            }
+        } else {
+            (self.fp8_m32, super::BF16_GEMV_MAX_M, 16u32)
+        };
         let mut first = 0u32;
         while first < m {
-            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let rows = (m - first).min(max_m);
             let a = input.offset(first as usize * k as usize * 2);
             let c = output.offset(first as usize * n as usize * 2);
-            super::fp8_gemv_m32(gpu, self.fp8_m32, a, weight, c, [rows, n, k], stream)?;
+            if max_m > super::BF16_GEMV_MAX_M {
+                KernelLaunch::new(gpu, k_wide)
+                    .grid([div_ceil(n, bn), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(a)
+                    .arg_ptr(weight.weight)
+                    .arg_ptr(weight.row_scale)
+                    .arg_ptr(c)
+                    .arg_u32(rows)
+                    .arg_u32(n)
+                    .arg_u32(k)
+                    .launch(stream)?;
+            } else {
+                super::fp8_gemv_m32(gpu, k_wide, a, weight, c, [rows, n, k], stream)?;
+            }
             first += rows;
         }
         Ok(true)
@@ -433,56 +478,5 @@ impl Qwen4ExpWideRows {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{WIDE_MIN_ROWS, next_chunk};
-
-    fn plan(rows: u32, present: [bool; 2], narrow: u32) -> Vec<(u32, Option<usize>)> {
-        let mut out = Vec::new();
-        let mut left = rows;
-        while left > 0 {
-            let c = next_chunk(left, present, narrow);
-            assert!(c.0 >= 1 && c.0 <= left);
-            out.push(c);
-            left -= c.0;
-        }
-        out
-    }
-
-    #[test]
-    fn narrow_rows_keep_the_narrow_kernel() {
-        for rows in 1..=WIDE_MIN_ROWS {
-            assert_eq!(plan(rows, [true, true], 8), vec![(rows, None)]);
-        }
-        assert_eq!(plan(8, [true, true], 4), vec![(4, None), (4, None)]);
-    }
-
-    #[test]
-    fn wide_rows_take_the_narrowest_covering_tier() {
-        assert_eq!(plan(9, [true, true], 8), vec![(9, Some(0))]);
-        assert_eq!(plan(16, [true, true], 8), vec![(16, Some(0))]);
-        assert_eq!(plan(17, [true, true], 8), vec![(17, Some(1))]);
-        assert_eq!(plan(32, [true, true], 8), vec![(32, Some(1))]);
-        assert_eq!(plan(40, [true, true], 8), vec![(32, Some(1)), (8, None)]);
-        assert_eq!(
-            plan(50, [true, true], 8),
-            vec![(32, Some(1)), (18, Some(1))]
-        );
-    }
-
-    #[test]
-    fn missing_tiers_fall_back() {
-        assert_eq!(
-            plan(32, [true, false], 8),
-            vec![(16, Some(0)), (16, Some(0))]
-        );
-        assert_eq!(plan(12, [false, true], 8), vec![(12, Some(1))]);
-        assert_eq!(
-            plan(20, [false, false], 8),
-            vec![(8, None), (8, None), (4, None)]
-        );
-        assert_eq!(
-            plan(10, [false, false], 4),
-            vec![(4, None), (4, None), (2, None)]
-        );
-    }
-}
+#[path = "qwen4exp_wide_rows_tests.rs"]
+mod tests;

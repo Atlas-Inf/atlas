@@ -186,6 +186,22 @@ impl MoeLayer {
             )?;
             return Ok(false);
         }
+        if let Some(normed) = blend_input
+            && self.try_q38_unpermute_blend(
+                expert_output,
+                output,
+                token_to_perm,
+                topk_ids,
+                topk_weights,
+                ctx.buffers.attn_output(),
+                normed,
+                [hidden, tokens, topk],
+                ctx,
+                stream,
+            )?
+        {
+            return Ok(true);
+        }
         if self.try_q38_unpermute(
             expert_output,
             output,
@@ -248,6 +264,65 @@ impl MoeLayer {
             stream,
         )?;
         Ok(false)
+    }
+
+    /// Fused `moe_q38_unpermute_local` + `moe_batched_blend` (eliminates the
+    /// separate read-modify-write blend pass in prefill).
+    #[allow(clippy::too_many_arguments)]
+    fn try_q38_unpermute_blend(
+        &self,
+        expert_output: DevicePtr,
+        output: DevicePtr,
+        token_to_perm: DevicePtr,
+        topk_ids: DevicePtr,
+        topk_weights: DevicePtr,
+        shared_out: DevicePtr,
+        normed: DevicePtr,
+        dims: [u32; 3],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        let [hidden, tokens, topk] = dims;
+        let inter = ctx.config.routed_inter_local() as u32;
+        if !hidden.is_multiple_of(256)
+            || hidden / 8 > 1024
+            || topk_ids.is_null()
+            || !self.q38_routed_serves(hidden, inter, ctx)
+        {
+            return Ok(false);
+        }
+        let k = crate::layers::try_shipped_kernel(
+            ctx.gpu,
+            "moe_q38_unpermute_blend",
+            "moe_q38_unpermute_blend",
+        );
+        if k.0 == 0 {
+            return Ok(false);
+        }
+        let (start, end) = if ctx.config.ep_world_size > 1 {
+            let (s, e) = ctx.config.local_expert_range();
+            (s as u32, e as u32)
+        } else {
+            (0, ctx.config.num_experts as u32)
+        };
+        spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k)
+            .grid([tokens, 1, 1])
+            .block([hidden / 8, 1, 1])
+            .arg_ptr(expert_output)
+            .arg_ptr(output)
+            .arg_ptr(token_to_perm)
+            .arg_ptr(topk_ids)
+            .arg_ptr(topk_weights)
+            .arg_ptr(shared_out)
+            .arg_ptr(normed)
+            .arg_ptr(self.weights.shared_expert_gate.weight)
+            .arg_u32(hidden)
+            .arg_u32(tokens)
+            .arg_u32(topk)
+            .arg_u32(start)
+            .arg_u32(end)
+            .launch(stream)?;
+        Ok(true)
     }
 }
 

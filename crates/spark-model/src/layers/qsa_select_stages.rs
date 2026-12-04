@@ -237,7 +237,7 @@ impl QsaIndexer {
             && ops::qsa_attn_tc2_enabled()
             && self.k_prefill_attn_tc2_k.0 != 0
             && ops::qsa_prefill_attn_tc2_ok(nq, self.nkv_attn, self.hd_attn);
-        let slab = ops::qwen4exp_prefill::QsaAttnSlab {
+        let slab = ops::qwen4exp_qsa_lean::QsaAttnSlab {
             q: q_roped.offset(first_row * q_row * 2),
             k_cache: k_pool,
             v_cache: v_pool,
@@ -255,7 +255,7 @@ impl QsaIndexer {
             inv_sqrt_d,
         };
         if !tc3
-            && ops::qwen4exp_prefill::try_qsa_prefill_attn_lean(gpu, &slab, tc2_in_force, stream)?
+            && ops::qwen4exp_qsa_lean::try_qsa_prefill_attn_lean(gpu, &slab, tc2_in_force, stream)?
         {
             return Ok(());
         }

@@ -34,6 +34,18 @@ mod default_loops;
 /// entries x 8 B = 192 KB.
 pub const VERIFY_WY_TABLE_SEQS: usize = 32;
 
+/// Maximum sequences admitted in one batched verify chunk.
+/// Defaults to [`VERIFY_WY_TABLE_SEQS`] (32) so existing profiles and tests are
+/// untouched; widens to 64 under `ATLAS_QWEN4EXP_WIDE_FAST=1` so C=48 (96 rows
+/// at 1 draft) executes in ONE target forward instead of splitting 32+16.
+pub fn verify_batch_max_seqs() -> usize {
+    if crate::layers::ops::qwen4exp_w8a8::wide_fast() {
+        64
+    } else {
+        VERIFY_WY_TABLE_SEQS
+    }
+}
+
 /// The decode rows of a [`TransformerLayer::decode_rows_kv_only`] call:
 /// `n` rows of `hidden` / `residual` scratch, row `i` at KV row `seq_lens[i]`.
 /// (Ported from Enntity/atlas 030ec26, AGPL-3.0-only.)

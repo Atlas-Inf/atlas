@@ -58,9 +58,11 @@ pub(super) const QWEN4_35B_PDL_KERNELS: &[&str] = &[
     "moe_batched_blend",
     "moe_blend_hc_post",
     "bf16_add_inplace",
-    // Target-local L2-touching small-M BF16 / FP8 GEMVs.
+    // Target-local L2-touching small-M / wide-batch BF16 / FP8 GEMVs.
     "bf16_gemv_m32",
     "fp8_gemv_m32",
+    "fp8_gemv_m64",
+    "fp8_gemv_m128",
     // Common skinny-MMA row-invariant GEMVs (DFlash2 drafter + FP8 GDN).
     "skinny_w4a16_t1",
     "skinny_w4a16_t2",
