@@ -60,7 +60,7 @@ impl Qwen4ExpMoeRows {
         let shape = (config.hidden_size, config.moe_intermediate_size);
         let tc_fit = config.num_experts <= 512 && matches!(shape, (2560, 640) | (2048, 512));
         let units_fit = config.num_experts <= 512 && shape == (2560, 640);
-        if (tc && !tc_fit) || (units && !units_fit) {
+        if (tc && !tc_fit) || (!tc && units && !units_fit) {
             WARNED.call_once(|| {
                 tracing::warn!(
                     "qwen4_exp MoE units off: {} experts / h={} i={} unsupported",
