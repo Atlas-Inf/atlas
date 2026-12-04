@@ -110,26 +110,25 @@ impl LowpMix {
         (mix, notes)
     }
 
-    /// The lever, read where the layers are built (once per layer); its
-    /// notes are logged once per process.
+    /// The lever, read once per process; its notes are logged once.
     pub fn from_env() -> Self {
-        let Ok(v) = std::env::var(LOWP_VAR) else {
-            return Self(0);
-        };
-        let (mix, notes) = Self::parse_checked(&v);
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
+        static MIX: std::sync::OnceLock<LowpMix> = std::sync::OnceLock::new();
+        *MIX.get_or_init(|| {
+            let Ok(v) = std::env::var(LOWP_VAR) else {
+                return Self(0);
+            };
+            let (mix, notes) = Self::parse_checked(&v);
             for n in &notes {
                 tracing::warn!("{LOWP_VAR}={v:?}: {n}");
             }
-        });
-        mix
+            mix
+        })
     }
 
     /// The lever set while `ATLAS_DENSE_PREFILL_BF16MMA` is off: it does
     /// nothing then, so say so (once per process).
     pub(super) fn warn_without_bf16mma() {
-        if std::env::var(LOWP_VAR).is_ok_and(|v| Self::parse(&v) != Self(0)) {
+        if Self::from_env() != Self(0) {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!("{LOWP_VAR} has no effect without ATLAS_DENSE_PREFILL_BF16MMA=1");

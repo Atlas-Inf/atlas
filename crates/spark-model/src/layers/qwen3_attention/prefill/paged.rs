@@ -10,6 +10,25 @@ use super::super::Qwen3AttentionLayer;
 use crate::layer::{BatchedAttnMetadata, ForwardContext};
 use crate::layers::ops;
 
+fn fused_kv_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_FUSED_KV").ok().as_deref() == Some("1"))
+}
+
+fn weight_pre_rotated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TQ_PLUS_WEIGHT_ROTATION")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn flashinfer_prefill_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_FLASHINFER_PREFILL").ok().as_deref() == Some("1"))
+}
+
 impl Qwen3AttentionLayer {
     pub(in crate::layers::qwen3_attention) fn prefill_attention_paged(
         &self,
@@ -148,7 +167,7 @@ impl Qwen3AttentionLayer {
             && self.mrope_interleaved
             && self.fused_k_norm_rope_mrope_cache_write_bf16_k.0 != 0
             && self.reshape_and_cache_flash_v_only_k.0 != 0
-            && std::env::var("ATLAS_FUSED_KV").ok().as_deref() == Some("1");
+            && fused_kv_requested();
         let raw_k_scratch = if fused_kv_enabled {
             let scratch = ctx.buffers.attn_output();
             ctx.gpu
@@ -585,10 +604,7 @@ impl Qwen3AttentionLayer {
         let (wht_k_dtype, wht_v_dtype) = self.kv_dtype.kv_pair();
         let k_is_turbo = wht_k_dtype.is_wht_rotated();
         let v_is_turbo = wht_v_dtype.is_wht_rotated();
-        let weight_pre_rotated = std::env::var("TQ_PLUS_WEIGHT_ROTATION")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let wht_runtime_active = !weight_pre_rotated && (hd == 128 || hd == 256 || hd == 512);
+        let wht_runtime_active = !weight_pre_rotated() && (hd == 128 || hd == 256 || hd == 512);
         if k_is_turbo && wht_runtime_active && self.wht_bf16_k.0 != 0 {
             use spark_runtime::kernel_args::KernelLaunch;
             KernelLaunch::new(ctx.gpu, self.wht_bf16_k)
@@ -618,7 +634,7 @@ impl Qwen3AttentionLayer {
                 && !k_is_turbo
                 && !v_is_turbo
                 && spark_runtime::flashinfer::available()
-                && std::env::var("ATLAS_FLASHINFER_PREFILL").ok().as_deref() == Some("1");
+                && flashinfer_prefill_requested();
             if use_flashinfer {
                 // VARLEN: real per-request cu_seqlens from the staged metadata
                 // (host + device copies) — works for both uniform and varied
