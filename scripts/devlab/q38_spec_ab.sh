@@ -19,17 +19,19 @@
 set -uo pipefail
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib_engines.sh"; pyhf
-ARM=mtp; CTX=65536; LEGS=greedy,bfcl,speed
-for a in "$@"; do case $a in arm=*) ARM=${a#arm=} ;; ctx=*) CTX=${a#ctx=} ;; legs=*) LEGS=${a#legs=} ;; esac; done
+ARM=mtp; CTX=65536; LEGS=greedy,bfcl,speed; EXTRA=()
+# env=K=V,K=V: extra serve env for a lever screen (e.g. env=DFLASH_GAMMA=4,ATLAS_DFLASH_COPY_DRAFTS=1).
+for a in "$@"; do case $a in arm=*) ARM=${a#arm=} ;; ctx=*) CTX=${a#ctx=} ;; legs=*) LEGS=${a#legs=} ;;
+  env=*) IFS=',' read -ra EXTRA <<< "${a#env=}" ;; esac; done
 PORT=18094; M=nvidia/Qwen3.8-27B-NVFP4
-log "ref $(git rev-parse --short=9 HEAD) host $(hostname) arm=$ARM ctx=$CTX legs=$LEGS"
+log "ref $(git rev-parse --short=9 HEAD) host $(hostname) arm=$ARM ctx=$CTX legs=$LEGS env=${EXTRA[*]:-}"
 SHIM_DIR=$(ls -dt target/release/build/atlas-kernels-*/out 2>/dev/null | while read -r d; do [ -f "$d/libcuda.so" ] && { echo "$d"; break; }; done)
 [ -x target/release/spark ] && [ -n "$SHIM_DIR" ] || { log "no strix-hip build in target/release (run with job=bench)"; exit 1; }
 log "binary $(sha256sum target/release/spark | cut -c1-12)"
 MD=$(hf_get $M "") || { log "checkpoint download failed: $(tail -3 "$OUT/download.log")"; exit 1; }
 log "checkpoint $M@$(basename "$MD")"
 
-ENV=(MAX_SEQ_LEN="$CTX"); XA=(--enable-prefix-caching)
+ENV=(MAX_SEQ_LEN="$CTX" "${EXTRA[@]}"); XA=(--enable-prefix-caching)
 case $ARM in
   plain) ENV+=(NUM_DRAFTS=0) ;;
   mtp) ;;
@@ -45,7 +47,7 @@ case $ARM in
     # util: FP8 GDN weights + decode, BF16 lm_head, MTP vocab 100000, tool grammar off, 64 SSM slots.
     WENV=(ATLAS_W4A16_DP4A=1 ATLAS_W4A16_VARIANT=v1 ATLAS_FORCE_GLOBAL_GDN=1 ATLAS_GDN_FP8_WEIGHTS=1 ATLAS_GDN_FP8_DECODE=1
           ATLAS_SSM_TAIL_PROTECT=1 ATLAS_SSM_TAIL_LEASE_TTL=128 ATLAS_SSM_TAIL_MIDCHUNK=0 ATLAS_MTP_GATE_REPROBE=64
-          ATLAS_MTP_ACCEPT_DEBUG=1 ATLAS_KV_EXTERNAL_RESERVE_GB=0)
+          ATLAS_MTP_ACCEPT_DEBUG=1 ATLAS_KV_EXTERNAL_RESERVE_GB=0 "${EXTRA[@]}")
     WSPEC=(--speculative --num-drafts 3 --mtp-quantization bf16 --mtp-vocab 100000)
     case $ARM in win-plain) WSPEC=() ;; win-mtp) ;; win-mtp-exact) WENV+=(ATLAS_EXACT_VERIFY=1); WSPEC+=(--exact-verify) ;;
       *) log "unknown arm $ARM"; exit 1 ;; esac
@@ -108,6 +110,8 @@ fi
 if [[ ",$LEGS," == *,speed,* ]]; then
   python3 "$HERE/decode_h2h.py" $PORT "atlas-$ARM" 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
   python3 "$HERE/prefill_h2h.py" $PORT "atlas-$ARM" 2>&1 | tail -3 | tee -a "$RES"
+  # AMD 2026-12 table shape (C1 prose/code decode; cold 2K/8K/16K prefill), the same harness as winbox.
+  python3 "$HERE/q38_speed.py" $PORT "atlas-$ARM" m 2>&1 | grep -aE "^TABLE" | tee -a "$RES"
 fi
 grep -aE "accept|mean_na|tok_step" "$OUT/serve.log" | tail -3 | cut -c1-220 | sed 's/^/serve.log: /' | tee -a "$RES"
 grep -aiE "panic|illegal|fault" "$OUT/serve.log" | head -5 | cut -c1-200 | sed 's/^/serve.log: /' | tee -a "$RES"
