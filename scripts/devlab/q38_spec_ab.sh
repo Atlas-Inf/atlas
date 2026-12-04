@@ -113,6 +113,25 @@ if [[ ",$LEGS," == *,speed,* ]]; then
   # AMD 2026-12 table shape (C1 prose/code decode; cold 2K/8K/16K prefill), the same harness as winbox.
   python3 "$HERE/q38_speed.py" $PORT "atlas-$ARM" m 2>&1 | grep -aE "^TABLE" | tee -a "$RES"
 fi
+if [[ " ${EXTRA[*]:-} " == *ATLAS_DFLASH_WIDTH_LOG=1* ]]; then
+  # Step cost per verify width: the interval from each lone "DFLASH VERIFY owners=1 rows=R" to the next one inside a
+  # request (gaps over 1.5 s are request boundaries), median per R. Feeds ATLAS_DFLASH_STEP_MS.
+  python3 - "$OUT/serve.log" <<'PY' 2>&1 | tee -a "$RES"
+import re, sys, statistics, datetime
+rx = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z.*DFLASH VERIFY owners=1 rows=(\d+)")
+ev = []
+for line in open(sys.argv[1], errors="replace"):
+    m = rx.search(re.sub(r"\x1b\[[0-9;]*m", "", line))
+    if m:
+        ev.append((datetime.datetime.fromisoformat(m.group(1)).timestamp(), int(m.group(2))))
+by = {}
+for (t0, r), (t1, _) in zip(ev, ev[1:]):
+    if 0 < t1 - t0 < 1.5:
+        by.setdefault(r, []).append((t1 - t0) * 1000)
+for r in sorted(by):
+    print(f"STEPMS rows={r} median={statistics.median(by[r]):.1f} n={len(by[r])}")
+PY
+fi
 grep -aE "accept|mean_na|tok_step" "$OUT/serve.log" | tail -3 | cut -c1-220 | sed 's/^/serve.log: /' | tee -a "$RES"
 grep -aiE "panic|illegal|fault" "$OUT/serve.log" | head -5 | cut -c1-200 | sed 's/^/serve.log: /' | tee -a "$RES"
 log "DONE arm=$ARM"

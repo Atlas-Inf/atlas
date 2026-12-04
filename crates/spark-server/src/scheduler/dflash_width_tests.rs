@@ -186,3 +186,15 @@ fn the_chain_keeps_its_own_costs_whatever_the_pairs_switch() {
     assert_eq!(LiveLane::of(true, false), Some(LiveLane::Chain));
     assert_eq!(LiveLane::of(true, true), Some(LiveLane::Chain));
 }
+
+#[test]
+fn lone_step_ms_table_parses_seven_positive_costs_only() {
+    assert_eq!(
+        super::parse_step_ms(Some("60, 62,64,70,75,71,73")),
+        Some([60.0, 62.0, 64.0, 70.0, 75.0, 71.0, 73.0])
+    );
+    assert_eq!(super::parse_step_ms(Some("60,62,64")), None);
+    assert_eq!(super::parse_step_ms(Some("60,62,64,70,75,71,0")), None);
+    assert_eq!(super::parse_step_ms(Some("a,62,64,70,75,71,73")), None);
+    assert_eq!(super::parse_step_ms(None), None);
+}

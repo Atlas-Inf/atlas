@@ -336,6 +336,11 @@ impl LiveLane {
 /// Flash TP2 GB10, prose, 2026-09-28 (`ATLAS_DFLASH_FIXED_WIDTH` sweeps; 5..=8
 /// owners on the eight-sequence profile); on the chain, [`chain_step_ms`].
 fn step_ms(owners: usize, rows: usize) -> f32 {
+    if owners <= 1
+        && let Some(t) = lone_step_ms()
+    {
+        return t[rows.clamp(2, 8) - 2];
+    }
     if on_chain() {
         return chain_step_ms(owners, rows.clamp(2, 8));
     }
@@ -358,6 +363,29 @@ fn step_ms(owners: usize, rows: usize) -> f32 {
         [210.2, 246.1, 279.6, X, X, X, X],
     ];
     MS[owners.clamp(1, 8) - 1][rows.clamp(2, 8) - 2]
+}
+
+/// `ATLAS_DFLASH_STEP_MS=c2,c3,...,c8` (default off): a lone sequence's
+/// measured step cost in ms (verify + re-propose) for 2..=8 verify rows, in
+/// place of the GLM table below. The cost curve is the model's and the
+/// platform's: on Qwen3.8-27B + DFlash2 under strix-hip it is not monotone
+/// in the rows (the verify's small-M kernels favour some row counts), so a
+/// fixed gamma over-verifies prose or under-verifies code. Measure it with
+/// an `ATLAS_DFLASH_FIXED_WIDTH` sweep under `ATLAS_DFLASH_WIDTH_LOG=1`.
+fn lone_step_ms() -> Option<&'static [f32; 7]> {
+    static T: OnceLock<Option<[f32; 7]>> = OnceLock::new();
+    T.get_or_init(|| parse_step_ms(std::env::var("ATLAS_DFLASH_STEP_MS").ok().as_deref()))
+        .as_ref()
+}
+
+fn parse_step_ms(spec: Option<&str>) -> Option<[f32; 7]> {
+    let v: Vec<f32> = spec?
+        .split(',')
+        .map(|x| x.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let t: [f32; 7] = v.try_into().ok()?;
+    t.iter().all(|&c| c.is_finite() && c > 0.0).then_some(t)
 }
 
 pub(crate) fn enabled() -> bool {
