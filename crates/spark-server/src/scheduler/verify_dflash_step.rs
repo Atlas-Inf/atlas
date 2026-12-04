@@ -242,8 +242,38 @@ pub(super) fn verify_dflash_tail(
     // decode's pipeline against the state serial decode would hold there
     // (`exact_picks`), never the raw argmax.
     let exact = scored.is_none() && !split_rows && exact_picks(raw, model.verify_bit_exact());
+    // `ATLAS_VERIFY_CANDIDATES` (single-GPU head) under an exact verify: a
+    // sampled row picked from the row's candidates, exactly as from the whole
+    // row (the span ends at the first rejected draft, as `exact`'s does).
+    let local = scored.is_none()
+        && !split_rows
+        && model.verify_local_candidates()
+        && a.temperature > 0.0
+        && !verify_ctx.sampling.force_temp_zero
+        && exact;
     let mut verified = if let Some(scored) = &scored {
         scored.tokens.clone()
+    } else if local {
+        match crate::scheduler::verify_pipeline_helper::split_verify_picks(
+            model,
+            &verified_argmax,
+            drafts,
+            a,
+            verify_ctx,
+        ) {
+            Ok(picks) => picks,
+            Err(e) => {
+                tracing::warn!("verify candidates: {e:#}; picking whole rows");
+                crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
+                    model,
+                    &verified_argmax,
+                    drafts,
+                    a,
+                    verify_ctx,
+                    0,
+                )
+            }
+        }
     } else if exact {
         crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
             model,
