@@ -71,6 +71,7 @@ mod jinja_helpers;
 mod large_encode;
 mod message_preprocess;
 mod py_tojson;
+pub(crate) mod qwen4;
 
 pub(crate) use message_preprocess::{
     autoclose_assistant_think, remap_developer_role, resolve_think_control,
@@ -81,10 +82,17 @@ enum ChatEncoding {
     Jinja,
     /// The checkpoint's own encoder, not a chat template.
     Deepseek(deepseek_v4::Dialect),
+    /// Qwen4's segment-aware `encoding_qwen4.py`: protocol delimiters encode
+    /// as special tokens, data encodes on a plain tokenizer.
+    Qwen4,
 }
 
 pub struct ChatTokenizer {
     tokenizer: Tokenizer,
+    /// The `tokenizer.json` model without its added tokens: data segments of
+    /// the Qwen4 encoding render special-looking substrings as ordinary BPE
+    /// tokens. `None` for encodings that never need it.
+    plain_tokenizer: Option<Tokenizer>,
     /// Shared by every caller of this tokenizer; limits only large CPU encodes.
     large_encode_gate: Option<std::sync::Arc<large_encode::Gate>>,
     /// Explicitly skip unused token spellings and offsets during serving encode.
