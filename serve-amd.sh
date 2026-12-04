@@ -35,11 +35,12 @@ BIN="${ATLAS_BIN:-$TARGET_DIR/release/spark}"
 
 # ── Qwen4-35B-A3B out-of-the-box defaults ────────────────────────────────────
 # Native MTP at K=2 (NUM_DRAFTS=1) beats K=4 on Strix; the fused GDN r2
-# kernels, vectorized mHC, decode graphs and the 4 GiB PLE page cache are the
+# kernels, vectorized mHC, decode graphs and a PLE page cache are the
 # measured gfx1151 profile for this model. GPU_UTIL 0.75 leaves ~18 GB of KV
-# under unified memory alongside the 4 GB PLE cache + DFlash2 drafter, and
-# SSM_CKPT_INTERVAL 512 keeps the Marconi slot pool from over-sizing at 40K
-# context. Every value is a :- default, so an explicit env always wins.
+# under unified memory alongside the 1 GB PLE cache + DFlash2 drafter, and
+# SSM_CKPT_INTERVAL 2048 (32768-token blocks) keeps the Marconi slot pool
+# from exhausting on 32K-40K prefills while prompt-tail snapshots land.
+# Every value is a :- default, so an explicit env always wins.
 IS_QWEN4_35B=0
 case "$MODEL:${MODEL_NAME:-}" in
   *Qwen4-35B*|*qwen4-35b*|*Qwen4_35B*|*qwen4_35b*) IS_QWEN4_35B=1 ;;
@@ -58,8 +59,8 @@ if [ "$IS_QWEN4_35B" = 1 ]; then
   export ATLAS_QWEN4EXP_DECODE_FUSE_MASK="${ATLAS_QWEN4EXP_DECODE_FUSE_MASK:-5}"
   export ATLAS_GEMV_VL2="${ATLAS_GEMV_VL2:-0}"
   export ATLAS_PLE_FAULT_POOL="${ATLAS_PLE_FAULT_POOL:-1}"
-  export ATLAS_PLE_CACHE_GB="${ATLAS_PLE_CACHE_GB:-4}"
-  SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-512}"
+  export ATLAS_PLE_CACHE_GB="${ATLAS_PLE_CACHE_GB:-1}"
+  SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-2048}"
   GPU_UTIL="${GPU_UTIL:-0.75}"
 fi
 
@@ -191,7 +192,11 @@ fi
 # the Strix branch forked, so the certified 3.6 submission was produced under
 # exactly the same ones. See ../30-verify/KERNEL_AUDIT.md before quoting any
 # Strix perf number as final.
-ALLOW_FALLBACKS="--dangerously-allow-unresolved-kernel-lookups"
+# Qwen4-35B-A3B resolves every lookup on strix-hip, so it serves under the
+# strict audit: empty ALLOW_FALLBACKS keeps the boot refusing a new
+# unresolved lookup. Every other model keeps the escape hatch above.
+ALLOW_FALLBACKS=(--dangerously-allow-unresolved-kernel-lookups)
+[ "$IS_QWEN4_35B" = 1 ] && ALLOW_FALLBACKS=()
 
 # --model-name only matters when MODEL is a local snapshot path and you want the
 # API to report the canonical repo id (as the benchmark configs expect).
@@ -235,6 +240,7 @@ if [ "${DFLASH:-0}" = "1" ]; then
     export ATLAS_DFLASH_NVFP4_HEAD="${ATLAS_DFLASH_NVFP4_HEAD:-1}"
     export ATLAS_DFLASH_CTX_NVFP4="${ATLAS_DFLASH_CTX_NVFP4:-1}"
     export ATLAS_DFLASH_CONV_TWIN="${ATLAS_DFLASH_CONV_TWIN:-nvfp4}"
+    export ATLAS_DFLASH_BATCH_DEPTH="${ATLAS_DFLASH_BATCH_DEPTH:-1:7,2:0}"
   else
     DFLASH_ARGS+=(--draft-model "${DRAFT_MODEL:-incoai/Qwen3.8-27B-DFlash2}")
   fi
@@ -297,5 +303,5 @@ exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
   "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" \
   --ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL" \
-  $ALLOW_FALLBACKS \
+  ${ALLOW_FALLBACKS[@]+"${ALLOW_FALLBACKS[@]}"} \
   "$@"
