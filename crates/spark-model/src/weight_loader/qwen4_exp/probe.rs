@@ -19,6 +19,13 @@ pub struct NamespaceReport {
     pub gdn_layers: usize,
     pub attn_layers: usize,
     pub expert_tensors: usize,
+    /// Layers with the dense `mlp.gate_proj` projection (the `num_experts == 0`
+    /// arm; a MoE layer never carries it).
+    pub dense_tensors: usize,
+    /// `config.num_experts`, kept for `ensure_loadable` to pick its FFN kind.
+    pub num_experts: usize,
+    /// First layer lacking the declared FFN kind (`usize::MAX` when none).
+    pub ffn_missing_at: usize,
     pub hc_tensors: usize,
     pub indexer_tensors: usize,
     pub ple_shards: usize,
@@ -45,6 +52,8 @@ fn has_table(store: &WeightStore, name: &str) -> bool {
 pub fn audit_namespace(store: &WeightStore, config: &ModelConfig) -> NamespaceReport {
     let mut r = NamespaceReport {
         layers: config.num_hidden_layers,
+        num_experts: config.num_experts,
+        ffn_missing_at: usize::MAX,
         ..Default::default()
     };
     let pfx = if config.weight_prefix.is_empty() {
@@ -74,8 +83,21 @@ pub fn audit_namespace(store: &WeightStore, config: &ModelConfig) -> NamespaceRe
         if store.contains(&format!("{lp}.mlp_hyper_connection.hc_norm.weight")) {
             r.hc_tensors += 1;
         }
-        if has_linear(store, &format!("{lp}.mlp.experts.{first_expert}.gate_proj")) {
+        let has_routed = has_linear(store, &format!("{lp}.mlp.experts.{first_expert}.gate_proj"));
+        if has_routed {
             r.expert_tensors += 1;
+        }
+        let has_dense = has_linear(store, &format!("{lp}.mlp.gate_proj"));
+        if has_dense {
+            r.dense_tensors += 1;
+        }
+        let declared_ok = if config.num_experts > 0 {
+            has_routed
+        } else {
+            has_dense
+        };
+        if !declared_ok && r.ffn_missing_at == usize::MAX {
+            r.ffn_missing_at = i;
         }
         if store.contains(&format!("{lp}.input_layernorm.weight"))
             || store.contains(&format!("{lp}.post_attention_layernorm.weight"))
@@ -161,13 +183,27 @@ impl NamespaceReport {
             self.gdn_layers + self.attn_layers,
             self.layers,
         );
-        ensure!(
-            self.expert_tensors == self.layers,
-            "qwen4_exp: {} of {} layers have routed experts — a layer whose \
-             experts silently fail to resolve would route into nothing",
-            self.expert_tensors,
-            self.layers,
-        );
+        if self.num_experts > 0 {
+            ensure!(
+                self.expert_tensors == self.layers,
+                "qwen4_exp: {} of {} layers have routed experts — a layer whose \
+                 experts silently fail to resolve would route into nothing \
+                 (first missing: layer {})",
+                self.expert_tensors,
+                self.layers,
+                self.ffn_missing_at,
+            );
+        } else {
+            ensure!(
+                self.dense_tensors == self.layers,
+                "qwen4_exp: {} of {} layers have the dense FFN (mlp.gate/\
+                 up/down_proj) the config declares with num_experts=0 — a layer \
+                 missing it would resolve to nothing (first missing: layer {})",
+                self.dense_tensors,
+                self.layers,
+                self.ffn_missing_at,
+            );
+        }
         // A stray norm means the architecture is NOT what this loader assumes
         // and the mHC reading is wrong. Better to stop than to load 75 GB
         // against a mistaken model of the model.

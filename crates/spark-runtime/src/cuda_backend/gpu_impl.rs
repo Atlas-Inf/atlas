@@ -206,14 +206,11 @@ impl GpuBackend for AtlasCudaBackend {
         };
         let registry = self.registry();
         unsafe { registry.launch_on_stream(raw_func, cfg, stream, params) }.map_err(|e| {
-            // A launch failure may have destroyed the CUDA context. Probe and
-            // latch before the error is flattened into a string and bubbled —
-            // see `fault_probe`. This does not change control flow: the caller
-            // still receives its error either way.
-            super::fault_probe::note_failure("kernel launch", &e.to_string());
-            // Name the kernel: under CUDA_LAUNCH_BLOCKING=1 this is the kernel
-            // that faulted, and grid/block alone do not identify it.
-            anyhow::anyhow!("Kernel launch failed ({}): {e}", kernel_name(raw_func.0))
+            // Probe and latch a possible CUDA context fault before flattening
+            // the error (see `fault_probe`); control flow is unchanged.
+            let name = kernel_name(raw_func.0);
+            super::fault_probe::note_failure("kernel launch", &format!("{name}: {e}"));
+            anyhow::anyhow!("Kernel launch failed ({name}): {e}")
         })
     }
 
