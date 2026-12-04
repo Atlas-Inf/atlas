@@ -104,7 +104,23 @@ impl BlockDiffusionDraftHead {
         let num_q_heads = weights.config.num_attention_heads;
         let num_kv_heads = weights.config.num_key_value_heads;
         let head_dim = weights.config.head_dim;
-        let vocab_size = target_vocab_size.min(weights.config.vocab_size);
+        // ATLAS_DFLASH_DRAFT_VOCAB=N (default off): the drafter's LM head
+        // scores only the first N token ids (the head rows are id-ordered, so
+        // this reads the first N rows), as the MTP head's `mtp_vocab_size`
+        // does. Drafts only propose: every token is still the target's pick,
+        // so a draft outside the first N ids is a rejected draft, never a
+        // changed token.
+        let vocab_size = match std::env::var("ATLAS_DFLASH_DRAFT_VOCAB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(n) if n > 0 => {
+                let v = target_vocab_size.min(weights.config.vocab_size).min(n);
+                tracing::info!("ATLAS_DFLASH_DRAFT_VOCAB: drafter LM head scores the first {v} ids");
+                v
+            }
+            _ => target_vocab_size.min(weights.config.vocab_size),
+        };
         let gamma_val = gamma.unwrap_or(weights.config.block_size());
 
         // Allocate the drafter's paged BF16 KV cache. Per-sequence capacity

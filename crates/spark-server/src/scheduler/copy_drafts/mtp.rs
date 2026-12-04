@@ -106,7 +106,17 @@ use crate::scheduler::types::ActiveSeq;
 /// Whether this run copies on the MTP path: the lever, on a model whose
 /// every verify row, alone or batched, is serial decode's.
 fn lane(model: &dyn Model, sched: &SchedCtx) -> bool {
-    sched.levers.qwen_copy_drafts && model.batch_verify_bit_exact()
+    sched.levers.qwen_copy_drafts && (model.batch_verify_bit_exact() || any_model())
+}
+
+/// `ATLAS_QWEN_COPY_DRAFTS_ANY=1` (default off): the lane on a model whose
+/// verify rows are not bit-exact across windows (e.g. qwen3.6-35b-a3b). The
+/// accept rule is unchanged (every emitted token is the target's pick at its
+/// own row), but a copy changes the window later rows verify in, so greedy
+/// text may differ from the head-only run at near-ties.
+fn any_model() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_QWEN_COPY_DRAFTS_ANY").ok().as_deref() == Some("1"))
 }
 
 /// After a verify, draft `a`'s next one from a copy in place of the MTP
