@@ -4,6 +4,23 @@
 use super::*;
 
 impl ChatTokenizer {
+    /// Locate the directory carrying `tokenizer.json`: `model_dir` itself when
+    /// present, else `model_dir/tokenizer-compat/` (Qwen4 ships `tiktoken.model`
+    /// at the root and places the HF compatibility tokenizer and Jinja template
+    /// under `tokenizer-compat/`).
+    pub(crate) fn resolve_tokenizer_dir(model_dir: &Path) -> std::path::PathBuf {
+        if model_dir.join("tokenizer.json").exists() {
+            model_dir.to_path_buf()
+        } else {
+            let compat = model_dir.join("tokenizer-compat");
+            if compat.join("tokenizer.json").exists() {
+                compat
+            } else {
+                model_dir.to_path_buf()
+            }
+        }
+    }
+
     pub fn from_model_dir(
         model_dir: &Path,
         eos_token_id: u32,
@@ -20,7 +37,8 @@ impl ChatTokenizer {
         // effort-silent render keeps the template's own effort default.
         verbatim_prompt: bool,
     ) -> Result<Self> {
-        let tokenizer_path = model_dir.join("tokenizer.json");
+        let tok_dir = Self::resolve_tokenizer_dir(model_dir);
+        let tokenizer_path = tok_dir.join("tokenizer.json");
         let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
         tokenizer
@@ -69,11 +87,16 @@ impl ChatTokenizer {
                 repo_root,
             )
         };
+        let config_tmpl = match crate::tokenizer::jinja_helpers::load_config_template(model_dir)? {
+            Some(t) => Some(t),
+            None if tok_dir != model_dir => {
+                crate::tokenizer::jinja_helpers::load_config_template(&tok_dir)?
+            }
+            None => None,
+        };
         let chat_template = if let Some(override_tmpl) = override_tmpl {
             override_tmpl
-        } else if let Some(config_tmpl) =
-            crate::tokenizer::jinja_helpers::load_config_template(model_dir)?
-        {
+        } else if let Some(config_tmpl) = config_tmpl {
             config_tmpl
         } else {
             tracing::warn!("No chat template found — using default ChatML");
@@ -140,6 +163,7 @@ impl ChatTokenizer {
             None
         };
 
+        let effort_uses_off = chat_template.contains("'xhigh', 'high', 'low', 'off'");
         tracing::info!("Loaded tokenizer from {}", tokenizer_path.display());
         Ok(Self {
             tokenizer,
@@ -165,6 +189,7 @@ impl ChatTokenizer {
             jinja_env,
             openai_jinja_env,
             verbatim_prompt,
+            effort_uses_off,
         })
     }
 }

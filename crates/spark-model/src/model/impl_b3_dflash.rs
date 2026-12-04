@@ -82,11 +82,11 @@ impl TransformerModel {
             let kernel = match KERNEL.get() {
                 Some(k) => *k,
                 None => *KERNEL.get_or_init(|| {
-                    // Only glm-5.3-flash's hyper_connection.cu carries the
-                    // strided contract; probing it for another mHC model
+                    // Only glm-5.3-flash and qwen4_exp hyper_connection.cu carry
+                    // the strided contract; probing it for another mHC model
                     // leaves a permanently-failed row in the boot audit.
                     crate::layers::try_kernel_gated(
-                        self.config.model_type == "glm5_next",
+                        matches!(self.config.model_type.as_str(), "glm5_next" | "qwen4_exp"),
                         self.gpu.as_ref(),
                         "hyper_connection",
                         &crate::layers::ops::hc_kernel_name(

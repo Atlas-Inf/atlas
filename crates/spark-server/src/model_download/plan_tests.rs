@@ -187,3 +187,12 @@ fn a_traversing_name_is_dropped_from_the_plan_not_just_from_wanted() {
     assert!(!names.iter().any(|n| n.contains("..")), "{names:?}");
     assert_eq!(names.len(), 2);
 }
+
+#[test]
+fn qwen4_tokenizer_compat_files_are_included() {
+    assert!(wanted("tokenizer-compat/tokenizer.json"));
+    assert!(wanted("tokenizer-compat/tokenizer_config.json"));
+    assert!(wanted("tokenizer-compat/chat_template.jinja"));
+    assert!(!wanted("tokenizer-compat/config.json"));
+    assert!(!wanted("other-dir/tokenizer.json"));
+}

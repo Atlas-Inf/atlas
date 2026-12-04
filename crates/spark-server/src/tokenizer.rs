@@ -113,6 +113,10 @@ pub struct ChatTokenizer {
     /// MODEL.toml `[behavior].verbatim_prompt`: render as transformers does
     /// (spaced `tojson`, the template's own effort default).
     verbatim_prompt: bool,
+    /// True when the loaded chat template spells disabled reasoning effort as
+    /// `"off"` instead of `"none"` (Qwen4-35B-A3B's `chat_template.jinja`
+    /// accepts only `('xhigh', 'high', 'low', 'off')` and raises on `"none"`).
+    effort_uses_off: bool,
 }
 
 /// One GLM-5 multimodal placeholder after CPU preprocessing. The chat

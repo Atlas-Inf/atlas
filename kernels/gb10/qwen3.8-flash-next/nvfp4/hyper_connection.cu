@@ -2409,3 +2409,28 @@ hc_post_stage_vec(
         *reinterpret_cast<float4*>(out + i) = o;
     }
 }
+
+// Contract the FP32 mHC residual highway `[T, hc, H]` into strided BF16 rows
+// (`out_stride` BF16 elements apart) by stream mean — used by DFlash2 target
+// hidden-state capture on `qwen4_exp` (Qwen4-35B-A3B). Grid: (T, 1, 1),
+// Block: (256, 1, 1).
+extern "C" __global__ void hc_contract_strided(
+    const float* __restrict__ streams,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int hidden_size,
+    const unsigned int hc_mult,
+    const unsigned int out_stride
+) {
+    const unsigned int t = blockIdx.x;
+    const float* row = streams + (size_t)t * hc_mult * hidden_size;
+    __nv_bfloat16* dst = out + (size_t)t * out_stride;
+    const float inv_hc = 1.0f / (float)hc_mult;
+    for (unsigned int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
+        float sum = 0.0f;
+        const float* x = row + d;
+        for (unsigned int i = 0; i < hc_mult; ++i) {
+            sum += x[(size_t)i * hidden_size];
+        }
+        dst[d] = __float2bfloat16(sum * inv_hc);
+    }
+}

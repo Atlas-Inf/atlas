@@ -66,7 +66,8 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
                     "LongcatFlashNgramForCausalLM" => Some("longcat_flash_ngram"),
                     "LongcatFlashForCausalLM" => Some("longcat_flash"),
                     "Qwen4ExpForConditionalGeneration"
-                    | "Qwen3_8FlashNextForConditionalGeneration" => Some("qwen4_exp"),
+                    | "Qwen3_8FlashNextForConditionalGeneration"
+                    | "Qwen4MoeForConditionalGeneration" => Some("qwen4_exp"),
                     "DeepseekV41ForCausalLM" => Some("deepseek_v41"),
                     _ => None,
                 })
@@ -206,7 +207,9 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         // (RadixArk -> qwen4_exp, Inferact -> qwen3_8_flash_next). Their
         // `text_config`s are otherwise IDENTICAL field-for-field, so the
         // alias is the whole difference at the config layer.
-        "qwen4_exp" | "qwen3_8_flash_next" => parse_qwen4_exp(&raw),
+        // `qwen4_moe` is the released Qwen4-35B-A3B MoE checkpoint (same
+        // hybrid GDN + QSA + mHC + PLE + MoE architecture at H=2048, 40L).
+        "qwen4_exp" | "qwen3_8_flash_next" | "qwen4_moe" => parse_qwen4_exp(&raw),
         "m2m_100" | "nllb" => {
             let mut config = ModelConfig::qwen3_next_80b_nvfp4();
             config.model_type = "m2m_100".to_string();
