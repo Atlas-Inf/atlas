@@ -8,9 +8,9 @@ use super::Qwen3AttentionLayer;
 use crate::layer::{
     BatchedAttnMetadata, EmptyLayerState, ForwardContext, LayerState, TransformerLayer,
 };
-use crate::layers::FfnComponent;
 
 mod decode_inner;
+mod dflash_tap;
 mod diag;
 mod multi_seq;
 pub(crate) use multi_seq::{
@@ -204,18 +204,7 @@ impl TransformerLayer for Qwen3AttentionLayer {
         gpu: &dyn GpuBackend,
         stream: u64,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(qsa) = self.qsa.as_ref() else {
-            return Ok(None);
-        };
-        let attn = state
-            .as_any()
-            .downcast_ref::<crate::layer::AttnLayerState>()
-            .ok_or_else(|| anyhow::anyhow!("QSA host layer state is not AttnLayerState"))?;
-        match attn.qsa.as_ref() {
-            Some(st) => Ok(Some(qsa.snapshot_aux(st, gpu, stream)?)),
-            // Sequence never reached this layer's ingest: nothing to carry.
-            None => Ok(None),
-        }
+        state::snapshot_aux_inner(self, state, gpu, stream)
     }
 
     fn snapshot_aux_into(
@@ -248,18 +237,7 @@ impl TransformerLayer for Qwen3AttentionLayer {
         gpu: &dyn GpuBackend,
         stream: u64,
     ) -> Result<()> {
-        let qsa = self
-            .qsa
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("restore_aux: no QSA on this layer"))?;
-        let attn = state
-            .as_any_mut()
-            .downcast_mut::<crate::layer::AttnLayerState>()
-            .ok_or_else(|| anyhow::anyhow!("QSA host layer state is not AttnLayerState"))?;
-        if attn.qsa.is_none() {
-            attn.qsa = Some(qsa.new_seq_state(gpu)?);
-        }
-        qsa.restore_aux(attn.qsa.as_mut().expect("just created"), blob, gpu, stream)
+        state::restore_aux_inner(self, state, blob, gpu, stream)
     }
 
     fn decode(
@@ -432,6 +410,35 @@ impl TransformerLayer for Qwen3AttentionLayer {
         state::free_attention_state(self, gpu, state)
     }
 
+    fn hc_attn_pre_readout(
+        &self,
+        gpu: &dyn GpuBackend,
+        streams: DevicePtr,
+        y_out: DevicePtr,
+        post_out: DevicePtr,
+        comb_out: DevicePtr,
+        scratch: DevicePtr,
+        num_rows: u32,
+        hidden_size: u32,
+        norm_eps: f32,
+        hc_rows: u32,
+        stream: u64,
+    ) -> Result<bool> {
+        self.dflash_hc_pre_readout(
+            gpu,
+            streams,
+            y_out,
+            post_out,
+            comb_out,
+            scratch,
+            num_rows,
+            hidden_size,
+            norm_eps,
+            hc_rows,
+            stream,
+        )
+    }
+
     fn transpose_moe_for_prefill(
         &mut self,
         gpu: &dyn GpuBackend,
@@ -468,14 +475,7 @@ impl TransformerLayer for Qwen3AttentionLayer {
         gpu: &dyn GpuBackend,
         config: &atlas_core::config::ModelConfig,
     ) -> Result<Vec<DevicePtr>> {
-        let mut freed = Vec::new();
-        if let FfnComponent::Moe(moe) = &mut self.ffn {
-            freed.extend(moe.transpose_for_prefill_unified(gpu, config)?);
-        }
-        if let Some(FfnComponent::Moe(moe)) = self.moe_ffn.as_mut() {
-            freed.extend(moe.transpose_for_prefill_unified(gpu, config)?);
-        }
-        Ok(freed)
+        moe_transpose::transpose_moe_for_prefill_unified_inner(self, gpu, config)
     }
 
     fn transpose_moe_for_prefill_hybrid(

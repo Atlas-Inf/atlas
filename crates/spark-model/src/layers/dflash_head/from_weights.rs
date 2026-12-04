@@ -330,12 +330,12 @@ impl BlockDiffusionDraftHead {
             w4a16_gemv_batch16: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch16")?,
             w4a16_gemv_batch32: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch32")?,
             mxfp8_quantize: crate::layers::try_kernel_gated(
-                glm_series,
+                glm_series || target_model_type == "qwen4_exp",
                 gpu,
                 "mxfp8_gemv",
                 "mxfp8_quantize_bf16",
             ),
-            mxfp8_gemv: mxfp8_gemv_kernels(gpu, glm_series),
+            mxfp8_gemv: mxfp8_gemv_kernels(gpu, glm_series || target_model_type == "qwen4_exp"),
         };
 
         // DFlash2 conv geometry, from the checkpoint tensors (one for every conv).

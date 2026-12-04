@@ -346,6 +346,9 @@ impl TransformerModel {
                     ctx: &pass_ctx,
                     stream,
                 };
+                let _no_defer = (self.qwen4_dflash_use_next_pre()
+                    && self.config.dflash_capture_layers.contains(&i))
+                .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
                 layer
                     .prefill_multi(&mut pass)
                     .map_err(|e| anyhow::anyhow!("multi-sequence prefill layer {i}: {e}"))?;
