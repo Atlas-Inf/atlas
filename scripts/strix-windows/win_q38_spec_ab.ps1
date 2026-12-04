@@ -10,7 +10,7 @@
 #   win-plain      no speculation
 #   win-mtp        --speculative --num-drafts 3 --mtp-quantization bf16 --mtp-vocab 100000 (what AMD measured)
 #   win-mtp-exact  win-mtp + --exact-verify + ATLAS_EXACT_VERIFY=1 (verify rows take serial decode's arithmetic)
-#   dflash2        win_serve_dflash2_nvfp4.ps1's DFlash2 (gamma 8, Option B), same sizing
+#   dflash2        win_serve_dflash2_nvfp4.ps1's DFlash2 (gamma 4, Option B), same sizing
 #   linux-plain / linux-mtp / linux-dflash2   serve-amd.sh's settings on main, verbatim (the Linux-validated Qwen3.8 and
 #                  DFlash2 levers: small-M FFN verify twins, W4A16 v1 + DP4A, mid-chunk SSM tail, NVFP4 lm_head, 8 SSM
 #                  slots, prefix caching) -- the candidates for the Windows default
