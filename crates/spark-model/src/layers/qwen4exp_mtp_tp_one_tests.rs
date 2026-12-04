@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Draft TP for ONE sequence (`ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE`): the
+//! Draft TP for ONE sequence (`ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`): the
 //! per-sequence propose the model announced walks the worker's swaps, one
 //! row a position, whatever it does after the announce; a propose it did not
 //! announce (no communicator, a grammar mask) issues none. Mock devices: the
@@ -36,6 +36,7 @@ fn sizes_of(drafts: usize, comm: Option<&Pair>, mask: Option<&[i32]>, split: boo
     let (mut head, _) = head(&gpu, &c);
     if split {
         head.tp = Some(DraftTp::new(&head.draft, c.hidden_size, 0, &gpu).unwrap());
+        head.tp_one = true;
     }
     let buffers = BufferArena::new(&c, 64, 4096, 16, 8, &gpu).unwrap();
     let dispatch = crate::layers::ops::GemmDispatch::defaults();
@@ -123,4 +124,14 @@ fn only_the_switch_announces_a_single_sequence() {
     assert_eq!(head.tp_one_word(&Pair::new(1, 0), 3, false), None, "worker");
     head.tp = None;
     assert_eq!(head.tp_one_word(&comm, 3, false), None, "no split state");
+}
+
+#[test]
+fn the_one_arm_parses_off_batched_and_lone() {
+    assert!(!one::parse_one(None).unwrap());
+    assert!(!one::parse_one(Some(" ")).unwrap());
+    assert!(!one::parse_one(Some("0")).unwrap());
+    assert!(!one::parse_one(Some("1")).unwrap(), "batched proposes only");
+    assert!(one::parse_one(Some("2")).unwrap());
+    assert!(one::parse_one(Some("on")).is_err());
 }

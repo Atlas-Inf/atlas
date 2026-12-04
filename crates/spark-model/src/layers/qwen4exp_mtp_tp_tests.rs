@@ -144,6 +144,10 @@ fn the_switch_parses_on_off_and_refuses_the_rest() {
     assert!(!parse(Some(" ")).unwrap());
     assert!(!parse(Some("0")).unwrap());
     assert!(parse(Some("1")).unwrap());
+    assert!(
+        parse(Some("2")).unwrap(),
+        "2: batched and lone-sequence proposes"
+    );
     assert!(parse(Some("on")).is_err());
 }
 

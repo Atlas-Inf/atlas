@@ -1,31 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Draft TP for a lone sequence (`ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE`): the
+//! Draft TP for a lone sequence (`ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`): the
 //! switch, the announce word of its per-sequence propose and that propose's
 //! run. See `qwen4exp_mtp_tp.rs`; split out for the 500-LoC cap.
 
 use super::*;
 
-/// `ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE`: a lone sequence's propose splits too.
-/// Parsed as the switch it rides on, and refused without it.
+/// `ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`'s lone-sequence arm: `2` on, anything
+/// else the shared parser admits off; invalid values error through `parse`.
+pub fn parse_one(value: Option<&str>) -> Result<bool> {
+    Ok(parse(value)? && value.map(str::trim) == Some("2"))
+}
+
+/// `ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`: a lone sequence's propose splits too.
 pub fn one_requested() -> Result<bool> {
-    let one = parse(
-        std::env::var("ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE")
-            .ok()
-            .as_deref(),
-    )
-    .context("ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE")?;
-    ensure!(
-        !one || requested()?,
-        "ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE=1 needs ATLAS_QWEN4EXP_MTP_DRAFT_TP=1"
-    );
-    Ok(one)
+    parse_one(std::env::var("ATLAS_QWEN4EXP_MTP_DRAFT_TP").ok().as_deref())
 }
 
 impl Qwen4ExpMtpHead {
     /// The announce word of a lone sequence's per-sequence propose of
     /// `drafts` positions over `comm`, when it splits
-    /// (`ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE`): a one-row plan.
+    /// (`ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`): a one-row plan.
     pub(super) fn tp_one_word(
         &self,
         comm: &dyn CommBackend,
@@ -54,7 +49,7 @@ impl Qwen4ExpMtpHead {
         grammar: bool,
         stream: u64,
     ) -> Result<Option<TpRun<'a>>> {
-        if grammar {
+        if !self.tp_one || grammar {
             return Ok(None);
         }
         self.draft_tp_run(comm, gpu, Plan { n: 1, drafts }, stream)

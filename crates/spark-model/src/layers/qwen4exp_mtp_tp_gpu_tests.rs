@@ -96,7 +96,7 @@ fn qwen4exp_mtp_tp_gpu_shards_assemble_to_the_unsplit_head() {
     }
 }
 
-/// `ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE`: at ONE row the two shards, assembled,
+/// `ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`: at ONE row the two shards, assembled,
 /// are the bytes the per-sequence propose's own head writes
 /// ([`DraftHead::project`]: `dense_gemv_bf16` / `w4a16_gemv`), for several
 /// input rows.

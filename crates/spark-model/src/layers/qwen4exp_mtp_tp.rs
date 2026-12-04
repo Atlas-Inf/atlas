@@ -28,12 +28,11 @@
 //! worker builds its draft head from its own (full) LM head exactly as the
 //! head does: the same rows, the same NVFP4 copy.
 //!
-//! One sequence (`ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE=1`, default off, with the
-//! switch above). A lone sequence drafts on the per-sequence propose, which
+//! One sequence (`ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`, with the switch above). A lone sequence drafts on the per-sequence propose, which
 //! no batched propose serves, so on the pair the worker idled through it:
 //! 8.4 ms of a 49.5 ms step at C1 (nsys, 2026-11-15), the draft head 611 us
 //! of each ~1.5 ms position. With it the model announces that propose as a
-//! one-row plan and each position's draft head runs [`TpRun::head`] at one
+//! one-row plan and each position's draft head runs `TpRun::head` at one
 //! row: the scalar `w4a16_gemv_batch{M}` tier (or `dense_gemv_bf16_batchm`),
 //! whose row is `w4a16_gemv`'s (`dense_gemv_bf16`'s) bytes, over half the
 //! rows on each rank. A grammar-masked propose reads the full head and is
@@ -69,13 +68,14 @@ use crate::weight_map::DenseWeight;
 
 const BF16: usize = 2;
 
-/// `ATLAS_QWEN4EXP_MTP_DRAFT_TP`: `1` on; unset, empty or `0` off; anything
-/// else is refused (a typo must not run unsplit on one rank).
+/// `ATLAS_QWEN4EXP_MTP_DRAFT_TP`: `1` splits batched proposes, `2` a lone
+/// sequence's too (`qwen4exp_mtp_tp_one.rs`); unset, empty or `0` off;
+/// anything else is refused (a typo must not run unsplit on one rank).
 pub fn parse(value: Option<&str>) -> Result<bool> {
     match value.map(str::trim) {
         None | Some("") | Some("0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(other) => bail!("ATLAS_QWEN4EXP_MTP_DRAFT_TP must be 0 or 1, got '{other}'"),
+        Some("1") | Some("2") => Ok(true),
+        Some(other) => bail!("ATLAS_QWEN4EXP_MTP_DRAFT_TP expected 0, 1 or 2, got '{other}'"),
     }
 }
 
@@ -263,7 +263,7 @@ impl Qwen4ExpMtpHead {
         if self.tp_one {
             tracing::info!(
                 "qwen4_exp MTP draft TP: a lone sequence's propose splits its draft head too \
-                 (ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE=1)"
+                 (ATLAS_QWEN4EXP_MTP_DRAFT_TP=2)"
             );
         }
         tracing::info!(

@@ -159,7 +159,7 @@ pub struct Qwen4ExpMtpHead {
     /// `ATLAS_QWEN4EXP_MTP_DRAFT_TP`: the worker projects half of the draft
     /// head of each batched propose the model announces (`draft_tp`).
     tp: Option<draft_tp::DraftTp>,
-    /// `ATLAS_QWEN4EXP_MTP_DRAFT_TP_ONE`: a lone sequence's propose is
+    /// `ATLAS_QWEN4EXP_MTP_DRAFT_TP=2`: a lone sequence's propose is
     /// announced and split too.
     tp_one: bool,
     /// `ATLAS_QWEN4EXP_MTP_ABSORB` (`qwen4exp_mtp_absorb.rs`).
