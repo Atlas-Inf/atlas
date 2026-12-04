@@ -240,12 +240,13 @@ fn moe_persist_marker_lookup_resolves_or_is_declared_on_every_moe_target() {
         "MoE targets with an undeclared unresolvable marker lookup:\n{}",
         violations.join("\n")
     );
-    // Non-vacuity guards: the marker must ship on at least the flash-next
-    // target, and the declaration arm must be exercised broadly — a wiped
-    // issuer set or a dropped module would otherwise pass silently.
+    // Non-vacuity guards: the marker must ship on the qwen4_exp MoE targets
+    // sharing qwen3.8-flash-next's kernels (qwen3.8-flash-next + qwen4-35b-a3b),
+    // and the declaration arm must be exercised broadly — a wiped issuer set or
+    // a dropped module would otherwise pass silently.
     assert_eq!(
-        by_presence, 1,
-        "only qwen3.8-flash-next ships moe_persist_marker (saw {by_presence})"
+        by_presence, 2,
+        "only qwen3.8-flash-next and qwen4-35b-a3b ship moe_persist_marker (saw {by_presence})"
     );
     assert!(
         by_declaration >= 10,
