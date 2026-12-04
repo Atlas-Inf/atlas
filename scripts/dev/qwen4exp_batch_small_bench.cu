@@ -245,14 +245,16 @@ static void gdn_io(const GdnShape& s, GdnIo& io, u32 rows) {
     io.conv_out.alloc(qkvz_dim(s));
 }
 
-struct GdnKernels { CUfunction ba, conv, rec, norm, fused, rows; };
+struct GdnKernels { CUfunction ba, conv, rec, norm, fused, rows, fused_r2, rows_r2; };
 static GdnKernels gdn_kernels() {
     return {mod("ssm_preprocess").fn("dense_gemv_ba_gates"),
             mod("causal_conv1d").fn("causal_conv1d_update_l2norm_f32"),
             mod("gated_delta_rule").fn("gated_delta_rule_decode_f32"),
             mod("rms_norm").fn("gated_rms_norm_f32_input_sigmoid"),
             mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_decode_fused"),
-            mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_decode_fused_rows")};
+            mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_decode_fused_rows"),
+            mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_decode_fused_r2"),
+            mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_decode_fused_rows_r2")};
 }
 
 // Sequence r's four-kernel chain (ssm_batched_recurrent.rs's per-sequence loop).
@@ -292,7 +294,7 @@ static void gdn_fused(const GdnKernels& k, const GdnShape& s, const GdnWeights& 
         .add(w.a_log.p).add(w.dt_bias.p).add(gates).add(gates + s.nv).add(qkv + conv_dim(s))
         .add(w.norm_w.p).add(io.out.p + (size_t)r * s.nv * D).add(s.nk).add(s.nv).add(hid).add(d)
         .add(l2).add(eps);
-    launch(k.fused, dim3(s.nv), dim3(128), 0, a, g_s);
+    launch(s.nv == 2 * s.nk ? k.fused_r2 : k.fused, dim3(s.nv), dim3(128), 0, a, g_s);
 }
 
 struct RowStates { float* h[ROWS_MAX]; float* conv[ROWS_MAX]; };
@@ -310,7 +312,7 @@ static void gdn_rows(const GdnKernels& k, const GdnShape& s, const GdnWeights& w
         .add(w.ba_w.p).add(w.a_log.p).add(w.dt_bias.p).add(gates).add(w.norm_w.p)
         .add(io.out.p + (size_t)first * s.nv * D).add(s.nk).add(s.nv).add(hid).add(d).add(stride)
         .add(l2).add(eps);
-    launch(k.rows, dim3(s.nv, count), dim3(128), 0, a, g_s);
+    launch(s.nv == 2 * s.nk ? k.rows_r2 : k.rows, dim3(s.nv, count), dim3(128), 0, a, g_s);
 }
 static void gdn_rows_all(const GdnKernels& k, const GdnShape& s, const GdnWeights& w,
                          std::vector<GdnSeq>& seqs, GdnIo& io, u32 rows) {
@@ -836,6 +838,8 @@ int main(int argc, char** argv) {
         blend_check();
         gdn_check(tp2, steps);
         gdn_check(tp1, steps);
+        gdn_check({8, 16, "Qwen4 TP2 8k/16v"}, steps);
+        gdn_check({16, 32, "Qwen4 TP1 16k/32v"}, steps);
         verify_check(tp2, steps);
         verify_check(tp1, steps);
         hc_rows_check();

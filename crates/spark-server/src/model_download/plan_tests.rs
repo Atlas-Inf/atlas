@@ -192,6 +192,10 @@ fn a_traversing_name_is_dropped_from_the_plan_not_just_from_wanted() {
 
 #[test]
 fn qwen4_tokenizer_compat_files_are_included() {
+    assert!(wanted("tiktoken.model"));
+    assert!(wanted("encoding_qwen4.py"));
+    assert!(wanted("tokenization_qwen4.py"));
+    assert!(wanted("qwen4_detector.py"));
     assert!(wanted("tokenizer-compat/tokenizer.json"));
     assert!(wanted("tokenizer-compat/tokenizer_config.json"));
     assert!(wanted("tokenizer-compat/chat_template.jinja"));

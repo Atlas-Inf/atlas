@@ -398,6 +398,36 @@ qwen4exp_gdn_decode_fused(
                   l2_eps, eps);
 }
 
+// Qwen4-35B-A3B's two value heads per key head. `qdf_gdn_block` derives the
+// key head from the runtime ratio; only the cluster width is compile-time.
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_decode_fused_r2(
+    float* __restrict__ h_state,
+    float* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ ba_in,
+    const __nv_bfloat16* __restrict__ ba_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gate_out,
+    float* __restrict__ beta_out,
+    const __nv_bfloat16* __restrict__ z_gate,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int ba_k,
+    const unsigned int head_dim,
+    const float l2_eps,
+    const float eps
+) {
+    atlas_pdl_enter();
+    qdf_gdn_block(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias, gate_out,
+                  beta_out, z_gate, norm_w, out, num_k_heads, num_v_heads, ba_k, head_dim,
+                  l2_eps, eps);
+}
+
 // ── qwen4exp_gdn_decode_fused_rows (ATLAS_QWEN4EXP_BATCH_SMALL) ──
 //
 // The fused step for up to QDF_ROWS_MAX independent sequences in one launch,
@@ -432,6 +462,36 @@ qwen4exp_gdn_decode_fused_rows(
     float* __restrict__ gates,                 // [rows, 2 * nv]: gate | beta
     const __nv_bfloat16* __restrict__ norm_w,  // [128]
     __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int ba_k,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    const unsigned int r = blockIdx.y;
+    const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
+    const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
+    float* g = gates + 2ull * r * num_v_heads;
+    qdf_gdn_block(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
+                  ba_w, a_log, dt_bias, g, g + num_v_heads, qkv + conv_dim, norm_w,
+                  out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads, num_v_heads,
+                  ba_k, head_dim, l2_eps, eps);
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_decode_fused_rows_r2(
+    const __grid_constant__ QdfRowStates states,
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ ba_in,
+    const __nv_bfloat16* __restrict__ ba_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gates,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
     const unsigned int num_k_heads,
     const unsigned int num_v_heads,
     const unsigned int ba_k,
