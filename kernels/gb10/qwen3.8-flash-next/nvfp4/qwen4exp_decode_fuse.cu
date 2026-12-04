@@ -549,9 +549,8 @@ struct QdfVerifyRows {
     QdfVerifySeq seq[QDF_ROWS_MAX];
 };
 
-extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
-qwen4exp_gdn_verify_fused_rows(
-    const __grid_constant__ QdfVerifyRows rows,
+__device__ __forceinline__ void qdf_verify_fused_rows_body(
+    const QdfVerifyRows& rows,
     const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
     const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
     const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
@@ -627,6 +626,42 @@ qwen4exp_gdn_verify_fused_rows(
     }
 }
 
+extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_verify_fused_rows(
+    const __grid_constant__ QdfVerifyRows rows,
+    const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_verify_fused_rows_body(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_verify_fused_rows_r2(
+    const __grid_constant__ QdfVerifyRows rows,
+    const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_verify_fused_rows_body(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
+}
+
 // ── qwen4exp_gdn_verify_defer_rows + qwen4exp_gdn_commit_layers ──
 // (ATLAS_QWEN4EXP_EXACT_DEFER)
 //
@@ -677,9 +712,8 @@ struct QdfDeferRows {
     QdfDeferSeq seq[QDF_ROWS_MAX];
 };
 
-extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
-qwen4exp_gdn_verify_defer_rows(
-    const __grid_constant__ QdfDeferRows rows,
+__device__ __forceinline__ void qdf_verify_defer_rows_body(
+    const QdfDeferRows& rows,
     const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
     const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
     const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
@@ -765,6 +799,42 @@ qwen4exp_gdn_verify_defer_rows(
     }
 }
 
+extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_verify_defer_rows(
+    const __grid_constant__ QdfDeferRows rows,
+    const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_verify_defer_rows_body(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_verify_defer_rows_r2(
+    const __grid_constant__ QdfDeferRows rows,
+    const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_verify_defer_rows_body(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
+}
+
 // One GDN layer of one sequence for the commit: its live state (H0 and the
 // windows, updated in place) and what the deferred verify staged for it.
 struct QdfCommitLayer {
@@ -782,9 +852,8 @@ struct QdfCommitLayers {
 };
 
 // Grid: (num_v_heads, layers, 1) with clusters of QDF_REPEAT; block QDF_D.
-extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
-qwen4exp_gdn_commit_layers(
-    const __grid_constant__ QdfCommitLayers layers,
+__device__ __forceinline__ void qdf_commit_layers_body(
+    const QdfCommitLayers& layers,
     const unsigned int n_tokens,               // the accepted prefix, 1..k
     const unsigned int num_k_heads,
     const unsigned int num_v_heads,
@@ -836,6 +905,30 @@ qwen4exp_gdn_commit_layers(
     for (int j = 0; j < QDF_D; j++) {
         L.h[head + j * QDF_D + tid] = H_reg[j];
     }
+}
+
+extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_commit_layers(
+    const __grid_constant__ QdfCommitLayers layers,
+    const unsigned int n_tokens,               // the accepted prefix, 1..k
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const float l2_eps
+) {
+    qdf_commit_layers_body(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_commit_layers_r2(
+    const __grid_constant__ QdfCommitLayers layers,
+    const unsigned int n_tokens,               // the accepted prefix, 1..k
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const float l2_eps
+) {
+    qdf_commit_layers_body(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
 }
 
 // ── moe_blend_hc_post ──

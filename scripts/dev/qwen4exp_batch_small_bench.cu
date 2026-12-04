@@ -476,7 +476,9 @@ static std::vector<float> gate_rows(size_t n) {
 
 static bool verify_check(const GdnShape& s, int steps) {
     const GdnKernels k = gdn_kernels();
-    CUfunction vk = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_verify_fused_rows");
+    CUfunction vk = mod("qwen4exp_decode_fuse")
+                        .fn(s.nv == 2 * s.nk ? "qwen4exp_gdn_verify_fused_rows_r2"
+                                            : "qwen4exp_gdn_verify_fused_rows");
     GdnWeights w;
     gdn_weights(s, w);
     int bad = 0;
@@ -636,7 +638,9 @@ static void gdn_time(const GdnShape& s) {
 
 static void verify_time(const GdnShape& s) {
     const GdnKernels k = gdn_kernels();
-    CUfunction vk = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_verify_fused_rows");
+    CUfunction vk = mod("qwen4exp_decode_fuse")
+                        .fn(s.nv == 2 * s.nk ? "qwen4exp_gdn_verify_fused_rows_r2"
+                                            : "qwen4exp_gdn_verify_fused_rows");
     const u32 NMAX = 8;
     std::vector<GdnWeights> ws(LAYERS);
     std::vector<std::vector<VerifySeq>> seqs(LAYERS, std::vector<VerifySeq>(NMAX));
@@ -842,6 +846,8 @@ int main(int argc, char** argv) {
         gdn_check({16, 32, "Qwen4 TP1 16k/32v"}, steps);
         verify_check(tp2, steps);
         verify_check(tp1, steps);
+        verify_check({8, 16, "Qwen4 TP2 8k/16v"}, steps);
+        verify_check({16, 32, "Qwen4 TP1 16k/32v"}, steps);
         hc_rows_check();
         printf("%s\n", g_fail ? "FAIL" : "PASS");
         return g_fail ? 1 : 0;
