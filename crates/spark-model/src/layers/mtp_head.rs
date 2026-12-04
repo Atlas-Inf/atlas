@@ -113,6 +113,16 @@ enum ProjectionWeight {
     Bf16(DenseWeight),
 }
 
+/// See `MtpHead::moe_bf16_fused`.
+#[derive(Clone, Copy)]
+struct MtpBf16FusedMoe {
+    gate_ptrs: DevicePtr,
+    up_ptrs: DevicePtr,
+    down_ptrs: DevicePtr,
+    gate_up_k: KernelHandle,
+    silu_down_k: KernelHandle,
+}
+
 /// Per-sequence MTP proposer state.
 pub struct MtpProposerState {
     /// Block table for MTP's own KV cache.
@@ -235,6 +245,11 @@ pub struct MtpHead {
     lightning: bool,
     /// Shared-expert intermediate for Lightning (3712). Routed uses moe_intermediate.
     shared_inter: u32,
+    /// BF16 head: the routed experts' device pointer tables and the fused
+    /// shared-expert kernels the target's BF16 MoE runs (`moe/forward.rs`),
+    /// so a draft's MoE needs no host sync, no expert-id readback and no
+    /// host-looped GEMVs. `None` keeps the per-expert loop.
+    moe_bf16_fused: Option<MtpBf16FusedMoe>,
     relu2_k: KernelHandle,
     /// Batched BF16 GEMM for the drafter-prefill pass (0 when absent).
     dense_gemm_k: KernelHandle,
