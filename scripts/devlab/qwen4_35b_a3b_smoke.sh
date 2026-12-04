@@ -7,6 +7,15 @@
 #   default arms: base-tuned mtp1-tuned mtp3-tuned dflash2-tuned dflash2-fp4-tuned prof-k8
 set -uo pipefail
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
+# Some ephemeral runners mount /mnt/scratch/cache/hf read-only to the runner user;
+# fall back to a writable cache under $RUNNER_TEMP (or /mnt/scratch) when needed.
+if [ -n "${HF_HOME:-}" ] && ! ( mkdir -p "$HF_HOME/hub" 2>/dev/null && [ -w "$HF_HOME/hub" ] ); then
+  for cand in "${RUNNER_TEMP:-/tmp}/hf-cache" "$PWD/.hf-cache"; do
+    if mkdir -p "$cand/hub" 2>/dev/null && [ -w "$cand/hub" ]; then
+      export HF_HOME="$cand"; break
+    fi
+  done
+fi
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib_engines.sh"; pyhf
 ARMS=("$@")
 [ ${#ARMS[@]} -eq 0 ] && ARMS=(base-tuned mtp1-tuned mtp3-tuned dflash2-tuned dflash2-fp4-tuned prof-k8)
