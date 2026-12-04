@@ -1336,7 +1336,7 @@ extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec(
 }
 
 #ifndef HC_V_DOWN_DN8
-#define HC_V_DOWN_DN8 1u
+#define HC_V_DOWN_DN8 2u
 #endif
 
 // `hc_pre_down_vec` for num_tokens 5..HC_V_MAX (host checks); same grid.
@@ -1625,7 +1625,7 @@ extern "C" __global__ void __launch_bounds__(128) hc_pre_finish_vec_rows(
 #define HC_V_WIDE_DOWN_UNROLL 4u
 #endif
 #ifndef HC_V_WIDE_DOWN_DN
-#define HC_V_WIDE_DOWN_DN 1u
+#define HC_V_WIDE_DOWN_DN 2u
 #endif
 // Grid: (ceil((rank + hc) * 32 / HC_V_WIDE_DOWN_CPT / block),
 //        ceil(num_tokens / HC_V_WIDE_G), 1).

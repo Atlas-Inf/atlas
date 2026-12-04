@@ -186,9 +186,11 @@ impl BlockDiffusionDraftHead {
 
     /// A twin of every conv's `kernel_projection` (`ATLAS_DFLASH_CONV_TWIN`).
     fn install_conv_twins(&mut self, gpu: &dyn GpuBackend, kind: ConvTwinKind) -> Result<()> {
-        if kind == ConvTwinKind::Nvfp4 && crate::layers::w4a16_gemv_tiers::tc_kernel(8).0 == 0 {
+        let tiers = crate::layers::w4a16_gemv_tiers::tc_kernel(8).0 != 0
+            || self.kernels.w4a16_gemv_batch8.0 != 0;
+        if kind == ConvTwinKind::Nvfp4 && !tiers {
             tracing::warn!(
-                "ATLAS_DFLASH_CONV_TWIN=nvfp4 without the tensor-core w4a16 tiers \
+                "ATLAS_DFLASH_CONV_TWIN=nvfp4 without the tensor-core or scalar w4a16 tiers \
                  (ATLAS_W4A16_TC=1): the convs keep reading BF16"
             );
         }
@@ -254,7 +256,7 @@ impl BlockDiffusionDraftHead {
         stream: u64,
     ) -> Result<()> {
         let served = match conv.twin.as_ref() {
-            Some(ConvTwin::Nvfp4(w)) => self.nvfp4_tc_rows(gpu, w, input, out, m, n, k, stream)?,
+            Some(ConvTwin::Nvfp4(w)) => self.nvfp4_rows(gpu, w, input, out, m, n, k, stream)?,
             Some(ConvTwin::Mxfp8(w)) => self.mxfp8_rows(gpu, w, input, out, m, n, k, stream)?,
             None => false,
         };
@@ -287,9 +289,8 @@ impl BlockDiffusionDraftHead {
         gpu.synchronize(stream)
     }
 
-    /// Context projection `out[n, n_out] = input[n, k] · Wᵀ` for the twin at
-    /// `which` (0 = `fc`, 1 = fused K/V) of up to 32 rows on the tensor-core
-    /// tiers, else the BF16 `w`.
+    /// Context projection `out[n, n_out] = input[n, k] · Wᵀ` for twin `which`
+    /// (0 = `fc`, 1 = fused K/V), up to 32 rows on the NVFP4 tiers, else `w`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ctx_projection(
         &self,
@@ -305,7 +306,7 @@ impl BlockDiffusionDraftHead {
     ) -> Result<()> {
         if m <= 32
             && let Some(q4) = self.twins.ctx_q4.as_ref()
-            && self.nvfp4_tc_rows(gpu, &q4[which], input, out, m, n, k, stream)?
+            && self.nvfp4_rows(gpu, &q4[which], input, out, m, n, k, stream)?
         {
             return Ok(());
         }
@@ -358,8 +359,7 @@ impl BlockDiffusionDraftHead {
     ) -> Result<()> {
         let (vocab, h) = (self.vocab_size as u32, self.hidden_size as u32);
         if let Some(q4) = self.twins.lm_head_q4.as_ref()
-            && (self.nvfp4_tc_rows(gpu, q4, input, out, rows, vocab, h, stream)?
-                || self.project_head_q4_batchm(gpu, q4, input, out, rows, vocab, h, stream)?)
+            && self.nvfp4_rows(gpu, q4, input, out, rows, vocab, h, stream)?
         {
             return Ok(());
         }

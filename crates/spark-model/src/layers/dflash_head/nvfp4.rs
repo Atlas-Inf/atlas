@@ -294,20 +294,38 @@ impl BlockDiffusionDraftHead {
         self.drafter_dense_gemm(gpu, src, w_bf16, dst, m, n_out, k_in, stream)
     }
 
-    /// `project_head`'s scalar-tier fallback for targets without the
-    /// tensor-core tiers (`ATLAS_DFLASH_NVFP4_HEAD=1` on strix-hip): `rows`
-    /// in pieces of up to 16 through `w4a16_gemv_batch{4,8,16}`. `Ok(false)`
-    /// (nothing launched) when any piece's kernel is not resolved.
+    /// An NVFP4 twin's `out[m, n] = input[m, k] · Wᵀ`: the tensor-core
+    /// tiers first, then the scalar `w4a16_gemv_batch{4,8,16}` pieces.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn project_head_q4_batchm(
+    pub(super) fn nvfp4_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        w: &QuantizedWeight,
+        input: DevicePtr,
+        out: DevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
+        stream: u64,
+    ) -> Result<bool> {
+        Ok(self.nvfp4_tc_rows(gpu, w, input, out, m, n, k, stream)?
+            || self.nvfp4_scalar_rows(gpu, w, input, out, m, n, k, stream)?)
+    }
+
+    /// The scalar-tier fallback for NVFP4 twins on targets without the
+    /// tensor-core tiers (strix-hip): `rows` in pieces of up to 16 through
+    /// `w4a16_gemv_batch{4,8,16}`. `Ok(false)` (nothing launched) when any
+    /// piece's kernel is not resolved.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nvfp4_scalar_rows(
         &self,
         gpu: &dyn GpuBackend,
         q4: &QuantizedWeight,
         input: DevicePtr,
         out: DevicePtr,
         rows: u32,
-        vocab: u32,
-        h: u32,
+        n: u32,
+        k: u32,
         stream: u64,
     ) -> Result<bool> {
         let kernel = |m: u32| match m {
@@ -326,12 +344,12 @@ impl BlockDiffusionDraftHead {
             ops::w4a16_gemv_batchm(
                 gpu,
                 kernel(m),
-                input.offset(first as usize * h as usize * 2),
+                input.offset(first as usize * k as usize * 2),
                 q4,
-                out.offset(first as usize * vocab as usize * 2),
+                out.offset(first as usize * n as usize * 2),
                 m,
-                vocab,
-                h,
+                n,
+                k,
                 stream,
             )?;
         }
