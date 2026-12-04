@@ -39,6 +39,15 @@ pub enum NgramTable {
         row_base: u64,
         rows_total: u64,
     },
+    /// Whole FP8-E4M3 PLE table held directly on device (`ATLAS_PLE_RESIDENT=1`)
+    /// with a single per-tensor f32 scale (e.g. Qwen4-35B-A3B-NVFP4's 20 GB table).
+    #[cfg(feature = "cuda")]
+    ResidentFp8 {
+        rows: spark_runtime::gpu::DevicePtr,
+        scale: f32,
+        row_base: u64,
+        rows_total: u64,
+    },
 }
 
 impl NgramTable {
