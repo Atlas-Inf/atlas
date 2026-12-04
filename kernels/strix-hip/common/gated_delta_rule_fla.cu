@@ -24,6 +24,15 @@
 // acc[e]→C[2e+(lane>>4)][lane&15].
 typedef __bf16 v16bf __attribute__((ext_vector_type(16)));
 typedef float  v8f   __attribute__((ext_vector_type(8)));
+#if defined(__SCALE__)
+typedef short atlas_v16i16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f atlas_wmma_bf16_w32(v16bf a, v16bf b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(atlas_v16i16, a), __builtin_bit_cast(atlas_v16i16, b), c);
+}
+#else
+#define atlas_wmma_bf16_w32(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32((a), (b), (c))
+#endif
 
 #define K_DIM 128
 #define V_DIM 128
@@ -180,7 +189,7 @@ gated_delta_rule_recompute_wu(
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
                     bfrag[k] = (__bf16)(float)sk[(tc + (lane & 15)) * K_DIM + kb + k];
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++)
@@ -541,7 +550,7 @@ gated_delta_rule_chunk_fwd_o(
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
                     bfrag[k] = (__bf16)(float)sk[(tc + (lane & 15)) * K_DIM + kb + k];
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++) {
@@ -573,7 +582,7 @@ gated_delta_rule_chunk_fwd_o(
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
                     bfrag[k] = (__bf16)(float)Sb[(kb + k) * V_DIM + tc + (lane & 15)];
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++)
@@ -609,7 +618,7 @@ gated_delta_rule_chunk_fwd_o(
                         ? (__bf16)(float)
                             uc_in[base * CHUNK * V_DIM + (kb + k) * v_dim + tc + (lane & 15)]
                         : (__bf16)0.0f;
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++) {
