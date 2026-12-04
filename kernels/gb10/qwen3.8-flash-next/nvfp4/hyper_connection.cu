@@ -911,9 +911,10 @@ extern "C" __global__ void hc_pre_stage_bf16(
 // partials; `normed` is `(v * rms) * (1 + w)` rounded to BF16 as there.
 //
 // In place on the highway: each element is read and then written by one
-// thread. Grid: (T, 1, 1), Block: (1024, 1, 1). Host checks: H <= 4 * 1024,
-// hc <= QHC_MAX_MULT.
-#define QHC_PS_DPT 4u
+// thread. Grid: (T, 1, 1), Block: (1024, 1, 1). Host checks: H <= 5 * 1024,
+// hc <= QHC_MAX_MULT. Depth 5 covers the dense backbone's H = 5120 (Qwen4-35B);
+// iterations past H are dead, so output is bit-identical at H <= 4096.
+#define QHC_PS_DPT 5u
 
 extern "C" __global__ void __launch_bounds__(QHC_WBLOCK, 1) hc_post_stage_bf16(
     const __nv_bfloat16* __restrict__ block_out, // [T, H]
