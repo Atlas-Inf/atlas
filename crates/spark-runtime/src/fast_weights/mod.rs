@@ -287,6 +287,9 @@ impl WeightLoader for FastSafetensorsLoader {
             .and_then(|r| {
                 r.inspect_err(|e| tracing::warn!("pinned upload unavailable ({e:#}); copier path"))
                     .ok()
+            })
+            .filter(|up| {
+                !self.try_direct_io || shard_files.first().is_none_or(|p| up.supports_direct_io(p))
             });
 
         // Index entries grouped by the shard path they name, ONCE, keyed by

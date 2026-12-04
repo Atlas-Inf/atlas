@@ -35,11 +35,16 @@ BIN="${ATLAS_BIN:-$TARGET_DIR/release/spark}"
 
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
 # Small-M FFN GEMMs (M <= 64: DFlash / MTP verify blocks) take the m128 dispatch, which on
-# gfx1151 routes to the bit-identical-to-m128_f16a m32 / m64 twins (#354, #359, #367), instead of
-# the GB10-tuned BF16 w4a16_gemm_t / _k64 small-M arm. DevLab runner, 27B DFlash2 C4: 26.1 ->
-# 30.7 tok/s (runs 43649011843 / 43649009330). Changes numerics (F16 vs BF16 dequant), so it is
-# gated by ST-995. ATLAS_FFN_SMALLM=1 restores the small-M arm.
-export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-0}"
+# gfx1151 strix-hip routes to the bit-identical-to-m128_f16a m32 / m64 twins (#354, #359, #367),
+# instead of the GB10-tuned BF16 w4a16_gemm_t / _k64 small-M arm. DevLab runner, 27B DFlash2 C4:
+# 26.1 -> 30.7 tok/s (runs 43649011843 / 43649009330). On `strix` (SCALE), m128 is the CUDA
+# kernel which spills heavily on gfx1151, so default to small-M=1 there (12.0s -> 7.8s TTFT).
+# Explicit ATLAS_FFN_SMALLM always wins.
+if [ "$HW" = "strix" ]; then
+  export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-1}"
+else
+  export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-0}"
+fi
 export ATLAS_W4A16_VARIANT=v1     # BF16-MMA NVFP4 GEMM (SCALE device FP8 encode is broken on gfx1151)
 # ATLAS_W4A16_DP4A is ON BY DEFAULT in current source (the int8-DP4A decode
 # GEMV arm is accuracy-validated: 995-row bfcl-subset 83.02/80.41, 511/511
@@ -141,9 +146,16 @@ if [ "$HW" = "strix-hip" ]; then
   export PATH="$ROCM_HOME/bin:$PATH"
   export LD_LIBRARY_PATH="${SHIM:-}:$ROCM_HOME/lib:${LD_LIBRARY_PATH:-}"
 else
-  : "${SCALE_HOME:=$HOME/scale171/scale-1.7.1-Linux}"
-  # SCALE libs FIRST so /opt/rocm cannot shadow the fixed libhsa-runtime64 (the
-  # gfx1151 queue-create fix lives in SCALE 1.7.1's bundled ROCm 7.2.3):
+  if [ -z "${SCALE_HOME:-}" ]; then
+    for cand in $(ls -d "$HOME"/scale*/scale-*-Linux /opt/scale/scale-*-Linux /opt/scale 2>/dev/null | sort -r); do
+      if [ -f "$cand/bin/scaleenv" ] && [ -d "$cand/targets/gfx1151" ]; then
+        SCALE_HOME="$cand"
+        break
+      fi
+    done
+    : "${SCALE_HOME:=$HOME/scale171/scale-1.7.1-Linux}"
+  fi
+  # SCALE libs FIRST so /opt/rocm cannot shadow SCALE's bundled HSA runtime:
   export LD_LIBRARY_PATH="$SCALE_HOME/targets/gfx1151/lib:$SCALE_HOME/lib"
   export PATH="$SCALE_HOME/targets/gfx1151/bin:$PATH"
 fi
@@ -243,7 +255,7 @@ exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --max-seq-len "$MAX_SEQ_LEN" \
   --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
   --gpu-memory-utilization "$GPU_UTIL" \
-  --kv-cache-dtype bf16 --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
+  --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
   "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" \
   --ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL" \
   $ALLOW_FALLBACKS \

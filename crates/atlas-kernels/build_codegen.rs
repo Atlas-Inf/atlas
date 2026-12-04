@@ -330,14 +330,11 @@ pub(super) fn find_scale_dir() -> PathBuf {
     }
 
     let home = env::var("HOME").unwrap_or_default();
-    let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from(&home).join("scale17/scale-1.7.0-Linux"),
-        PathBuf::from(&home).join("scale/scale-1.7.0-Linux"),
-        PathBuf::from("/opt/scale/scale-1.7.0-Linux"),
-        PathBuf::from("/opt/scale"),
-    ];
+    let mut discovered: Vec<PathBuf> = Vec::new();
     // Shallow scan: a `scale*-Linux` dir directly under $HOME, ~/scale*,
-    // or /opt (covers version drift without hardcoding the version).
+    // or /opt (covers version drift without hardcoding the version). Sort in
+    // reverse so newer releases (e.g. scale-1.8.0-Linux > scale-1.7.1-Linux)
+    // win deterministically when multiple toolchains coexist.
     for base in [PathBuf::from(&home), PathBuf::from("/opt")] {
         if let Ok(rd) = std::fs::read_dir(&base) {
             for e in rd.flatten() {
@@ -345,7 +342,7 @@ pub(super) fn find_scale_dir() -> PathBuf {
                 if p.is_dir() {
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     if name.starts_with("scale") {
-                        candidates.push(p.clone());
+                        discovered.push(p.clone());
                         // one level down: ~/scaleNN/scale-<ver>-Linux
                         if let Ok(inner) = std::fs::read_dir(&p) {
                             for ie in inner.flatten() {
@@ -357,7 +354,7 @@ pub(super) fn find_scale_dir() -> PathBuf {
                                         .map(|n| n.starts_with("scale"))
                                         .unwrap_or(false)
                                 {
-                                    candidates.push(ip);
+                                    discovered.push(ip);
                                 }
                             }
                         }
@@ -366,6 +363,15 @@ pub(super) fn find_scale_dir() -> PathBuf {
             }
         }
     }
+    discovered.sort();
+    discovered.reverse();
+    let mut candidates: Vec<PathBuf> = discovered;
+    candidates.extend([
+        PathBuf::from("/opt/scale"),
+        PathBuf::from(&home).join("scale/scale-1.7.0-Linux"),
+        PathBuf::from(&home).join("scale17/scale-1.7.0-Linux"),
+        PathBuf::from("/opt/scale/scale-1.7.0-Linux"),
+    ]);
     for c in &candidates {
         if is_scale_root(c) {
             return c.clone();

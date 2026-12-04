@@ -12,10 +12,11 @@
 //! before the next: on GB10 that loaded Qwen3.8-27B's 18.8 GB in 3.05 s
 //! (6.2 GB/s), against ~10.5 GB/s the NVMe gives these files' O_DIRECT reads.
 
-use super::direct_io::{O_DIRECT_ALIGN, aligned_window, pread_window};
+use super::direct_io::{O_DIRECT_ALIGN, aligned_window, open_direct, pread_window};
 use crate::gpu::{DevicePtr, GpuBackend};
 use anyhow::{Result, anyhow};
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -90,6 +91,34 @@ impl<'g> PinnedUploader<'g> {
             me.slots.push(Slot { buf, stream });
         }
         Ok(me)
+    }
+
+    /// Probe whether `O_DIRECT` `pread` accepts this backend's page-locked
+    /// buffers. Some GPU runtimes (e.g. SCALE 1.8's `shoulder` HSA pinned host
+    /// memory) back `cuMemHostAlloc` with non-page-cache mappings that Linux's
+    /// `O_DIRECT` `get_user_pages` rejects with `EFAULT`, whereas `posix_memalign`
+    /// (`ShardReaders`) succeeds with `O_DIRECT` on the same file.
+    ///
+    /// Returns `false` only when `O_DIRECT` opens `sample_path` and a single
+    /// 4 KiB `pread` into slot 0 fails with `EFAULT`; callers then drop the
+    /// uploader and stay on `O_DIRECT` via `ShardReaders`.
+    pub(super) fn supports_direct_io(&self, sample_path: &Path) -> bool {
+        let Ok(file) = open_direct(sample_path) else {
+            return true;
+        };
+        let Some(slot) = self.slots.first() else {
+            return true;
+        };
+        // SAFETY: `slot.buf` is a valid page-aligned buffer of `self.buf_len >= O_DIRECT_ALIGN`
+        // bytes, and no worker threads are running yet.
+        let ok = unsafe { probe_direct_pread_fd(file.as_raw_fd(), slot.buf as *mut u8) };
+        if !ok {
+            tracing::warn!(
+                "O_DIRECT pread rejected pinned host staging buffer (EFAULT); \
+                 falling back to aligned O_DIRECT copier path"
+            );
+        }
+        ok
     }
 
     /// Read every tensor `(file_off, len)` from `fd` into the device memory
@@ -195,6 +224,19 @@ impl Drop for PinnedUploader<'_> {
             let _ = self.gpu.free_host_pinned(slot.buf as *mut u8, self.buf_len);
         }
     }
+}
+
+/// Issue a single aligned 4 KiB `pread` from `fd` into `buf` and report
+/// whether the kernel accepted the buffer address (returns `false` only on
+/// `EFAULT`).
+///
+/// # Safety
+/// `buf` must be writable for at least `O_DIRECT_ALIGN` bytes (or intentionally
+/// unmapped/invalid in tests checking the `EFAULT` branch), and `fd` must be
+/// an open file descriptor.
+unsafe fn probe_direct_pread_fd(fd: RawFd, buf: *mut u8) -> bool {
+    let ret = unsafe { libc::pread(fd, buf as *mut libc::c_void, O_DIRECT_ALIGN, 0) };
+    !(ret < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT))
 }
 
 #[cfg(all(test, unix))]
