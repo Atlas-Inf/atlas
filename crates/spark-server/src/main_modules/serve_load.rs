@@ -484,6 +484,9 @@ pub(crate) fn load_model(
     // Explicit --dflash-gamma → MODEL.toml [dflash].gamma → engine default.
     // After this call `args.resolved_dflash_gamma()` is valid on dflash runs.
     serve_phases::apply_model_default_dflash_gamma(&mut args, &ptx_set);
+    // Same precedence for the drafter window: explicit flag (0 = full) →
+    // MODEL.toml [dflash].window_size → the drafter's own sliding_window.
+    serve_phases::apply_model_default_dflash_window(&mut args, &ptx_set);
     // Resolve num_drafts: explicit --num-drafts (any value) → MODEL.toml
     // [behavior].default_num_drafts → engine default. After this call
     // `args.num_drafts` is Some and `args.resolved_num_drafts()` is valid.
@@ -818,11 +821,7 @@ pub(crate) fn load_model(
                 drafter_store: s,
                 drafter_config: c.clone(),
                 gamma: Some(args.resolved_dflash_gamma()),
-                window_size: if args.dflash_window_size > 0 {
-                    Some(args.dflash_window_size)
-                } else {
-                    None
-                },
+                window_size: args.dflash_window_size.filter(|&w| w > 0),
                 alt: dflash_alt_state.as_ref().map(|(s, c)| (s, c.clone())),
             });
     // NLLB / M2M-100: resolve the translation language pair to token ids from
@@ -1135,10 +1134,10 @@ pub(crate) fn load_model(
         tracing::info!(
             "DFlash speculative decoding: ENABLED (γ={}, window={}, drafter installed)",
             args.resolved_dflash_gamma(),
-            if args.dflash_window_size == 0 {
-                "full".to_string()
-            } else {
-                args.dflash_window_size.to_string()
+            match args.dflash_window_size {
+                Some(0) => "full".to_string(),
+                Some(w) => w.to_string(),
+                None => "auto".to_string(),
             }
         );
     } else if use_ngram_spec {

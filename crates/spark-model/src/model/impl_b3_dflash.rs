@@ -82,11 +82,11 @@ impl TransformerModel {
             let kernel = match KERNEL.get() {
                 Some(k) => *k,
                 None => *KERNEL.get_or_init(|| {
-                    // Only glm-5.3-flash's hyper_connection.cu carries the
-                    // strided contract; probing it for another mHC model
+                    // Only glm-5.3-flash and qwen4_exp hyper_connection.cu carry
+                    // the strided contract; probing it for another mHC model
                     // leaves a permanently-failed row in the boot audit.
                     crate::layers::try_kernel_gated(
-                        self.config.model_type == "glm5_next",
+                        matches!(self.config.model_type.as_str(), "glm5_next" | "qwen4_exp"),
                         self.gpu.as_ref(),
                         "hyper_connection",
                         &crate::layers::ops::hc_kernel_name(
@@ -289,14 +289,13 @@ impl TransformerModel {
         let n_capture = self.dflash_capture_layers.len();
         let acc_base = dstate.ctx_hidden_acc;
         let acc_rows = dstate.ctx_acc_rows;
-        let src_base = self.buffers.hidden_states();
         // First-append policy is shared by every target, independently of
         // the compacted/carry window's retention policy below.
         if let Some(own_row) = dstate.own_row
             && let Some(row) = crate::layers::dflash_head::own_capture_row(proc_count, 0)
         {
             self.dflash_capture_rows(
-                row,
+                row_base + row,
                 1,
                 own_row.offset(slot_idx * h * bf16),
                 n_capture * h * bf16,
@@ -349,15 +348,17 @@ impl TransformerModel {
                 slide.drop_n,
             );
         }
-        for t in plan.skip..proc_count {
-            let row = plan.first_row + (t - plan.skip);
-            if row >= acc_rows {
-                break; // accumulator capacity; retention is enforced by the slide
-            }
-            let src = src_base.offset(t * h * bf16);
-            let dst_offset = row * n_capture * h * bf16 + slot_idx * h * bf16;
-            self.gpu
-                .copy_d2d_async(src, acc_base.offset(dst_offset), h * bf16, stream)?;
+        let write_count = proc_count
+            .saturating_sub(plan.skip)
+            .min(acc_rows.saturating_sub(plan.first_row));
+        if write_count > 0 {
+            self.dflash_capture_rows(
+                row_base + plan.skip,
+                write_count,
+                acc_base.offset(plan.first_row * n_capture * h * bf16 + slot_idx * h * bf16),
+                n_capture * h * bf16,
+                stream,
+            )?;
         }
         Ok(())
     }

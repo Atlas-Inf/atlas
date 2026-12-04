@@ -61,12 +61,20 @@ pub fn gdn_decode_rows(
     eps: f32,
     stream: u64,
 ) -> Result<bool> {
+    let repeat = super::qwen4exp_decode_fuse::gdn_repeat(nk, nv);
     static K: OnceLock<KernelHandle> = OnceLock::new();
-    let k = *K.get_or_init(|| {
+    static K2: OnceLock<KernelHandle> = OnceLock::new();
+    // The _r2 kernel is probed only on gfx1151 at nv == 2 * nk — unreachable
+    // on Flash-Next (nv == 3 * nk) or gb10, so it cannot go unresolved there.
+    let k = *if repeat == 2 { &K2 } else { &K }.get_or_init(|| {
         crate::layers::try_kernel(
             gpu,
             "qwen4exp_decode_fuse",
-            "qwen4exp_gdn_decode_fused_rows",
+            if repeat == 2 {
+                "qwen4exp_gdn_decode_fused_rows_r2"
+            } else {
+                "qwen4exp_gdn_decode_fused_rows"
+            },
         )
     });
     let conv_dim = 2 * nk * kd + nv * vd;
@@ -89,7 +97,7 @@ pub fn gdn_decode_rows(
             table[i] = h.0;
             table[GDN_ROWS_MAX + i] = conv.0;
         }
-        let (grid_x, block) = super::qwen4exp_decode_fuse::gdn_grid_x_block(nv);
+        let (grid_x, block) = super::qwen4exp_decode_fuse::gdn_grid_x_block(nv, repeat);
         KernelLaunch::new(gpu, k)
             .grid([grid_x, states.len() as u32, 1])
             .block([block, 1, 1])

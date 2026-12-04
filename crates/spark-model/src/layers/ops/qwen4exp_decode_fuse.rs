@@ -115,18 +115,30 @@ pub struct GdnDecode {
 
 /// Geometry the fused kernel is written for: 128-wide heads, three value
 /// heads per key head (one thread-block cluster per key head), a 4-tap conv.
+/// On gfx1151 the `_r2` variants also allow two value heads per key head
+/// (Qwen4-35B-A3B's 16K / 32V).
 pub(super) const GDN_D: u32 = 128;
-const GDN_REPEAT: u32 = 3;
+pub(super) const GDN_REPEAT: u32 = 3;
 const GDN_DCONV: u32 = 4;
+
+/// The value-head grouping `nv / nk` a fused launch runs: 3 everywhere, plus
+/// 2 on gfx1151 for Qwen4-35B-A3B (its `_r2` kernels, 256-thread blocks).
+pub(super) fn gdn_repeat(nk: u32, nv: u32) -> u32 {
+    if cfg!(atlas_hip) && nk != 0 && nv == 2 * nk {
+        2
+    } else {
+        GDN_REPEAT
+    }
+}
 
 /// Launch geometry of the fused GDN kernels for `nv` value heads: on gb10 a
 /// `GDN_D`-thread block per value head, grouped into clusters of `GDN_REPEAT`
 /// by `__cluster_dims__`; gfx1151 has no clusters, so its port
 /// (kernels/strix-hip/.../qwen4exp_decode_fuse.cu) runs each cluster as one
-/// `GDN_REPEAT * GDN_D`-thread block.
-pub(super) fn gdn_grid_x_block(nv: u32) -> (u32, u32) {
+/// `repeat * GDN_D`-thread block.
+pub(super) fn gdn_grid_x_block(nv: u32, repeat: u32) -> (u32, u32) {
     if cfg!(atlas_hip) {
-        (nv / GDN_REPEAT, GDN_REPEAT * GDN_D)
+        (nv / repeat, repeat * GDN_D)
     } else {
         (nv, GDN_D)
     }
@@ -152,20 +164,34 @@ pub fn gdn_decode(
     if !on(GDN)? {
         return Ok(false);
     }
+    let repeat = gdn_repeat(nk, nv);
     static K: OnceLock<KernelHandle> = OnceLock::new();
-    let k = kernel(&K, gpu, "qwen4exp_gdn_decode_fused");
-    launch_gdn_fused(gpu, k, b, nk, nv, kd, vd, d_conv, ba_k, l2_eps, eps, stream)
+    static K2: OnceLock<KernelHandle> = OnceLock::new();
+    // The _r2 kernel is probed only on gfx1151 at nv == 2 * nk — unreachable
+    // on Flash-Next (nv == 3 * nk) or gb10, so it cannot go unresolved there.
+    let k = if repeat == 2 {
+        kernel(&K2, gpu, "qwen4exp_gdn_decode_fused_r2")
+    } else {
+        kernel(&K, gpu, "qwen4exp_gdn_decode_fused")
+    };
+    launch_gdn_fused(
+        gpu, k, b, repeat, nk, nv, kd, vd, d_conv, ba_k, l2_eps, eps, stream,
+    )
 }
 
-/// One launch of a fused GDN decode kernel (`qwen4exp_gdn_decode_fused`, or
-/// the dense 27B's `qwen35_gdn_decode_fused`, which shares its signature and
-/// block layout) over `b`, when it is shipped (`k != 0`) and the shape and
-/// alignment fit. Returns whether it launched; on `false` nothing was.
+/// One launch of a fused GDN decode kernel (`qwen4exp_gdn_decode_fused`, its
+/// `_r2` variant, or the dense 27B's `qwen35_gdn_decode_fused`, which shares
+/// its signature and block layout) over `b`, when it is shipped (`k != 0`)
+/// and the shape and alignment fit. `repeat` is the compiled variant's
+/// value-head grouping; `nv == repeat * nk` is required so an r3 kernel is
+/// never launched on r2 geometry. Returns whether it launched; on `false`
+/// nothing was.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_gdn_fused(
     gpu: &dyn GpuBackend,
     k: KernelHandle,
     b: &GdnDecode,
+    repeat: u32,
     nk: u32,
     nv: u32,
     kd: u32,
@@ -178,13 +204,14 @@ pub(super) fn launch_gdn_fused(
 ) -> Result<bool> {
     let conv_dim = 2 * nk * kd + nv * vd;
     let fits = k.0 != 0
+        && nv == repeat * nk
         && gdn_geometry_fits(nk, nv, kd, vd, d_conv, ba_k)
         && aligned(&[b.conv_state, b.ba_in, b.ba_w], 16)
         && aligned(&[b.qkvz.offset(conv_dim as usize * 2), b.norm_w, b.out], 8);
     if !fits {
         return Ok(false);
     }
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, repeat);
     KernelLaunch::new(gpu, k)
         .grid([grid_x, 1, 1])
         .block([block, 1, 1])
@@ -223,7 +250,8 @@ pub(super) fn gdn_geometry_fits(
     kd == GDN_D
         && vd == GDN_D
         && nk != 0
-        && nv == GDN_REPEAT * nk
+        && nv.is_multiple_of(nk)
+        && (nv / nk == GDN_REPEAT || (cfg!(atlas_hip) && nv / nk == 2))
         && d_conv == GDN_DCONV
         && ba_k.is_multiple_of(8)
 }

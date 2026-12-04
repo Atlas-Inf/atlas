@@ -632,18 +632,19 @@ impl Model for TransformerModel {
             .min()
     }
     fn verify_max_drafts(&self) -> Option<usize> {
-        // ATLAS_QWEN4EXP_MTP_DEPTH replaces the GDN layers' default ceiling
-        // (`model/qwen4exp_mtp_depth.rs`).
-        if let Some(depth) = self.levers.qwen4exp_mtp_depth {
-            return Some(depth);
-        }
         let layers = self
             .layers
             .iter()
             .filter_map(|l| l.verify_max_drafts())
             .min();
+        let ceiling = super::qwen4exp_mtp_depth::effective_verify_max_drafts(
+            &self.config.model_type,
+            self.dflash_drafter(),
+            self.levers.qwen4exp_mtp_depth,
+            layers,
+        );
         // ATLAS_EXACT_VERIFY: at most the widest exact verify (`exact_verify.rs`).
-        super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), layers)
+        super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), ceiling)
     }
     fn verify_bit_exact(&self) -> bool {
         super::exact_verify::verify_bit_exact(&self.levers) || self.ling_verify_bit_exact()

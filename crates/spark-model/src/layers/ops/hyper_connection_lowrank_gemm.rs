@@ -68,13 +68,13 @@ pub(crate) fn hc_token_fused() -> bool {
 /// and measured 1.6x per mHC site at T=1 on GB10 (stage + down + finish +
 /// post 124 -> 76 us; 1.48x at T=4, 124 -> 84 us; 1.25x at T=8, 131 ->
 /// 105 us). Default off until A/B'd end to end.
-/// Never on under HIP: the strix-hip twin of `hyper_connection.cu` does not
-/// carry these kernels. Read once per process.
+/// The strix-hip twin carries the same `*_vec*` entry points (the PTX
+/// streaming loads replaced by plain vector loads — gfx1151 has no
+/// `ld.global.nc`), so the flag enables them there too. Read once per
+/// process.
 pub(crate) fn hc_fast() -> bool {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FAST.get_or_init(|| {
-        !cfg!(atlas_hip) && std::env::var("ATLAS_QWEN4EXP_HC_FAST").as_deref() == Ok("1")
-    })
+    *FAST.get_or_init(|| std::env::var("ATLAS_QWEN4EXP_HC_FAST").as_deref() == Ok("1"))
 }
 
 /// `ATLAS_QWEN4EXP_HC_WIDE=1` (read once, default off): 25..32-token

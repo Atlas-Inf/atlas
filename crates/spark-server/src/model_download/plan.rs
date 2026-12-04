@@ -35,6 +35,15 @@ const METADATA: &[&str] = &[
     "processor_config.json",
 ];
 
+/// Subdirectory tokenizer metadata: Qwen4 ships `tiktoken.model` at the root
+/// and places the HuggingFace compatibility tokenizer + Jinja template under
+/// `tokenizer-compat/`.
+const COMPAT_METADATA: &[&str] = &[
+    "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/tokenizer_config.json",
+    "tokenizer-compat/chat_template.jinja",
+];
+
 /// Weight formats Atlas cannot load, and directories that duplicate the model.
 ///
 /// `original/` in particular is why an unfiltered mirror costs double: Llama
@@ -83,9 +92,11 @@ pub fn wanted(name: &str) -> bool {
     if !is_contained(name) || is_excluded(name) {
         return false;
     }
-    // Only top-level metadata: a `subfolder/config.json` belongs to a
-    // component the loader resolves separately, if at all.
-    is_weight(name) || (!name.contains('/') && METADATA.contains(&name))
+    // Only top-level metadata (plus Qwen4's `tokenizer-compat/`): any other
+    // `subfolder/config.json` belongs to a component resolved separately.
+    is_weight(name)
+        || (!name.contains('/') && METADATA.contains(&name))
+        || COMPAT_METADATA.contains(&name)
 }
 
 /// The files to fetch, in the order to fetch them.

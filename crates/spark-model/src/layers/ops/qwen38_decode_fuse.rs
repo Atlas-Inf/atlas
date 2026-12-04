@@ -22,7 +22,7 @@ use spark_runtime::kernel_args::KernelLaunch;
 use std::sync::OnceLock;
 
 use super::qwen4exp_decode_fuse::{
-    GdnDecode, aligned, gdn_geometry_fits, gdn_grid_x_block, launch_gdn_fused,
+    GDN_REPEAT, GdnDecode, aligned, gdn_geometry_fits, gdn_grid_x_block, launch_gdn_fused,
 };
 
 const LEVER: &str = "ATLAS_QWEN38_DECODE_FUSE";
@@ -138,7 +138,9 @@ pub fn gdn_decode(
         }
         k
     });
-    launch_gdn_fused(gpu, k, b, nk, nv, kd, vd, d_conv, ba_k, l2_eps, eps, stream)
+    launch_gdn_fused(
+        gpu, k, b, GDN_REPEAT, nk, nv, kd, vd, d_conv, ba_k, l2_eps, eps, stream,
+    )
 }
 
 /// One sequence's exact-verify GDN rows between its projections: the
@@ -201,6 +203,7 @@ pub fn gdn_verify_tree(
     let fits = k.0 != 0
         && b.rows >= 1
         && gdn_geometry_fits(nk, nv, kd, vd, d_conv, 8)
+        && nv == GDN_REPEAT * nk
         && b.h_snap_bytes.is_multiple_of(16)
         && b.conv_snap_bytes.is_multiple_of(16)
         && aligned(&[b.conv_state, b.h_snap, b.conv_snap], 16)
@@ -209,7 +212,7 @@ pub fn gdn_verify_tree(
     if !fits {
         return Ok(false);
     }
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, GDN_REPEAT);
     KernelLaunch::new(gpu, k)
         .grid([grid_x, 1, 1])
         .block([block, 1, 1])
@@ -261,6 +264,7 @@ pub fn gdn_verify_tree_defer(
     let fits = k.0 != 0
         && (1..=DEFER_ROWS_MAX as u32).contains(&b.rows)
         && gdn_geometry_fits(nk, nv, kd, vd, d_conv, 8)
+        && nv == GDN_REPEAT * nk
         && !stage_qkv.is_null()
         && !stage_gb.is_null()
         && b.h_snap_bytes.is_multiple_of(16)
@@ -270,7 +274,7 @@ pub fn gdn_verify_tree_defer(
     if !fits {
         return Ok(false);
     }
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, GDN_REPEAT);
     KernelLaunch::new(gpu, k)
         .grid([grid_x, 1, 1])
         .block([block, 1, 1])
@@ -321,7 +325,7 @@ pub fn gdn_commit_rows(
     use super::qwen4exp_gdn_defer::{GDN_COMMIT_LAYERS, commit_table};
     let (_, k) = defer_kernels(gpu);
     anyhow::ensure!(
-        k.0 != 0 && gdn_geometry_fits(nk, nv, kd, vd, d_conv, 8),
+        k.0 != 0 && gdn_geometry_fits(nk, nv, kd, vd, d_conv, 8) && nv == GDN_REPEAT * nk,
         "deferred GDN commit: qwen35_gdn_commit_rows unavailable for nk={nk} nv={nv}"
     );
     anyhow::ensure!(
@@ -329,7 +333,7 @@ pub fn gdn_commit_rows(
         "deferred GDN commit: rows {rows:?} past the staged window"
     );
     let packed = pack_rows(rows);
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, GDN_REPEAT);
     for chunk in layers.chunks(GDN_COMMIT_LAYERS) {
         KernelLaunch::new(gpu, k)
             .grid([grid_x, chunk.len() as u32, 1])

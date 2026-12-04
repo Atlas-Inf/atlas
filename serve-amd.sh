@@ -33,6 +33,36 @@ ROCM_HOME="${ATLAS_ROCM_HOME:-/opt/rocm}"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 BIN="${ATLAS_BIN:-$TARGET_DIR/release/spark}"
 
+# ── Qwen4-35B-A3B out-of-the-box defaults ────────────────────────────────────
+# Native MTP at K=2 (NUM_DRAFTS=1) beats K=4 on Strix; the fused GDN r2
+# kernels, vectorized mHC, decode graphs and the 4 GiB PLE page cache are the
+# measured gfx1151 profile for this model. GPU_UTIL 0.75 leaves ~18 GB of KV
+# under unified memory alongside the 4 GB PLE cache + DFlash2 drafter, and
+# SSM_CKPT_INTERVAL 512 keeps the Marconi slot pool from over-sizing at 40K
+# context. Every value is a :- default, so an explicit env always wins.
+IS_QWEN4_35B=0
+case "$MODEL:${MODEL_NAME:-}" in
+  *Qwen4-35B*|*qwen4-35b*|*Qwen4_35B*|*qwen4_35b*) IS_QWEN4_35B=1 ;;
+esac
+if [ "$IS_QWEN4_35B" = 1 ]; then
+  NUM_DRAFTS="${NUM_DRAFTS:-1}"
+  # Checkpoint ships lm_head.weight in BF16; quantizing it to NVFP4 adds
+  # +0.061 prose NLL (run 47402881193) for only ~0.9 ms/step on DFlash2
+  # (where ATLAS_DFLASH_NVFP4_HEAD=1 still accelerates the drafter head).
+  LM_HEAD="${LM_HEAD:-bf16}"
+  export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
+  export ATLAS_QWEN4EXP_HC_FAST="${ATLAS_QWEN4EXP_HC_FAST:-1}"
+  export ATLAS_QWEN4EXP_DECODE_GRAPH="${ATLAS_QWEN4EXP_DECODE_GRAPH:-1}"
+  export ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE="${ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE:-1}"
+  export ATLAS_QWEN4EXP_DECODE_FUSE="${ATLAS_QWEN4EXP_DECODE_FUSE:-1}"
+  export ATLAS_QWEN4EXP_DECODE_FUSE_MASK="${ATLAS_QWEN4EXP_DECODE_FUSE_MASK:-5}"
+  export ATLAS_GEMV_VL2="${ATLAS_GEMV_VL2:-0}"
+  export ATLAS_PLE_FAULT_POOL="${ATLAS_PLE_FAULT_POOL:-1}"
+  export ATLAS_PLE_CACHE_GB="${ATLAS_PLE_CACHE_GB:-4}"
+  SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-512}"
+  GPU_UTIL="${GPU_UTIL:-0.75}"
+fi
+
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
 # Small-M FFN GEMMs (M <= 64: DFlash / MTP verify blocks) take the m128 dispatch, which on
 # gfx1151 uses the zero-spill AMD-WMMA m128 kernel (and its bit-identical m32 / m64 `_f16a`
@@ -193,7 +223,21 @@ esac
 DFLASH_ARGS=()
 if [ "${DFLASH:-0}" = "1" ]; then
   SPEC_ARGS=()
-  DFLASH_ARGS=(--dflash --draft-model "${DRAFT_MODEL:-incoai/Qwen3.8-27B-DFlash2}")
+  DFLASH_ARGS=(--dflash)
+  if [ "$IS_QWEN4_35B" = 1 ]; then
+    # MODEL.toml [dflash] auto-resolves the drafter
+    # (RadixArk/Qwen4-35B-A3B-Dflash2), gamma and window_size — pass
+    # --draft-model only for an explicit DRAFT_MODEL override.
+    [ -n "${DRAFT_MODEL:-}" ] && DFLASH_ARGS+=(--draft-model "$DRAFT_MODEL")
+    export ATLAS_DFLASH_SPEC_THINK="${ATLAS_DFLASH_SPEC_THINK:-1}"
+    export ATLAS_DFLASH_CTX_ASYNC_POS="${ATLAS_DFLASH_CTX_ASYNC_POS:-1}"
+    export ATLAS_DFLASH_ASYNC_UPLOADS="${ATLAS_DFLASH_ASYNC_UPLOADS:-1}"
+    export ATLAS_DFLASH_NVFP4_HEAD="${ATLAS_DFLASH_NVFP4_HEAD:-1}"
+    export ATLAS_DFLASH_CTX_NVFP4="${ATLAS_DFLASH_CTX_NVFP4:-1}"
+    export ATLAS_DFLASH_CONV_TWIN="${ATLAS_DFLASH_CONV_TWIN:-nvfp4}"
+  else
+    DFLASH_ARGS+=(--draft-model "${DRAFT_MODEL:-incoai/Qwen3.8-27B-DFlash2}")
+  fi
   [ -n "${DFLASH_GAMMA:-}" ] && DFLASH_ARGS+=(--dflash-gamma "$DFLASH_GAMMA")
   # Default to the paged Option-B drafter path: the legacy propose
   # re-projects every accumulated ctx slot each step (measured ~1.0 s/step
