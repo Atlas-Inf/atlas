@@ -34,6 +34,9 @@ impl Qwen3SsmLayer {
             && config.linear_value_head_dim == 128
             && config.linear_conv_kernel_dim == 4
             && config.linear_num_key_heads != 0
-            && config.linear_num_value_heads == 3 * config.linear_num_key_heads
+            && (2..=3).contains(&(config.linear_num_value_heads / config.linear_num_key_heads))
+            && config
+                .linear_num_value_heads
+                .is_multiple_of(config.linear_num_key_heads)
     }
 }

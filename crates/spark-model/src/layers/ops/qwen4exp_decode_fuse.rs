@@ -251,7 +251,7 @@ pub(super) fn gdn_geometry_fits(
         && vd == GDN_D
         && nk != 0
         && nv.is_multiple_of(nk)
-        && (nv / nk == GDN_REPEAT || (cfg!(atlas_hip) && nv / nk == 2))
+        && (2..=GDN_REPEAT).contains(&(nv / nk))
         && d_conv == GDN_DCONV
         && ba_k.is_multiple_of(8)
 }
