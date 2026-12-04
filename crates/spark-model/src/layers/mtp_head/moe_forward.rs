@@ -117,8 +117,11 @@ impl MtpHead {
         // 3'. BF16 head: the target's fused shared-expert kernels read the
         //     routed ids on the device (no sync, no readback).
         if let Some(f) = self.moe_bf16_fused {
-            let (ProjectionWeight::Bf16(sh_gate), ProjectionWeight::Bf16(sh_up), ProjectionWeight::Bf16(sh_down)) =
-                self.moe_shared_generic.as_ref().unwrap()
+            let (
+                ProjectionWeight::Bf16(sh_gate),
+                ProjectionWeight::Bf16(sh_up),
+                ProjectionWeight::Bf16(sh_down),
+            ) = self.moe_shared_generic.as_ref().unwrap()
             else {
                 unreachable!("moe_bf16_fused requires a BF16 shared expert");
             };
