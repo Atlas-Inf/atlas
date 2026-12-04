@@ -24,7 +24,12 @@ param(
     [string]$DraftDir = "$env:USERPROFILE\models\incoai-Qwen3.8-27B-DFlash2",
     [int]$Ctx = 65536,
     [string]$Util = '0.95',
-    [int]$Port = 8081
+    [int]$Port = 8081,
+    # Extra env for every arm, 'K=V;K=V' (lever screens), the DFlash2 drafter window, and a suffix for the arm's
+    # result directory and SUMMARY lines so screens of one arm sit side by side.
+    [string]$SetEnv = '',
+    [string]$DflashWindow = '0',
+    [string]$Tag = ''
 )
 $ErrorActionPreference = 'Stop'
 # `-File` hands a comma list over as one string: split it.
@@ -38,6 +43,8 @@ $env:PATH = "$ReleaseDir;$env:HIP_PATH\bin;$env:PATH"
 $env:HF_HUB_OFFLINE = '1'; $env:RUST_LOG = 'info'
 if (-not $env:HOME) { $env:HOME = $env:USERPROFILE }
 if (-not $env:ATLAS_HOME) { $env:ATLAS_HOME = Join-Path $env:HOME '.atlas' }
+$Extra = [ordered]@{}
+foreach ($kv in ($SetEnv -split ';' | Where-Object { $_ })) { $k, $v = $kv -split '=', 2; $Extra[$k.Trim()] = $v.Trim() }
 $Root = Join-Path $env:USERPROFILE ("q38ab-" + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ'))
 New-Item -ItemType Directory -Force $Root | Out-Null
 $Summary = Join-Path $Root 'SUMMARY.txt'
@@ -45,7 +52,7 @@ function Say([string]$m) { $l = "[{0}] {1}" -f (Get-Date).ToUniversalTime().ToSt
 Say ("binary {0} sha256 {1}" -f $Bin, (Get-FileHash -Algorithm SHA256 $Bin).Hash.Substring(0, 12))
 Say ("commit {0}" -f (git -C (Join-Path $PSScriptRoot '..\..') rev-parse --short=9 HEAD 2>$null))
 Get-CimInstance Win32_VideoController | ForEach-Object { Say ("gpu {0} driver {1}" -f $_.Name, $_.DriverVersion) }
-Say "hip_path $env:HIP_PATH ctx $Ctx util $Util arms $($Arms -join ',') legs $($Legs -join ',')"
+Say "hip_path $env:HIP_PATH ctx $Ctx util $Util arms $($Arms -join ',') legs $($Legs -join ',') setenv '$SetEnv' dflash_window $DflashWindow tag '$Tag'"
 
 $FirstRunEnv = [ordered]@{
     ATLAS_W4A16_DP4A = '1'; ATLAS_W4A16_VARIANT = 'v1'; ATLAS_FORCE_GLOBAL_GDN = '1'; ATLAS_GDN_FP8_WEIGHTS = '1'
@@ -76,7 +83,7 @@ function Chat($content, $maxTokens) {
 foreach ($arm in $Arms) {
     $Dir = Join-Path $Root $arm; New-Item -ItemType Directory -Force $Dir | Out-Null
     $Log = Join-Path $Dir 'serve.log'
-    foreach ($k in @($FirstRunEnv.Keys) + @($LinuxEnv.Keys) + @('ATLAS_EXACT_VERIFY', 'ATLAS_DFLASH_OPTION_B', 'ATLAS_DFLASH_CTX_WINDOW')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in @($FirstRunEnv.Keys) + @($LinuxEnv.Keys) + @('ATLAS_EXACT_VERIFY', 'ATLAS_DFLASH_OPTION_B', 'ATLAS_DFLASH_CTX_WINDOW') + @($Extra.Keys)) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
     $common = @('serve', $ModelDir, '--no-fast-load', '--no-tui', '--model-name', 'm', '--host', '127.0.0.1', '--port', "$Port",
         '--max-seq-len', "$Ctx", '--max-prefill-tokens', '2048', '--gpu-memory-utilization', $Util,
         '--kv-cache-dtype', 'bf16', '--lm-head-dtype', 'bf16', '--max-batch-size', '1', '--disable-thinking')
@@ -111,13 +118,15 @@ foreach ($arm in $Arms) {
             if (-not (Test-Path $DraftDir)) { Say "dflash2 skipped: no drafter at $DraftDir"; $skip = $true }
             $env:ATLAS_DFLASH_OPTION_B = '1'; $env:ATLAS_DFLASH_CTX_WINDOW = "$Ctx"; $env:ATLAS_MTP_ACCEPT_DEBUG = '1'
             $env:ATLAS_KV_EXTERNAL_RESERVE_GB = '0'
-            $args2 = $common + @('--dflash', '--draft-model', $DraftDir, '--dflash-gamma', '8', '--dflash-window-size', '0',
+            $args2 = $common + @('--dflash', '--draft-model', $DraftDir, '--dflash-gamma', '8', '--dflash-window-size', $DflashWindow,
                 '--ssm-cache-slots', '64', '--ssm-checkpoint-interval', '16', '--enable-prefix-caching', '--request-timeout', '900')
         }
         default { Say "$arm unknown arm, skipped"; $skip = $true }
     }
     # `continue` inside a switch only leaves the switch, hence the flag.
     if ($skip -or $args2.Count -eq 0) { continue }
+    foreach ($k in $Extra.Keys) { Set-Item "env:$k" $Extra[$k] }
+    $arm = "$arm$Tag"; $Dir = Join-Path $Root $arm; New-Item -ItemType Directory -Force $Dir | Out-Null; $Log = Join-Path $Dir 'serve.log'
     Get-Process spark -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Seconds 8
     Say "$arm serve: spark $($args2 -join ' ')"
     $proc = Start-Process -FilePath $Bin -ArgumentList $args2 -RedirectStandardOutput $Log -RedirectStandardError "$Log.err" -PassThru -NoNewWindow
