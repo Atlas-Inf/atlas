@@ -184,6 +184,7 @@ w8a16_gemm_t_pipelined = "Pipelined transposed W8A16 GEMM alternate; resolved w8
 
 [expected_absent.gemm]
 dense_gemm_bf16_router = "Router-logits BF16 GEMM alternate; resolved dense_gemm_bf16 serves."
+dense_gemm_bf16_pipelined_epi = "Pipelined epilogue BF16 GEMM (gb10 ViT only); vision encoder falls back to resolved dense_gemm_bf16."
 
 [expected_absent.moe_decode_atomic_c4]
 moe_decode_atomic_c4_silu_down_accum = "Atomic-counter decode MoE arm; handle!=0 gate -> resolved moe_expert_gemv/sorted serve."
@@ -319,6 +320,17 @@ embed_rowdiff_bf16 = "Routed-token overlay feature; kernel.0==0 gated."
 embed_overlay_routed_bf16 = "Same feature."
 lmhead_overlay_routed_bf16 = "Same feature."
 lmhead_overlay_routed_f32 = "Same feature."
+
+[expected_absent.qwen4exp_moe_rows]
+qwen4exp_moe_rows_plan = "Originals-layout MoE row-dedup planner (gb10 only); strix-hip uses resolved moe_shared_expert_fused_t::_t_rows."
+qwen4exp_moe_rows_gate_up = "Originals-layout MoE row-dedup gate/up (gb10 only); strix-hip uses _t_rows."
+qwen4exp_moe_rows_silu_down = "Originals-layout MoE row-dedup silu/down (gb10 only); strix-hip uses _t_rows."
+
+[expected_absent.qwen4exp_wide_rows]
+qwen4exp_bf16_rows16 = "16-row BF16 GEMV twin (gb10 only); strix-hip chunks resolved dense_gemv_bf16_batchm."
+qwen4exp_bf16_rows32 = "32-row BF16 GEMV twin (gb10 only); strix-hip chunks resolved dense_gemv_bf16_batchm."
+qwen4exp_qg_rows16 = "16-row Q+gate GEMV twin (gb10 only); strix-hip chunks resolved w4a16_gemv_qg_batch4."
+qwen4exp_qg_rows32 = "32-row Q+gate GEMV twin (gb10 only); strix-hip chunks resolved w4a16_gemv_qg_batch4."
 
 [behavior]
 thinking_default = true
