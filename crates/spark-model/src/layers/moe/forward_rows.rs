@@ -127,16 +127,27 @@ impl MoeLayer {
         let shared_out = side.unwrap_or(ctx.buffers.attn_output());
         if self.rows_pair_eligible(rows, ctx) {
             self.forward_rows_pair(input, rows, output, shared_out, ctx, stream)?;
-        } else if self.t_rows_eligible(rows, ctx) {
-            self.forward_rows_t(
-                input,
-                rows,
-                output,
-                shared_out,
-                single_seq_decode,
-                ctx,
-                stream,
-            )?;
+        } else if self.t_rows_chunks_eligible(rows, ctx) {
+            let mut first = 0usize;
+            while first < rows {
+                let chunk = Self::t_rows_chunk_size(rows - first);
+                let off = first * h * bf16;
+                let sh_off = if shared_out.is_null() {
+                    DevicePtr::NULL
+                } else {
+                    shared_out.offset(off)
+                };
+                self.forward_rows_t(
+                    input.offset(off),
+                    chunk,
+                    output.offset(off),
+                    sh_off,
+                    single_seq_decode,
+                    ctx,
+                    stream,
+                )?;
+                first += chunk;
+            }
         } else {
             for r in 0..rows {
                 let off = r * h * bf16;

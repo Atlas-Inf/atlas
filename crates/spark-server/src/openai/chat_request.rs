@@ -367,7 +367,7 @@ impl ChatCompletionRequest {
             None => Ok(()),
             Some(bad) => Err(format!(
                 "invalid reasoning_effort {bad:?}: expected one of \
-                 none, minimal, low, medium, high, xhigh, max"
+                 none, off, minimal, low, medium, high, xhigh, max"
             )),
         }
     }

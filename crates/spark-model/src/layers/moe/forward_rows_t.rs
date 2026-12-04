@@ -20,6 +20,39 @@
 use super::*;
 
 impl MoeLayer {
+    /// Chunk size for splitting `rem >= 2` rows into `2..=8`-row
+    /// [`Self::forward_rows_t`] launches (never leaving a 1-row tail).
+    pub(super) fn t_rows_chunk_size(rem: usize) -> usize {
+        if rem > 8 && rem - 8 == 1 {
+            5
+        } else {
+            rem.min(8)
+        }
+    }
+
+    /// Whether this layer's transposed `_t` expert tables can back
+    /// [`Self::forward_rows_t`]. On unified layout (`use_t_layout_for_decode`)
+    /// `_t` is single-row decode's own layout. On `strix-hip` hybrid layout
+    /// (no GB10 `qwen4exp_moe_rows` originals-dedup kernels, e.g.
+    /// `Qwen4-35B-A3B` where free memory admits hybrid), the transposed `_t`
+    /// tables are already resident alongside the originals; using them for
+    /// non-exact multi-row decode/verify avoids falling back to the serial
+    /// per-row loop.
+    pub(super) fn t_rows_layout_ready(&self, hip: bool, exact_verify: bool) -> bool {
+        self.use_t_layout_for_decode()
+            || (hip
+                && !exact_verify
+                && self.hybrid_layout
+                && self.gate_ptrs_t.is_some()
+                && self.up_ptrs_t.is_some()
+                && self.down_ptrs_t.is_some()
+                && self.down_t_scratch_packed.is_none()
+                && (self.has_separate_shared_expert()
+                    || (self.shared_gate_t.is_some()
+                        && self.shared_up_t.is_some()
+                        && self.shared_down_t.is_some())))
+    }
+
     /// Whether [`Self::forward_rows_t`] reproduces `forward_row_local`'s
     /// transposed-table decode arm for `rows` rows: the t-layout arm taken,
     /// the plain NVFP4 `_t` kernels (not btile / qwen4exp_fast / e8m0), no
@@ -27,7 +60,11 @@ impl MoeLayer {
     /// kernels resolved, and the bisect bit off.
     pub(super) fn t_rows_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
         (2..=8).contains(&rows)
-            && self.use_t_layout_for_decode()
+            && self.t_rows_layout_ready(
+                cfg!(atlas_hip),
+                ctx.levers.qwen4exp_exact_verify
+                    || crate::model::qwen4exp_batch_fast::check_requested(),
+            )
             && !self.btile_storage.is_published()
             && !self.qwen4exp_fast_t()
             && self.experts_scale_kind == crate::weight_map::WeightQuantFormat::Nvfp4
@@ -45,6 +82,23 @@ impl MoeLayer {
             && self.tid2eid_dev.is_none()
             && self.correction_bias_dev.is_none()
             && self.router_logits_n as usize == ctx.config.num_experts
+    }
+
+    /// Whether `rows >= 2` can be served by one or more `2..=8`-row
+    /// [`Self::forward_rows_t`] chunks (every chunk size eligible).
+    pub(super) fn t_rows_chunks_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
+        if rows < 2 {
+            return false;
+        }
+        let mut rem = rows;
+        while rem > 0 {
+            let chunk = Self::t_rows_chunk_size(rem);
+            if !self.t_rows_eligible(chunk, ctx) {
+                return false;
+            }
+            rem -= chunk;
+        }
+        true
     }
 
     /// `rows` rows of `input` (`[rows, h]` BF16) through the dedup `_t_rows`

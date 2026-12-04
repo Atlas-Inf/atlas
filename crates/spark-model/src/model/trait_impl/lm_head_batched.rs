@@ -347,12 +347,11 @@ impl TransformerModel {
     }
 
     /// Whether a batched BF16 head of `rows` rows runs the batch GEMV (one
-    /// weight pass, at most 8 rows) instead of the tile GEMM. Inkling 2 only:
-    /// the other models keep the path they were measured on.
+    /// weight pass, at most 8 rows) instead of the scalar tile GEMM.
     pub(in crate::model) fn batched_head_gemv(&self, rows: usize) -> bool {
         matches!(
             self.config.model_type.as_str(),
-            "inkling2_loop" | "bailing_moe_v3_vl"
+            "inkling2_loop" | "bailing_moe_v3_vl" | "qwen4_exp"
         ) && self.dense_gemv_batchm_kernel.0 != 0
             && (1..=ops::DENSE_GEMV_BATCHM_MAX_M as usize).contains(&rows)
     }
