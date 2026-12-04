@@ -4,7 +4,7 @@
 # for RadixArk/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2).
 #
 #   scripts/devlab/qwen4_35b_a3b_smoke.sh [arms...]
-#   default arms: base-tuned mtp1-tuned mtp3-tuned dflash2-tuned dflash2-fp4-tuned prof-k8
+#   default arms: ootb-mtp ootb-dflash2 ootb-dflash2-vl2off ootb-dflash2-bf16head prof-k8 ootb-dflash2-ctrl2
 set -uo pipefail
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
 # Some ephemeral runners mount /mnt/scratch/cache/hf read-only to the runner user;
@@ -18,7 +18,7 @@ if [ -n "${HF_HOME:-}" ] && ! ( mkdir -p "$HF_HOME/hub" 2>/dev/null && [ -w "$HF
 fi
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib_engines.sh"; pyhf
 ARMS=("$@")
-[ ${#ARMS[@]} -eq 0 ] && ARMS=(base-tuned mtp1-tuned mtp3-tuned dflash2-tuned dflash2-fp4-tuned prof-k8)
+[ ${#ARMS[@]} -eq 0 ] && ARMS=(ootb-mtp ootb-dflash2 ootb-dflash2-vl2off ootb-dflash2-bf16head prof-k8 ootb-dflash2-ctrl2)
 PORT=18088
 log "ref $(git rev-parse --short=9 HEAD) arms=${ARMS[*]} host=$(hostname) HF_HOME=${HF_HOME:-unset}"
 df -h "$HOME" "$HFC" "${RUNNER_TEMP:-/tmp}" 2>/dev/null | tee -a "$RES" || true
@@ -30,13 +30,44 @@ log "NVFP4 ready in $(( $(date +%s) - t0 ))s at $CK"
 DF=""
 for a in "${ARMS[@]}"; do
   case "$a" in
-    dflash2*|prof-k8)
+    dflash2*|ootb-dflash2*|prof-k8)
       t1=$(date +%s)
       DF=$(hf_get RadixArk/Qwen4-35B-A3B-Dflash2 "") || { log "DFLASH2 DOWNLOAD FAILED: $(tail -5 "$OUT/download.log")"; DF=""; }
       [ -n "$DF" ] && log "DFlash2 ready in $(( $(date +%s) - t1 ))s at $DF"
       break ;;
   esac
 done
+
+start_ootb_arm() { # label env... (tests out-of-the-box serve-amd.sh + MODEL.toml defaults)
+  local label=$1; shift
+  local logfile="$OUT/serve-$label.log"
+  log "=== starting OOTB arm: $label env=[$*] ==="
+  t_boot=$(date +%s)
+  ( exec env RUST_LOG=info ATLAS_BIN="$PWD/target/release/spark" PORT=$PORT HOST=127.0.0.1 \
+      MODEL_NAME=qwen4-35b-a3b MAX_BATCH=8 MAX_SEQ_LEN=40960 \
+      ATLAS_KV_EXTERNAL_RESERVE_GB=0 SSM_SLOTS=8 ${@+"$@"} \
+      ./serve-amd.sh "$CK" --request-timeout 0 ) > "$logfile" 2>&1 &
+  SPID=$!
+  ENGINE_ALIVE() { kill -0 $SPID 2>/dev/null; }
+  ENGINE_DOWN() {
+    kill -INT $SPID 2>/dev/null || true
+    for _ in $(seq 1 90); do kill -0 $SPID 2>/dev/null || break; sleep 2; done
+    kill -9 $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true
+    sleep 5; true
+  }
+  if ! wait_ready $PORT 900; then
+    log "$label SERVE FAILED after $(( $(date +%s) - t_boot ))s"
+    grep -aiE "error|panic|fail|unresolved|missing|refus" "$logfile" | tail -25 | cut -c1-300 | tee -a "$RES"
+    tail -30 "$logfile" | cut -c1-300 | tee -a "$RES"
+    ENGINE_DOWN
+    return 1
+  fi
+  log "$label READY in $(( $(date +%s) - t_boot ))s (model=$MID)"
+  grep -iE "Resolved kernel target|Selected kernel target|DFlash γ=|DFlash window=|DFlash speculative|DFlash twins:|PLE at MODEL|KV cache:|LM head|FP8_GDN|DECODE_FUSE|qwen4exp_decode_fuse|PAGE-LOCKED|WARN" "$logfile" \
+    | grep -vE "PLACEHOLDER|Vision encoder|raising --ssm|SSM snapshot pool|rope_scaling|vocab-split|teardown swept" \
+    | head -24 | cut -c1-240 | sed "s/^/  [$label] /" | tee -a "$RES" || true
+  return 0
+}
 
 start_arm() { # label env... [-- extra_cli...]
   local label=$1; shift
@@ -242,6 +273,47 @@ GRAPH_ENV=(
 
 for arm in "${ARMS[@]}"; do
   case "$arm" in
+    ootb-mtp)
+      if start_ootb_arm ootb-mtp; then
+        sanity_and_greedy ootb-mtp "$OUT/greedy-ootb-mtp.json"
+        python3 "$HERE/decode_h2h.py" $PORT ootb-mtp 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail ootb-mtp "$OUT/serve-ootb-mtp.log"
+        ENGINE_DOWN
+      fi ;;
+    ootb-dflash2)
+      [ -z "$DF" ] && { log "skipping ootb-dflash2 (download failed)"; continue; }
+      if start_ootb_arm ootb-dflash2 DFLASH=1; then
+        sanity_and_greedy ootb-dflash2 "$OUT/greedy-ootb-dflash2.json" "$OUT/greedy-ootb-mtp.json"
+        think_on_panel ootb-dflash2
+        python3 "$HERE/decode_h2h.py" $PORT ootb-dflash2 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        needle_16k ootb-dflash2
+        log_arm_tail ootb-dflash2 "$OUT/serve-ootb-dflash2.log"
+        ENGINE_DOWN
+      fi ;;
+    ootb-dflash2-vl2off)
+      [ -z "$DF" ] && { log "skipping ootb-dflash2-vl2off (download failed)"; continue; }
+      if start_ootb_arm ootb-dflash2-vl2off DFLASH=1 ATLAS_GEMV_VL2=0; then
+        think_on_panel ootb-dflash2-vl2off
+        python3 "$HERE/decode_h2h.py" $PORT ootb-dflash2-vl2off 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail ootb-dflash2-vl2off "$OUT/serve-ootb-dflash2-vl2off.log"
+        ENGINE_DOWN
+      fi ;;
+    ootb-dflash2-bf16head)
+      [ -z "$DF" ] && { log "skipping ootb-dflash2-bf16head (download failed)"; continue; }
+      if start_ootb_arm ootb-dflash2-bf16head DFLASH=1 LM_HEAD=bf16; then
+        think_on_panel ootb-dflash2-bf16head
+        python3 "$HERE/decode_h2h.py" $PORT ootb-dflash2-bf16head 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail ootb-dflash2-bf16head "$OUT/serve-ootb-dflash2-bf16head.log"
+        ENGINE_DOWN
+      fi ;;
+    ootb-dflash2-ctrl2)
+      [ -z "$DF" ] && { log "skipping ootb-dflash2-ctrl2 (download failed)"; continue; }
+      if start_ootb_arm ootb-dflash2-ctrl2 DFLASH=1; then
+        think_on_panel ootb-dflash2-ctrl2
+        python3 "$HERE/decode_h2h.py" $PORT ootb-dflash2-ctrl2 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail ootb-dflash2-ctrl2 "$OUT/serve-ootb-dflash2-ctrl2.log"
+        ENGINE_DOWN
+      fi ;;
     base-ctrl)
       if start_arm base-ctrl NUM_DRAFTS=0 DFLASH=0 ATLAS_QWEN4EXP_FP8_GDN=0 ATLAS_QWEN4EXP_HC_FAST=0 ATLAS_QWEN4EXP_DECODE_GRAPH=0; then
         sanity_and_greedy base-ctrl "$OUT/greedy-base-ctrl.json"
@@ -310,11 +382,7 @@ for arm in "${ARMS[@]}"; do
       fi ;;
     prof-k8)
       [ -z "$DF" ] && { log "skipping prof-k8 (download failed)"; continue; }
-      if start_arm prof-k8 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
-           ATLAS_DFLASH_SPEC_THINK=1 ATLAS_DFLASH_NVFP4_HEAD=1 \
-           ATLAS_DFLASH_CTX_ASYNC_POS=1 ATLAS_DFLASH_ASYNC_UPLOADS=1 \
-           "${TUNED_ENV[@]}" ATLAS_QWEN4EXP_DECODE_GRAPH=0 ATLAS_QWEN4EXP_VERIFY_PROF=1 \
-           -- --dflash-window-size 2048; then
+      if start_ootb_arm prof-k8 DFLASH=1 ATLAS_QWEN4EXP_DECODE_GRAPH=0 ATLAS_QWEN4EXP_VERIFY_PROF=1; then
         python3 - "$PORT" <<'PY' | tee -a "$RES"
 import json, sys, urllib.request
 port = sys.argv[1]
