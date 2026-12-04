@@ -92,11 +92,11 @@ Default MTP verification is not bit-exact with plain decode. `--exact-verify` (o
 $env:ATLAS_MAX_SEQ_LEN=65536; .\serve-amd.ps1 [-Spec dflash2] -Thinking off
 ```
 
-It then sends the 8 greedy prompts that the A/B arms used. On winbox at `9afe41366`, both launchers return the same 8 hashes as the measured arms:
+It then sends the 8 greedy prompts that the A/B arms used. On winbox at `9afe41366654add6c94035dbba813fb41b56c6f3`, both launchers return the same 8 hashes as the measured arms:
 
 | Launcher | Greedy hashes | Matches |
 |---|---|---|
 | `serve-amd.ps1` (MTP) | `c0b08daa 1095a348 dc9d0c8e 576cc239 cb3b415e 7e3605c1 399c03a5 73c09d1b` | `win-mtp`, 8/8 |
 | `serve-amd.ps1 -Spec dflash2` | `c0b08daa 1095a348 dc9d0c8e 576cc239 bea7ee58 259ea177 fe78349a 64461b76` | `dflash2`, 8/8 |
 
-Before `9afe41366`, `-Spec dflash2` ignored `ATLAS_MAX_SEQ_LEN` and served ctx 49152, util 0.90 and 24 SSM slots with checkpoint interval 128, none of which was measured. Its defaults are now the measured values.
+Before `9afe41366654add6c94035dbba813fb41b56c6f3`, `-Spec dflash2` ignored `ATLAS_MAX_SEQ_LEN` and served ctx 49152, util 0.90 and 24 SSM slots with checkpoint interval 128, none of which was measured. Its defaults are now the measured values.
