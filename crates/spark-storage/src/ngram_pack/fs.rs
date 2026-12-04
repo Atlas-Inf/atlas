@@ -6,7 +6,9 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::{bail, ensure};
 
 /// `(st_dev, st_ino)` of an open file (`(0, 0)` where there is no inode).
 pub(super) fn file_id(f: &File) -> Result<(u64, u64)> {
