@@ -46,6 +46,10 @@ case "$MODEL:${MODEL_NAME:-}" in
 esac
 if [ "$IS_QWEN4_35B" = 1 ]; then
   NUM_DRAFTS="${NUM_DRAFTS:-1}"
+  # Checkpoint ships lm_head.weight in BF16; quantizing it to NVFP4 adds
+  # +0.061 prose NLL (run 47402881193) for only ~0.9 ms/step on DFlash2
+  # (where ATLAS_DFLASH_NVFP4_HEAD=1 still accelerates the drafter head).
+  LM_HEAD="${LM_HEAD:-bf16}"
   export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
   export ATLAS_QWEN4EXP_HC_FAST="${ATLAS_QWEN4EXP_HC_FAST:-1}"
   export ATLAS_QWEN4EXP_DECODE_GRAPH="${ATLAS_QWEN4EXP_DECODE_GRAPH:-1}"
