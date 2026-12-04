@@ -495,7 +495,8 @@ impl Qwen3SsmLayer {
             fp8_gemm_k: gpu.kernel("w4a16", "fp8_gemm_t")?,
             fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_gemm_t_m128")?,
             w8a16_gemm_k: super::super::try_kernel(gpu, "w8a16_gemm", "w8a16_gemm"),
-            w8a16_gemm_pipelined_k: super::super::try_kernel(
+            w8a16_gemm_pipelined_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_pipelined",
                 "w8a16_gemm_pipelined",
@@ -510,19 +511,19 @@ impl Qwen3SsmLayer {
             // and the boot kernel gate would refuse the model. Gate it like
             // the other Strix-only lookups (#87).
             w8a16_gemv_batch8_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemv_batch4",
                 "w8a16_gemv_batch8",
             ),
             w8a16_gemv_batch8_dyn_vl2_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemv_batch4",
                 "w8a16_gemv_batch8_dyn_vl2",
             ),
             w8a16_gemv_batch8_dyn_vl2_n2_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemv_batch4",
                 "w8a16_gemv_batch8_dyn_vl2_n2",
@@ -538,17 +539,16 @@ impl Qwen3SsmLayer {
                 config.model_type == "glm5_next",
             ),
             w4a16_gemv_batch16_k: super::super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_batch16"),
-            // `w4a16_gemv_dp4a` exists only in kernels/strix-hip/common —
-            // ATLAS_TARGET_HW=strix-hip sets cfg!(atlas_hip). On every other
-            // target the lookup can never resolve; don't issue it.
+            // `w4a16_gemv_dp4a` ships on both gfx1151 targets (`strix` and `strix-hip`,
+            // `cfg!(atlas_scale)`). On non-Strix targets the lookup cannot resolve.
             dp4a_quant_batch4_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "quantize_act_int8_g16_batch4_d4",
             ),
             dp4a_gemv_batch4_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_batch4_d4",
@@ -560,7 +560,7 @@ impl Qwen3SsmLayer {
                 "w8a16_gemm_t_m128",
             ),
             w8a16_gemm_n_m128_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_n_m128",
                 "w8a16_gemm_n_m128",
@@ -570,7 +570,8 @@ impl Qwen3SsmLayer {
                 "per_token_group_quant_fp8",
                 "per_token_group_quant_fp8",
             ),
-            fp8_gemm_t_blockscaled_k: super::super::try_kernel(
+            fp8_gemm_t_blockscaled_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "fp8_gemm_t_blockscaled",
                 "fp8_gemm_t_blockscaled",
