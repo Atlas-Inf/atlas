@@ -185,6 +185,33 @@ impl TransformerModel {
             .kernel("argmax", "argmax_bf16_batch")
             .unwrap_or(spark_runtime::gpu::KernelHandle(0));
         let argmax_logits_kernel = gpu.kernel("argmax", "argmax_fp32")?;
+        // `ATLAS_FAST_ARGMAX`: the 16-CTA sliced argmax + merge for the
+        // graphed verify rows and any other `verify_argmax_row` user
+        // (bit-identical lowest-index max; ~5 us vs ~35 us a row).
+        let fast_argmax = if std::env::var("ATLAS_FAST_ARGMAX").ok().as_deref() == Some("1") {
+            let sliced = gpu
+                .kernel("argmax", "argmax_bf16_sliced")
+                .unwrap_or(KernelHandle(0));
+            let merge = gpu
+                .kernel("argmax", "argmax_bf16_sliced_merge")
+                .unwrap_or(KernelHandle(0));
+            match gpu.alloc(128) {
+                Ok(partials) if sliced.0 != 0 && merge.0 != 0 => {
+                    tracing::info!("ATLAS_FAST_ARGMAX=1: 16-CTA sliced argmax + merge");
+                    Some(super::types::FastArgmax {
+                        sliced,
+                        merge,
+                        partials,
+                    })
+                }
+                _ => {
+                    tracing::warn!("ATLAS_FAST_ARGMAX=1 ignored: target lacks argmax_bf16_sliced");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let batched_embed_kernel = gpu.kernel("embed_from_argmax", "batched_embed")?;
         let fill_slots_kernel = gpu.kernel("metadata_fill", "fill_slots_from_block_table")?;
         let profile = config.profile;
@@ -756,6 +783,7 @@ impl TransformerModel {
             dense_gemv_batchm_kernel,
             qwen4exp_wide_rows,
             argmax_kernel,
+            fast_argmax,
             argmax_batch_kernel,
             argmax_logits_kernel,
             batched_embed_kernel,

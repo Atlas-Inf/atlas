@@ -139,6 +139,16 @@ impl ProposerState for MtpProposerState {
     }
 }
 
+/// `ATLAS_FAST_ARGMAX` handles on the MTP head: the 16-CTA
+/// `argmax_bf16_sliced` + 1-CTA merge, and the 128 B buffer of the 16
+/// (value, index) partials. Bit-identical lowest-index max.
+#[derive(Debug)]
+pub(crate) struct MtpFastArgmax {
+    pub(crate) sliced: KernelHandle,
+    pub(crate) merge: KernelHandle,
+    pub(crate) partials: DevicePtr,
+}
+
 /// MTP prediction head.
 #[allow(dead_code)]
 pub struct MtpHead {
@@ -216,13 +226,25 @@ pub struct MtpHead {
     bf16_concat_rows_k: KernelHandle,
     batched_embed_k: KernelHandle,
     argmax_k: KernelHandle,
+    /// `ATLAS_FAST_ARGMAX`: the sliced 16-CTA argmax + merge pair, replacing
+    /// the single-CTA `argmax_bf16` in `forward_one`.
+    fast_argmax: Option<MtpFastArgmax>,
     embed_from_argmax_k: KernelHandle,
-    /// Fixed device buffer (4 bytes) for deferred draft token ID readback.
+    /// Fixed device buffer for deferred draft token ID readback: slot 0 the
+    /// deferred token, slots 1.. the propose graph's per-draft ids.
     draft_token_id_dev: DevicePtr,
     /// Chain confidence of the last propose (f32 bits; min top-1 softmax
     /// prob across drafts). Written by `forward_one` when
     /// `draft_conf_tau() > 0`; reset to 1.0 at each propose start.
     pub(super) last_conf_bits: std::sync::atomic::AtomicU32,
+    /// Propose graph's chain slot: 0 off, else draft index + 1, with
+    /// `CHAIN_LAST` set on the chain's last draft (`propose_graph.rs`).
+    pub(super) chain_slot: std::sync::atomic::AtomicU32,
+    /// The scratch embedding already holds this draft's input embedding
+    /// (written on device by the previous draft).
+    pub(super) chain_embed_ready: std::sync::atomic::AtomicBool,
+    /// `ATLAS_MTP_PROPOSE_GRAPH` instantiated graphs (`propose_graph.rs`).
+    pub(super) propose_graphs: propose_graph::ProposeGraphs,
     // BF16/FP8 kernel handles (None if NVFP4 mode)
     dense_gemv_k: Option<KernelHandle>,
     dense_gemv_fp8w_k: Option<KernelHandle>,
@@ -315,6 +337,26 @@ impl MtpHead {
         self.kv_cache.lock()
     }
 
+    /// Argmax over `vocab` BF16 logits: the sliced 16-CTA pair when
+    /// `ATLAS_FAST_ARGMAX=1` resolved its kernels, else the single-CTA
+    /// `argmax_bf16`. Both write one u32 to `out`; the sliced pair is
+    /// graph-safe and produces the identical lowest-index max.
+    fn argmax(
+        &self,
+        gpu: &dyn GpuBackend,
+        logits: DevicePtr,
+        out: DevicePtr,
+        vocab: u32,
+        stream: u64,
+    ) -> Result<()> {
+        match &self.fast_argmax {
+            Some(f) => ops::argmax_bf16_sliced(
+                gpu, f.sliced, f.merge, logits, f.partials, out, vocab, stream,
+            ),
+            None => ops::argmax_bf16(gpu, self.argmax_k, logits, out, vocab, stream),
+        }
+    }
+
     /// Dispatch GEMV to the appropriate kernel based on weight precision.
     fn gemv(
         &self,
@@ -405,6 +447,7 @@ mod forward_batch;
 mod moe_forward;
 mod new;
 mod prefill;
+mod propose_graph;
 pub(crate) mod row_dispatch;
 
 #[cfg(test)]
@@ -496,3 +539,6 @@ mod refeed_trim_tests {
         }
     }
 }
+
+/// `chain_slot` flag: this draft ends the propose graph's device chain.
+pub(super) const CHAIN_LAST: u32 = 1 << 31;

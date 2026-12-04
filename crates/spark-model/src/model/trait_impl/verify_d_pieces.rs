@@ -4,10 +4,12 @@
 
 use anyhow::Result;
 use atlas_core::config::LayerType;
+use spark_runtime::gpu::DevicePtr;
 use spark_runtime::kv_cache::PagedKvCache;
 
 use super::super::super::types::TransformerModel;
 use crate::layer::ForwardContext;
+use crate::layers::ops;
 use crate::traits::SequenceState;
 
 /// Admission of the piecewise path: the TP2 pair or the TP4 chain.
@@ -159,6 +161,38 @@ impl TransformerModel {
             self.reserve_decode_blocks(seq, blocks_needed - 1, kv_cache, stream)?;
         }
         Ok(())
+    }
+
+    /// One verify row's argmax inside the graph: the `ATLAS_FAST_ARGMAX`
+    /// sliced pair when resolved (bit-identical), else the single-CTA
+    /// `argmax_bf16`.
+    pub(in crate::model) fn verify_argmax_row(
+        &self,
+        logits: DevicePtr,
+        out: DevicePtr,
+        vocab: u32,
+        stream: u64,
+    ) -> Result<()> {
+        match &self.fast_argmax {
+            Some(f) => ops::argmax_bf16_sliced(
+                self.gpu.as_ref(),
+                f.sliced,
+                f.merge,
+                logits,
+                f.partials,
+                out,
+                vocab,
+                stream,
+            ),
+            None => ops::argmax_bf16(
+                self.gpu.as_ref(),
+                self.argmax_kernel,
+                logits,
+                out,
+                vocab,
+                stream,
+            ),
+        }
     }
 
     /// Phase 3 of the K=γ verify: read the K argmax ids back and advance `seq`.
