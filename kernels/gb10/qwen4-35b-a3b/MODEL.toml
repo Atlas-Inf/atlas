@@ -1,0 +1,163 @@
+# GB10 (sm_121) target for Qwen/Qwen4-35B-A3B — hybrid GDN + QSA sparse
+# attention, 4-stream mHC, PLE n-gram injection, 256-expert MoE (top-8),
+# ViT tower, 1 MTP layer, 1M native context.
+#
+# Shares `kernel_source = "qwen3.8-flash-next"` (identical `qwen4_exp` kernel
+# family at H=2048, 40L, 16Q/2KV, 16K/32V GDN, hc_lowrank=256).
+[model]
+name = "qwen4-35b-a3b"
+hf_id = "RadixArk/Qwen4-35B-A3B-NVFP4"
+architecture = "GDN + QSA sparse attention + mHC + PLE n-gram + MoE"
+params = "35B"
+active_params = "3B"
+kernel_source = "qwen3.8-flash-next"
+
+# 3 linear : 1 full, 40 layers (30 GDN + 10 full QSA).
+layers_total = 40
+layers_linear_attention = 30
+layers_full_attention = 10
+layer_pattern = "3:1 (linear, linear, linear, full)"
+
+moe_experts = 256
+moe_topk = 8
+moe_intermediate = 512
+shared_expert_intermediate = 512
+
+hidden_dim = 2048
+head_dim = 256
+q_heads = 16
+kv_heads = 2
+
+linear_attn_key_heads = 16
+linear_attn_key_dim = 128
+linear_attn_value_heads = 32
+linear_attn_value_dim = 128
+linear_conv_kernel = 4
+
+vocab_size = 248320
+max_position_embeddings = 1048576
+rope_theta = 10000000
+partial_rotary_factor = 0.25
+attn_output_gate = true
+mrope_interleaved = true
+mrope_section = [11, 11, 10]
+
+hc_count = 4
+hc_lowrank = 256
+
+indexer_n_heads = 4
+indexer_head_dim = 128
+indexer_budget = 2048
+indexer_compress_ratio = 4
+
+ngram_size = 3
+ngram_heads = 16
+ngram_dim = 128
+ngram_split_parts = 128
+ple_layer_ids = [2]
+ple_conv_kernel_size = 4
+
+mtp_layers = 1
+mtp_type = "full_attention"
+vision = true
+
+match_names = [
+    "qwen4-35b-a3b",
+    "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "Qwen/Qwen4-35B-A3B",
+]
+
+# Unique pair: qwen3.8-flash-next binds (qwen4_exp, 2560).
+[[model_types]]
+model_type = "qwen4_exp"
+hidden_size = 2048
+
+[dflash]
+draft_model = "RadixArk/Qwen4-35B-A3B-Dflash2"
+gamma = 8
+window_size = 2048
+mask_token_id = 248077
+target_layer_ids = [19, 23, 27, 31, 35]
+
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.non_thinking]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.tools]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+# ── expected_absent (mirrored from gb10/qwen3.8-flash-next) ────────────────
+[expected_absent.w4a16]
+w4a16_gemm_t_p3 = "3-deep weight-pipeline twin shipped only in qwen3.6-27b; falls back to w4a16_gemm_t (resolved)."
+w4a16_gemm_t_k64_p3 = "Same family; falls back to w4a16_gemm_t_k64 (resolved)."
+w4a16_gemm_t_k64_n64_p3 = "Narrow-N deep-K twin; handle!=0 gated, wide-K64 tile serves."
+w4a16_gemm_t_m128_bf16 = "BF16-projection prefill twin; handle!=0 gated, w4a16 m128 serves."
+
+[expected_absent.w4a4]
+w4a4_gemm_mfast = "Exists solely in nemotron-labs-3-puzzle-75b-a9b; dispatch falls back to w4a4_gemm."
+
+[expected_absent.gated_delta_rule]
+gated_delta_rule_decode_f16_norm = "FP16 h-state twin; F32 fused-norm arm resolves."
+gated_delta_rule_decode_f16_strided_norm_half = "FP16 h-state twin; F32 strided-norm arm resolves."
+gated_delta_rule_decode_f32_strided_norm_half = "Half-register twin (ATLAS_GDN_HALF_REG off)."
+gated_delta_rule_decode_f32_strided_norm_smem = "SMEM-staged twin (ATLAS_GDN_SMEM_STAGE off)."
+
+[expected_absent.gated_delta_rule_snap]
+gated_delta_rule_decode_f32_norm_snap = "Exact-verify snapshot twin (qwen3.6-27b shadow only); falls back to gdn_f32_norm + copy_d2d."
+gated_delta_rule_decode_f32_strided_norm_snap = "Batched exact-verify snapshot twin; falls back to per-sequence exact loop."
+
+[expected_absent.gdn_verify_fused_conv_kn_f32]
+gdn_verify_fused_conv_kn_f32 = "FP32 fused verify conv (qwen3.6-27b shadow only); falls back to per-token conv launches."
+
+[expected_absent.dense_gemv_fp8w]
+dense_gemv_fp8w = "Redundant probe for dense_ spelling; gb10 FP8 projections resolve through gemv_fp8w, handle!=0 gated."
+
+[expected_absent.w4a16_gemv_dp4a]
+quantize_act_int8_g16_batch4_d4 = "Strix-hip dp4a batch4 quantizer — not compiled for sm_121; handle!=0 gated."
+w4a16_gemv_dp4a_batch4_d4 = "Strix-hip dp4a batch4 GEMV — not compiled for sm_121; handle!=0 gated."
+w4a16_gemv_dp4a_batch4_d4_os = "Strix-hip dp4a batch4 GEMV (outlier-split) — not compiled for sm_121; handle!=0 gated."
+
+[expected_absent.w8a16_gemm_n_m128]
+w8a16_gemm_n_m128 = "N-major w8a16 GEMM variant (strix-hip only); gb10 resolves compiled w8a16_gemm_t_m128."
+
+[behavior]
+thinking_default = true
+thinking_in_tools = true
+default_kv_dtype = "bf16"
+default_num_drafts = 1
+tool_call_parser = "qwen3_coder"
+use_sampling_presets_for_core = true
+use_sampling_preset_penalties_for_core = false
+min_reasoning_floor_tokens = 0
+verbatim_prompt = true
+tool_call_steering = false
+max_inter_tool_prose = 0
+ban_tool_call_without_tools = true
+max_thinking_budget = 0
+cap_thinking_at_max_tokens = false
+confidence_early_stop = false
+enable_think_loop_watchdog = false
+eos_ends_thinking = true
+enable_loop_watchdog = false
+enable_stream_loop_guards = false
