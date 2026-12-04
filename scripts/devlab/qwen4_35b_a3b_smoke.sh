@@ -1,28 +1,27 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# DevLab Strix Halo smoke + benchmark for RadixArk/Qwen4-35B-A3B-NVFP4 (+ DFlash2).
+# DevLab Strix Halo smoke + controlled A/B + stage profile + 16K needle gate
+# for RadixArk/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2).
 #
 #   scripts/devlab/qwen4_35b_a3b_smoke.sh [arms...]
-#   default arms: base mtp1 dflash2 dflash2-fp4
+#   default arms: base-ctrl base-tuned mtp1-tuned dflash2-nograph dflash2-tuned dflash2-fp4-tuned prof-k8
 set -uo pipefail
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib_engines.sh"; pyhf
-ARMS=("$@"); [ ${#ARMS[@]} -eq 0 ] && ARMS=(base mtp1 dflash2 dflash2-fp4)
+ARMS=("$@")
+[ ${#ARMS[@]} -eq 0 ] && ARMS=(base-ctrl base-tuned mtp1-tuned dflash2-nograph dflash2-tuned dflash2-fp4-tuned prof-k8)
 PORT=18088
 log "ref $(git rev-parse --short=9 HEAD) arms=${ARMS[*]} host=$(hostname) HF_HOME=${HF_HOME:-unset}"
 df -h "$HOME" "$HFC" "${RUNNER_TEMP:-/tmp}" 2>/dev/null | tee -a "$RES" || true
 
-# Fetch NVFP4 target (43.7 GB) and DFlash2 drafter (754 MB) into HF cache.
+# Fetch NVFP4 target (46.9 GB) and DFlash2 drafter (790 MB) into HF cache.
 t0=$(date +%s)
 CK=$(hf_get RadixArk/Qwen4-35B-A3B-NVFP4 "") || { log "NVFP4 DOWNLOAD FAILED: $(tail -5 "$OUT/download.log")"; exit 1; }
 log "NVFP4 ready in $(( $(date +%s) - t0 ))s at $CK"
-t_warm=$(date +%s)
-cat "$CK"/model-0000[1-5]-of-00011.safetensors > /dev/null 2>&1 || true
-log "PLE shards pre-warmed into page cache in $(( $(date +%s) - t_warm ))s"
 DF=""
 for a in "${ARMS[@]}"; do
   case "$a" in
-    dflash2*)
+    dflash2*|prof-k8)
       t1=$(date +%s)
       DF=$(hf_get RadixArk/Qwen4-35B-A3B-Dflash2 "") || { log "DFLASH2 DOWNLOAD FAILED: $(tail -5 "$OUT/download.log")"; DF=""; }
       [ -n "$DF" ] && log "DFlash2 ready in $(( $(date +%s) - t1 ))s at $DF"
@@ -30,15 +29,22 @@ for a in "${ARMS[@]}"; do
   esac
 done
 
-start_arm() { # label extra_env...
+start_arm() { # label env... [-- extra_cli...]
   local label=$1; shift
+  local env_args=() cli_args=() seen_sep=0
+  for arg in "$@"; do
+    if [ "$seen_sep" = 0 ] && [ "$arg" = "--" ]; then
+      seen_sep=1; continue
+    fi
+    if [ "$seen_sep" = 0 ]; then env_args+=("$arg"); else cli_args+=("$arg"); fi
+  done
   local logfile="$OUT/serve-$label.log"
-  log "=== starting arm: $label ==="
+  log "=== starting arm: $label env=[${env_args[*]}] cli=[${cli_args[*]}] ==="
   t_boot=$(date +%s)
   ( exec env RUST_LOG=info ATLAS_BIN="$PWD/target/release/spark" PORT=$PORT HOST=127.0.0.1 \
       MODEL_NAME=qwen4-35b-a3b GPU_UTIL=0.70 MAX_BATCH=8 MAX_SEQ_LEN=40960 \
-      LM_HEAD=bf16 ATLAS_KV_EXTERNAL_RESERVE_GB=0 SSM_SLOTS=8 SSM_CKPT_INTERVAL=512 "$@" \
-      ./serve-amd.sh "$CK" --request-timeout 0 ) > "$logfile" 2>&1 &
+      LM_HEAD=bf16 ATLAS_KV_EXTERNAL_RESERVE_GB=0 SSM_SLOTS=8 SSM_CKPT_INTERVAL=512 ${env_args[@]+"${env_args[@]}"} \
+      ./serve-amd.sh "$CK" --request-timeout 0 ${cli_args[@]+"${cli_args[@]}"} ) > "$logfile" 2>&1 &
   SPID=$!
   ENGINE_ALIVE() { kill -0 $SPID 2>/dev/null; }
   ENGINE_DOWN() {
@@ -55,7 +61,9 @@ start_arm() { # label extra_env...
     return 1
   fi
   log "$label READY in $(( $(date +%s) - t_boot ))s (model=$MID)"
-  grep -iE "Resolved kernel target|Loaded tokenizer|DFlash|PLE|KV cache|audit" "$logfile" | head -12 | cut -c1-220 | sed "s/^/  [$label] /" | tee -a "$RES"
+  grep -iE "Resolved kernel target|Selected kernel target|Loaded tokenizer|DFlash|PLE at MODEL|KV cache:|LM head|MoE transpose:|FP8_GDN|piecewise|unresolved|PAGE-LOCKED|WARN" "$logfile" \
+    | grep -vE "PLACEHOLDER|Vision encoder|raising --ssm|SSM snapshot pool|rope_scaling|vocab-split|teardown swept" \
+    | head -22 | cut -c1-240 | sed "s/^/  [$label] /" | tee -a "$RES" || true
   return 0
 }
 
@@ -85,14 +93,14 @@ if r1:
     m1 = r1["choices"][0]["message"]
     print(f"  [{label}] think-on: content={m1.get('content')!r:.120} reasoning_len={len(m1.get('reasoning_content') or '')} usage={r1.get('usage')}", flush=True)
 
-# 1b. Longer thinking-on coding/math prompt (measures DFlash2 acceptance length in <think> + answer)
+# 1b. Longer thinking-on coding/math prompt (measures DFlash2 AL inside <think>)
 r1b = post("think-on-512", {"model": MODEL, "temperature": 0, "max_tokens": 512,
             "messages": [{"role": "user", "content": "Solve step by step: find all integers n such that n^2 + 3n + 2 is divisible by n + 4, then verify your answer in Python."}]})
 if r1b:
     m1b = r1b["choices"][0]["message"]
     print(f"  [{label}] think-on-512: content_len={len(m1b.get('content') or '')} reasoning_len={len(m1b.get('reasoning_content') or '')} usage={r1b.get('usage')}", flush=True)
 
-# 2. Thinking OFF via reasoning_effort='none' (tests effort_uses_off translation)
+# 2. Thinking OFF via reasoning_effort='none'
 r2 = post("think-off", {"model": MODEL, "temperature": 0, "max_tokens": 64, "reasoning_effort": "none",
            "chat_template_kwargs": {"enable_thinking": False},
            "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}]})
@@ -127,43 +135,193 @@ open(out_path, "w").write(json.dumps(replies, indent=2))
 if ref_path:
     ref = json.load(open(ref_path))
     same = sum(a == b for a, b in zip(replies, ref))
-    print(f"  [{label}] greedy match vs base: {same}/{len(ref)}", flush=True)
+    print(f"  [{label}] greedy match vs base-ctrl: {same}/{len(ref)}", flush=True)
 PY
 }
 
+think_on_panel() { # label
+  python3 - "$PORT" "$1" <<'PY' | tee -a "$RES"
+import json, sys, time, urllib.request
+port, label = sys.argv[1:3]
+URL = f"http://127.0.0.1:{port}/v1/chat/completions"
+MODEL = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=30).read())["data"][0]["id"]
+panel = [
+    ("think-math", "Prove that there are infinitely many primes congruent to 3 mod 4, then check the first 10 such primes."),
+    ("think-code", "Design and implement a thread-safe bounded ring buffer in Rust with push, pop, and unit tests."),
+    ("think-prose", "Compare the engineering trade-offs of suspension bridges versus cable-stayed bridges across span length, wind stability, and maintenance."),
+]
+for tag, prompt in panel:
+    body = {"model": MODEL, "temperature": 0, "max_tokens": 512,
+            "messages": [{"role": "user", "content": f"({label}-{tag}) {prompt}"}]}
+    t0 = time.time()
+    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        res = json.load(r)
+    wall = time.time() - t0
+    u = res.get("usage", {})
+    ct = u.get("completion_tokens", 0)
+    acc = (u.get("completion_tokens_details") or {}).get("accepted_prediction_tokens", 0)
+    tps = u.get("response_token/s", ct / max(wall, 1e-6))
+    ttft = u.get("time_to_first_token_ms", 0.0)
+    print(f"  [{label}] {tag}: {ct} tok  {tps:.1f} tok/s (wall={wall:.2f}s ttft={ttft:.0f}ms acc={acc})", flush=True)
+PY
+}
+
+needle_16k() { # label
+  python3 - "$PORT" "$1" <<'PY' | tee -a "$RES"
+import json, sys, time, urllib.request
+port, label = sys.argv[1:3]
+URL = f"http://127.0.0.1:{port}/v1/chat/completions"
+MODEL = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=30).read())["data"][0]["id"]
+# ~16K tokens of deterministic filler with 3 needles at ~25%, ~55%, ~85%.
+para = (
+    "Harbor records from the northern district note routine lighthouse inspections, "
+    "lamp wick replacements, oil deliveries by supply schooner, barometer logs, "
+    "and masonry repairs along the seawall during each seasonal survey. "
+)
+blocks = [f"[Entry {i:04d}] {para}" for i in range(420)]
+needles = [
+    (105, "ALPHA-7392-KESTREL"),
+    (230, "BETA-4815-LANTERN"),
+    (360, "GAMMA-9061-COMPASS"),
+]
+for idx, code in needles:
+    blocks[idx] += f" IMPORTANT ARCHIVE CODE: {code}. "
+doc = "\n".join(blocks)
+prompt = (
+    f"Read the archive below and return ONLY the three IMPORTANT ARCHIVE CODE strings "
+    f"(ALPHA, BETA, GAMMA) separated by commas.\n\n{doc}"
+)
+body = {
+    "model": MODEL, "temperature": 0, "max_tokens": 128,
+    "reasoning_effort": "off", "chat_template_kwargs": {"enable_thinking": False},
+    "messages": [{"role": "user", "content": prompt}],
+}
+t0 = time.time()
+req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=600) as r:
+    res = json.load(r)
+wall = time.time() - t0
+txt = (res["choices"][0]["message"].get("content") or "").strip()
+u = res.get("usage", {})
+hits = sum(code in txt for _, code in needles)
+print(
+    f"  [{label}] needle-16k: {hits}/3 hits  prompt_tokens={u.get('prompt_tokens')} "
+    f"ttft={u.get('time_to_first_token_ms', 0):.0f}ms wall={wall:.2f}s reply={txt!r:.160}",
+    flush=True,
+)
+PY
+}
+
+log_arm_tail() { # label logfile
+  local label=$1 logfile=$2
+  grep -iE "forward_rows_t|DFlash NVFP4|DFlash twins|LM head|MoE transpose|piecewise|PAGE-LOCKED|unresolved|decode graph|captured" "$logfile" \
+    | head -16 | cut -c1-220 | sed "s/^/  [$label-audit] /" | tee -a "$RES" || true
+  grep "mtp_accept_debug: Done:" "$logfile" | tail -16 | cut -c1-240 | sed "s/^/  [$label-done] /" | tee -a "$RES" || true
+}
+
+TUNED_ENV=(
+  ATLAS_QWEN4EXP_FP8_GDN=1
+  ATLAS_QWEN4EXP_HC_FAST=1
+  ATLAS_PLE_FAULT_POOL=1
+  ATLAS_PLE_CACHE_GB=4
+)
+GRAPH_ENV=(
+  ATLAS_QWEN4EXP_DECODE_GRAPH=1
+  ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE=1
+)
+
 for arm in "${ARMS[@]}"; do
   case "$arm" in
-    base)
-      if start_arm base NUM_DRAFTS=0 DFLASH=0; then
-        sanity_and_greedy base "$OUT/greedy-base.json"
-        python3 "$HERE/decode_h2h.py" $PORT base 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
-        python3 "$HERE/prefill_h2h.py" $PORT base 2>&1 | tail -4 | tee -a "$RES"
-        grep -iE "kernel_gate|unresolved|forward_rows_t|BlockDiffusionDraftHead|DFlash NVFP4|small-M GEMM|LM head kept|MoE transpose:" "$OUT/serve-base.log" | cut -c1-220 | sed "s/^/  [base-audit] /" | tee -a "$RES" || true
+    base-ctrl)
+      if start_arm base-ctrl NUM_DRAFTS=0 DFLASH=0 ATLAS_QWEN4EXP_FP8_GDN=0 ATLAS_QWEN4EXP_HC_FAST=0 ATLAS_QWEN4EXP_DECODE_GRAPH=0; then
+        sanity_and_greedy base-ctrl "$OUT/greedy-base-ctrl.json"
+        python3 "$HERE/decode_h2h.py" $PORT base-ctrl 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        python3 "$HERE/prefill_h2h.py" $PORT base-ctrl 2>&1 | tail -4 | tee -a "$RES"
+        log_arm_tail base-ctrl "$OUT/serve-base-ctrl.log"
         ENGINE_DOWN
       fi ;;
-    mtp1)
-      if start_arm mtp1 NUM_DRAFTS=1 DFLASH=0; then
-        sanity_and_greedy mtp1 "$OUT/greedy-mtp1.json" "$OUT/greedy-base.json"
-        python3 "$HERE/decode_h2h.py" $PORT mtp1 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
-        grep "mtp_accept_debug: Done:" "$OUT/serve-mtp1.log" | tail -8 | cut -c1-220 | sed "s/^/  [mtp1] /" | tee -a "$RES" || true
+    base-tuned)
+      if start_arm base-tuned NUM_DRAFTS=0 DFLASH=0 "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}"; then
+        sanity_and_greedy base-tuned "$OUT/greedy-base-tuned.json" "$OUT/greedy-base-ctrl.json"
+        python3 "$HERE/decode_h2h.py" $PORT base-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        python3 "$HERE/prefill_h2h.py" $PORT base-tuned 2>&1 | tail -4 | tee -a "$RES"
+        log_arm_tail base-tuned "$OUT/serve-base-tuned.log"
         ENGINE_DOWN
       fi ;;
-    dflash2)
-      [ -z "$DF" ] && { log "skipping dflash2 (download failed)"; continue; }
-      if start_arm dflash2 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 ATLAS_DFLASH_SPEC_THINK=1; then
-        sanity_and_greedy dflash2 "$OUT/greedy-dflash2.json" "$OUT/greedy-base.json"
-        python3 "$HERE/decode_h2h.py" $PORT dflash2 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
-        grep -iE "kernel_gate|unresolved|forward_rows_t|BlockDiffusionDraftHead|DFlash NVFP4|small-M GEMM|LM head kept|MoE transpose:" "$OUT/serve-dflash2.log" | cut -c1-220 | sed "s/^/  [dflash2-audit] /" | tee -a "$RES" || true
-        grep "mtp_accept_debug: Done:" "$OUT/serve-dflash2.log" | tail -16 | cut -c1-220 | sed "s/^/  [dflash2] /" | tee -a "$RES" || true
+    mtp1-tuned)
+      if start_arm mtp1-tuned NUM_DRAFTS=1 DFLASH=0 "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}"; then
+        sanity_and_greedy mtp1-tuned "$OUT/greedy-mtp1-tuned.json" "$OUT/greedy-base-ctrl.json"
+        python3 "$HERE/decode_h2h.py" $PORT mtp1-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail mtp1-tuned "$OUT/serve-mtp1-tuned.log"
         ENGINE_DOWN
       fi ;;
-    dflash2-fp4)
-      [ -z "$DF" ] && { log "skipping dflash2-fp4 (download failed)"; continue; }
-      if start_arm dflash2-fp4 LM_HEAD=nvfp4 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 ATLAS_DFLASH_SPEC_THINK=1; then
-        sanity_and_greedy dflash2-fp4 "$OUT/greedy-dflash2-fp4.json" "$OUT/greedy-base.json"
-        python3 "$HERE/decode_h2h.py" $PORT dflash2-fp4 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
-        grep -iE "kernel_gate|unresolved|forward_rows_t|BlockDiffusionDraftHead|DFlash NVFP4|small-M GEMM|LM head|MoE transpose:" "$OUT/serve-dflash2-fp4.log" | cut -c1-220 | sed "s/^/  [dflash2-fp4-audit] /" | tee -a "$RES" || true
-        grep "mtp_accept_debug: Done:" "$OUT/serve-dflash2-fp4.log" | tail -16 | cut -c1-220 | sed "s/^/  [dflash2-fp4] /" | tee -a "$RES" || true
+    dflash2-nograph)
+      [ -z "$DF" ] && { log "skipping dflash2-nograph (download failed)"; continue; }
+      if start_arm dflash2-nograph DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
+           ATLAS_DFLASH_SPEC_THINK=1 ATLAS_DFLASH_NVFP4_HEAD=1 \
+           "${TUNED_ENV[@]}" ATLAS_QWEN4EXP_DECODE_GRAPH=0 -- --dflash-window-size 2048; then
+        sanity_and_greedy dflash2-nograph "$OUT/greedy-dflash2-nograph.json" "$OUT/greedy-base-ctrl.json"
+        think_on_panel dflash2-nograph
+        python3 "$HERE/decode_h2h.py" $PORT dflash2-nograph 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail dflash2-nograph "$OUT/serve-dflash2-nograph.log"
+        ENGINE_DOWN
+      fi ;;
+    dflash2-tuned)
+      [ -z "$DF" ] && { log "skipping dflash2-tuned (download failed)"; continue; }
+      if start_arm dflash2-tuned DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
+           ATLAS_DFLASH_SPEC_THINK=1 ATLAS_DFLASH_NVFP4_HEAD=1 \
+           "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}" -- --dflash-window-size 2048; then
+        sanity_and_greedy dflash2-tuned "$OUT/greedy-dflash2-tuned.json" "$OUT/greedy-base-ctrl.json"
+        think_on_panel dflash2-tuned
+        python3 "$HERE/decode_h2h.py" $PORT dflash2-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        needle_16k dflash2-tuned
+        log_arm_tail dflash2-tuned "$OUT/serve-dflash2-tuned.log"
+        ENGINE_DOWN
+      fi ;;
+    dflash2-fp4-tuned)
+      [ -z "$DF" ] && { log "skipping dflash2-fp4-tuned (download failed)"; continue; }
+      if start_arm dflash2-fp4-tuned LM_HEAD=nvfp4 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
+           ATLAS_DFLASH_SPEC_THINK=1 \
+           "${TUNED_ENV[@]}" "${GRAPH_ENV[@]}" -- --dflash-window-size 2048; then
+        sanity_and_greedy dflash2-fp4-tuned "$OUT/greedy-dflash2-fp4-tuned.json" "$OUT/greedy-base-ctrl.json"
+        think_on_panel dflash2-fp4-tuned
+        python3 "$HERE/decode_h2h.py" $PORT dflash2-fp4-tuned 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+        log_arm_tail dflash2-fp4-tuned "$OUT/serve-dflash2-fp4-tuned.log"
+        ENGINE_DOWN
+      fi ;;
+    prof-k8)
+      [ -z "$DF" ] && { log "skipping prof-k8 (download failed)"; continue; }
+      if start_arm prof-k8 DFLASH=1 DRAFT_MODEL="$DF" DFLASH_GAMMA=8 \
+           ATLAS_DFLASH_SPEC_THINK=1 ATLAS_DFLASH_NVFP4_HEAD=1 \
+           "${TUNED_ENV[@]}" ATLAS_QWEN4EXP_DECODE_GRAPH=0 ATLAS_QWEN4EXP_VERIFY_PROF=1 \
+           -- --dflash-window-size 2048; then
+        python3 - "$PORT" <<'PY' | tee -a "$RES"
+import json, sys, urllib.request
+port = sys.argv[1]
+URL = f"http://127.0.0.1:{port}/v1/chat/completions"
+MODEL = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=30).read())["data"][0]["id"]
+for tag, body in [
+    ("prof-think", {"model": MODEL, "temperature": 0, "max_tokens": 96,
+                    "messages": [{"role": "user", "content": "Compute 37 * 43 step by step."}]}),
+    ("prof-prose", {"model": MODEL, "temperature": 0, "max_tokens": 96, "reasoning_effort": "off",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [{"role": "user", "content": "Explain how tidal power turbines work."}]}),
+]:
+    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    r = json.load(urllib.request.urlopen(req, timeout=300))
+    print(f"  [prof-k8] {tag}: usage={r.get('usage')}", flush=True)
+PY
+        python3 - "$OUT/serve-prof-k8.log" <<'PY' | tee -a "$RES"
+import re, statistics, sys
+stages = {}
+for line in open(sys.argv[1], errors="replace"):
+    m = re.search(r"hc-verify K=(\d+) \[([^\]]+)\]: (\d+)us", line)
+    if m:
+        stages.setdefault((int(m.group(1)), m.group(2)), []).append(int(m.group(3)))
+for (k, st), vals in sorted(stages.items()):
+    print(f"  [prof-k8] K={k} stage={st:22s} n={len(vals):3d} med={statistics.median(vals):7.1f}us mean={statistics.mean(vals):7.1f}us sum30L={statistics.median(vals)*30/1000:.2f}ms", flush=True)
+PY
         ENGINE_DOWN
       fi ;;
     *) log "unknown arm: $arm" ;;
