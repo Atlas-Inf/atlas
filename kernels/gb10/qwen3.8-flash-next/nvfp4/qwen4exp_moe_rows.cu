@@ -445,9 +445,8 @@ __device__ __forceinline__ void qu_chunk_n(
 // + RC * 640 * 4. The activation rows of each chunk of RC unit rows are
 // computed by the whole CTA into shared (as the single-row kernel stages its
 // one row) while the tile copy is in flight.
-template <unsigned TILE, unsigned WARPS, unsigned RC, bool CLAMP = true>
+template <unsigned TILE, unsigned WARPS, unsigned RC, bool CLAMP = true, unsigned KK = QU_INTER>
 __device__ __forceinline__ void qu_silu_down(QU_SILU_DOWN_ARGS) {
-    constexpr unsigned KK = QU_INTER;
     constexpr unsigned OPW = TILE / WARPS;
     static_assert(TILE % WARPS == 0, "tile rows per warp");
     if (K != KK || N % TILE != 0 || blockDim.x != WARPS * 32 || rows * top_k > QU_SLOTS_MAX)
@@ -558,6 +557,17 @@ qwen4exp_moe_rows_silu_down(QU_SILU_DOWN_ARGS) {
 extern "C" __global__ void __launch_bounds__(QU_SD_WARPS * 32)
 qwen4exp_moe_rows_silu_down_nc(QU_SILU_DOWN_ARGS) {
     qu_silu_down<QU_SD_TILE, QU_SD_WARPS, QU_SD_RC, false>(QU_SILU_DOWN_PASS);
+}
+
+// Qwen4-35B-A3B: K = 512 (H = 2048). Smaller dynamic shared than 640; the
+// launcher sizes it from the runtime K either way.
+extern "C" __global__ void __launch_bounds__(QU_SD_WARPS * 32)
+qwen4exp_moe_rows_silu_down_512(QU_SILU_DOWN_ARGS) {
+    qu_silu_down<QU_SD_TILE, QU_SD_WARPS, QU_SD_RC, true, 512u>(QU_SILU_DOWN_PASS);
+}
+extern "C" __global__ void __launch_bounds__(QU_SD_WARPS * 32)
+qwen4exp_moe_rows_silu_down_nc_512(QU_SILU_DOWN_ARGS) {
+    qu_silu_down<QU_SD_TILE, QU_SD_WARPS, QU_SD_RC, false, 512u>(QU_SILU_DOWN_PASS);
 }
 
 // Sweep shapes for scripts/dev/qwen4exp_batch_exact_bench.cu only (its

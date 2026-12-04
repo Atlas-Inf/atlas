@@ -7,11 +7,14 @@
 //! weights read once, the next work item's weights in flight under the
 //! current one's math. `ATLAS_QWEN4EXP_MOE_TC_V2=1` keeps v2 for A/B.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
-use spark_runtime::kernel_args::KernelLaunch;
+use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
-use super::Qwen4ExpMoeRows;
+use super::{
+    QWEN4EXP_MOE_ROWS_MAX_SLOTS, QWEN4EXP_MOE_ROWS_SD_INTER, QWEN4EXP_MOE_UNITS_MAX_ROWS,
+    Qwen4ExpMoeRows,
+};
 use crate::layers::try_kernel;
 use crate::weight_map::QuantizedWeight;
 
@@ -20,42 +23,54 @@ const M: &str = "qwen4exp_moe_c8_tc3";
 type Ptrs = (DevicePtr, DevicePtr, DevicePtr);
 /// Persistent CTAs per SM (the kernel's `__launch_bounds__(256, 2)`).
 const CTAS_PER_SM: u32 = 2;
+/// Down outputs per units CTA (32 * OG in qwen4exp_moe_c8.cu).
+const UNITS_DOWN_TILE: u32 = 64;
 
 impl Qwen4ExpMoeRows {
-    /// v3's (plan, fused) handles and its grid width, 2 CTAs a SM.
-    pub(super) fn tc3_kernels(gpu: &dyn GpuBackend, nc: bool) -> (KernelHandle, KernelHandle, u32) {
-        let fused = try_kernel(
-            gpu,
-            M,
-            if nc {
-                "qwen4exp_moe_c8_tc3_nc"
-            } else {
-                "qwen4exp_moe_c8_tc3"
-            },
-        );
+    /// v3's (plan, fused) handles and its grid width, 2 CTAs a SM. The fused
+    /// kernel is per-shape: `_2048` for Qwen4-35B-A3B (H=2048, I=512), the
+    /// unsuffixed entry for Flash-Next (H=2560, I=640).
+    pub(super) fn tc3_kernels(
+        gpu: &dyn GpuBackend,
+        config: &atlas_core::config::ModelConfig,
+        nc: bool,
+    ) -> (KernelHandle, KernelHandle, u32) {
+        let fused = match (config.hidden_size, config.moe_intermediate_size, nc) {
+            (2048, 512, true) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_nc_2048"),
+            (2048, 512, false) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_2048"),
+            (2560, 640, true) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_nc"),
+            (2560, 640, false) => try_kernel(gpu, M, "qwen4exp_moe_c8_tc3"),
+            _ => KernelHandle(0),
+        };
         let ctas = gpu.sm_count().unwrap_or(48).max(1) * CTAS_PER_SM;
         (try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_plan"), fused, ctas)
     }
 
     /// The requested (tc, units) switches, both off with one warning when the
     /// model has more experts than every units plan takes (NEXP = 512 in the
-    /// .cu files: a larger id traps).
+    /// .cu files: a larger id traps) or the shape has no matching kernels:
+    /// (2560, 640) fits tc and units; (2048, 512) fits only the v3 fused tc
+    /// kernel (the v1/v2 and non-tc units paths have no 2048/512 entry).
     pub(super) fn units_fit(
         config: &atlas_core::config::ModelConfig,
         tc: bool,
         units: bool,
     ) -> (bool, bool) {
         static WARNED: std::sync::Once = std::sync::Once::new();
-        let fit = config.num_experts <= 512;
-        if units && !fit {
+        let shape = (config.hidden_size, config.moe_intermediate_size);
+        let tc_fit = config.num_experts <= 512 && matches!(shape, (2560, 640) | (2048, 512));
+        let units_fit = config.num_experts <= 512 && shape == (2560, 640);
+        if (tc && !tc_fit) || (units && !units_fit) {
             WARNED.call_once(|| {
                 tracing::warn!(
-                    "qwen4_exp MoE units off: {} experts > 512",
-                    config.num_experts
+                    "qwen4_exp MoE units off: {} experts / h={} i={} unsupported",
+                    config.num_experts,
+                    config.hidden_size,
+                    config.moe_intermediate_size
                 )
             });
         }
-        (tc && fit, units && fit)
+        (tc && tc_fit, units && units_fit)
     }
 
     /// [`Self::units`] on v3: the plan into `ws`, then the fused launch
@@ -105,6 +120,96 @@ impl Qwen4ExpMoeRows {
         }
         l.arg_ptr(ws)
             .arg_ptr(act)
+            .arg_ptr(output)
+            .arg_ptr(sh_down_out)
+            .arg_u32(top_k)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+    /// [`Self::gate_up`] + [`Self::silu_down`] for `rows` rows through the
+    /// expert units of `qwen4exp_moe_c8.cu`: the plan into `ws`
+    /// ([`QWEN4EXP_MOE_UNITS_WS_BYTES`]), gate/up + SiLU into the (FP32; TC
+    /// v3: BF16) activations `act` (`[rows * top_k + rows, inter]`), down into `output`
+    /// (`[rows * top_k, h]`) and `sh_down_out` (`[rows, h]`) -- the bytes the
+    /// rows pair writes there. The gate/up BF16 rows are not stored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn units(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        gate_ptrs: (DevicePtr, DevicePtr, DevicePtr),
+        up_ptrs: (DevicePtr, DevicePtr, DevicePtr),
+        down_ptrs: (DevicePtr, DevicePtr, DevicePtr),
+        expert_indices: DevicePtr,
+        (ws, act): (DevicePtr, DevicePtr),
+        (sh_gate, sh_up, sh_down): (&QuantizedWeight, &QuantizedWeight, &QuantizedWeight),
+        output: DevicePtr,
+        sh_down_out: DevicePtr,
+        (h, inter, top_k, rows): (u32, u32, u32, u32),
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            (1..=QWEN4EXP_MOE_UNITS_MAX_ROWS as u32).contains(&rows)
+                && rows * top_k <= QWEN4EXP_MOE_ROWS_MAX_SLOTS as u32
+                && ((inter == QWEN4EXP_MOE_ROWS_SD_INTER && h == 2560)
+                    || (self.units_fused.0 != 0 && inter == 512 && h == 2048))
+                && output.0 != 0
+                && sh_down_out.0 != 0,
+            "qwen4exp MoE units: rows {rows}, top_k {top_k}, inter {inter}, h {h}"
+        );
+        if self.units_fused.0 != 0 {
+            let (w, sh) = ((gate_ptrs, up_ptrs, down_ptrs), (sh_gate, sh_up, sh_down));
+            let (ins, outs) = ((input, expert_indices, ws, act), (output, sh_down_out));
+            return self.units_tc3(gpu, ins, w, sh, outs, (top_k, rows), stream);
+        }
+        KernelLaunch::new(gpu, self.units_plan)
+            .grid([1, 1, 1])
+            .block([1024, 1, 1])
+            .arg_ptr(expert_indices)
+            .arg_ptr(ws)
+            .arg_u32(top_k)
+            .arg_u32(rows)
+            .launch(stream)?;
+        // A grid row per possible unit: one per entry, one per 16 shared rows
+        // (the plan's count; rows past it exit) -- or, for kernels that stride
+        // the units, the cap.
+        let units = (rows * top_k + div_ceil(rows, 16)).min(self.units_y_cap);
+        KernelLaunch::new(gpu, self.units_gate_up)
+            .grid([inter / 8, units, 1])
+            .block([256, 1, 1])
+            .arg_ptr(input)
+            .arg_ptr(gate_ptrs.0)
+            .arg_ptr(gate_ptrs.1)
+            .arg_ptr(gate_ptrs.2)
+            .arg_ptr(up_ptrs.0)
+            .arg_ptr(up_ptrs.1)
+            .arg_ptr(up_ptrs.2)
+            .arg_ptr(sh_gate.weight)
+            .arg_ptr(sh_gate.weight_scale)
+            .arg_f32(sh_gate.weight_scale_2)
+            .arg_ptr(sh_up.weight)
+            .arg_ptr(sh_up.weight_scale)
+            .arg_f32(sh_up.weight_scale_2)
+            .arg_ptr(ws)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(act)
+            .arg_u32(top_k)
+            .arg_u32(rows)
+            .launch(stream)?;
+        KernelLaunch::new(gpu, self.units_down)
+            .grid([h / UNITS_DOWN_TILE, units, 1])
+            .block([256, 1, 1])
+            .arg_ptr(act)
+            .arg_ptr(down_ptrs.0)
+            .arg_ptr(down_ptrs.1)
+            .arg_ptr(down_ptrs.2)
+            .arg_ptr(sh_down.weight)
+            .arg_ptr(sh_down.weight_scale)
+            .arg_f32(sh_down.weight_scale_2)
+            .arg_ptr(ws)
             .arg_ptr(output)
             .arg_ptr(sh_down_out)
             .arg_u32(top_k)
