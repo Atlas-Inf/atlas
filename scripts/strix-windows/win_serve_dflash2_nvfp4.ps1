@@ -31,6 +31,11 @@
 #     the balloons carried it through - server live + smoke verified.
 #   * The agentic dataset peaks ~25.2K ISL, so 32768 also works if
 #     headroom is tighter on a different boot.
+#   * 2026-12-03 (winbox, TheRock 10.0.0, Adrenalin 32.0.31041.1004): util 0.95,
+#     ssm slots 64, checkpoint interval 16 at 65536 ctx is the measured recipe:
+#     bfcl-subset n=995 88.54 / 85.06, C1 decode 23.0 tok/s
+#     (docs/porting/STRIX_WINDOWS_AMD_EVAL_2026-12.md). serve-amd.ps1 forwards
+#     ATLAS_MAX_SEQ_LEN / ATLAS_GPU_UTIL here.
 #
 #   powershell -ExecutionPolicy Bypass -File .\win_serve_dflash2_nvfp4.ps1 -BindHost 127.0.0.1
 [CmdletBinding()]
@@ -38,10 +43,10 @@ param(
     [string]$BindHost = '127.0.0.1',
     [string]$Port = '8096',
     [string]$SeqLen = '49152',
-    [string]$Util = '0.90',
+    [string]$Util = '0.95',
     [string]$Gamma = '8',
-    [string]$SsmSlots = '24',
-    [string]$SsmInterval = '128',
+    [string]$SsmSlots = '64',
+    [string]$SsmInterval = '16',
     [string]$ModelDir = "$env:USERPROFILE\models\nvidia-Qwen3.8-27B-NVFP4",
     [string]$DraftDir = "$env:USERPROFILE\models\dflash2",
     # default|off|on -- ATLAS_THINKING (from serve-amd.ps1 -Thinking) or

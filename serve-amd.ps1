@@ -92,6 +92,8 @@ if ($Model -eq 'qwen3.8-flash-next') {
     $recipeArgs = @{ ModelDir = $ModelDir; DraftDir = $DraftDir }
     if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
     if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
     & $serve @recipeArgs
     if (-not $?) { exit 1 }
 } else {
