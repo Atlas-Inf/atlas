@@ -1626,10 +1626,11 @@ extern "C" __global__ void __launch_bounds__(128) hc_pre_finish_vec8(
 // twins keep the bf16 kernels' geometry and ring scheduling; only the load
 // width and the dequant change:
 //
-//   - down: CPT = 8 fp8 bytes per lane-step (one uint2, 4 lanes per row
-//     instead of 16 lanes x 2 bf16); the warp-reduced dot is multiplied by
+//   - down: CPT = 2 fp8 bytes per lane-step (one ushort, 16 lanes per row —
+//     the same thread/CTA geometry as the BF16 twin, so the launch fills
+//     every CU); the warp-reduced dot is multiplied by
 //     down_scale[row] * inv_hc before qhc_silu. Injection rows are still
-//     BF16 (one uint4 = 8 bf16 per lane-step).
+//     BF16 (one word = 2 bf16 per lane-step).
 //   - finish: 4 fp8 per lane-row (one word); up_scale[r] is folded into the
 //     `low` staging, so the r loop stays scale-free.
 //
@@ -1637,10 +1638,11 @@ extern "C" __global__ void __launch_bounds__(128) hc_pre_finish_vec8(
 // `atlas_dec_e4m3`'s bit-decode (the `(float)__nv_fp8_e4m3` cast is
 // non-standard on gfx1151 — see mx_block_scale.cuh).
 
-// Down + injection rows, FP8 down weights. Thread g: row g / 4, chains
-// 8*p .. 8*p+7 with p = g % 4 (LPR = 4). Same rolling rings as
-// `qhc_down_vec`; the normed ring is identical (activations are still
-// FP32).
+// Down + injection rows, FP8 down weights. Thread g: row g / 16, chains
+// 2*p .. 2*p+1 with p = g % 16 (LPR = 16 — identical geometry to
+// `qhc_down_vec`, so the grid fills every CU: at CPT = 8 only 8 CTAs
+// launched and acc[8][8] spilled). Same rolling rings; the normed ring is
+// identical (activations are still FP32).
 template <unsigned int U, unsigned int DN, unsigned int NT>
 __device__ __forceinline__ void qhc_down_vec_fp8(
     const float* __restrict__ normed,
@@ -1653,8 +1655,8 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
     const unsigned int hc,
     const unsigned int rank
 ) {
-    constexpr unsigned int CPT = 8u;
-    constexpr unsigned int LPR = 32u / CPT;    // lanes per row = 4
+    constexpr unsigned int CPT = 2u;
+    constexpr unsigned int LPR = 32u / CPT;    // lanes per row = 16
     const unsigned int g = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int row = g / LPR;
     const unsigned int p = g % LPR;
@@ -1687,17 +1689,15 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
         for (unsigned int j = 0; j < CPT; ++j) acc[t][j] = 0.0f;
     }
 
-    auto ldw = [&](const unsigned int u, const unsigned int k, unsigned int (&wr_u)[4]) {
+    auto ldw = [&](const unsigned int u, const unsigned int k, unsigned int (&wr_u)[1]) {
         if (fp8_row) {
-            const uint2 v = *reinterpret_cast<const uint2*>(w8 + (size_t)k * 32u);
-            wr_u[0] = v.x; wr_u[1] = v.y;
+            wr_u[0] = *reinterpret_cast<const unsigned short*>(w8 + (size_t)k * 32u);
         } else {
-            const uint4 v = *reinterpret_cast<const uint4*>(wb + (size_t)k * 32u);
-            wr_u[0] = v.x; wr_u[1] = v.y; wr_u[2] = v.z; wr_u[3] = v.w;
+            wr_u[0] = *reinterpret_cast<const unsigned int*>(wb + (size_t)k * 32u);
         }
     };
 
-    unsigned int wr[U][4];
+    unsigned int wr[U][1];
     float nr[DN][NT][CPT];
     #pragma unroll
     for (unsigned int u = 0; u < U; ++u) ldw(u, u, wr[u]);
@@ -1712,10 +1712,8 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
                     const bool reload_n) {
         float wf[CPT];
         if (fp8_row) {
-            #pragma unroll
-            for (unsigned int j = 0; j < CPT; ++j) {
-                wf[j] = s_fp8_lut[(wr[u][j >> 2] >> ((j & 3u) * 8u)) & 0xFFu];
-            }
+            wf[0] = s_fp8_lut[wr[u][0] & 0xFFu];
+            wf[1] = s_fp8_lut[(wr[u][0] >> 8) & 0xFFu];
         } else {
             qhc_unpack<CPT>(wr[u], wf);
         }
@@ -1743,7 +1741,7 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
     }
 
     // The scalar kernels' shfl_down tree, replayed on chain c = CPT*p + j
-    // (4 lanes x 8 chains: two cross-lane steps, then three in-lane).
+    // (16 lanes x 2 chains, same as the BF16 twin).
     #pragma unroll
     for (unsigned int t = 0; t < NT; ++t) {
         #pragma unroll
@@ -1786,8 +1784,8 @@ __device__ __forceinline__ void qhc_down_vec_fp8_t(
     }
 }
 
-// At CPT = 8 the normed ring costs DN * NT * 8 registers, so the T = 5..8
-// twin runs it one step deep (the bf16 twin's 8-token ring would spill).
+// The T = 5..8 twin's normed ring costs DN * NT * CPT registers; DN = 1
+// keeps it at the BF16 twin's footprint.
 #ifndef HC_V_DOWN_DN8F
 #define HC_V_DOWN_DN8F 1u
 #endif
@@ -1807,8 +1805,8 @@ __device__ __forceinline__ void qhc_down_vec_fp8_t8(
     }
 }
 
-// `hc_pre_down_vec` with FP8 down weights; grid geometry identical except
-// 4 lanes per row (CPT = 8): (ceil((rank + hc) * 4 / block), 1, 1).
+// `hc_pre_down_vec` with FP8 down weights; grid geometry identical
+// (ceil((rank + hc) * 16 / block), 1, 1).
 extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec_fp8(
     const float* __restrict__ normed,          // [T, hc*H]
     const unsigned char* __restrict__ down_w,  // [rank, hc*H] E4M3
@@ -2256,3 +2254,127 @@ extern "C" __global__ void hc_post_vec(
     }
 }
 
+
+// ── Fused up GEMM + mix at prefill width (ATLAS_QWEN4EXP_PREFILL_HC) ──────
+//
+// strix-hip port of gb10's `hc_up_mix_bf16_nt` on wave32 16x16x16 bf16 WMMA
+// (the gb10 body is sm_100 mma.sync over cp.async stages; the scheduling
+// differs, the tile geometry and math do not):
+//
+//   y[r, d] = inv_hc * sum_s sigmoid(low[r,:] . up_wt[s*H + d,:]) * normed[r, s*H + d]
+//
+// with the same grid [H / 32, ceil(T / 128), 1] and block 256 (8 warps, one
+// 16-row M-slab each). Shared: s_low 128 x 40 + s_up 4 x 32 x 40 bf16
+// (40 = HUM_BK 32 + 8 pad, 16-byte aligned rows, no bank conflicts) =
+// 20.5 KB LDS, so 3 CTAs fit a gfx1151 CU. The epilogue rounds each
+// accumulator to bf16 before sigmoid — the same value the default arm's
+// separate BF16 up GEMM hands its mix kernel.
+#define HUM_BM 128
+#define HUM_BD 32
+#define HUM_BK 32
+#define HUM_HC 4u
+#define HUM_STRIDE (HUM_BK + 8)
+
+typedef __bf16 hum_v16bf __attribute__((ext_vector_type(16)));
+typedef float  hum_v8f   __attribute__((ext_vector_type(8)));
+
+extern "C" __global__ void __launch_bounds__(256) hc_up_mix_bf16_nt(
+    const __nv_bfloat16* __restrict__ low,     // [T, rank] silu'd low-rank vector
+    const __nv_bfloat16* __restrict__ up_wt,   // [hc*H, rank] transposed up_w
+    const __nv_bfloat16* __restrict__ normed,  // [T, hc*H]
+    const __nv_bfloat16* __restrict__ inj_pre, // [T, hc] or null
+    __nv_bfloat16* __restrict__ y_out,         // [T, H]
+    float* __restrict__ inj_out,               // [T, hc]
+    const unsigned int T,
+    const unsigned int hidden_size,
+    const unsigned int rank,
+    const float inv_hc
+) {
+    __shared__ __align__(16) __nv_bfloat16 s_low[HUM_BM][HUM_STRIDE];
+    __shared__ __align__(16) __nv_bfloat16 s_up[HUM_HC][HUM_BD][HUM_STRIDE];
+
+    const unsigned int H = hidden_size;
+    const unsigned int d0 = blockIdx.x * HUM_BD;
+    const unsigned int m0 = blockIdx.y * HUM_BM;
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int lane_lo = lane & 15u;
+    const unsigned int lane_hi = lane >> 4;
+    const unsigned int m_warp = warp * 16u;
+
+    hum_v8f acc[HUM_HC][2];
+    #pragma unroll
+    for (unsigned int s = 0; s < HUM_HC; ++s)
+        acc[s][0] = acc[s][1] = hum_v8f{0,0,0,0,0,0,0,0};
+
+    const unsigned int n_steps = rank / HUM_BK;
+    for (unsigned int step = 0; step < n_steps; ++step) {
+        const unsigned int k0 = step * HUM_BK;
+        // A: BM rows x BK of `low` (zero-fill rows past T), B: (4 streams x
+        // BD) rows x BK of `up_wt` — both in 16-byte chunks along k.
+        #pragma unroll
+        for (unsigned int c = threadIdx.x; c < HUM_BM * HUM_BK / 8; c += 256) {
+            const unsigned int row = c / (HUM_BK / 8);
+            const unsigned int col = (c % (HUM_BK / 8)) * 8;
+            *reinterpret_cast<uint4*>(&s_low[row][col]) = (m0 + row < T)
+                ? *reinterpret_cast<const uint4*>(low + (size_t)(m0 + row) * rank + k0 + col)
+                : make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (unsigned int c = threadIdx.x; c < HUM_HC * HUM_BD * HUM_BK / 8; c += 256) {
+            const unsigned int nrow = c / (HUM_BK / 8);
+            const unsigned int col = (c % (HUM_BK / 8)) * 8;
+            const unsigned int s = nrow / HUM_BD;
+            const unsigned int dn = nrow % HUM_BD;
+            *reinterpret_cast<uint4*>(&s_up[s][dn][col]) =
+                *reinterpret_cast<const uint4*>(up_wt + (size_t)(s * H + d0 + dn) * rank + k0 + col);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int ks = 0; ks < HUM_BK / 16; ++ks) {
+            const unsigned int k_off = ks * 16;
+            hum_v16bf a;
+            __builtin_memcpy(&a, &s_low[m_warp + lane_lo][k_off], 32);
+            #pragma unroll
+            for (unsigned int s = 0; s < HUM_HC; ++s) {
+                #pragma unroll
+                for (unsigned int nt = 0; nt < 2; ++nt) {
+                    hum_v16bf b;
+                    __builtin_memcpy(&b, &s_up[s][nt * 16 + lane_lo][k_off], 32);
+                    acc[s][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[s][nt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // ── epilogue: y = inv_hc * sum_s sigmoid(bf16(acc)) * normed, s in order
+    #pragma unroll
+    for (unsigned int nt = 0; nt < 2; ++nt) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const unsigned int r = m0 + m_warp + 2 * e + lane_hi;
+            const unsigned int d = d0 + nt * 16 + lane_lo;
+            if (r < T) {
+                float mixed = 0.0f;
+                #pragma unroll
+                for (unsigned int s = 0; s < HUM_HC; ++s) {
+                    const float u = __bfloat162float(__float2bfloat16(acc[s][nt][e]));
+                    const float n = __bfloat162float(
+                        normed[(size_t)r * HUM_HC * H + (size_t)s * H + d]);
+                    mixed += qhc_sigmoid(u) * n;
+                }
+                y_out[(size_t)r * H + d] = __float2bfloat16(mixed * inv_hc);
+            }
+        }
+    }
+    if (inj_pre != nullptr && blockIdx.x == 0) {
+        for (unsigned int i = threadIdx.x; i < HUM_BM * HUM_HC; i += 256) {
+            const unsigned int row = m0 + i / HUM_HC;
+            if (row < T) {
+                const size_t j = (size_t)row * HUM_HC + i % HUM_HC;
+                inj_out[j] = 2.0f * qhc_sigmoid((float)inj_pre[j] * inv_hc);
+            }
+        }
+    }
+}

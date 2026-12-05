@@ -23,9 +23,9 @@ const HC_V_TWIN_MIN: u32 = 5;
 /// Tokens the row-grouped `_vec_rows` twins take in one launch (HC_V_ROWS_MAX).
 pub(super) const HC_V_ROWS_MAX: u32 = 32;
 const HC_V_DOWN_CPT: u32 = 2; // chains per thread
-// The `_fp8` twins walk 8 weights per lane (one uint2), so 4 lanes cover a
-// row instead of 16 — their CPT is 8 in the same `rows * 32 / cpt` geometry.
-const HC_V_DOWN_CPT_FP8: u32 = 8;
+// The `_fp8` twins keep the BF16 kernels' 2-weights-per-lane geometry
+// (ushort loads; CPT = 8 only filled 8 CTAs and spilled acc[8][8]).
+const HC_V_DOWN_CPT_FP8: u32 = 2;
 // `hc_pre_down_vec_wide` (ATLAS_QWEN4EXP_HC_WIDE): its HC_V_WIDE_* defines.
 const HC_V_WIDE_G: u32 = 8;
 const HC_V_WIDE_DOWN_CPT: u32 = 4;
