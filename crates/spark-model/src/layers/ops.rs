@@ -168,7 +168,7 @@ mod ling;
 // Raw-GEMM plumbing for the lowrank path, split for the 500-LoC cap.
 #[path = "ops/hyper_connection_lowrank_gemm.rs"]
 mod hyper_connection_lowrank_gemm;
-pub(crate) use hyper_connection_lowrank_gemm::hc_fast;
+pub(crate) use hyper_connection_lowrank_gemm::{fp8_mhc_enabled, hc_fast};
 #[path = "ops/hyper_connection_lowrank_prefill.rs"]
 mod hyper_connection_lowrank_prefill;
 pub(crate) use hyper_connection_lowrank_prefill::HC_PREFILL_SLAB;
@@ -180,6 +180,8 @@ pub(crate) use hyper_connection_lowrank_mma::{hc_mma, hc_stage_fit};
 mod hyper_connection_lowrank_mma_tests;
 #[path = "ops/hyper_connection_lowrank_split.rs"]
 mod hyper_connection_lowrank_split;
+#[path = "ops/hyper_connection_lowrank_vec.rs"]
+mod hyper_connection_lowrank_vec;
 // GPU parity test, so it needs the cuda backend to compile at all. Gated on
 // the feature and not just `test`, so `--features metal` can still build and
 // RUN this crate's ordinary unit tests — which is the only way they get

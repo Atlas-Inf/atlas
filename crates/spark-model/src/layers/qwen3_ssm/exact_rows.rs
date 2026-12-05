@@ -181,8 +181,9 @@ impl Qwen3SsmLayer {
         }
         let nvfp4 = match proj {
             GdnProj::Qkvz => self.qkvz_nvfp4.as_ref(),
-            GdnProj::Out => (self.out_proj_dense.is_none() && !self.ssm.out_proj.weight.is_null())
-                .then_some(&self.ssm.out_proj),
+            GdnProj::Out => ((self.out_proj_dense.is_none() || self.nvfp4_decode_only)
+                && !self.ssm.out_proj.weight.is_null())
+            .then_some(&self.ssm.out_proj),
         };
         if let Some(w) = nvfp4 {
             if !self.w4a16_batchm.has_base() {

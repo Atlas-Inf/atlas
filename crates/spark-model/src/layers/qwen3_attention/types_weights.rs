@@ -196,6 +196,17 @@ pub struct HcLowRank {
     /// model-level mixer, which is built `use_combine=False` and emits no
     /// injection vector.
     pub inject_w: DevicePtr,
+    /// Optional FP8 E4M3 twin of `down_w` `[rank, hc_mult*hidden]` u8 +
+    /// per-row F32 scale `[rank]`, quantized at load when
+    /// `ATLAS_QWEN4EXP_FP8_MHC=1`. NULL otherwise (the BF16 kernels serve).
+    pub down_fp8_w: DevicePtr,
+    /// Per-row dequant scale `[rank]` f32 for `down_fp8_w`. NULL with it.
+    pub down_fp8_scale: DevicePtr,
+    /// Optional FP8 E4M3 twin of `up_w` `[rank, hc_mult*hidden]` u8. NULL
+    /// with `down_fp8_w` — the `_fp8` decode arms require both.
+    pub up_fp8_w: DevicePtr,
+    /// Per-row dequant scale `[rank]` f32 for `up_fp8_w`. NULL with it.
+    pub up_fp8_scale: DevicePtr,
     /// `hc_lowrank` (320 on this checkpoint).
     pub rank: usize,
 }

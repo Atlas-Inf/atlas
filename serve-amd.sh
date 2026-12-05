@@ -60,6 +60,11 @@ if [ "$IS_QWEN4_35B" = 1 ]; then
   export ATLAS_GEMV_VL2="${ATLAS_GEMV_VL2:-0}"
   export ATLAS_PLE_FAULT_POOL="${ATLAS_PLE_FAULT_POOL:-1}"
   export ATLAS_PLE_CACHE_GB="${ATLAS_PLE_CACHE_GB:-1}"
+  # Lossless mHC prefill (hipBLASLt + WMMA hc_up_mix): bit-identical, -174 ms/chunk.
+  export ATLAS_QWEN4EXP_PREFILL_HC="${ATLAS_QWEN4EXP_PREFILL_HC:-1}"
+  # Below 32 tokens the grouped-gemm MoE loses to the split kernels; the cut
+  # halves short-prompt TTFT (325 -> 149 ms, +5 tok/s C4/C8).
+  export ATLAS_HIP_MOE_GROUPED_MIN_TOKENS="${ATLAS_HIP_MOE_GROUPED_MIN_TOKENS:-32}"
   SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-2048}"
   GPU_UTIL="${GPU_UTIL:-0.75}"
 fi

@@ -156,6 +156,7 @@ impl Qwen3SsmLayer {
             // Served on BF16 tensor cores (`prefill_bf16mma.rs`).
         } else if ctx.dispatch.cutlass_nvfp4_qkvz
             && let Some(ref nvfp4_t) = self.qkvz_nvfp4_t
+            && !self.nvfp4_decode_only
         {
             ops::log_cutlass_nvfp4_route(ctx.gpu, "ssm_qkvz_nvfp4", k, qkvz_size as u32, h as u32);
             ops::cutlass_nvfp4_proj(
@@ -438,7 +439,9 @@ impl Qwen3SsmLayer {
                     )
                 })?;
             }
-        } else if let Some(ref nvfp4_t) = self.qkvz_nvfp4_t {
+        } else if let Some(ref nvfp4_t) = self.qkvz_nvfp4_t
+            && !self.nvfp4_decode_only
+        {
             // Coalesced transposed-NVFP4 path. `qkvz_nvfp4_t` is populated ONLY
             // for native-NVFP4 checkpoints, so its presence is the provenance
             // marker — this is the checkpoint's native precision (the FP8 copy
@@ -518,7 +521,9 @@ impl Qwen3SsmLayer {
             .map_err(|e| {
                 anyhow::anyhow!("ssm prefill: QKVZ FP8 GEMM failed (M={k}, N={qkvz_size}): {e}")
             })?;
-        } else if let Some(ref nvfp4) = self.qkvz_nvfp4 {
+        } else if let Some(ref nvfp4) = self.qkvz_nvfp4
+            && !self.nvfp4_decode_only
+        {
             ops::w4a16_gemm(
                 ctx.gpu,
                 self.w4a16_gemm_k,
