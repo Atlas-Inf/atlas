@@ -3,6 +3,36 @@
 
 use super::*;
 
+/// Strip the single structural wrapper newline immediately after
+/// `<parameter=KEY>` and immediately before `</parameter>` without destroying
+/// significant leading indentation (e.g. tabs in `apply_patch` hunks) or a
+/// trailing EOF newline (e.g. `\n\n</parameter>` in `write_file` for Go/POSIX
+/// source files).
+///
+/// Mirrors Qwen4's official `qwen4_detector.py`
+/// (`<parameter=KEY>\r?\n(?P<value>.*?)\r?\n</parameter>`). Also tolerates
+/// pretty-printed closing indentation (`\n    </parameter>`) when the raw
+/// value has only horizontal whitespace after its final newline, and trims
+/// single-line inline values (`<parameter=k> val </parameter>`).
+pub(super) fn strip_xml_param_value(raw: &str) -> &str {
+    let s = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    if let Some(stripped) = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')) {
+        return stripped;
+    }
+    let without_indent = s.trim_end_matches([' ', '\t']);
+    if without_indent.len() < s.len()
+        && let Some(stripped) = without_indent
+            .strip_suffix("\r\n")
+            .or_else(|| without_indent.strip_suffix('\n'))
+    {
+        return stripped;
+    }
+    if !s.contains('\n') { s.trim() } else { s }
+}
+
 pub(super) fn parse_qwen3_coder_call(text: &str, _idx: u32) -> Option<ToolCall> {
     // Handle both <function=name> (correct) and <function name> (common model error).
     // Handle NVFP4 quantization variants: <function=name>, <function name>,
@@ -84,7 +114,7 @@ pub(super) fn parse_qwen3_coder_call(text: &str, _idx: u32) -> Option<ToolCall> 
                 consumed_close = false;
             }
         }
-        let raw_value = rest[..val_end].trim();
+        let raw_value = strip_xml_param_value(&rest[..val_end]);
         // P0-2 (2026-07-09): when the value ended at a RECOVERY boundary
         // (next `<parameter=` / `</function>`), a garbled close-reopen
         // (`</parameter<parameter=` — the model dropped the `>`) leaves the
@@ -93,7 +123,11 @@ pub(super) fn parse_qwen3_coder_call(text: &str, _idx: u32) -> Option<ToolCall> 
         let raw_value = if !consumed_close {
             raw_value
                 .strip_suffix("</parameter")
-                .map(str::trim_end)
+                .map(|s| {
+                    s.strip_suffix("\r\n")
+                        .or_else(|| s.strip_suffix('\n'))
+                        .unwrap_or(s)
+                })
                 .unwrap_or(raw_value)
         } else {
             raw_value

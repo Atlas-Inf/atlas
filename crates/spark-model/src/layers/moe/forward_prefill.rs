@@ -119,12 +119,21 @@ impl MoeLayer {
             return self.forward_batched(input, num_tokens, ctx, stream);
         }
 
-        // FP8 experts: use grouped GEMM for long prefills (>64 tokens),
-        // fall back to per-token fused GEMV for short prefills where
-        // the GEMM launch overhead exceeds the bandwidth savings.
+        // FP8 experts: use grouped GEMM for long prefills (>64 tokens). For
+        // short prefills (2..=64 tokens, e.g. warm prefix-cache replay tails
+        // and short prompts), route through persistent FP8 TC3 `forward_rows`
+        // when eligible instead of serial per-token GEMV (`forward_batched`).
         if self.fp8_gate_weight_ptrs.is_some() {
             if self.moe_fp8_grouped_gemm_k.0 != 0 && num_tokens > 64 && !hip_force_batched_fp8 {
                 return self.forward_prefill_fp8(input, num_tokens, ctx, stream);
+            }
+            if num_tokens >= 2
+                && self.rows_pair_eligible(num_tokens, ctx)
+                && self
+                    .forward_rows(input, num_tokens, None, ctx, stream)?
+                    .is_some()
+            {
+                return Ok(());
             }
             return self.forward_batched(input, num_tokens, ctx, stream);
         }

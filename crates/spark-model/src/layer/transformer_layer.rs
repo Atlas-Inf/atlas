@@ -34,6 +34,18 @@ mod default_loops;
 /// entries x 8 B = 192 KB.
 pub const VERIFY_WY_TABLE_SEQS: usize = 32;
 
+/// Maximum sequences admitted in one batched verify chunk.
+/// Defaults to [`VERIFY_WY_TABLE_SEQS`] (32) so existing profiles and tests are
+/// untouched; widens to 64 under `ATLAS_QWEN4EXP_WIDE_FAST=1` so C=48 (96 rows
+/// at 1 draft) executes in ONE target forward instead of splitting 32+16.
+pub fn verify_batch_max_seqs() -> usize {
+    if crate::layers::ops::qwen4exp_w8a8::wide_fast() {
+        64
+    } else {
+        VERIFY_WY_TABLE_SEQS
+    }
+}
+
 /// The decode rows of a [`TransformerLayer::decode_rows_kv_only`] call:
 /// `n` rows of `hidden` / `residual` scratch, row `i` at KV row `seq_lens[i]`.
 /// (Ported from Enntity/atlas 030ec26, AGPL-3.0-only.)
@@ -1140,5 +1152,27 @@ pub trait TransformerLayer: Send + Sync {
     /// than propagated: teardown must not be able to strand a sequence.
     fn free_state(&self, _gpu: &dyn GpuBackend, _state: &mut dyn LayerState) -> Result<()> {
         Ok(())
+    }
+
+    /// Collapse `num_rows` mHC highway rows at `streams` through this layer's
+    /// attention-site pre-mixer into BF16 `[num_rows, hidden_size]` at `y_out`.
+    /// Returns `Ok(true)` when this layer carries low-rank mHC weights and
+    /// populated `y_out`, `Ok(false)` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_attn_pre_readout(
+        &self,
+        _gpu: &dyn GpuBackend,
+        _streams: DevicePtr,
+        _y_out: DevicePtr,
+        _post_out: DevicePtr,
+        _comb_out: DevicePtr,
+        _scratch: DevicePtr,
+        _num_rows: u32,
+        _hidden_size: u32,
+        _norm_eps: f32,
+        _hc_rows: u32,
+        _stream: u64,
+    ) -> Result<bool> {
+        Ok(false)
     }
 }

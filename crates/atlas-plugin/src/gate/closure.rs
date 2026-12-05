@@ -64,6 +64,7 @@ impl TargetClosure {
             flags: self.flags.clone(),
             arch: self.arch.clone(),
             compiler: self.compiler.clone(),
+            include_paths: atlas_closure::hip_compat_include_paths(root),
         })
     }
 }

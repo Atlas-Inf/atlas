@@ -355,6 +355,21 @@ impl BlockDiffusionDraftHead {
         }
         Ok(true)
     }
+
+    /// Maximum row count served by `nvfp4_skinny_rows` (`ATLAS_DFLASH_SKINNY_MAX_M`,
+    /// default 64). Lowering to 16 routes wide batched proposes (`C4`/`C8`, 32–64 rows)
+    /// to cuBLASLt BF16 Tensor Cores instead of `skinny_w4a16_x8`.
+    /// (Enntity/atlas c3e64f7b8.)
+    pub(super) fn nvfp4_skinny_max_m() -> u32 {
+        static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MAX_M.get_or_init(|| {
+            std::env::var("ATLAS_DFLASH_SKINNY_MAX_M")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| (1..=64).contains(&v))
+                .unwrap_or(64)
+        })
+    }
 }
 
 #[cfg(test)]

@@ -89,7 +89,7 @@ impl Qwen3AttentionLayer {
                 .as_ref()
                 .context("MXFP8 attention weight without its kernels")
                 .and_then(|rt| {
-                    if !exact
+                    if (!exact || (qwen4exp_w8a8::wide_fast() && m > ops::MXFP8_PROJ_MAX_GEMV_ROWS))
                         && let Some(w) = &rt.w8a8
                         && w.project(ctx.gpu, ctx.buffers, proj, input, out, m, stream)?
                     {
@@ -156,5 +156,69 @@ impl Qwen3AttentionLayer {
         }
         let h = ctx.config.hidden_size;
         qwen4exp_w8a8::Producer::arm(ctx.buffers, x, total, row0, rows, h)
+    }
+
+    /// Fused `sigmoid_gate_mul` -> MXFP8 E4M3 + cuBLASLt scales -> W8A8 `o_proj`
+    /// GEMM, eliminating the intermediate BF16 write/read and standalone quant.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_fused_sigmoid_gate_mx8_oproj(
+        &self,
+        attn_out: DevicePtr,
+        gate_base: DevicePtr,
+        n: u32,
+        nq_hd: u32,
+        gate_stride: u32,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<Option<DevicePtr>> {
+        if !self.gated
+            || self.head_gate_weight.is_some()
+            || n == 0
+            || !nq_hd.is_multiple_of(32)
+            || !gate_stride.is_multiple_of(8)
+            || crate::layers::glm_sp::current().is_some()
+            || std::env::var_os("ATLAS_OP_DUMP").is_some()
+        {
+            return Ok(None);
+        }
+        let Some(o_proj) = self.o_weight.as_ref().and_then(QuantWeight::as_mxfp8) else {
+            return Ok(None);
+        };
+        let Some(o_op) = self
+            .mx8_rt
+            .as_ref()
+            .and_then(|rt| rt.w8a8.as_ref())
+            .and_then(|w| w.find(o_proj))
+        else {
+            return Ok(None);
+        };
+        let k = crate::layers::try_shipped_kernel(
+            ctx.gpu,
+            "mxfp8_fused_epilogue",
+            "sigmoid_gate_mul_mx",
+        );
+        if k.0 == 0 {
+            return Ok(None);
+        }
+        let Ok(act) = ops::mx_act_scratch(ctx.buffers, n as usize, nq_hd as usize) else {
+            return Ok(None);
+        };
+        let inner_pad = ops::mx_lt_inner_pad(nq_hd as usize) as u32;
+        let blocks = ((n as u64) * ((nq_hd / 8) as u64)).div_ceil(256) as u32;
+        spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k)
+            .grid([blocks, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(attn_out)
+            .arg_ptr(gate_base)
+            .arg_ptr(act.q)
+            .arg_ptr(act.sf)
+            .arg_u32(n)
+            .arg_u32(nq_hd)
+            .arg_u32(gate_stride)
+            .arg_u32(inner_pad)
+            .launch(stream)?;
+        let o_out = ctx.buffers.norm_output();
+        o_op.gemm(act, o_out, n as usize, stream)?;
+        Ok(Some(o_out))
     }
 }

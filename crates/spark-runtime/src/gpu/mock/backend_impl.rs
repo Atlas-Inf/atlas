@@ -165,8 +165,11 @@ impl GpuBackend for MockGpuBackend {
     }
 
     #[track_caller]
-    fn kernel(&self, _module: &str, _func_name: &str) -> Result<KernelHandle> {
-        Ok(KernelHandle(0xDEAD))
+    fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+        self.kernel_requests
+            .lock()
+            .push(format!("{module}::{func_name}"));
+        Ok(crate::gpu::mock::kernel_handle_for(module, func_name))
     }
 
     fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {

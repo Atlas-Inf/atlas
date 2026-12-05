@@ -303,6 +303,14 @@ impl TransformerModel {
         det.tap("emb", hidden, (0, proc_count), h * 2);
         let hc_elem = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
         let hc_row = self.config.hc_mult * h * hc_elem;
+        let dump_hyper_rms = std::env::var("ATLAS_DUMP_HYPER_RMS").as_deref() == Ok("1");
+        let pending_dflash_cap = hc_elem == 4
+            && passengers.is_none()
+            && !probe_hp
+            && !dump_hyper_rms
+            && self
+                .gpu
+                .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");
         for (i, layer) in self.layers.iter().enumerate().skip(first_layer) {
             crate::det_trace::set_layer(i);
             if let Some(p) = qsp.filter(|p| p.active && i == p.first_layer) {
@@ -310,9 +318,11 @@ impl TransformerModel {
                 sp_scope = Some(crate::layers::glm_sp::enter(p.sp));
                 sp = Some(p.sp);
             }
-            let _no_defer = qsp
-                .filter(|p| p.active && i + 1 == p.first_layer)
-                .map(|_| crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new());
+            let dflash_needs_no_defer = self.config.dflash_capture_layers.contains(&i)
+                && (sp.is_some() || !pending_dflash_cap || self.qwen4_dflash_use_next_pre());
+            let _no_defer = (qsp.is_some_and(|p| p.active && i + 1 == p.first_layer)
+                || dflash_needs_no_defer)
+                .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             let det_out = sp.map_or((0, proc_count), |sp| (sp.row0, sp.rows));
             let t_pf = host_timing.then(std::time::Instant::now);
             let lt0 = if profile_now {

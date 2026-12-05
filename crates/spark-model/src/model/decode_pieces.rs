@@ -114,9 +114,9 @@ pub(crate) enum PieceStep {
     Decode,
     Batch,
     Verify,
-    /// K=γ verify (`verify_d`): records every row's DFlash hidden, not only k-1.
-    VerifyKgamma,
+    VerifyDflash,
     VerifyBatch,
+    VerifyBatchDflash,
 }
 
 /// `(step, wide, SSM pool slot per row owner, rows, first layer of the run)`.
@@ -419,11 +419,6 @@ mod tests {
             staged_runs(&[(0, 1), (0, 3), (1, 4)], true),
             vec![(0, 0, 1, 1), (1, 0, 3, 1), (2, 1, 4, 1)]
         );
-    }
-
-    #[test]
-    fn verify_kgamma_is_not_verify() {
-        assert_ne!(PieceStep::Verify, PieceStep::VerifyKgamma);
     }
 
     #[test]

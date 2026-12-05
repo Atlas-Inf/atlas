@@ -163,7 +163,18 @@ impl MoeLayer {
                        n: u32,
                        k: u32|
          -> Result<()> {
-            if num_tokens == 1 {
+            if exact
+                && self.wide_rows.try_bf16_m32(
+                    ctx.gpu,
+                    activation,
+                    weight,
+                    output,
+                    (num_tokens, n, k, n),
+                    stream,
+                )?
+            {
+                Ok(())
+            } else if num_tokens == 1 {
                 ops::dense_gemv(
                     ctx.gpu,
                     self.dense_gemv,

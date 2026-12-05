@@ -74,7 +74,7 @@ impl MoeLayer {
         ctx: &ForwardContext,
     ) -> bool {
         if requested() {
-            return self.gate_ptrs_t.is_none() && h == 2560 && inter == 640;
+            return self.gate_ptrs_t.is_none() && ops::Qwen4ExpMoeRows::shape_fits(h, inter);
         }
         h.is_multiple_of(128)
             && inter.is_multiple_of(64)

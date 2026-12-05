@@ -24,7 +24,7 @@ pub use seq_state::PleSeqState;
 /// Verify windows this layer can roll back: slot `t` = state after `t` rows,
 /// so K rows need K+1 slots. K is `num_drafts + 1` and the batched MoE arms
 /// stop at 8, which is the bound this matches.
-const VERIFY_SNAP_SLOTS: usize = 9;
+pub(crate) const VERIFY_SNAP_SLOTS: usize = 9;
 
 /// Bisection hatch: `ATLAS_PLE_VERIFY_SNAPSHOTS=0` restores the single batched
 /// conv launch, which leaves nothing for `rollback_verify` to restore — the
@@ -58,6 +58,10 @@ pub struct PleLayer {
     embed_k: KernelHandle,
     /// The dequant gather, used when `scale_va` is `Some`.
     embed_fp8_k: KernelHandle,
+    /// Resident FP8 constant-scale gather (`NgramTable::ResidentFp8`).
+    embed_fp8_const_k: KernelHandle,
+    /// Per-tensor f32 scale for `NgramTable::ResidentFp8`, `None` otherwise.
+    fp8_const_scale: Option<f32>,
     /// Device VA of the table's per-slot f32 dequant scale array, `None` for a
     /// BF16 table. Its presence is what selects the FP8 gather.
     scale_va: Option<u64>,
@@ -165,6 +169,13 @@ impl PleLayer {
             );
         }
         let is_nvfp4 = nvfp4.is_some();
+        #[cfg(feature = "cuda")]
+        let fp8_const_scale = match &table {
+            NgramTable::ResidentFp8 { scale, .. } => Some(*scale),
+            _ => None,
+        };
+        #[cfg(not(feature = "cuda"))]
+        let fp8_const_scale: Option<f32> = None;
         Ok(Self {
             dims,
             head_dim,
@@ -203,6 +214,12 @@ impl PleLayer {
             trellis,
             nvfp4,
             embed_fp8_k: gpu.kernel("embed_from_argmax", "batched_embed_fp8")?,
+            embed_fp8_const_k: if fp8_const_scale.is_some() {
+                gpu.kernel("embed_from_argmax", "batched_embed_fp8_const")?
+            } else {
+                KernelHandle(0)
+            },
+            fp8_const_scale,
             embed_nvfp4_k: if is_nvfp4 {
                 gpu.kernel("embed_from_argmax", "batched_embed_nvfp4")?
             } else {
