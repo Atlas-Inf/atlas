@@ -223,6 +223,7 @@ impl MoeLayer {
             w8a16_gemm_pipelined_k: optional.w8a16_gemm_pipelined_k,
             moe_gate_topk_fused_k: optional.moe_gate_topk_fused_k,
             w4a16_gemm_t: gpu.kernel("w4a16", "w4a16_gemm_t")?,
+            w4a16_gemm_t_m128: crate::layers::ops::w4a16_m128_kernel_required(gpu)?,
             bf16_to_fp8_k: gpu.kernel("w4a16", "bf16_to_fp8")?,
             fp8_gemm_k: gpu.kernel("w4a16", "fp8_gemm_t")?,
             moe_silu_mul: gpu.kernel("moe_silu_mul", "moe_silu_mul")?,

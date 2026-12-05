@@ -353,12 +353,13 @@ pub struct MoeLayer {
     /// (`ATLAS_HOLO_MOE_GATEUP_FP4`). Same signature as `moe_fused_gate_up_t_k64`
     /// but runs one `mma.sync.kind::mxf4nvf4.scale_vec::4X.m16n8k64` per k64
     /// tile (vs 2× m16n8k32 e4m3). `try_kernel` — `KernelHandle(0)` on images
-    /// lacking it; the dispatch in `forward_prefill_routed` only fires when this
-    /// handle != 0, `gateup_fp4` is set, and the shared `gate_ptrs_t`/`up_ptrs_t`
-    /// tables are present (FAST_MOE=full).
+    /// lacking it; `forward_prefill_routed` only fires when this handle != 0,
+    /// `gateup_fp4` is set and `gate_ptrs_t`/`up_ptrs_t` are present.
     pub(super) moe_fused_gate_up_t_k64_fp4: KernelHandle,
     pub(super) moe_fp8_grouped_gemm_t: KernelHandle,
+    /// `w4a16_gemm_t_m128`: F16 WMMA M128 prefill twin (shared `rows >= 128`).
     pub(super) w4a16_gemm_t: KernelHandle,
+    pub(super) w4a16_gemm_t_m128: KernelHandle,
     pub(super) bf16_to_fp8_k: KernelHandle,
     /// Pre-dequanted FP8 weights for zero-overhead prefill GEMMs.
     pub(super) gate_fp8: Option<DevicePtr>,

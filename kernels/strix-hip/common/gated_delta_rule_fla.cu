@@ -131,15 +131,15 @@ gated_delta_rule_recompute_wu(
 
     extern __shared__ char smem_raw[];
     __nv_bfloat16* sk = (__nv_bfloat16*)smem_raw;       // [CHUNK*K_DIM] bf16
-    float* kk = (float*)(sk + CHUNK * K_DIMP);           // [CHUNK*CHUNK] f32 Gram
+    float* kk = (float*)(sk + CHUNK * K_DIM);           // [CHUNK*CHUNK] f32 Gram
     float* L = kk;                                     // aliased strict-lower (see gb10)
-    float* gc = L + CHUNK * CHUNKP;                      // [CHUNK]
+    float* gc = L + CHUNK * CHUNK;                      // [CHUNK]
 
 #ifdef GDN_VEC_STAGE
     if (k_dim == K_DIM && (((unsigned long long)(key + kh * k_dim)) & 15ull) == 0 && qk_stride % 8 == 0) {
         for (unsigned int e = tid; e < CHUNK * K_DIM / 8; e += blockDim.x) {
             unsigned int i = (e * 8) / K_DIM, j = (e * 8) % K_DIM;
-            *(uint4*)&sk[i * K_DIMP + j] = (i < ce)
+            ((uint4*)sk)[e] = (i < ce)
                 ? *(const uint4*)&key[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + j]
                 : make_uint4(0, 0, 0, 0);
         }
@@ -147,7 +147,7 @@ gated_delta_rule_recompute_wu(
 #endif
     for (unsigned int idx = tid; idx < CHUNK * k_dim; idx += blockDim.x) {
         unsigned int i = idx / k_dim, j = idx % k_dim;
-        sk[i * K_DIMP + j] = (i < ce)
+        sk[i * K_DIM + j] = (i < ce)
             ? key[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + j]
             : __float2bfloat16(0.0f);
     }
@@ -188,13 +188,13 @@ gated_delta_rule_recompute_wu(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                __builtin_memcpy(&a, &sk[(tr + (lane & 15)) * K_DIMP + kb], 32);
-                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIMP + kb], 32);
+                __builtin_memcpy(&a, &sk[(tr + (lane & 15)) * K_DIM + kb], 32);
+                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIM + kb], 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++)
-                kk[(tr + 2 * e + (lane >> 4)) * CHUNKP + tc + (lane & 15)] = acc[e];
+                kk[(tr + 2 * e + (lane >> 4)) * CHUNK + tc + (lane & 15)] = acc[e];
         }
     }
     __syncthreads();
@@ -204,7 +204,7 @@ gated_delta_rule_recompute_wu(
         unsigned int i = p / CHUNK, l = p % CHUNK;
         if (i < ce && l < i) {
             float bi = beta[(unsigned long long)(cs + i) * gb_stride + vh];
-            L[i * CHUNKP + l] = bi * expf(gc[i] - gc[l]) * kk[l * CHUNKP + i];
+            L[i * CHUNK + l] = bi * expf(gc[i] - gc[l]) * kk[l * CHUNK + i];
         }
     }
     __syncthreads();
@@ -233,7 +233,7 @@ gated_delta_rule_recompute_wu(
                 float x = acc[jb + r];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (q < r) x -= L[(jb + r) * CHUNKP + jb + q] * xb[q];
+                    if (q < r) x -= L[(jb + r) * CHUNK + jb + q] * xb[q];
                 }
                 xb[r] = x;
                 acc[jb + r] = x;
@@ -245,7 +245,7 @@ gated_delta_rule_recompute_wu(
                 float a = acc[i];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (jb + q < ce) a -= L[i * CHUNKP + jb + q] * xb[q];
+                    if (jb + q < ce) a -= L[i * CHUNK + jb + q] * xb[q];
                 }
                 acc[i] = a;
             }
@@ -258,7 +258,7 @@ gated_delta_rule_recompute_wu(
         for (unsigned int i = 0; i < CHUNK; i++) {
             if (i < ce) {
                 float bi = beta[(unsigned long long)(cs + i) * gb_stride + vh];
-                acc[i] = bi * expf(gc[i]) * (float)sk[i * K_DIMP + wtid];
+                acc[i] = bi * expf(gc[i]) * (float)sk[i * K_DIM + wtid];
             }
         }
         #pragma unroll
@@ -271,7 +271,7 @@ gated_delta_rule_recompute_wu(
                 float x = acc[jb + r];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (q < r) x -= L[(jb + r) * CHUNKP + jb + q] * xb[q];
+                    if (q < r) x -= L[(jb + r) * CHUNK + jb + q] * xb[q];
                 }
                 xb[r] = x;
                 acc[jb + r] = x;
@@ -283,7 +283,7 @@ gated_delta_rule_recompute_wu(
                 float a = acc[i];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (jb + q < ce) a -= L[i * CHUNKP + jb + q] * xb[q];
+                    if (jb + q < ce) a -= L[i * CHUNK + jb + q] * xb[q];
                 }
                 acc[i] = a;
             }
