@@ -43,7 +43,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::hyper_connection_dispatch::HcVariant;
-use super::hyper_connection_lowrank::{HC_DECODE_MAX_T, hc_gemm_disabled, hc_post_lowrank};
+use super::hyper_connection_lowrank::{hc_decode_max_t, hc_gemm_disabled, hc_post_lowrank};
 use super::hyper_connection_lowrank_prefill::{
     HC_PREFILL_SLAB, HcPrefillCall, HcSlabIo, hc_inject, hc_low, hc_pre_gemm, hc_slab_default,
     hc_slab_tail, hc_stage,
@@ -232,7 +232,7 @@ pub fn hc_post_pre_seam(
     };
     let hc_mult = hc.hc_mult as u32;
     if HcVariant::of(hc) != HcVariant::LowRank
-        || num_tokens <= HC_DECODE_MAX_T
+        || num_tokens <= hc_decode_max_t()
         || scratch.is_null()
         || hc_gemm_disabled()
         || w.inject_w.is_null()

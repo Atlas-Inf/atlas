@@ -901,13 +901,14 @@ extern "C" __global__ void moe_expert_union_t(
 #define T_ROWS_TAIL_GUARD(col, N)
 #endif
 
-// Rows-kernel k tile. gfx1151: 32. At 64 the double-buffered tiles + scales + activations
+// Rows-kernel k tile. gfx1151: 16. At 64 the double-buffered tiles + scales + activations
 // take ~43 KB of LDS a 256-thread block, so one block (8 waves) fits per CU, and with
-// ~80 unique experts these kernels are memory-latency bound (in situ ~120 GB/s). 32 halves
-// the LDS: kbench U=80, cold weights, gate_up r8 1744 -> 1308 us, bit-identical (the per-output
-// sum order over k does not depend on the tile size). gb10 keeps TILE_KH.
+// ~80 unique experts these kernels are memory-latency bound (in situ ~120 GB/s). 16 quarters
+// the LDS to ~12.5 KB -> 4 CTAs/CU = the full 32 waves/CU on RDNA3.5 (32 took 22.6 KB -> 2
+// CTAs), still bit-identical (the per-output sum order over k does not depend on the tile
+// size; K/2 stays a multiple of ROWS_TKH for K = 2048/512). gb10 keeps TILE_KH.
 #if defined(__HIP_PLATFORM_AMD__)
-#define ROWS_TKH 32u
+#define ROWS_TKH 16u
 #else
 #define ROWS_TKH TILE_KH
 #endif
