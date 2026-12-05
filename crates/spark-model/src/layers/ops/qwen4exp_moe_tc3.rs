@@ -211,7 +211,7 @@ impl Qwen4ExpMoeRows {
     }
     /// [`Self::gate_up`] + [`Self::silu_down`] for `rows` rows through the
     /// expert units of `qwen4exp_moe_c8.cu`: the plan into `ws`
-    /// ([`QWEN4EXP_MOE_UNITS_WS_BYTES`]), gate/up + SiLU into the (FP32; TC
+    /// ([`QWEN4EXP_MOE_UNITS_WS_BYTES`](super::qwen4exp_moe_rows::QWEN4EXP_MOE_UNITS_WS_BYTES)), gate/up + SiLU into the (FP32; TC
     /// v3: BF16) activations `act` (`[rows * top_k + rows, inter]`), down into `output`
     /// (`[rows * top_k, h]`) and `sh_down_out` (`[rows, h]`) -- the bytes the
     /// rows pair writes there. The gate/up BF16 rows are not stored.
