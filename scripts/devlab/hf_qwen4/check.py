@@ -20,7 +20,9 @@ if USE_K:
             P(f"# kernel-fetch FAIL {repo} v{ver}: {type(e).__name__}: {str(e)[:300]}")
 
 from transformers import AutoTokenizer
-tok = AutoTokenizer.from_pretrained(SNAP)
+# the tiktoken tokenizer at the repo root carries no chat template; tokenizer-compat/ does (same vocab, ids checked below)
+tok = AutoTokenizer.from_pretrained(os.path.join(SNAP, "tokenizer-compat"))
+P(f"# tokenizer {type(tok).__name__} vocab {len(tok)}")
 t0 = time.time()
 try:
     from transformers import AutoModelForCausalLM
@@ -45,11 +47,12 @@ for mod in m.modules():
         src[f"{type(mod).__name__} <- {mm.split('.')[0]}"] += 1
 P("kernelized-modules:", dict(src) or "none")
 mod = sys.modules[type(m).__module__]
-for fn in ("chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule", "causal_conv1d_fn", "causal_conv1d_update", "causal_conv1d_forward"):
+for fn in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn", "causal_conv1d_update", "causal_conv1d_forward"):
     f = getattr(mod, fn, None); P(f"# modeling.{fn}: {getattr(f,'__module__',None)} {type(f).__name__}")
 for l in m.modules():
     if type(l).__name__.endswith("GatedDeltaNet"):
-        P("# GDN instance fns:", {n: getattr(getattr(l, n, None), "__module__", None) for n in ("chunk_gated_delta_rule", "recurrent_gated_delta_rule", "causal_conv1d_fn", "causal_conv1d_update", "norm")}); break
+        P("# GDN instance dict keys:", [k for k in vars(l) if "gated" in k or "conv1d_" in k])
+        P("# GDN instance fns:", {n: getattr(getattr(l, n, None), "__module__", None) for n in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn", "causal_conv1d_update", "causal_conv1d_forward", "norm")}); break
 
 # 2. count which non-transformers python functions actually ran (kernel path vs torch fallback)
 SKIP = ("transformers", "torch", "builtins", "typing", "contextlib", "functools", "collections", "inspect", "abc", "numpy", "accelerate", "huggingface_hub", "threading", "logging", "warnings", "copy", "enum", "dataclasses", "re", "os", "weakref", "importlib", "tqdm", "tokenizers", "safetensors", "_weakrefset", "types", "operator", "itertools", "math", "time", "json", "sys", "__main__", "__future__")
