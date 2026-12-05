@@ -43,7 +43,7 @@ pub fn multi_requested() -> bool {
             std::env::var("ATLAS_QWEN4EXP_PREFILL_MULTI").as_deref(),
             Ok("1") | Ok("true")
         );
-        let rowinv = crate::layers::ops::qwen4exp_rowinv::on();
+        let rowinv = cfg!(atlas_hip) || crate::layers::ops::qwen4exp_rowinv::on();
         if set && !rowinv {
             tracing::warn!(
                 "ATLAS_QWEN4EXP_PREFILL_MULTI=1 ignored: it needs ATLAS_QWEN4EXP_PREFILL_ROWINV=1"
