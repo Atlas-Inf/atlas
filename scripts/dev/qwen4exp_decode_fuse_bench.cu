@@ -61,6 +61,9 @@ extern "C" __global__ void gated_rms_norm_f32_input_sigmoid(const float*, const 
 extern "C" __global__ void qwen4exp_gdn_decode_fused(float*, float*, const bf*, const bf*, const bf*,
                                                      const bf*, const float*, const float*, float*, float*,
                                                      const bf*, const bf*, bf*, u32, u32, u32, u32, float, float);
+extern "C" __global__ void qwen4exp_gdn_decode_fused_r2(float*, float*, const bf*, const bf*, const bf*,
+                                                        const bf*, const float*, const float*, float*, float*,
+                                                        const bf*, const bf*, bf*, u32, u32, u32, u32, float, float);
 extern "C" __global__ void hc_post_vec(const bf*, const float*, const float*, float*, u32, u32);
 extern "C" __global__ void hc_pre_stage_vec(const float*, const bf*, float*, u32, u32, float);
 extern "C" __global__ void hc_post_stage_vec(const bf*, float*, const float*, const bf*, float*, u32, u32,
@@ -258,7 +261,8 @@ static void gdn_old(const GdnShape& sh, GdnLayer& l, GdnIo& io) {
 static void gdn_new(const GdnShape& sh, GdnLayer& l, GdnIo& io) {
     const u32 conv_dim = 2 * sh.nk * D + sh.nv * D;
     const bf* z = (const bf*)io.qkvz.p + conv_dim;
-    slaunch(qwen4exp_gdn_decode_fused, dim3(sh.nv), 128, l.h.p, l.conv.p, (const bf*)io.qkvz.p,
+    auto fused = sh.nv == 2 * sh.nk ? qwen4exp_gdn_decode_fused_r2 : qwen4exp_gdn_decode_fused;
+    slaunch(fused, dim3(sh.nv), 128, l.h.p, l.conv.p, (const bf*)io.qkvz.p,
             (const bf*)l.conv_w.p, (const bf*)io.ba_in.p, (const bf*)l.ba_w.p, (const float*)l.a_log.p,
             (const float*)l.dt_bias.p, io.gates.p, io.gates.p + sh.nv, z, (const bf*)l.norm_w.p, (bf*)io.out.p,
             sh.nk, sh.nv, HID, D, 1e-6f, 1e-6f);
@@ -496,7 +500,7 @@ int main(int argc, char** argv) {
     const int groups = argc > 2 ? atoi(argv[2]) : 64;
     const int reps = argc > 3 ? atoi(argv[3]) : 5;
     const int steps = argc > 4 ? atoi(argv[4]) : 6;
-    const GdnShape shapes[] = {{8, 24}, {16, 48}};
+    const GdnShape shapes[] = {{8, 24}, {16, 48}, {8, 16}, {16, 32}};
 
     bool ok = true;
     for (int pdl = 0; pdl < 2; pdl++) {

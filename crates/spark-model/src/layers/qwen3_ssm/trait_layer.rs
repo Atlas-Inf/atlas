@@ -877,6 +877,45 @@ impl TransformerLayer for Qwen3SsmLayer {
         }
         Ok(())
     }
+
+    fn hc_attn_pre_readout(
+        &self,
+        gpu: &dyn GpuBackend,
+        streams: DevicePtr,
+        y_out: DevicePtr,
+        post_out: DevicePtr,
+        comb_out: DevicePtr,
+        scratch: DevicePtr,
+        num_rows: u32,
+        hidden_size: u32,
+        norm_eps: f32,
+        hc_rows: u32,
+        stream: u64,
+    ) -> Result<bool> {
+        let Some(ref hc) = self.hc else {
+            return Ok(false);
+        };
+        if hc.attn.lowrank.is_none() {
+            return Ok(false);
+        }
+        crate::layers::ops::hc_pre_site_rows(
+            gpu,
+            self.hc_pre_k,
+            streams,
+            &hc.attn,
+            hc,
+            y_out,
+            post_out,
+            comb_out,
+            scratch,
+            num_rows,
+            hidden_size,
+            norm_eps,
+            hc_rows,
+            stream,
+        )?;
+        Ok(true)
+    }
 }
 
 /// The PLE per-seq carry from a sequence's [`SsmLayerState`], lazily created

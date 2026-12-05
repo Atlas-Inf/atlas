@@ -74,7 +74,7 @@ impl MoeLayer {
         ctx: &ForwardContext,
     ) -> bool {
         if requested() {
-            return self.gate_ptrs_t.is_none() && h == 2560 && inter == 640;
+            return self.gate_ptrs_t.is_none() && matches!((h, inter), (2560, 640) | (2048, 512));
         }
         h.is_multiple_of(128)
             && inter.is_multiple_of(64)

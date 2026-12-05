@@ -416,7 +416,16 @@ impl TransformerModel {
         let diag_prefill = self.profile && proc_count > 1; // Only with --profile
         // ATLAS_LAYER_H_PREFILL: per-layer hidden sums, eager path only.
         let probe_hp = std::env::var("ATLAS_LAYER_H_PREFILL").as_deref() == Ok("1");
+        let hc_elem = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
+        let pending_dflash_cap = hc_elem == 4
+            && !self.qwen4_dflash_use_next_pre()
+            && self
+                .gpu
+                .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");
         for (i, layer) in self.layers.iter().enumerate() {
+            let _no_defer = (self.config.dflash_capture_layers.contains(&i)
+                && (!pending_dflash_cap || probe_hp))
+                .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             layer
                 .prefill(
                     hidden,
