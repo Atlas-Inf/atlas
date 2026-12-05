@@ -120,7 +120,11 @@ mod tests {
         params.top_p = 0.8;
         for seed in 0..200u64 {
             let fast = draw(top_k_unscaled(&raw, 20).unwrap(), &params, Some(seed), None);
-            let all: Vec<(u32, f32)> = raw.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            let all: Vec<(u32, f32)> = raw
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
             let old = draw(all, &params, Some(seed), None);
             assert_eq!(fast, old, "seed {seed}");
         }
