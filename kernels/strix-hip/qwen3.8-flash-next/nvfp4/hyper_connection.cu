@@ -1655,8 +1655,11 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
     const unsigned int hc,
     const unsigned int rank
 ) {
-    constexpr unsigned int CPT = 2u;
-    constexpr unsigned int LPR = 32u / CPT;    // lanes per row = 16
+    // CPT = 4 / LPR = 8 at block = 64: each lane loads one uint32 (4 fp8
+    // bytes for down rows, 8 bf16 bytes for injection rows) so a wave is a
+    // full 128 B cache sector; rows * 8 threads fill all CUs.
+    constexpr unsigned int CPT = 4u;
+    constexpr unsigned int LPR = 32u / CPT;    // lanes per row = 8
     const unsigned int g = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int row = g / LPR;
     const unsigned int p = g % LPR;
@@ -1665,11 +1668,8 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
     const float inv_hc = 1.0f / (float)hc;
 
     __shared__ float s_fp8_lut[256];
-    if (threadIdx.x < 128u) {                  // 128 threads, 2 entries each
-        const unsigned int t = threadIdx.x;
+    for (unsigned int t = threadIdx.x; t < 256u; t += blockDim.x)
         s_fp8_lut[t] = atlas_dec_e4m3((unsigned char)t);
-        s_fp8_lut[t + 128u] = atlas_dec_e4m3((unsigned char)(t + 128u));
-    }
     __syncthreads();
 
     // A dead thread (the grid's tail) walks nothing but its prologue, in row
@@ -1689,15 +1689,15 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
         for (unsigned int j = 0; j < CPT; ++j) acc[t][j] = 0.0f;
     }
 
-    auto ldw = [&](const unsigned int u, const unsigned int k, unsigned int (&wr_u)[1]) {
+    auto ldw = [&](const unsigned int u, const unsigned int k, unsigned int (&wr_u)[2]) {
         if (fp8_row) {
-            wr_u[0] = *reinterpret_cast<const unsigned short*>(w8 + (size_t)k * 32u);
+            wr_u[0] = *reinterpret_cast<const unsigned int*>(w8 + (size_t)k * 32u);
         } else {
-            wr_u[0] = *reinterpret_cast<const unsigned int*>(wb + (size_t)k * 32u);
+            *reinterpret_cast<uint2*>(wr_u) = *reinterpret_cast<const uint2*>(wb + (size_t)k * 32u);
         }
     };
 
-    unsigned int wr[U][1];
+    unsigned int wr[U][2];
     float nr[DN][NT][CPT];
     #pragma unroll
     for (unsigned int u = 0; u < U; ++u) ldw(u, u, wr[u]);
@@ -1712,8 +1712,9 @@ __device__ __forceinline__ void qhc_down_vec_fp8(
                     const bool reload_n) {
         float wf[CPT];
         if (fp8_row) {
-            wf[0] = s_fp8_lut[wr[u][0] & 0xFFu];
-            wf[1] = s_fp8_lut[(wr[u][0] >> 8) & 0xFFu];
+            #pragma unroll
+            for (unsigned int j = 0; j < CPT; ++j)
+                wf[j] = s_fp8_lut[(wr[u][0] >> (8u * j)) & 0xFFu];
         } else {
             qhc_unpack<CPT>(wr[u], wf);
         }
@@ -1807,7 +1808,7 @@ __device__ __forceinline__ void qhc_down_vec_fp8_t8(
 
 // `hc_pre_down_vec` with FP8 down weights; grid geometry identical
 // (ceil((rank + hc) * 16 / block), 1, 1).
-extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec_fp8(
+extern "C" __global__ void __launch_bounds__(64) hc_pre_down_vec_fp8(
     const float* __restrict__ normed,          // [T, hc*H]
     const unsigned char* __restrict__ down_w,  // [rank, hc*H] E4M3
     const float* __restrict__ down_scale,      // [rank]
@@ -1825,7 +1826,7 @@ extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec_fp8(
 }
 
 // `hc_pre_down_vec_fp8` for num_tokens 5..HC_V_MAX (host checks); same grid.
-extern "C" __global__ void __launch_bounds__(128) hc_pre_down_vec8_fp8(
+extern "C" __global__ void __launch_bounds__(64) hc_pre_down_vec8_fp8(
     const float* __restrict__ normed,          // [T, hc*H]
     const unsigned char* __restrict__ down_w,  // [rank, hc*H] E4M3
     const float* __restrict__ down_scale,      // [rank]
