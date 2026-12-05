@@ -77,16 +77,26 @@ impl Model for TransformerModel {
         self.glm_verify_sample_supported()
     }
 
+    fn verify_local_candidates(&self) -> bool {
+        !self.glm_verify_sample_supported() && self.local_verify_candidates_on()
+    }
+
     fn verify_split_candidates(
         &self,
         rows: usize,
         temperature: f32,
         specials: &[u32],
     ) -> Result<Vec<crate::model::SplitRow>> {
+        if !self.glm_verify_sample_supported() && self.local_verify_candidates_on() {
+            return self.local_verify_candidates(rows, temperature, specials);
+        }
         self.glm_verify_candidates(rows, temperature, specials)
     }
 
     fn verify_split_full_rows(&self, rows: usize, out: &mut [u8]) -> Result<()> {
+        if !self.glm_verify_sample_supported() && self.local_verify_candidates_on() {
+            return self.local_verify_full_rows(rows, out);
+        }
         self.glm_verify_full_rows(rows, out)
     }
 
