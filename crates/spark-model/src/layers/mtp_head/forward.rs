@@ -734,8 +734,22 @@ impl MtpHead {
     ) -> Result<()> {
         if sliding == 0 && ops::attn_shared_scan_on(gpu, nq, nkv, hd, bs) {
             return ops::attn_shared_scan_bf16(
-                gpu, q, k_cache, v_cache, output, block_table, seq_lens, max_blocks, num_seqs, nq,
-                nkv, hd, bs, inv_sqrt_d, q_stride, stream,
+                gpu,
+                q,
+                k_cache,
+                v_cache,
+                output,
+                block_table,
+                seq_lens,
+                max_blocks,
+                num_seqs,
+                nq,
+                nkv,
+                hd,
+                bs,
+                inv_sqrt_d,
+                q_stride,
+                stream,
             );
         }
         ops::paged_decode_attn_bf16(
@@ -760,4 +774,3 @@ impl MtpHead {
         )
     }
 }
-
