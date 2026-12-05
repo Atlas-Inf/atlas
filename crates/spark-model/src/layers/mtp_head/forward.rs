@@ -3,7 +3,7 @@
 //! Per-token MTP forward pass.
 
 use anyhow::Result;
-use spark_runtime::gpu::DevicePtr;
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::{MtpHead, MtpProposerState, MtpQuantization, ProjectionWeight};
 use crate::layer::ForwardContext;
@@ -322,9 +322,8 @@ impl MtpHead {
                 kv_cache.cache_stride() as u64,
                 stream,
             )?;
-            ops::paged_decode_attn_bf16(
+            self.draft_attn_bf16(
                 ctx.gpu,
-                self.paged_decode_k,
                 q_out,
                 kv_cache.k_pool_ptr(self.attn_layer_idx),
                 kv_cache.v_pool_ptr(self.attn_layer_idx),
@@ -702,5 +701,76 @@ impl MtpHead {
         // wrote the pair for sequence key `position - 1` at the row above.
         state.last_pair_key = Some(position.saturating_sub(1));
         Ok(token_id)
+    }
+}
+
+impl MtpHead {
+    /// The draft's BF16 paged attention: the shared scan when
+    /// `ATLAS_ATTN_SHARED_SCAN` is on and the shape fits (it splits the
+    /// context and reads each KV head once for its query heads; the plain
+    /// kernel walks the whole context in one CTA per query head, ~1.7 ms a
+    /// draft at 56K on Qwen3.6-35B-A3B), else `paged_decode_attn`. A draft
+    /// only proposes: the verify decides every committed token.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft_attn_bf16(
+        &self,
+        gpu: &dyn GpuBackend,
+        q: DevicePtr,
+        k_cache: DevicePtr,
+        v_cache: DevicePtr,
+        output: DevicePtr,
+        block_table: DevicePtr,
+        seq_lens: DevicePtr,
+        max_blocks: u32,
+        num_seqs: u32,
+        nq: u32,
+        nkv: u32,
+        hd: u32,
+        bs: u32,
+        inv_sqrt_d: f32,
+        q_stride: u32,
+        sliding: u32,
+        stream: u64,
+    ) -> Result<()> {
+        if sliding == 0 && ops::attn_shared_scan_on(gpu, nq, nkv, hd, bs) {
+            return ops::attn_shared_scan_bf16(
+                gpu,
+                q,
+                k_cache,
+                v_cache,
+                output,
+                block_table,
+                seq_lens,
+                max_blocks,
+                num_seqs,
+                nq,
+                nkv,
+                hd,
+                bs,
+                inv_sqrt_d,
+                q_stride,
+                stream,
+            );
+        }
+        ops::paged_decode_attn_bf16(
+            gpu,
+            self.paged_decode_k,
+            q,
+            k_cache,
+            v_cache,
+            output,
+            block_table,
+            seq_lens,
+            max_blocks,
+            num_seqs,
+            nq,
+            nkv,
+            hd,
+            bs,
+            inv_sqrt_d,
+            q_stride,
+            sliding,
+            stream,
+        )
     }
 }
