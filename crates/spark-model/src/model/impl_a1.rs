@@ -163,9 +163,9 @@ impl TransformerModel {
             "dense_gemv_fp8w_batch2",
             "dense_gemv_fp8w_batch2",
         );
-        // FP8 batched GEMV (M<=8) for the FP8 LM head's batched-decode arm:
-        // one weight pass per up-to-8 rows instead of one per row. 0-handle
-        // -> the per-row loop below.
+        // FP8 batched GEMV (M<=8 chunks) for the same FP8 LM head: one pass
+        // over the weight serves all rows of a batched decode / verify. Absent
+        // kernel -> handle 0 -> the per-row `dense_gemv_fp8w` loop.
         let dense_gemv_fp8w_batchm_kernel = crate::layers::try_kernel(
             gpu.as_ref(),
             "dense_gemv_fp8w_batchm",

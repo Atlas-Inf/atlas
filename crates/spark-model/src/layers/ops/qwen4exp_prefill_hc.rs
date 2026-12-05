@@ -174,19 +174,22 @@ pub(super) fn prefill_arm(
     } else {
         crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", "hc_post_stage_inject_bf16")
     };
-    let exact = up_mix_exact();
+    // `up_mix_exact` is a cuBLASLt version check for the fused kernel; on
+    // HIP the WMMA port was verified separately (and hipBLASLt isn't the
+    // gated runtime), so the env check has nothing to gate there.
+    let exact = cfg!(atlas_hip) || up_mix.0 == 0 || up_mix_exact();
     let k = HcFastKernels {
         post_stage: crate::layers::try_kernel(gpu, "hyper_connection", "hc_post_stage_bf16"),
         post_stage_inject,
-        up_mix: exact.then_some(up_mix),
+        up_mix: (exact && up_mix.0 != 0).then_some(up_mix),
         up_mix_mx: (exact && up_mix_mx.0 != 0).then_some(up_mix_mx),
     };
-    if k.post_stage.0 == 0 || up_mix.0 == 0 {
+    if k.post_stage.0 == 0 {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             tracing::warn!(
                 "ATLAS_QWEN4EXP_PREFILL_HC: this build's hyper_connection module has no \
-                 hc_post_stage_bf16 / hc_up_mix_bf16_nt; the default collapse serves"
+                 hc_post_stage_bf16; the default collapse serves"
             )
         });
         return None;

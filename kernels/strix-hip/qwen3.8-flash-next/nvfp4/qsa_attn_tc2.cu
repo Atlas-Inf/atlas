@@ -22,7 +22,8 @@
 //   * No causal mask: every selected token is at or below the row's position by
 //     construction. Only the tile tail (c >= tile_len) is masked.
 //
-// LDS: Q 16.5 KB + K/V 33 KB + S 4 KB + P 2 KB = ~56 KB (gfx1151 cap 64 KB).
+// LDS: Q 16.5 KB + K/V 33 KB + S 4 KB + P 2.5 KB + misc 0.6 KB = ~57 KB
+// (gfx1151 cap 64 KB).
 //
 // NOT BIT-IDENTICAL to `qsa_prefill_attn_g` (different summation tree, FP16 P):
 // the same numerics class as gb10's tc2, whose gate is ppl + needles.
@@ -30,13 +31,12 @@
 #include <cuda_fp16.h>
 
 typedef __bf16 qtc_v16bf __attribute__((ext_vector_type(16)));
-typedef __fp16 qtc_v16h  __attribute__((ext_vector_type(16)));
 typedef float  qtc_v8f   __attribute__((ext_vector_type(8)));
 
 #define QTC_BR 32
 #define QTC_BC 32
 #define QTC_HDIM 256
-#define QTC_HDIM_PAD (QTC_HDIM + 2)          // row stride 129 dwords: distinct LDS banks
+#define QTC_HDIM_PAD (QTC_HDIM + 8)          // row stride 132 dwords: 16 B aligned rows, no conflicts
 #define QTC_K16 16
 #define QTC_QK_K_STEPS (QTC_HDIM / QTC_K16)   // 16
 #define QTC_QK_N_TILES (QTC_BC / QTC_K16)     // 2
@@ -110,7 +110,7 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
 
     __shared__ __nv_bfloat16 smem_Q[QTC_BR][QTC_HDIM_PAD];
     __shared__ __nv_bfloat16 smem_KV[2][QTC_BC][QTC_HDIM_PAD];   // [kv head][token][d]; K, then V
-    __shared__ __half smem_P[QTC_BR][QTC_BC];
+    __shared__ __nv_bfloat16 smem_P[QTC_BR][QTC_BC + 8];  // 16 B aligned rows for bf16 WMMA
     __shared__ float smem_S[QTC_BR][QTC_BC];
     __shared__ float smem_ml[QTC_BR][2];
     __shared__ float smem_resc[QTC_BR];
@@ -164,33 +164,26 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
         }
         __syncthreads();
 
-        // S = Q K^T: warp h computes M rows h*16..h*16+15 against kv head h's K.
-        if (warp_id < 2) {
-            const unsigned int qk_m = warp_id * 16;
-            qtc_v8f acc_s[QTC_QK_N_TILES];
-            #pragma unroll
-            for (int n = 0; n < QTC_QK_N_TILES; n++) acc_s[n] = qtc_v8f{0,0,0,0,0,0,0,0};
+        // S = Q K^T: all 4 warps — warp (h, nt) computes M rows h*16..h*16+15
+        // against key tile nt of kv head h's K (one 16x16 tile each).
+        {
+            const unsigned int qk_h = warp_id >> 1;
+            const unsigned int qk_nt = warp_id & 1;
+            const unsigned int qk_m = qk_h * 16;
+            const unsigned int key_row = qk_nt * 16 + lane_lo;
+            qtc_v8f acc_s = qtc_v8f{0,0,0,0,0,0,0,0};
             #pragma unroll
             for (unsigned int ks = 0; ks < QTC_QK_K_STEPS; ks++) {
                 const unsigned int k_off = ks * QTC_K16;
-                qtc_v16bf a;
-                #pragma unroll
-                for (int i = 0; i < 16; i++) a[i] = (__bf16)(float)smem_Q[qk_m + lane_lo][k_off + i];
-                #pragma unroll
-                for (int nt = 0; nt < QTC_QK_N_TILES; nt++) {
-                    const unsigned int key_row = nt * 16 + lane_lo;
-                    qtc_v16bf bb;
-                    #pragma unroll
-                    for (int k = 0; k < 16; k++) bb[k] = (__bf16)(float)smem_KV[warp_id][key_row][k_off + k];
-                    acc_s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_s[nt]);
-                }
+                // 16 contiguous BF16 = two aligned 16 B LDS reads, no casts.
+                qtc_v16bf a, bb;
+                __builtin_memcpy(&a, &smem_Q[qk_m + lane_lo][k_off], 32);
+                __builtin_memcpy(&bb, &smem_KV[qk_h][key_row][k_off], 32);
+                acc_s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_s);
             }
+            const unsigned int col = qk_nt * 16 + lane_lo;
             #pragma unroll
-            for (int nt = 0; nt < QTC_QK_N_TILES; nt++) {
-                const unsigned int col = nt * 16 + lane_lo;
-                #pragma unroll
-                for (int e = 0; e < 8; e++) smem_S[qk_m + 2 * e + lane_hi][col] = acc_s[nt][e];
-            }
+            for (int e = 0; e < 8; e++) smem_S[qk_m + 2 * e + lane_hi][col] = acc_s[e];
         }
         __syncthreads();
 
@@ -214,7 +207,7 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
             #pragma unroll
             for (unsigned int c = 0; c < QTC_BC; c++) {
                 const float p = __expf(smem_S[rr][c] - m_new);
-                smem_P[rr][c] = __float2half(p);
+                smem_P[rr][c] = __float2bfloat16(p);
                 sum += p;
             }
             smem_ml[rr][0] = m_new;
@@ -245,16 +238,21 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
         #pragma unroll
         for (unsigned int ks = 0; ks < QTC_PV_K_STEPS; ks++) {
             const unsigned int k_off = ks * QTC_K16;
-            qtc_v16h a;
-            #pragma unroll
-            for (int i = 0; i < 16; i++) a[i] = (__fp16)__half2float(smem_P[pv_warp_m + lane_lo][k_off + i]);
+            // BF16 P.V straight into the bf16 WMMA: 32 B memcpy for the P row
+            // (contiguous), per-element bit loads for the V column — zero
+            // bf16 -> float -> fp16 conversion anywhere.
+            qtc_v16bf a;
+            __builtin_memcpy(&a, &smem_P[pv_warp_m + lane_lo][k_off], 32);
             #pragma unroll
             for (int nt = 0; nt < QTC_PV_N_TILES; nt++) {
                 const unsigned int d_col = (pv_n_start + nt) * 16 + lane_lo;
-                qtc_v16h bb;
+                qtc_v16bf bb;
+                unsigned short bb_raw[16];
                 #pragma unroll
-                for (int k = 0; k < 16; k++) bb[k] = (__fp16)(float)smem_KV[pv_kvh][k_off + k][d_col];
-                acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bb, acc_o[nt]);
+                for (int k = 0; k < 16; k++)
+                    bb_raw[k] = *(const unsigned short*)&smem_KV[pv_kvh][k_off + k][d_col];
+                __builtin_memcpy(&bb, bb_raw, 32);
+                acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_o[nt]);
             }
         }
         // The next iteration's first barrier orders these reads before the next K gather.
