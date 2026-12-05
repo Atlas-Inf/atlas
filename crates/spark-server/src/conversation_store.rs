@@ -36,6 +36,7 @@ pub struct Conversation {
     pub metadata: HashMap<String, String>,
     /// Items in wire-format JSON. Each has a top-level `"id"` field.
     pub items: Vec<serde_json::Value>,
+    next_item_seq: usize,
     /// For LRU — bumped on every read + write.
     last_access: Instant,
 }
@@ -51,7 +52,14 @@ struct Inner {
     order: VecDeque<String>,
 }
 
-/// Maximum items per conversation insert (mirrors OpenAI's spec).
+impl Inner {
+    fn touch_lru(&mut self, id: &str) {
+        self.order.retain(|k| k != id);
+        self.order.push_back(id.to_string());
+    }
+}
+
+/// Maximum items per Conversations API create or add-items request.
 pub const MAX_ITEMS_PER_INSERT: usize = 20;
 
 impl ConversationStore {
@@ -99,6 +107,7 @@ impl ConversationStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let next_item_seq = initial_items.len();
         let items = initial_items
             .into_iter()
             .enumerate()
@@ -109,6 +118,7 @@ impl ConversationStore {
             created_at: now_unix,
             metadata,
             items,
+            next_item_seq,
             last_access: Instant::now(),
         };
         let mut inner = self.inner.lock();
@@ -137,8 +147,7 @@ impl ConversationStore {
             inner.order.retain(|k| k != id);
             return None;
         }
-        inner.order.retain(|k| k != id);
-        inner.order.push_back(id.to_string());
+        inner.touch_lru(id);
         let c = inner.map.get_mut(id).expect("entry present");
         c.last_access = Instant::now();
         Some(ConversationSnapshot {
@@ -166,6 +175,7 @@ impl ConversationStore {
             inner.order.retain(|k| k != id);
             return None;
         }
+        inner.touch_lru(id);
         let c = inner.map.get_mut(id).expect("entry present");
         c.last_access = Instant::now();
         for (k, v) in patch {
@@ -189,6 +199,15 @@ impl ConversationStore {
         if new_items.len() > MAX_ITEMS_PER_INSERT {
             return Err(AddItemsError::TooMany(new_items.len()));
         }
+        self.append_items(id, new_items)
+    }
+
+    /// Append an entire Responses turn under one lock, without the public request cap.
+    pub fn append_items(
+        &self,
+        id: &str,
+        new_items: Vec<serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>, AddItemsError> {
         let mut inner = self.inner.lock();
         let expired = match inner.map.get(id) {
             Some(c) => c.last_access.elapsed() > self.ttl,
@@ -199,13 +218,15 @@ impl ConversationStore {
             inner.order.retain(|k| k != id);
             return Err(AddItemsError::NotFound);
         }
+        inner.touch_lru(id);
         let c = inner.map.get_mut(id).expect("entry present");
-        let start = c.items.len();
+        let start = c.next_item_seq;
         let stamped: Vec<serde_json::Value> = new_items
             .into_iter()
             .enumerate()
             .map(|(i, v)| stamp_id(v, id, start + i))
             .collect();
+        c.next_item_seq += stamped.len();
         c.items.extend(stamped.iter().cloned());
         c.last_access = Instant::now();
         Ok(stamped)
@@ -215,15 +236,23 @@ impl ConversationStore {
     /// id was present.
     pub fn remove_item(&self, conv_id: &str, item_id: &str) -> bool {
         let mut inner = self.inner.lock();
-        let Some(c) = inner.map.get_mut(conv_id) else {
-            return false;
+        let expired = match inner.map.get(conv_id) {
+            Some(c) => c.last_access.elapsed() > self.ttl,
+            None => return false,
         };
+        if expired {
+            inner.map.remove(conv_id);
+            inner.order.retain(|k| k != conv_id);
+            return false;
+        }
+        let c = inner.map.get_mut(conv_id).expect("entry present");
         let before = c.items.len();
         c.items
             .retain(|v| v.get("id").and_then(|v| v.as_str()).unwrap_or("") != item_id);
         let removed = c.items.len() < before;
         if removed {
             c.last_access = Instant::now();
+            inner.touch_lru(conv_id);
         }
         removed
     }
@@ -286,6 +315,45 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    macro_rules! write_refreshes_lru {
+        ($name:ident, $mutate:expr) => {
+            #[test]
+            fn $name() {
+                let store = ConversationStore::with_config(2, Duration::from_secs(60));
+                let a = store.create(vec![json!({"id": "initial"})], HashMap::new());
+                let b = store.create(Vec::new(), HashMap::new());
+                $mutate(&store, &a);
+                let c = store.create(Vec::new(), HashMap::new());
+                assert!(store.get(&a).is_some(), "written conversation was evicted");
+                assert!(store.get(&b).is_none(), "least recently used entry survived");
+                assert!(store.get(&c).is_some());
+            }
+        };
+    }
+
+    write_refreshes_lru!(
+        update_metadata_refreshes_lru,
+        |store: &ConversationStore, id: &str| {
+            store
+                .update_metadata(id, HashMap::from([("key".into(), "value".into())]))
+                .unwrap();
+        }
+    );
+    write_refreshes_lru!(
+        add_items_refreshes_lru,
+        |store: &ConversationStore, id: &str| {
+            store
+                .add_items(id, vec![json!({"type": "message"})])
+                .unwrap();
+        }
+    );
+    write_refreshes_lru!(
+        remove_item_refreshes_lru,
+        |store: &ConversationStore, id: &str| {
+            assert!(store.remove_item(id, "initial"));
+        }
+    );
+
     #[test]
     fn create_and_retrieve() {
         let store = ConversationStore::with_config(16, Duration::from_secs(60));
@@ -326,6 +394,53 @@ mod tests {
         let snap2 = store.get(&id).unwrap();
         assert_eq!(snap2.items.len(), 1);
         assert_eq!(snap2.items[0]["content"], "b");
+    }
+
+    #[test]
+    fn add_items_after_removal_keeps_ids_unique() {
+        let store = ConversationStore::with_config(16, Duration::from_secs(60));
+        let id = store.create(
+            vec![
+                json!({"type": "message", "content": "A"}),
+                json!({"type": "message", "content": "B"}),
+            ],
+            HashMap::new(),
+        );
+        let snap = store.get(&id).unwrap();
+        let a_id = snap.items[0]["id"].as_str().unwrap();
+        let b_id = snap.items[1]["id"].as_str().unwrap();
+        assert!(store.remove_item(&id, a_id));
+        let added = store
+            .add_items(&id, vec![json!({"type": "message", "content": "C"})])
+            .unwrap();
+        assert_ne!(added[0]["id"], b_id);
+        assert!(store.remove_item(&id, b_id));
+        assert_eq!(store.get(&id).unwrap().items, added);
+    }
+
+    #[test]
+    fn remove_item_evicts_expired_conversation() {
+        let store = ConversationStore::with_config(16, Duration::from_millis(10));
+        let id = store.create(vec![json!({"id": "item_a"})], HashMap::new());
+        std::thread::sleep(Duration::from_millis(30));
+        let removed = store.remove_item(&id, "item_a");
+        let readable = store.get(&id).is_some();
+        assert!(!readable, "expired conversation must stay unreadable");
+        assert!(!removed);
+        assert_eq!(store.len(), 0);
+        assert!(!store.inner.lock().order.contains(&id));
+    }
+
+    #[test]
+    fn remove_item_returns_false_when_missing() {
+        let store = ConversationStore::with_config(16, Duration::from_secs(60));
+        assert!(!store.remove_item("conv_missing", "item_missing"));
+        let id = store.create(vec![json!({"id": "item_a"})], HashMap::new());
+        assert!(!store.remove_item(&id, "item_missing"));
+        assert_eq!(store.get(&id).unwrap().items, vec![json!({"id": "item_a"})]);
+        let empty_id = store.create(Vec::new(), HashMap::new());
+        assert!(!store.remove_item(&empty_id, "item_missing"));
+        assert!(store.get(&empty_id).unwrap().items.is_empty());
     }
 
     #[test]
