@@ -228,6 +228,7 @@ pub(super) fn zero_kernels() -> DflashKernels {
         mxfp8_gemv: [zero; 3],
         dflash2_conv: None,
         dflash2_candidate_selector_batched: KernelHandle(0),
+        dflash2_candidate_selector_batched_conf: KernelHandle(0),
         dflash2_candidate_selector: None,
     }
 }

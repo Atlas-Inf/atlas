@@ -642,6 +642,19 @@ impl Model for TransformerModel {
             .min()
     }
     fn verify_max_drafts(&self) -> Option<usize> {
+        // No DFlash drafter and no lever: the built-in MTP head on
+        // Qwen4-35B-A3B (h=2048) measured its optimum at K=3 on GB10 (K=2 and
+        // K=4 both slower); effective_verify_max_drafts consults the layers'
+        // own ceiling below.
+        if self.levers.qwen4exp_mtp_depth.is_none()
+            && !self.dflash_drafter()
+            && self.config.model_type == "qwen4_exp"
+            && self.config.hidden_size == 2048
+            && self.levers.qwen4exp_exact_verify
+            && self.levers.qwen4exp_batch_fast
+        {
+            return super::exact_verify::max_drafts(&self.levers, false, Some(2));
+        }
         let layers = self
             .layers
             .iter()

@@ -28,9 +28,14 @@ pub(super) fn load(
     let (h, inter) = (config.hidden_size, config.shared_expert_intermediate_size);
     let (rank, size) = (config.ep_rank, config.ep_world_size.max(1));
     let name = |proj: &str| format!("{lp}.mlp.shared_expert.{proj}");
-    let [gw, gs] = mx8_common::module(store, &name("gate_proj"), inter, h)?;
-    let [uw, us] = mx8_common::module(store, &name("up_proj"), inter, h)?;
-    let down = mx8_common::module(store, &name("down_proj"), h, inter)?;
+    let allow_bf16 = mx8_common::bf16_to_mx8_gdn();
+    let gate_m =
+        mx8_common::module_or_quantize(store, gpu, &name("gate_proj"), inter, h, allow_bf16)?;
+    let up_m = mx8_common::module_or_quantize(store, gpu, &name("up_proj"), inter, h, allow_bf16)?;
+    let down_m =
+        mx8_common::module_or_quantize(store, gpu, &name("down_proj"), h, inter, allow_bf16)?;
+    let [gw, gs] = gate_m.ptrs;
+    let [uw, us] = up_m.ptrs;
     // `[gate; up]` whole, then this rank's rows of each half.
     let (sk, full_w, full_s) = (
         h / MX8_GROUP,
@@ -41,20 +46,15 @@ pub(super) fn load(
     gpu.copy_d2d(uw, full_w.offset(inter * h), inter * h)?;
     gpu.copy_d2d(gs, full_s, inter * sk)?;
     gpu.copy_d2d(us, full_s.offset(inter * sk), inter * sk)?;
-    let mut reclaim = vec!["gate_proj", "up_proj"];
     let (gu, rows) = shard_mxfp8_rows([full_w, full_s], &[inter, inter], h, rank, size, gpu)?;
-    let (down, local) = shard_mxfp8_row_parallel(down, h, inter, rank, size, gpu)?;
+    let (down, local) = shard_mxfp8_row_parallel(down_m.ptrs, h, inter, rank, size, gpu)?;
+    gate_m.release(store, gpu, &name("gate_proj"))?;
+    up_m.release(store, gpu, &name("up_proj"))?;
     if size > 1 {
-        // The slices are copies: the whole `[gate; up]` and the store's down
-        // are dead.
+        // The slices are copies: the whole `[gate; up]` and full down are dead.
         gpu.free(full_w)?;
         gpu.free(full_s)?;
-        reclaim.push("down_proj");
-    }
-    for proj in reclaim {
-        for t in ["weight", "weight_scale"] {
-            store.reclaim(gpu, &format!("{}.{t}", name(proj)))?;
-        }
+        down_m.release(store, gpu, &name("down_proj"))?;
     }
     let proj = |[data, scales]: [_; 2], n: usize, k: usize| Mxfp8Proj {
         w: Mxfp8Weight {

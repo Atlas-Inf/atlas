@@ -196,6 +196,39 @@ fn bare_function_parser_skips_literal_marker_before_real_call() {
 }
 
 #[test]
+fn bare_xml_function_with_go_struct_literal_is_not_hijacked_by_bare_json_fallback() {
+    let input = "<function=write_file>\n<parameter=path>\npool.go\n</parameter>\n\
+                 <parameter=content>\npackage pool\nfunc f() Result {\n\
+                 \treturn Result{ID: job.ID, Output: value, Err: err}\n}\n</parameter>\n</function>";
+    let (content, calls) = parse_tool_calls(input);
+    assert!(content.is_none());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "write_file");
+    let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+    assert_eq!(args["path"], "pool.go");
+    assert!(
+        args["content"]
+            .as_str()
+            .unwrap()
+            .contains("Result{ID: job.ID")
+    );
+}
+
+#[test]
+fn qwen3_coder_xml_preserves_eof_newline_and_leading_indentation() {
+    let input = "<tool_call>\n<function=write_file>\n<parameter=path>\npool.go\n</parameter>\n\
+                 <parameter=content>\npackage pool\n\nfunc f() {\n\treturn\n}\n\n</parameter>\n\
+                 <parameter=old>\n\t\trunning++\n</parameter>\n</function>\n</tool_call>";
+    let (content, calls) = parse_tool_calls(input);
+    assert!(content.is_none());
+    assert_eq!(calls.len(), 1);
+    let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+    assert_eq!(args["path"], "pool.go");
+    assert_eq!(args["content"], "package pool\n\nfunc f() {\n\treturn\n}\n");
+    assert_eq!(args["old"], "\t\trunning++");
+}
+
+#[test]
 fn blocking_parser_scans_past_malformed_opener_to_later_call() {
     let input = "prefix <tool_call><arg_key>unfinished <tool_call>\
                  {\"name\":\"get_weather\",\"arguments\":{}}</tool_call>";

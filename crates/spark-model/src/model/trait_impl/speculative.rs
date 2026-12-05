@@ -361,11 +361,12 @@ impl TransformerModel {
             !self.verify_hidden_stash.is_null(),
             "stash_verify_hidden_rows: verify_hidden_stash not allocated (no MTP proposer)"
         );
+        let stash_cap = crate::layer::verify_batch_max_seqs();
         anyhow::ensure!(
-            rows.len() <= crate::layer::VERIFY_WY_TABLE_SEQS,
+            rows.len() <= stash_cap,
             "stash_verify_hidden_rows: {} rows exceeds the {}-slot stash",
             rows.len(),
-            crate::layer::VERIFY_WY_TABLE_SEQS
+            stash_cap
         );
         let stream = self.gpu.default_stream();
         let h = self.config.hidden_size;
@@ -442,10 +443,11 @@ impl TransformerModel {
             !self.verify_hidden_stash.is_null(),
             "save_hidden_for_mtp_from_stash: verify_hidden_stash not allocated"
         );
+        let stash_cap = crate::layer::verify_batch_max_seqs();
         anyhow::ensure!(
-            idx < crate::layer::VERIFY_WY_TABLE_SEQS,
+            idx < stash_cap,
             "save_hidden_for_mtp_from_stash: idx {idx} >= {}",
-            crate::layer::VERIFY_WY_TABLE_SEQS
+            stash_cap
         );
         let stream = self.gpu.default_stream();
         let h = self.config.hidden_size;

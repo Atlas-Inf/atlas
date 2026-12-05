@@ -24,6 +24,19 @@ impl Qwen3SsmLayer {
             && self.gdn_prefill_fla_chunk_fwd_o_k.0 != 0
     }
 
+    /// Whether this pass needs a mid-chunk recurrent checkpoint capture.
+    pub(super) fn midchunk_ckpt_needed(
+        &self,
+        ctx: &ForwardContext,
+        midcap_idx: Option<usize>,
+        rows: usize,
+    ) -> bool {
+        let Some((cap, idx)) = ctx.midchunk_capture.as_ref().zip(midcap_idx) else {
+            return false;
+        };
+        ckpt::active() && !cap.points(idx, rows).is_empty()
+    }
+
     /// Capture this layer's recurrent state at the checkpoint rows, when a
     /// checkpoint pass is running:
     /// * FLA (cold passes): arm the state spine's `_cap` twin when the row is

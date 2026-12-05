@@ -199,6 +199,23 @@ pub fn sigmoid_gate_mul_batched(
     num_tokens: u32,
     stream: u64,
 ) -> Result<()> {
+    if num_tokens > 0 && dim.is_multiple_of(8) && gate_stride.is_multiple_of(8) {
+        let vec8 =
+            crate::layers::try_shipped_kernel(gpu, "mxfp8_fused_epilogue", "sigmoid_gate_mul_vec8");
+        if vec8.0 != 0 {
+            let quads8 = (num_tokens as u64 * (dim / 8) as u64).div_ceil(256) as u32;
+            return KernelLaunch::new(gpu, vec8)
+                .grid([quads8, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(input)
+                .arg_ptr(gate)
+                .arg_ptr(output)
+                .arg_u32(num_tokens)
+                .arg_u32(dim)
+                .arg_u32(gate_stride)
+                .launch(stream);
+        }
+    }
     let total = num_tokens * dim;
     KernelLaunch::new(gpu, kernel)
         .grid([div_ceil(total, 256), 1, 1])

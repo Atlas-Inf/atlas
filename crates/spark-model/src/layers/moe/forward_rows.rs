@@ -54,20 +54,27 @@ impl MoeLayer {
     /// the plain softmax router — the arm the row pair reproduces — with no
     /// hook (LoRA, pre-expert norm, router pre-norm, mixed BF16 shared
     /// expert) in between.
-    fn rows_pair_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
+    pub(super) fn rows_pair_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
         let top_k = ctx.config.num_experts_per_tok;
         self.qwen4exp_moe_rows.ready()
             && !ctx.levers.batch_bisect(ops::BISECT_MOE_ROWS)
             && rows >= 2
             && rows * top_k * 3 * 4 <= 32 * 1024
             && rows * top_k <= ops::QWEN4EXP_MOE_ROWS_MAX_SLOTS
-            && ctx.config.moe_intermediate_size == ops::QWEN4EXP_MOE_ROWS_SD_INTER as usize
+            && ops::Qwen4ExpMoeRows::shape_fits(
+                ctx.config.hidden_size as u32,
+                ctx.config.moe_intermediate_size as u32,
+            )
             && ctx
                 .config
                 .hidden_size
                 .is_multiple_of(ops::QWEN4EXP_MOE_ROWS_SD_TILE as usize)
             && self.bf16_gate_weight_ptrs.is_none()
-            && self.fp8_gate_weight_ptrs.is_none()
+            && (self.fp8_gate_weight_ptrs.is_none()
+                || (self.qwen4exp_moe_rows.units_fp8_ready()
+                    && self.fp8_up_weight_ptrs.is_some()
+                    && self.fp8_down_weight_ptrs.is_some()
+                    && self.has_separate_shared_expert()))
             && !self.nvfp4_mmq_layout
             && !self.btile_storage.is_published()
             && !self.use_t_layout_for_decode()
@@ -265,12 +272,28 @@ impl MoeLayer {
         // `shared` is NULL under a checkpoint-native separate shared expert —
         // the fused kernels skip it and the separate chain fills `shared_out`
         // for the same rows below.
-        if k.units_ready() {
-            // A launch takes up to QWEN4EXP_MOE_UNITS_MAX_ROWS rows; each row's
-            // bytes are the same in any chunk (and under ATLAS_QWEN4EXP_MOE_TC
-            // the kernels are row-invariant).
-            for r0 in (0..rows).step_by(ops::QWEN4EXP_MOE_UNITS_MAX_ROWS) {
-                let n = ops::QWEN4EXP_MOE_UNITS_MAX_ROWS.min(rows - r0);
+        if self.fp8_gate_weight_ptrs.is_some() {
+            let max_rows = if k.units_plan128 {
+                (ops::QWEN4EXP_MOE_ROWS_MAX_SLOTS / top_k).min(128)
+            } else {
+                ops::QWEN4EXP_MOE_UNITS_MAX_ROWS
+            };
+            for r0 in (0..rows).step_by(max_rows) {
+                let n = max_rows.min(rows - r0);
+                self.units_experts_fp8(input, indices, (r0, n), ctx, stream)?;
+            }
+        } else if k.units_ready() {
+            // A launch takes up to QWEN4EXP_MOE_UNITS_MAX_ROWS rows (or up to
+            // 128 under TC3 + separate shared expert + ATLAS_QWEN4EXP_WIDE_FAST
+            // so M=65..128 verify reads all routed experts in ONE persistent pass).
+            let max_rows =
+                if k.units_fused.0 != 0 && k.units_plan128 && self.has_separate_shared_expert() {
+                    (ops::QWEN4EXP_MOE_ROWS_MAX_SLOTS / top_k).min(128)
+                } else {
+                    ops::QWEN4EXP_MOE_UNITS_MAX_ROWS
+                };
+            for r0 in (0..rows).step_by(max_rows) {
+                let n = max_rows.min(rows - r0);
                 self.units_experts(input, indices, (r0, n), shared_out, ctx, stream)?;
             }
         } else {
@@ -415,6 +438,54 @@ impl MoeLayer {
             ctx.buffers.expert_down_out().offset(r0 * top_k * h * 2),
             shared_out.offset(r0 * h * 2),
             (h as u32, inter as u32, top_k as u32, rows as u32),
+            stream,
+        )
+    }
+
+    /// Persistent FP8 TC v3 routed experts for rows `[r0, r0 + rows)` of
+    /// `input` routed at `indices` (`[*, top_k]`): down into
+    /// `expert_down_out` (`[*, top_k, h]`). Separate shared expert runs via
+    /// `run_separate_shared_expert` in the caller.
+    pub(super) fn units_experts_fp8(
+        &self,
+        input: DevicePtr,
+        indices: DevicePtr,
+        (r0, rows): (usize, usize),
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let (h, inter) = (ctx.config.hidden_size, ctx.config.moe_intermediate_size);
+        let top_k = ctx.config.num_experts_per_tok;
+        let slots = rows * top_k;
+        let sizes = ctx.buffers.sizes();
+        anyhow::ensure!(
+            slots * inter * 2 <= sizes.expert_gate_out
+                && ops::QWEN4EXP_MOE_UNITS_WS_BYTES <= sizes.expert_up_out,
+            "qwen4exp MoE FP8 units: {rows} rows overrun the expert gate/up buffers"
+        );
+        let (gp, up, dp) = match (
+            &self.fp8_gate_weight_ptrs,
+            &self.fp8_up_weight_ptrs,
+            &self.fp8_down_weight_ptrs,
+        ) {
+            (Some(g), Some(u), Some(d)) => (g, u, d),
+            _ => anyhow::bail!("FP8 expert pointer tables not set"),
+        };
+        self.qwen4exp_moe_rows.units_tc3_fp8(
+            ctx.gpu,
+            (
+                input.offset(r0 * h * 2),
+                indices.offset(r0 * top_k * 4),
+                ctx.buffers.expert_up_out(),
+                ctx.buffers.expert_gate_out(),
+            ),
+            (
+                (gp.weight_ptrs, gp.scale_ptrs),
+                (up.weight_ptrs, up.scale_ptrs),
+                (dp.weight_ptrs, dp.scale_ptrs),
+            ),
+            ctx.buffers.expert_down_out().offset(r0 * top_k * h * 2),
+            (top_k as u32, rows as u32),
             stream,
         )
     }

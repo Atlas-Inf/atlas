@@ -133,6 +133,15 @@ impl Qwen3SsmLayer {
                         h,
                         stream,
                     )
+                } else if self.wide_rows.try_bf16_m32(
+                    ctx.gpu,
+                    normed,
+                    &self.ssm.in_proj_qkvz,
+                    deinterleaved,
+                    (1, qkvz_size, h, qkvz_size),
+                    stream,
+                )? {
+                    Ok(())
                 } else {
                     ops::dense_gemv(
                         ctx.gpu,

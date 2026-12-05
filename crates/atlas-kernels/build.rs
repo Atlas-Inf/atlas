@@ -707,12 +707,18 @@ fn closure_attestation(
         .filter(|p| p.is_file())
         .collect();
 
+        // HIP compilation resolves quoted compatibility headers through this
+        // `-I` directory. Declare it even for CUDA targets: the include sits in
+        // a HIP-only preprocessor branch, and content-hashing the dead branch is
+        // correct over-inclusion rather than provenance loss.
+        let include_paths = atlas_closure::hip_compat_include_paths(workspace_root);
         let inputs = atlas_closure::ClosureInputs {
             sources,
             configs,
             flags: target.extra_flags.clone(),
             arch: target.arch.clone(),
             compiler: compiler.clone(),
+            include_paths,
         };
         let Ok(closure) = atlas_closure::hash_with_report(workspace_root, &inputs) else {
             continue;

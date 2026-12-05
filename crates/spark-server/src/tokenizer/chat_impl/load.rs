@@ -134,14 +134,50 @@ impl ChatTokenizer {
                 },
             )
         };
+        let effort_uses_off = chat_template.contains("'xhigh', 'high', 'low', 'off'");
+        // The checkpoint ships `encoding_qwen4.py`: its segment-aware
+        // anti-injection encoding, not a flat template render. The
+        // `effort_uses_off` template is its byte-identical stand-in, so a
+        // checkpoint that ships only the template still takes this path.
         let chat_encoding = match model_type {
             "deepseek_v4" => ChatEncoding::Deepseek(crate::tokenizer::deepseek_v4::Dialect::V4),
             "deepseek_v41" => ChatEncoding::Deepseek(crate::tokenizer::deepseek_v4::Dialect::V41),
+            "qwen4_exp" if model_dir.join("encoding_qwen4.py").exists() || effort_uses_off => {
+                ChatEncoding::Qwen4
+            }
             _ => ChatEncoding::Jinja,
         };
         if chat_encoding != ChatEncoding::Jinja {
-            tracing::info!("Using checkpoint-native DeepSeek message encoding");
+            tracing::info!(
+                "Using checkpoint-native {} message encoding",
+                match chat_encoding {
+                    ChatEncoding::Qwen4 => "Qwen4 segment-aware",
+                    _ => "DeepSeek",
+                }
+            );
         }
+
+        // Data segments of the Qwen4 encoding must not recognize special
+        // tokens: the same tokenizer.json minus `added_tokens`.
+        let plain_tokenizer = if chat_encoding == ChatEncoding::Qwen4 {
+            let mut json: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&tokenizer_path)
+                    .map_err(|e| anyhow::anyhow!("Failed to read tokenizer: {e}"))?,
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to parse tokenizer.json: {e}"))?;
+            json["added_tokens"] = serde_json::json!([]);
+            let mut plain = Tokenizer::from_bytes(
+                serde_json::to_vec(&json)
+                    .map_err(|e| anyhow::anyhow!("Failed to reserialize tokenizer.json: {e}"))?,
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to load plain tokenizer: {e}"))?;
+            plain
+                .with_truncation(None)
+                .map_err(|e| anyhow::anyhow!("Failed to disable tokenizer truncation: {e}"))?;
+            Some(plain)
+        } else {
+            None
+        };
 
         // nemotron_h_omni: `<image>`(18) placeholders expand to
         // `<img>`(19) + N x id-18 + `</img>`(20) per the checkpoint's
@@ -163,10 +199,10 @@ impl ChatTokenizer {
             None
         };
 
-        let effort_uses_off = chat_template.contains("'xhigh', 'high', 'low', 'off'");
         tracing::info!("Loaded tokenizer from {}", tokenizer_path.display());
         Ok(Self {
             tokenizer,
+            plain_tokenizer,
             large_encode_gate: crate::tokenizer::large_encode::configured(
                 std::env::var("ATLAS_LARGE_ENCODE_CONCURRENCY")
                     .ok()

@@ -462,6 +462,7 @@ mod prefill_bf16mma;
 mod trait_layer;
 mod trait_prefill;
 mod trait_prefill_block;
+mod trait_prefill_block_tail;
 mod trait_prefill_gdn;
 mod trait_prefill_hc;
 mod trait_prefill_helper;

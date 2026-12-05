@@ -177,6 +177,22 @@ impl FfnComponent {
             _ => Ok(()),
         }
     }
+
+    /// Arm the FFN-site mHC collapse to also emit the MXFP8 activation image
+    /// for a W8A8 native-MXFP8 shared expert (`moe::shared_mxfp8`).
+    pub fn w8a8_producer(
+        &self,
+        ctx: &ForwardContext,
+        x: DevicePtr,
+        total: usize,
+        row0: usize,
+        rows: usize,
+    ) -> Result<Option<crate::layers::ops::qwen4exp_w8a8::Producer>> {
+        match self {
+            Self::Moe(m) => m.w8a8_producer(ctx, x, total, row0, rows),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Seam blocks one per-block gather of a quantized seam input covers (the

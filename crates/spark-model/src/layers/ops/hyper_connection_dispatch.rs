@@ -156,7 +156,9 @@ pub fn hc_pre_site_rows(
     max_rows: u32,
     stream: u64,
 ) -> Result<()> {
-    if !(max_rows > 0 && site.lowrank.is_some() && num_tokens > max_rows && !scratch.is_null()) {
+    if !(max_rows > 0 && site.lowrank.is_some() && num_tokens > max_rows && !scratch.is_null())
+        || (super::qwen4exp_w8a8::wide_fast() && num_tokens > HC_V_ROWS_MAX)
+    {
         return hc_pre_site(
             gpu,
             kernel,
@@ -374,7 +376,11 @@ pub fn hc_head_site_rows(
     max_rows: u32,
     stream: u64,
 ) -> Result<()> {
-    let chunk = if max_rows > 0 && head.lowrank.is_some() && !scratch.is_null() {
+    let chunk = if max_rows > 0
+        && head.lowrank.is_some()
+        && !scratch.is_null()
+        && !(super::qwen4exp_w8a8::wide_fast() && num_tokens > HC_V_ROWS_MAX)
+    {
         max_rows
     } else {
         num_tokens.max(1)

@@ -23,6 +23,10 @@ use std::sync::OnceLock;
 mod dsv41;
 use dsv41::DSV41_PDL_KERNELS;
 
+#[path = "pdl_glm53.rs"]
+mod glm53;
+use glm53::PDL_KERNELS;
+
 /// A kernel target with PDL-entered kernels: its name and its switches. Every
 /// copy of a kernel any of its lists names, in the kernels the target serves,
 /// starts with `atlas_pdl_enter()`; launching any other kernel with PDL would
@@ -71,6 +75,7 @@ pub(super) const PDL_TARGETS: &[PdlTarget] = &[
             kernels: QWEN4EXP_PDL_KERNELS,
         }],
     },
+    QWEN4_35B_PDL_TARGET,
     PdlTarget {
         model: "ricursive-ripple-65b",
         switches: &[PdlSwitch {
@@ -154,172 +159,6 @@ pub(super) fn pdl_kernel(func_name: &str) -> bool {
     pdl_enabled() && target().is_some_and(|t| t.pdl_kernel_with(func_name, switch_on))
 }
 
-/// GLM-5.3-Flash: kernels whose every copy starts with `atlas_pdl_enter()`
-/// (kernels/gb10/common/atlas_pdl.cuh), or with `atlas_pdl_enter_touch(..)`,
-/// which before its wait reads only two of the kernel's immutable weight
-/// parameters (kernels/gb10/glm-5.3-flash/nvfp4/atlas_pdl_touch.cuh). A kernel
-/// launched with PDL must not read its predecessor's output before that wait,
-/// so only these qualify.
-pub(super) const PDL_KERNELS: &[&str] = &[
-    "w4a16_gemv_tc8",
-    "w4a16_gemv_tc8_ld",
-    "w4a16_gemv_tc8_parts",
-    "w4a16_gemv_tc8_touch",
-    "w4a16_gemv_tc16_touch",
-    "w4a16_gemv_tc32_touch",
-    "w4a16_gemv_batch2_touch",
-    "w4a16_gemv_batch3_touch",
-    "w4a16_gemv_batch5_qkv_touch",
-    "w4a16_gemv_tc8_pair_touch",
-    "w4a16_gemv_tc16_pair_touch",
-    "w4a16_gemv_tc32_pair_touch",
-    "mxfp8_gemv_tc8",
-    "mxfp8_gemv_tc8_tiled",
-    "mxfp8_gemv_tc8_touch",
-    "mxfp8_gemv_tc16_touch",
-    "mxfp8_gemv_tc32_touch",
-    "mxfp8_gemv_tc8_grouped",
-    "mxfp8_gemv_tc16_grouped",
-    // The tiled, block-FP8 and multi-projection MXFP8 tiers (PDL entry +
-    // touch, as SparkGLM's FP4-Local native paths run them).
-    "mxfp8_gemv_tc8_tiled",
-    "fp8b_gemv_tc8",
-    "fp8b_gemv_tc16",
-    "fp8b_gemv_tc32",
-    "fp8b_gemv_tc8_tiled",
-    "fp8b_gemv_tc16_tiled",
-    "fp8b_gemv_tc32_tiled",
-    "fp8b_gemv_tc8_ld",
-    "fp8b_gemv_tc16_ld",
-    "fp8b_gemv_tc32_ld",
-    "mxfp8_gemv_tc8_multi",
-    "mxfp8_gemv_tc16_multi",
-    "mxfp8_gemv_tc32_multi",
-    "mxfp8_gemv_tc8_multi_tiled",
-    "mxfp8_gemv_tc16_multi_tiled",
-    "mxfp8_gemv_tc32_multi_tiled",
-    "fp8b_gemv_tc8_multi",
-    "fp8b_gemv_tc16_multi",
-    "fp8b_gemv_tc32_multi",
-    "fp8b_gemv_tc8_multi_tiled",
-    "fp8b_gemv_tc16_multi_tiled",
-    "fp8b_gemv_tc32_multi_tiled",
-    "dense_gemv_bf16_batchm",
-    "dense_gemv_bf16_batchm_ahead",
-    "dense_gemv_bf16_batchm_f32",
-    "dense_gemv_bf16_batchm_ahead_f32",
-    "dense_gemv_bf16_batch5",
-    "dense_gemv_bf16_batch5_dual",
-    "dense_gemv_bf16_batch5_triple_n",
-    "dense_gemv_bf16_batchm_dual",
-    "dense_gemv_bf16_batchm_dual_k128",
-    "dense_gemv_bf16_batchm_triple_n",
-    "dense_gemv_bf16_tc8",
-    "dense_gemv_bf16_tc16",
-    "dense_gemv_bf16_tc32",
-    "dense_gemv_bf16_tc8_f32",
-    "dense_gemv_bf16_tc16_f32",
-    "dense_gemv_bf16_tc32_f32",
-    "dense_gemv_bf16_tc8_grouped",
-    "dense_gemv_bf16_tc16_grouped",
-    "dense_gemv_bf16_tc32_grouped",
-    "dense_gemv_bf16_tc8_planes",
-    "dense_gemv_bf16_tc16_planes",
-    "dense_gemv_bf16_tc32_planes",
-    "glm_mla_down_fuse_tc8",
-    "glm_mla_down_fuse_tc16",
-    "glm_mla_down_fuse_tc32",
-    "glm_mla_down_fuse_fp8b_tc8",
-    "glm_mla_down_fuse_fp8b_tc16",
-    "glm_mla_down_fuse_fp8b_tc32",
-    "glm_mla_mid_fuse",
-    "rms_norm_vanilla",
-    "rms_norm_vanilla_regs",
-    "bf16_add_inplace",
-    "glm_hc_decode_partial_bf16",
-    "glm_hc_decode_post_partial_bf16",
-    "glm_hc_decode_finalize_bf16",
-    "glm_hc_decode_post_bf16",
-    "glm_hc_decode_partial_rows_bf16",
-    "glm_hc_decode_post_partial_rows_bf16",
-    "glm_hc_decode_partial_ilp_bf16",
-    "glm_hc_decode_post_partial_ilp_bf16",
-    "glm_hc_decode_finalize_ilp_bf16",
-    "hc_post_bf16",
-    "moe_topk_sigmoid_batched",
-    "moe_topk_sigmoid_batched_f32",
-    "moe_sort_by_expert",
-    "moe_sort_by_expert_scan",
-    "moe_route_mask_rows",
-    "mla_cache_assemble_batched",
-    "reshape_and_cache_flash",
-    "glm_latent_cache_write_fp8g128",
-    "glm_latent_dequant_fp8g128",
-    "glm_index_layernorm_bf16",
-    "glm_index_tail_write_bf16",
-    "glm_index_kpool_finalize_bf16",
-    // The DFlash drafter's conv and residual add (each enters first).
-    "dflash2_grouped_dynamic_causal_conv",
-    "bf16_residual_add",
-    "moe_build_tile_worklist",
-    "moe_build_tile_worklist_scan",
-    "quantize_bf16_to_nvfp4",
-    "quantize_bf16_to_nvfp4_weight_rne",
-    "glm_moe_router_quant",
-    "glm_moe_route_select",
-    "glm_moe_route_one",
-    "moe_w4a4_grouped_gemm_prequant_t_k64_vecscale_compact_gate_up",
-    "silu_mul_quant_nvfp4",
-    "silu_mul_quant_nvfp4_by_expert",
-    "moe_w4a4_grouped_gemm_prequant_t_k128",
-    "glm_moe_decode_m16_gate_up_silu_k128w",
-    "glm_moe_decode_m16_k128w",
-    "glm_moe_decode_m16_k128w_zskip",
-    "glm_moe_decode_m16s_gate_up_silu_k128w",
-    "glm_moe_decode_m16s_k128w",
-    "glm_moe_decode_m16s_k128w_zskip",
-    "glm_moe_decode_m32s_gate_up_silu_k128w",
-    "glm_moe_decode_m32s_k128w",
-    "glm_moe_decode_m32s_k128w_zskip",
-    "glm_moe_decode_m16s_gate_up_silu_k128w_l2pf",
-    "glm_moe_decode_m16s_k128w_l2pf",
-    "glm_moe_decode_m16s_k128w_zskip_l2pf",
-    "glm_moe_decode_m32s_gate_up_silu_k128w_l2pf",
-    "glm_moe_decode_m32s_k128w_l2pf",
-    "glm_moe_decode_m32s_k128w_zskip_l2pf",
-    "glm_moe_decode_m16s_gate_up_silu_k128w_l2pf_p",
-    "glm_moe_decode_m16s_k128w_zskip_l2pf_p",
-    "glm_moe_decode_m32s_gate_up_silu_k128w_l2pf_p",
-    "glm_moe_decode_m32s_k128w_zskip_l2pf_p",
-    "glm_moe_decode_m64s_gate_up_silu_k128w_l2pf_p",
-    "glm_moe_decode_m16s_a16_k128w_l2pf_p",
-    "glm_moe_decode_m16s_a16_gate_up_silu_k128w_l2pf_p",
-    "glm_moe_decode_m32s_a16_k128w_l2pf_p",
-    "glm_moe_decode_m32s_a16_gate_up_silu_k128w_l2pf_p",
-    "glm_moe_decode_m64s_a16_k128w_l2pf_p",
-    "glm_moe_decode_m64s_a16_gate_up_silu_k128w_l2pf_p",
-    "glm_moe_decode_m64s_k128w_zskip_l2pf_p",
-    "moe_unpermute_reduce_indexed_ep",
-    "moe_unpermute_reduce_indexed_ep_vec8",
-    "moe_unpermute_reduce_indexed_ep_vec8_e4m3",
-    "moe_unpermute_rs_fused_vec8",
-    "moe_unpermute_rs_fused_vec8_e4m3",
-    "moe_batched_blend",
-    "moe_unpermute_blend_ep_vec8",
-    "glm_hc_moe_blend_post_bf16",
-    "moe_silu_mul",
-    "moe_silu_mul_touch",
-    "kda_pack_qkv",
-    "causal_conv1d_update_prefill_tp_snap",
-    "kda_recurrent_bf16_verify_rec_owners",
-    "kda_commit_records",
-    "kda_commit_records_stride",
-    "kda_sigmoid_gated_rms_norm",
-    // The rank-split drafter's and dense TP split's joins after a chain
-    // gather (18 a prose step).
-    "rank_split_join_bf16",
-];
-
 /// Qwen3.8-Flash-Next (`ATLAS_QWEN4EXP_PDL=1`): the single-token decode chain
 /// of a GDN layer, an attention layer and the MoE, as `atlas_pdl_enter()`
 /// kernels. Not listed, on purpose: the RDMA one-shot all-reduce
@@ -355,6 +194,10 @@ pub(super) const QWEN4EXP_PDL_KERNELS: &[&str] = &[
     "gated_delta_rule_decode_f32",
     "gated_rms_norm_f32_input_sigmoid",
     "qwen4exp_gdn_decode_fused",
+    // The hardcoded repeat-2 twin of the fused GDN decode (`_r2`): only ever
+    // launched on the qwen4-35b-a3b overlay (which also lists it), but it
+    // shares this source file, so it is listed here too.
+    "qwen4exp_gdn_decode_fused_r2",
     // Attention mixer.
     "w4a16_gemv_qg",
     "w4a16_gemv_dual",
@@ -497,3 +340,7 @@ mod tests;
 #[path = "pdl_inkling2.rs"]
 mod inkling2;
 use inkling2::INKLING2_PDL_KERNELS;
+
+#[path = "pdl_qwen4_35b.rs"]
+mod qwen4_35b;
+use qwen4_35b::QWEN4_35B_PDL_TARGET;

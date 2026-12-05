@@ -163,6 +163,14 @@ impl TransformerModel {
             "dense_gemv_fp8w_batch2",
             "dense_gemv_fp8w_batch2",
         );
+        // FP8 batched GEMV (M<=8) for the FP8 LM head's batched-decode arm:
+        // one weight pass per up-to-8 rows instead of one per row. 0-handle
+        // -> the per-row loop below.
+        let dense_gemv_fp8w_batchm_kernel = crate::layers::try_kernel(
+            gpu.as_ref(),
+            "dense_gemv_fp8w_batchm",
+            "dense_gemv_fp8w_batchm",
+        );
         // BF16 dual-GEMV (batch=2) for the K=2 verify lm_head on a BF16 LM
         // head. Every build's kernel is bit-identical to two `dense_gemv_bf16`
         // calls: the strix-hip pair walks 32 lanes per row, the gb10/strix
@@ -409,8 +417,8 @@ impl TransformerModel {
         // `proposer.is_some()` here is often false and used to leave the stash
         // NULL — which made can_batch_verify refuse N-seq DSpark. 32×H BF16
         // is ~168 KB.
-        let verify_hidden_stash =
-            gpu.alloc(crate::layer::VERIFY_WY_TABLE_SEQS * config.hidden_size * 2)?;
+        let stash_seqs = crate::layer::verify_batch_max_seqs();
+        let verify_hidden_stash = gpu.alloc(stash_seqs * config.hidden_size * 2)?;
         // Stream-highway twin of the stash above, for a drafter whose input
         // is the pre-mixer residual rather than the collapsed hidden
         // (qwen4_exp). `hc_streams` is [M, hc, H] FP32, so one slot is hc*H*4.
@@ -418,7 +426,7 @@ impl TransformerModel {
         // `has_mtp`, not `proposer.is_some()`: qwen4_exp's proposer is installed
         // after construction, so the latter is false exactly where this matters.
         let verify_stream_stash = if has_mtp && hc_for_stash > 0 {
-            gpu.alloc(crate::layer::VERIFY_WY_TABLE_SEQS * hc_for_stash * config.hidden_size * 4)?
+            gpu.alloc(stash_seqs * hc_for_stash * config.hidden_size * 4)?
         } else {
             DevicePtr::NULL
         };
@@ -776,6 +784,7 @@ impl TransformerModel {
             w4a16_gemv_batch16_kernel,
             dense_gemv_fp8w_kernel,
             dense_gemv_fp8w_batch2_kernel,
+            dense_gemv_fp8w_batchm_kernel,
             dense_gemv_bf16_batch2_kernel,
             lm_head_dp4a_gemv_kernel,
             lm_head_dp4a_quant_kernel,
