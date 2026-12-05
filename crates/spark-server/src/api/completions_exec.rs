@@ -18,6 +18,34 @@ use super::inference_impl::strip_stop_sequences;
 use super::inference_types::{InferenceRequest, RepetitionDetectionParams};
 use super::strip::strip_thinking_tags;
 
+pub(super) fn validate_logit_bias(
+    bias: Option<&std::collections::HashMap<String, f64>>,
+) -> Result<(), Box<Response>> {
+    if let Some(map) = bias {
+        for (key, value) in map {
+            if key.parse::<u32>().is_err() {
+                return Err(Box::new(super::compact::openai_error_response_with_param(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid logit_bias token ID key '{key}': expected a u32"),
+                    Some("logit_bias"),
+                    None,
+                )));
+            }
+            if !(-100.0..=100.0).contains(value) {
+                return Err(Box::new(super::compact::openai_error_response_with_param(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Invalid logit_bias value {value} for token ID '{key}': expected a number between -100 and 100"
+                    ),
+                    Some("logit_bias"),
+                    None,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sampling/request parameters resolved once by the handler and shared
 /// by every choice in the request.
 pub(super) struct CompletionParams {
@@ -72,7 +100,13 @@ pub(super) async fn run_blocking(
     let mut last_tps = 0.0f64;
 
     for (prompt_i, prompt_tokens) in prompts.iter().enumerate() {
+        sum_prompt += prompt_tokens.len();
+        let mut prompt_cached = 0;
         for n_i in 0..n {
+            let timeout_at = match state.request_deadline(req.timeout) {
+                Ok(at) => at,
+                Err(msg) => return openai_error_response(StatusCode::BAD_REQUEST, msg.into()),
+            };
             let (tx, rx) = tokio::sync::oneshot::channel();
             let session_hash = crate::session_manager::compute_session_hash(prompt_tokens);
             let request = InferenceRequest::Blocking {
@@ -121,7 +155,7 @@ pub(super) async fn run_blocking(
                 top_logprobs: p.logprobs_k,
                 prompt_logprobs: if req.echo { p.logprobs_k } else { None },
                 echo: req.echo,
-                timeout_at: state.request_deadline(req.timeout),
+                timeout_at,
                 response_tx: tx,
             };
 
@@ -179,9 +213,8 @@ pub(super) async fn run_blocking(
                 )
             });
 
-            sum_prompt += prompt_tokens.len();
             sum_completion += response.output_tokens.len();
-            sum_cached += response.cached_prompt_tokens as usize;
+            prompt_cached = prompt_cached.max(response.cached_prompt_tokens);
             sum_reasoning += response.reasoning_tokens as usize;
             sum_accepted += response.accepted_prediction_tokens;
             last_ttft = response.time_to_first_token_ms;
@@ -200,6 +233,7 @@ pub(super) async fn run_blocking(
                 response,
             ));
         }
+        sum_cached += prompt_cached as usize;
     }
 
     let usage = Usage {
@@ -254,3 +288,11 @@ mod token_ids_tests;
 #[cfg(test)]
 #[path = "completions_spec_policy_tests.rs"]
 mod spec_policy_tests;
+
+#[cfg(test)]
+#[path = "completions_stream_error_tests.rs"]
+mod stream_error_tests;
+
+#[cfg(test)]
+#[path = "logit_bias_tests.rs"]
+mod logit_bias_tests;
