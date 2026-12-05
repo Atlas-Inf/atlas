@@ -625,42 +625,76 @@ gated_delta_rule_chunk_fwd_o(
     }
     __syncthreads();
 
-    // Gram 2: o1[i][v] = <q_i, S_c[:,v]> — sq·S_c on WMMA, bf16 out into the
-    // freed sk region (S_c read straight from global, transposed access,
-    // L2-resident). 32 tiles / 16 waves.
-    __nv_bfloat16* o1 = sk;                               // [CHUNK*V_DIM] bf16
+    // Gram 2: o1[i][v] = <q_i, S_c[:,v]> — sq·S_c on WMMA, kept in FP32
+    // registers (each of the 16 warps owns exactly tiles `warp` and
+    // `warp + 16`). sk is dead after Gram 1: alias it as s_S[64][128] and
+    // stage S_c in two 64-row halves of coalesced uint4 loads so the kb
+    // loop reads LDS instead of strided 2-byte globals.
+    __nv_bfloat16* s_S = sk;                              // [64*V_DIM]
     const __nv_bfloat16* Sb = S_in + base * K_DIM * V_DIM; // S_c[k][v]
+    v8f acc_o1[2] = {v8f{0, 0, 0, 0, 0, 0, 0, 0}, v8f{0, 0, 0, 0, 0, 0, 0, 0}};
     {
         const unsigned int warp = tid / 32, lane = tid % 32;
-        for (unsigned int tile = warp; tile < 32; tile += 16) {
-            const unsigned int tr = (tile / 8) * 16, tc = (tile % 8) * 16;
-            v8f acc = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        const unsigned int tr0 = (warp / 8) * 16;
+        const unsigned int tc = (warp % 8) * 16;
+        const bool fast_S = v_dim == V_DIM && ((((unsigned long long)Sb) & 15ull) == 0);
+        for (unsigned int khalf = 0; khalf < 2; khalf++) {
+            if (fast_S) {
+                const uint4* src = (const uint4*)(Sb + khalf * 64 * V_DIM);
+                for (unsigned int e = tid; e < 64 * V_DIM / 8; e += blockDim.x)
+                    ((uint4*)s_S)[e] = src[e];
+            } else {
+                for (unsigned int e = tid; e < 64 * V_DIM; e += blockDim.x)
+                    s_S[e] = Sb[khalf * 64 * V_DIM + e];
+            }
+            __syncthreads();
             #pragma unroll
-            for (int kb = 0; kb < K_DIM; kb += 16) {
-                v16bf a, bfrag;
-                __builtin_memcpy(&a, &sq[(tr + (lane & 15)) * K_DIM + kb], 32);
+            for (int kb = 0; kb < 64; kb += 16) {
+                v16bf bfrag;
                 unsigned short braw[16];
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
-                    braw[k] = __bfloat16_as_ushort(Sb[(kb + k) * V_DIM + tc + (lane & 15)]);
+                    braw[k] = __bfloat16_as_ushort(
+                        s_S[(kb + k) * V_DIM + tc + (lane & 15)]);
                 __builtin_memcpy(&bfrag, braw, 32);
-                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
+                v16bf a;
+                __builtin_memcpy(&a, &sq[(tr0 + (lane & 15)) * K_DIM + khalf * 64 + kb], 32);
+                acc_o1[0] = atlas_wmma_bf16_w32(a, bfrag, acc_o1[0]);
+                __builtin_memcpy(&a, &sq[(tr0 + 32 + (lane & 15)) * K_DIM + khalf * 64 + kb], 32);
+                acc_o1[1] = atlas_wmma_bf16_w32(a, bfrag, acc_o1[1]);
             }
-            #pragma unroll
-            for (int e = 0; e < 8; e++)
-                o1[(tr + 2 * e + (lane >> 4)) * V_DIM + tc + (lane & 15)] =
-                    __float2bfloat16(acc[e]);
+            __syncthreads();
         }
     }
-    __syncthreads();
 
     // Output: out[i][v] = (egc_i·o1[i][v] + Σ_l kq[i][l]·uc[l][v])·rsqrt(d) —
     // the masked accumulate is a plain GEMM since kq's upper triangle is 0.
-    // A = kq (f32 smem → bf16 at fragment load), B = uc (global). 32 tiles.
+    // A = kq (f32 smem → bf16 at fragment load), B = uc staged into s_S
+    // (sk again, now dead) via coalesced uint4 loads, zero-filling rows
+    // >= ce ONCE — preserving the #158 stale-NaN fix with no branch in the
+    // inner WMMA loop. o1 is the bf16-rounded acc_o1: bit-identical to the
+    // prior smem round-trip.
+    __nv_bfloat16* s_uc = sk;                             // [CHUNK*V_DIM]
     {
         const unsigned int warp = tid / 32, lane = tid % 32;
-        for (unsigned int tile = warp; tile < 32; tile += 16) {
-            const unsigned int tr = (tile / 8) * 16, tc = (tile % 8) * 16;
+        const __nv_bfloat16* uc = uc_in + base * CHUNK * V_DIM;
+        if (v_dim == V_DIM && ((((unsigned long long)uc) & 15ull) == 0)) {
+            for (unsigned int e = tid; e < CHUNK * V_DIM / 8; e += blockDim.x)
+                ((uint4*)s_uc)[e] = ((e * 8) / V_DIM < ce)
+                    ? ((const uint4*)uc)[e]
+                    : make_uint4(0, 0, 0, 0);
+        } else {
+            for (unsigned int e = tid; e < CHUNK * v_dim; e += blockDim.x) {
+                const unsigned int i = e / v_dim;
+                s_uc[i * V_DIM + (e % v_dim)] =
+                    (i < ce) ? uc[i * v_dim + (e % v_dim)] : __float2bfloat16(0.0f);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ti = 0; ti < 2; ti++) {
+            const unsigned int tr = (warp / 8) * 16 + 32 * ti;
+            const unsigned int tc = (warp % 8) * 16;
             v8f acc = v8f{0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (int kb = 0; kb < CHUNK; kb += 16) {
@@ -668,19 +702,10 @@ gated_delta_rule_chunk_fwd_o(
                 #pragma unroll
                 for (int i = 0; i < 16; i++)
                     a[i] = (__bf16)kq[(tr + (lane & 15)) * CHUNK + kb + i];
-                // chunk_delta_h_vfused writes uc only for rows < ce, so rows
-                // >= ce of the last partial chunk hold stale scratch from
-                // earlier passes/requests. kq is 0 there, but 0 x Inf/NaN = NaN,
-                // so a non-finite stale bit pattern poisons that output column
-                // for the whole chunk. On gfx1151 this made cold output depend
-                // on earlier requests (#158).
                 unsigned short braw[16];
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
-                    braw[k] = (kb + k < ce)
-                        ? __bfloat16_as_ushort(
-                            uc_in[base * CHUNK * V_DIM + (kb + k) * v_dim + tc + (lane & 15)])
-                        : (unsigned short)0;
+                    braw[k] = __bfloat16_as_ushort(s_uc[(kb + k) * V_DIM + tc + (lane & 15)]);
                 __builtin_memcpy(&bfrag, braw, 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
@@ -691,7 +716,8 @@ gated_delta_rule_chunk_fwd_o(
                 if (r < ce)
                     output[out_base + (unsigned long long)(cs + r) * num_v_heads * v_dim + cl] =
                         __float2bfloat16(
-                            (egc[r] * (float)o1[r * V_DIM + cl] + acc[e]) * inv_sqrt_d);
+                            (egc[r] * (float)__float2bfloat16(acc_o1[ti][e]) + acc[e])
+                            * inv_sqrt_d);
             }
         }
     }

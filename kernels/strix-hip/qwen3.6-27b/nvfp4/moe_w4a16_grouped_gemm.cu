@@ -1339,3 +1339,186 @@ void moe_w4a16_grouped_gemm_ptrtable_t_f16a(
     moef_body<true>((const unsigned short*)A, B, (const unsigned char*)scale_ptrs[e], scale2_vals[e], C,
               sorted_token_ids, m_start, M_expert, cta_m_local, blockIdx.x * MOEF_N_TILE, N, K);
 }
+
+#define MOEFS_N_TILE 64
+#define MOEFS_B_OFF(n) ((n) * MOEF_B_ROW + ((n) >> 4) * 8)
+
+// Shared body of `moe_w4a16_fused_gate_up_silu_t_f16a`: BOTH projections in one
+// pass (gate in `smem_Bg`, up in `smem_Bu`), then `silu(g) * u` fused in the
+// epilogue written to `C_gate` — the buffer `down` reads next, so the separate
+// `moe_silu_mul` launch disappears. N_TILE 64 keeps the same 64-VGPR
+// accumulator budget as `moef_body` (2 x v8f[4]); LDS is one A slab + two B
+// slabs (~27.9 KB), same footprint class as `moef_body`.
+__device__ __forceinline__ void moefs_body(
+    const unsigned short* __restrict__ A, const unsigned char* __restrict__ B_gate,
+    const unsigned char* __restrict__ S_gate, float gate_scale2,
+    const unsigned char* __restrict__ B_up, const unsigned char* __restrict__ S_up,
+    float up_scale2, __nv_bfloat16* __restrict__ C_gate,
+    const int* __restrict__ sorted_token_ids, int m_start, int M_expert, int cta_m_local,
+    unsigned int cta_n, unsigned int N, unsigned int K)
+{
+    const unsigned int cta_m = m_start + cta_m_local;
+    const unsigned int warp_id = threadIdx.x / 32;
+    const unsigned int lane_id = threadIdx.x % 32;
+    const unsigned int warp_m_offset = warp_id * 16;
+
+    __shared__ __align__(16) _Float16 smem_A[1][MOEF_M_TILE][MOEF_K_STEP + 8];
+    __shared__ __align__(16) _Float16 smem_Bg[1][MOEFS_B_OFF(MOEFS_N_TILE)];
+    __shared__ __align__(16) _Float16 smem_Bu[1][MOEFS_B_OFF(MOEFS_N_TILE)];
+    __shared__ int smem_tok[MOEF_M_TILE];
+
+    if (threadIdx.x < MOEF_M_TILE) {
+        const int r = threadIdx.x;
+        smem_tok[r] = (sorted_token_ids && (cta_m_local + r) < M_expert)
+            ? sorted_token_ids[cta_m + r] : (int)(cta_m + r);
+    }
+    __syncthreads();
+
+    v8f acc_g[4], acc_u[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        acc_g[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        acc_u[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    const bool warp_live = (cta_m_local + (int)warp_m_offset) < M_expert;
+
+    // N_TILE 64 / K_STEP 64: A is 64 rows x 64 cols f16 = 4 uint4 per thread;
+    // B is 32 k-pairs x 64 n = ONE uint4 per thread (and one for its scales),
+    // per projection: 128 threads = 32 kp x 4 x 16 n exactly.
+    const unsigned int a_row_base = threadIdx.x >> 3;
+    const unsigned int a_col = (threadIdx.x & 7) << 3;
+    const unsigned int b_kp = threadIdx.x >> 2;
+    const unsigned int b_ns = (threadIdx.x & 3) << 4;
+    unsigned int a_row[4]; bool a_ok[4];
+    #pragma unroll
+    for (int q = 0; q < 4; q++) {
+        a_row[q] = (unsigned int)smem_tok[16 * q + a_row_base];
+        a_ok[q] = (cta_m_local + 16 * q + (int)a_row_base) < M_expert;
+    }
+
+    #define MOEFS_LOAD(kb, ra, rbg, rsg, rbu, rsu) do { \
+        const unsigned int gc = (kb) + a_col; \
+        _Pragma("unroll") \
+        for (int q = 0; q < 4; q++) \
+            (ra)[q] = (a_ok[q] && gc + 7 < K) ? *(const uint4*)&A[(unsigned long long)a_row[q] * K + gc] : uint4{0, 0, 0, 0}; \
+        const unsigned int gns = cta_n + b_ns; \
+        const unsigned int gke = (kb) + (b_kp << 1); \
+        const unsigned int sg = (kb) / MOEF_GROUP + (b_kp >> 3); \
+        (rbg) = ((gke + 1 <= K) && (gns + 15 < N)) \
+            ? *(const uint4*)&B_gate[(unsigned long long)(gke >> 1) * N + gns] : uint4{0, 0, 0, 0}; \
+        (rsg) = (gns + 15 < N && gke < K) ? *(const uint4*)&S_gate[(unsigned long long)sg * N + gns] : uint4{0, 0, 0, 0}; \
+        (rbu) = ((gke + 1 <= K) && (gns + 15 < N)) \
+            ? *(const uint4*)&B_up[(unsigned long long)(gke >> 1) * N + gns] : uint4{0, 0, 0, 0}; \
+        (rsu) = (gns + 15 < N && gke < K) ? *(const uint4*)&S_up[(unsigned long long)sg * N + gns] : uint4{0, 0, 0, 0}; \
+    } while (0)
+
+    #define MOEFS_DEQ(rb, rs, buf) do { \
+        const unsigned int* pw = (const unsigned int*)&(rb); \
+        const unsigned int* ps = (const unsigned int*)&(rs); \
+        _Pragma("unroll") \
+        for (int d = 0; d < 4; d++) { \
+            const unsigned int hl = e2m1x4_f16hi(pw[d] & 0x0F0F0F0Fu); \
+            const unsigned int hh = e2m1x4_f16hi((pw[d] >> 4) & 0x0F0F0F0Fu); \
+            const v2h s01 = e4m3x2_f16(ps[d] & 0xFFFFu); \
+            const v2h s23 = e4m3x2_f16(ps[d] >> 16); \
+            _Pragma("unroll") \
+            for (int j = 0; j < 4; j++) { \
+                const unsigned int sel = 0x0Cu | ((unsigned)j << 8) | (0x0Cu << 16) | ((4u + j) << 24); \
+                const unsigned int wb = __builtin_amdgcn_perm(hh, hl, sel); \
+                v2h w; __builtin_memcpy(&w, &wb, 4); \
+                const _Float16 s = (j == 0) ? s01.x : (j == 1) ? s01.y : (j == 2) ? s23.x : s23.y; \
+                w = w * (v2h){s, s}; \
+                *(v2h*)&(buf)[MOEFS_B_OFF(b_ns + d * 4 + j) + b_kp * 2] = w; \
+            } \
+        } \
+    } while (0)
+
+    #define MOEFS_STORE(ra, rbg, rsg, rbu, rsu) do { \
+        _Pragma("unroll") \
+        for (int q = 0; q < 4; q++) \
+            *(uint4*)&smem_A[0][16 * q + a_row_base][a_col] = bf16x8_to_f16x8((ra)[q]); \
+        MOEFS_DEQ((rbg), (rsg), smem_Bg[0]); \
+        MOEFS_DEQ((rbu), (rsu), smem_Bu[0]); \
+    } while (0)
+
+    #define MOEFS_COMPUTE() if (warp_live) do { \
+        const unsigned int m_row = warp_m_offset + (lane_id & 15); \
+        _Pragma("unroll") \
+        for (int h = 0; h < 4; h++) { \
+            v16h a; __builtin_memcpy(&a, &smem_A[0][m_row][h * 16], 32); \
+            _Pragma("unroll") \
+            for (int nb = 0; nb < 4; nb++) { \
+                v16h bg, bu; \
+                __builtin_memcpy(&bg, &smem_Bg[0][MOEFS_B_OFF(nb * 16 + (lane_id & 15)) + h * 16], 32); \
+                __builtin_memcpy(&bu, &smem_Bu[0][MOEFS_B_OFF(nb * 16 + (lane_id & 15)) + h * 16], 32); \
+                acc_g[nb] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bg, acc_g[nb]); \
+                acc_u[nb] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bu, acc_u[nb]); \
+            } \
+        } \
+    } while (0)
+
+    uint4 ra[4], rbg, rsg, rbu, rsu;
+    MOEFS_LOAD(0, ra, rbg, rsg, rbu, rsu);
+    MOEFS_STORE(ra, rbg, rsg, rbu, rsu);
+    __syncthreads();
+    for (unsigned int kb = MOEF_K_STEP; kb < K; kb += MOEF_K_STEP) {
+        MOEFS_LOAD(kb, ra, rbg, rsg, rbu, rsu);
+        MOEFS_COMPUTE();
+        __syncthreads();
+        MOEFS_STORE(ra, rbg, rsg, rbu, rsu);
+        __syncthreads();
+    }
+    MOEFS_COMPUTE();
+    #undef MOEFS_LOAD
+    #undef MOEFS_DEQ
+    #undef MOEFS_STORE
+    #undef MOEFS_COMPUTE
+
+    #pragma unroll
+    for (int nb = 0; nb < 4; nb++)
+        #pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const unsigned int rl = warp_m_offset + 2 * e + (lane_id >> 4);
+            const unsigned int c = cta_n + nb * 16 + (lane_id & 15);
+            if ((int)(rl + cta_m_local) < M_expert && c < N) {
+                // BF16-round BOTH operands first: bit-identical to the
+                // separate gate_up write + `moe_silu_mul` read-back.
+                const float g = __bfloat162float(__float2bfloat16(acc_g[nb][e] * gate_scale2));
+                const float u = __bfloat162float(__float2bfloat16(acc_u[nb][e] * up_scale2));
+                C_gate[(unsigned long long)(cta_m + rl) * N + c] =
+                    __float2bfloat16((g / (1.0f + __expf(-g))) * u);
+            }
+        }
+}
+
+// Fused gate+up+SiLU twin of `moe_w4a16_fused_gate_up_t_f16a` (SAME signature;
+// `C_up` is unused — `silu(gate) * up` lands in `C_gate`, which the following
+// `down` reads directly). N_TILE 64: grid.x covers `ceil(N/64)` columns.
+extern "C" __global__ __launch_bounds__(128)
+void moe_w4a16_fused_gate_up_silu_t_f16a(
+    const __nv_bfloat16* __restrict__ A,
+    const unsigned long long* __restrict__ gate_packed_ptrs,
+    const unsigned long long* __restrict__ gate_scale_ptrs,
+    const float* __restrict__ gate_scale2_vals,
+    const unsigned long long* __restrict__ up_packed_ptrs,
+    const unsigned long long* __restrict__ up_scale_ptrs,
+    const float* __restrict__ up_scale2_vals,
+    __nv_bfloat16* __restrict__ C_gate, __nv_bfloat16* __restrict__ C_up,
+    const int* __restrict__ expert_offsets, const int* __restrict__ sorted_token_ids,
+    unsigned int num_experts, unsigned int N, unsigned int K)
+{
+    (void)C_up;
+    const unsigned int e = blockIdx.z;
+    if (e >= num_experts) return;
+    const int m_start = expert_offsets[e], M_expert = expert_offsets[e + 1] - m_start;
+    if (M_expert <= 0) return;
+    const int cta_m_local = blockIdx.y * MOEF_M_TILE;
+    if (cta_m_local >= M_expert) return;
+    const unsigned char* bg = (const unsigned char*)gate_packed_ptrs[e];
+    const unsigned char* bu = (const unsigned char*)up_packed_ptrs[e];
+    if (bg == 0 || bu == 0) return;
+    moefs_body((const unsigned short*)A, bg, (const unsigned char*)gate_scale_ptrs[e],
+               gate_scale2_vals[e], bu, (const unsigned char*)up_scale_ptrs[e],
+               up_scale2_vals[e], C_gate, sorted_token_ids, m_start, M_expert,
+               cta_m_local, blockIdx.x * MOEFS_N_TILE, N, K);
+}

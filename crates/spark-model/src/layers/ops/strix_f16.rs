@@ -191,10 +191,21 @@ pub fn moe_f16_prefill_engaged(gate_up_twin: KernelHandle, down_twin: KernelHand
 /// `_f16a` twin when the target ships it else the BF16 base (required — every
 /// MoE target ships the base kernels).
 #[track_caller]
-pub fn moe_f16_prefill_handles(gpu: &dyn GpuBackend) -> Result<(KernelHandle, KernelHandle, bool)> {
+pub fn moe_f16_prefill_handles(
+    gpu: &dyn GpuBackend,
+) -> Result<(KernelHandle, KernelHandle, bool, KernelHandle)> {
     let down = moe_w4a16_t_f16_twin(gpu, "moe_w4a16_grouped_gemm_ptrtable_t");
     let gate_up = moe_w4a16_t_f16_twin(gpu, "moe_w4a16_fused_gate_up_t");
     let both = moe_f16_prefill_engaged(gate_up, down);
+    // Fused gate+up+SiLU twin (gfx1151 only, same signature as the gate_up
+    // twin): probed only where the twins can engage, so non-HIP / non-f16
+    // targets issue zero lookups.
+    let gate_up_silu = crate::layers::try_kernel_gated(
+        cfg!(atlas_hip) && both,
+        gpu,
+        "moe_w4a16",
+        "moe_w4a16_fused_gate_up_silu_t_f16a",
+    );
     let down = if down.0 != 0 {
         down
     } else {
@@ -205,7 +216,7 @@ pub fn moe_f16_prefill_handles(gpu: &dyn GpuBackend) -> Result<(KernelHandle, Ke
     } else {
         gpu.kernel("moe_w4a16", "moe_w4a16_fused_gate_up_t")?
     };
-    Ok((down, gate_up, both))
+    Ok((down, gate_up, both, gate_up_silu))
 }
 
 #[cfg(test)]
