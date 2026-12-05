@@ -110,6 +110,7 @@ fn the_baked_attestation_reproduces_from_the_tree() {
                 flags: recorded.flags.clone(),
                 arch: recorded.arch.clone(),
                 compiler: recorded.compiler.clone(),
+                include_paths: atlas_closure::hip_compat_include_paths(&root),
             },
         )
         .unwrap_or_else(|e| panic!("{key}: recomputation failed: {e}"));

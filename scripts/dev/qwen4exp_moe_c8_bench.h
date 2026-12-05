@@ -25,7 +25,19 @@
     cuGetErrorString(r_, &s_); fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, s_ ? s_ : "?"); exit(1); } } while (0)
 
 typedef unsigned long long u64;
-static const unsigned H = 2560, I = 640, TOPK = 10, NE = 512, MAXR = 64;
+#ifndef Q4_H
+#define Q4_H 2560
+#endif
+#ifndef Q4_I
+#define Q4_I 640
+#endif
+#ifndef Q4_TOPK
+#define Q4_TOPK 10
+#endif
+#ifndef Q4_NE
+#define Q4_NE 512
+#endif
+static const unsigned H = Q4_H, I = Q4_I, TOPK = Q4_TOPK, NE = Q4_NE, MAXR = 64;
 static std::string g_dir = ".";
 static std::mt19937 g_rng(20261006);
 

@@ -72,7 +72,8 @@ use sha2::{Digest, Sha256};
 ///
 /// - 1: initial.
 /// - 2: unresolvable includes became a hashed set instead of a hard error.
-pub const CLOSURE_SCHEMA: u32 = 2;
+/// - 3: declared quoted-include search paths resolve and hash their content.
+pub const CLOSURE_SCHEMA: u32 = 3;
 
 #[derive(Debug)]
 pub enum ClosureError {
@@ -104,6 +105,19 @@ impl std::error::Error for ClosureError {}
 
 type Result<T> = std::result::Result<T, ClosureError>;
 
+/// The HIP compatibility include root every kernel compile declares, when it
+/// exists under this workspace. Centralised because both the build-time
+/// attestation and the benchmark-gate recomputation must resolve quoted
+/// includes exactly as hipcc does.
+pub fn hip_compat_include_paths(root: &Path) -> Vec<PathBuf> {
+    let path = root.join("crates/atlas-kernels/hip/compat");
+    if path.is_dir() {
+        vec![path]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Everything that decides a target's compiled device code.
 #[derive(Debug, Clone)]
 pub struct ClosureInputs {
@@ -117,6 +131,10 @@ pub struct ClosureInputs {
     pub arch: String,
     /// Compiler identification, e.g. the first line of `nvcc --version`.
     pub compiler: String,
+    /// Quoted-include search roots after the including file's directory. Only
+    /// paths the compile genuinely uses belong here; declaring more over-includes
+    /// (safe), while omitting one leaves the include in `unresolved` (weak).
+    pub include_paths: Vec<PathBuf>,
 }
 
 /// Hash a target's full closure.
@@ -157,10 +175,14 @@ pub fn hash(root: &Path, inputs: &ClosureInputs) -> Result<String> {
 /// *newly* unresolvable include is worth a build warning even though it is not
 /// worth a build failure.
 pub fn hash_with_report(root: &Path, inputs: &ClosureInputs) -> Result<Closure> {
+    // Included files are canonicalized as they are walked. Canonicalize the
+    // root for the same reason: on macOS `/tmp` is a symlink to `/private/tmp`,
+    // and without this every relative lookup below misses.
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut closure: BTreeSet<PathBuf> = BTreeSet::new();
     let mut raw: BTreeSet<(PathBuf, String)> = BTreeSet::new();
     for src in &inputs.sources {
-        expand(src, &mut closure, &mut raw)?;
+        expand(src, &inputs.include_paths, &mut closure, &mut raw)?;
     }
     // Relativised HERE rather than at collection time: an absolute path would
     // make two checkouts of one commit disagree, which is the property the
@@ -168,7 +190,7 @@ pub fn hash_with_report(root: &Path, inputs: &ClosureInputs) -> Result<Closure> 
     let unresolved: BTreeSet<String> = raw
         .into_iter()
         .map(|(from, include)| {
-            let rel = from.strip_prefix(root).unwrap_or(&from);
+            let rel = from.strip_prefix(&canonical_root).unwrap_or(&from);
             format!("{} -> {include}", rel.display())
         })
         .collect();
@@ -194,7 +216,7 @@ pub fn hash_with_report(root: &Path, inputs: &ClosureInputs) -> Result<Closure> 
 
     digest.update(b"\x00files\x00");
     for path in &closure {
-        let rel = path.strip_prefix(root).unwrap_or(path);
+        let rel = path.strip_prefix(&canonical_root).unwrap_or(path);
         // The NAME is hashed as well as the bytes: moving identical content to
         // a different stem changes which kernel it shadows, so it is a
         // different compile even though the bytes match.
@@ -231,6 +253,7 @@ pub fn hash_with_report(root: &Path, inputs: &ClosureInputs) -> Result<Closure> 
 /// forever. Include guards make that pattern normal in this tree.
 fn expand(
     file: &Path,
+    include_paths: &[PathBuf],
     out: &mut BTreeSet<PathBuf>,
     unresolved: &mut BTreeSet<(PathBuf, String)>,
 ) -> Result<()> {
@@ -244,15 +267,23 @@ fn expand(
     })?;
     let dir = canonical.parent().unwrap_or(Path::new("."));
     for include in quoted_includes(&text) {
-        let target = dir.join(&include);
-        if !target.exists() {
+        let relative = dir.join(&include);
+        let target = if relative.exists() {
+            Some(relative)
+        } else {
+            include_paths
+                .iter()
+                .map(|base| base.join(&include))
+                .find(|path| path.exists())
+        };
+        let Some(target) = target else {
             // Recorded, not fatal — see `hash_with_report`. Keyed by the
             // including file so two different files naming the same missing
             // header are two distinct facts.
             unresolved.insert((canonical.clone(), include));
             continue;
-        }
-        expand(&target, out, unresolved)?;
+        };
+        expand(&target, include_paths, out, unresolved)?;
     }
     Ok(())
 }
