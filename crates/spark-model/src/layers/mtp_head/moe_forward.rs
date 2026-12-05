@@ -7,7 +7,7 @@
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
-use super::MtpHead;
+use super::{MtpHead, ProjectionWeight};
 use crate::layer::ForwardContext;
 use crate::layers::ops;
 
@@ -113,6 +113,76 @@ impl MtpHead {
             ctx.config.norm_topk_prob,
             stream,
         )?;
+
+        // 3'. BF16 head: the target's fused shared-expert kernels read the
+        //     routed ids on the device (no sync, no readback).
+        if let Some(f) = self.moe_bf16_fused {
+            let (
+                ProjectionWeight::Bf16(sh_gate),
+                ProjectionWeight::Bf16(sh_up),
+                ProjectionWeight::Bf16(sh_down),
+            ) = self.moe_shared_generic.as_ref().unwrap()
+            else {
+                unreachable!("moe_bf16_fused requires a BF16 shared expert");
+            };
+            let expert_gate_out = ctx.buffers.expert_gate_out();
+            let expert_up_out = ctx.buffers.expert_up_out();
+            let expert_down_out = ctx.buffers.expert_down_out();
+            let shared_gate_scratch = ctx.buffers.logits();
+            let shared_up_scratch = ctx.buffers.ssm_qkvz();
+            let shared_out = ctx.buffers.attn_output();
+            ops::moe_expert_gate_up_shared_bf16(
+                ctx.gpu,
+                f.gate_up_k,
+                input,
+                f.gate_ptrs,
+                expert_gate_out,
+                f.up_ptrs,
+                expert_up_out,
+                indices_dev,
+                sh_gate.weight,
+                shared_gate_scratch,
+                sh_up.weight,
+                shared_up_scratch,
+                inter,
+                h,
+                top_k,
+                stream,
+            )?;
+            ops::moe_expert_silu_down_shared_bf16(
+                ctx.gpu,
+                f.silu_down_k,
+                expert_gate_out,
+                expert_up_out,
+                f.down_ptrs,
+                expert_down_out,
+                indices_dev,
+                shared_gate_scratch,
+                shared_up_scratch,
+                sh_down.weight,
+                shared_out,
+                h,
+                inter,
+                top_k,
+                stream,
+            )?;
+            let output = ctx.buffers.moe_output();
+            ops::moe_weighted_sum_blend(
+                ctx.gpu,
+                self.moe_weighted_sum_blend_k.unwrap(),
+                output,
+                expert_down_out,
+                weights_dev,
+                shared_out,
+                input,
+                self.shared_expert_gate.weight,
+                h,
+                top_k,
+                h,
+                stream,
+            )?;
+            return Ok(output);
+        }
 
         // 3. D2H expert indices
         ctx.gpu.synchronize(stream)?;

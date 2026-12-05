@@ -245,7 +245,14 @@ pub(super) fn gdn_geometry_fits(
     d_conv: u32,
     ba_k: u32,
 ) -> bool {
-    gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, ba_k, GDN_REPEAT)
+    // Any served grouping (nv / nk in 2..=GDN_REPEAT): qwen3.6-35b-a3b's
+    // head_repeat=2 verify/defer (#477) and Flash-Next's 3 both go through
+    // here; a launch that needs one exact grouping checks
+    // `gdn_geometry_fits_repeat` instead.
+    nk != 0
+        && nv.is_multiple_of(nk)
+        && (2..=GDN_REPEAT).contains(&(nv / nk))
+        && gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, ba_k, nv / nk)
 }
 
 pub(super) fn gdn_geometry_fits_repeat(

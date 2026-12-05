@@ -90,7 +90,9 @@ pub(crate) fn lever(model_type: &str) -> Result<bool> {
 }
 
 fn lever_from(requested: bool, model_type: &str, h_f16: bool) -> Result<bool> {
-    if !requested || model_type != "qwen4_exp" {
+    // qwen3_6_moe (35B-A3B) is the same MoE+GDN hybrid: the lever lets its
+    // verify take the exact fused/deferred GDN rows (`ATLAS_QWEN38_*`).
+    if !requested || !(model_type == "qwen4_exp" || model_type == "qwen3_6_moe") {
         return Ok(false);
     }
     if h_f16 {
