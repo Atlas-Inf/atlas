@@ -12,6 +12,7 @@ mod laguna;
 mod minimax;
 mod mistral_effort;
 mod nemotron_3_5_super_vl;
+mod qwen4;
 mod qwen_dense;
 mod qwen_dense_parity;
 

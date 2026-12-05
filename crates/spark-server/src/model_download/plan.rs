@@ -24,6 +24,7 @@ const METADATA: &[&str] = &[
     "config.json",
     "params.json",
     "generation_config.json",
+    "hf_quant_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "tokenizer.model",
@@ -31,6 +32,13 @@ const METADATA: &[&str] = &[
     "vocab.json",
     "merges.txt",
     "chat_template.jinja",
+    // Qwen4's checkpoint-native tokenizer/reference encoding. Atlas does not
+    // execute the Python; keeping it with the checkpoint preserves the exact
+    // protocol contract the compatibility tokenizer is measured against.
+    "tiktoken.model",
+    "encoding_qwen4.py",
+    "tokenization_qwen4.py",
+    "qwen4_detector.py",
     "preprocessor_config.json",
     "processor_config.json",
 ];

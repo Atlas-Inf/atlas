@@ -61,7 +61,10 @@ impl MoeLayer {
             && rows >= 2
             && rows * top_k * 3 * 4 <= 32 * 1024
             && rows * top_k <= ops::QWEN4EXP_MOE_ROWS_MAX_SLOTS
-            && ctx.config.moe_intermediate_size == ops::QWEN4EXP_MOE_ROWS_SD_INTER as usize
+            && ops::Qwen4ExpMoeRows::shape_fits(
+                ctx.config.hidden_size as u32,
+                ctx.config.moe_intermediate_size as u32,
+            )
             && ctx
                 .config
                 .hidden_size

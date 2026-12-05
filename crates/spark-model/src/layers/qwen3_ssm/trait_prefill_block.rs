@@ -273,20 +273,28 @@ impl Qwen3SsmLayer {
             None
         };
 
+        let use_chunk_tc = segs.len() == 1
+            && self.gdn_chunk_tc_serves(ctx)
+            && !self.midchunk_ckpt_needed(ctx, midcap_idx, num_tokens);
+
         // ── 7. Batched L2 norm on Q,K for all N tokens ──
         // Q,K are the first 2*key_dim elements of each token's conv_out.
         // Stride between tokens in conv_out = conv_dim.
-        ops::l2_norm(
-            ctx.gpu,
-            self.l2_norm_k,
-            conv_out_buf,
-            (nk * 2) as u32,
-            kd as u32,
-            1e-6,
-            k,
-            conv_dim as u32,
-            stream,
-        )?;
+        // `gdn_chunk_tc` L2-normalizes Q and K internally; skip the separate
+        // pass when it serves this prefill (`trait_prefill_phase1.rs`).
+        if !use_chunk_tc {
+            ops::l2_norm(
+                ctx.gpu,
+                self.l2_norm_k,
+                conv_out_buf,
+                (nk * 2) as u32,
+                kd as u32,
+                1e-6,
+                k,
+                conv_dim as u32,
+                stream,
+            )?;
+        }
         // ATLAS_GDN_DUMP hook #2: post-L2 norm on q,k (v unchanged).
         // Same buffer/shape as the conv dump — l2_norm operates in
         // place on the q,k segments of conv_out_buf.
@@ -321,26 +329,39 @@ impl Qwen3SsmLayer {
         // Recurrence kernel dispatch hoisted to trait_prefill_recur.rs to
         // keep this file under the 500 LoC cap; behavior identical.
         // One recurrence a sequence, from its own state.
-        for (row0, rows, state) in segs.iter_mut() {
-            let ssm_state = ssm_state_of(&mut **state)?;
-            let qkv_off = *row0 * conv_dim * bf16;
-            self.prefill_gdn_recurrence_staged(
-                ssm_state,
-                q_ptr.offset(qkv_off),
-                k_ptr.offset(qkv_off),
-                v_ptr.offset(qkv_off),
-                gates_buf.offset(*row0 * gate_stride * fp32),
-                gdn_out_buf.offset(*row0 * value_dim * bf16),
-                *rows as u32,
-                nk,
-                nv,
-                kd,
-                vd,
-                conv_dim,
-                midcap_idx,
+        if use_chunk_tc {
+            let ssm_state = ssm_state_of(&mut *segs[0].2)?;
+            self.run_gdn_chunk_tc_single(
+                ssm_state.h_state,
+                conv_out_buf,
+                gates_buf,
+                gdn_out_buf,
+                num_tokens,
                 ctx,
                 stream,
             )?;
+        } else {
+            for (row0, rows, state) in segs.iter_mut() {
+                let ssm_state = ssm_state_of(&mut **state)?;
+                let qkv_off = *row0 * conv_dim * bf16;
+                self.prefill_gdn_recurrence_staged(
+                    ssm_state,
+                    q_ptr.offset(qkv_off),
+                    k_ptr.offset(qkv_off),
+                    v_ptr.offset(qkv_off),
+                    gates_buf.offset(*row0 * gate_stride * fp32),
+                    gdn_out_buf.offset(*row0 * value_dim * bf16),
+                    *rows as u32,
+                    nk,
+                    nv,
+                    kd,
+                    vd,
+                    conv_dim,
+                    midcap_idx,
+                    ctx,
+                    stream,
+                )?;
+            }
         }
 
         // Bisect tap: the RAW recurrence output, before the gated norm.

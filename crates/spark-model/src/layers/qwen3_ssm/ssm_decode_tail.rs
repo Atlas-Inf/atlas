@@ -147,7 +147,14 @@ impl Qwen3SsmLayer {
                     value_dim as u32,
                     stream,
                 )?;
-            } else {
+            } else if !self.wide_rows.try_bf16_m32(
+                ctx.gpu,
+                normed_out,
+                dense_out,
+                out,
+                (1, h, value_dim as u32, h),
+                stream,
+            )? {
                 ops::dense_gemv(
                     ctx.gpu,
                     self.dense_gemv_k,

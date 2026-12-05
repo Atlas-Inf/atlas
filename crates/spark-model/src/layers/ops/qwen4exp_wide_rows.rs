@@ -62,6 +62,16 @@ pub fn rows32_tile_requested() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_QWEN4EXP_ROWS32_TILE").as_deref() == Ok("1"))
 }
 
+/// `ATLAS_QWEN4EXP_BF16_M32=1`, read once: serve 1..=32-row BF16 GDN and
+/// LM-head projections on `bf16_gemv_m32` (`cp.async.ca`, row-invariant MMA,
+/// ~238 GB/s on GB10) for both serial M=1 and batched verify rows.
+pub fn bf16_m32_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(atlas_hip) && std::env::var("ATLAS_QWEN4EXP_BF16_M32").as_deref() == Ok("1")
+    })
+}
+
 /// The kernel handles, all 0 unless the lane is on for a qwen4_exp model and
 /// the target ships them (every caller then chunks exactly as before).
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +79,12 @@ pub struct Qwen4ExpWideRows {
     bf16: [KernelHandle; 2],
     /// `qwen4exp_bf16_rows32t`, serving the 32-row BF16 tier when resolved.
     bf16_tile: KernelHandle,
+    /// `bf16_gemv_m32` (`ATLAS_QWEN4EXP_BF16_M32=1`): row-invariant MMA BF16
+    /// GEMV up to 32 rows (`K % 512 == 0`).
+    bf16_m32: KernelHandle,
+    /// `fp8_gemv_m32`: row-invariant MMA FP8 GEMV up to 32 rows (`K % 512 == 0`)
+    /// for `--lm-head-dtype fp8` on non-HIP `qwen4_exp`.
+    fp8_m32: KernelHandle,
     qg: [KernelHandle; 2],
     w4a16_16: KernelHandle,
     /// `ATLAS_QWEN4EXP_W4_ROWS_WIDE`: the one-launch NVFP4 tier past 8 rows.
@@ -93,6 +109,8 @@ impl Qwen4ExpWideRows {
     pub const OFF: Self = Self {
         bf16: [KernelHandle(0); 2],
         bf16_tile: KernelHandle(0),
+        bf16_m32: KernelHandle(0),
+        fp8_m32: KernelHandle(0),
         qg: [KernelHandle(0); 2],
         w4a16_16: KernelHandle(0),
         w4_wide: super::Qwen4ExpW4Wide::OFF,
@@ -104,9 +122,26 @@ impl Qwen4ExpWideRows {
         if model_type == "qwen3_5" && crate::model::exact_verify::batch_requested() {
             return Self::resolve_bf16(gpu);
         }
-        // Only looked up when wanted, so no other model or default boot asks.
-        if !(crate::model::qwen4exp_batch_fast::requested() && model_type == "qwen4_exp") {
+        if model_type != "qwen4_exp" {
             return Self::OFF;
+        }
+        let bf16_m32 = if bf16_m32_requested() {
+            try_kernel(gpu, "bf16_gemv_m32", "bf16_gemv_m32")
+        } else {
+            KernelHandle(0)
+        };
+        let fp8_m32 = if bf16_m32_requested() {
+            try_kernel(gpu, "fp8_gemv_m32", "fp8_gemv_m32")
+        } else {
+            KernelHandle(0)
+        };
+        // Only looked up when wanted, so no other model or default boot asks.
+        if !crate::model::qwen4exp_batch_fast::requested() {
+            return Self {
+                bf16_m32,
+                fp8_m32,
+                ..Self::OFF
+            };
         }
         // Literal names, parallel to `WIDE_ROWS` (the kernel-name check reads them).
         Self {
@@ -119,12 +154,22 @@ impl Qwen4ExpWideRows {
             } else {
                 KernelHandle(0)
             },
-            qg: [
-                try_kernel(gpu, "qwen4exp_wide_rows", "qwen4exp_qg_rows16"),
-                try_kernel(gpu, "qwen4exp_wide_rows", "qwen4exp_qg_rows32"),
-            ],
+            bf16_m32,
+            fp8_m32,
+            qg: if super::skinny_mma::active().is_some() {
+                [KernelHandle(0); 2]
+            } else {
+                [
+                    try_kernel(gpu, "qwen4exp_wide_rows", "qwen4exp_qg_rows16"),
+                    try_kernel(gpu, "qwen4exp_wide_rows", "qwen4exp_qg_rows32"),
+                ]
+            },
             w4a16_16: try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_batch16"),
-            w4_wide: super::Qwen4ExpW4Wide::resolve(gpu),
+            w4_wide: if super::skinny_mma::active().is_some() {
+                super::Qwen4ExpW4Wide::OFF
+            } else {
+                super::Qwen4ExpW4Wide::resolve(gpu)
+            },
         }
     }
 
@@ -145,6 +190,70 @@ impl Qwen4ExpWideRows {
         handles.map(|h| h.0 != 0)
     }
 
+    /// Serve `m` rows through `bf16_gemv_m32` in chunks of `BF16_GEMV_MAX_M`
+    /// when `ATLAS_QWEN4EXP_BF16_M32=1` resolved it and `k % 512 == 0`.
+    /// Row-invariant MMA: M=1 serial and M=2..=32 verify match bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bf16_m32(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        weight: &DenseWeight,
+        output: DevicePtr,
+        (m, n, k, out_stride): (u32, u32, u32, u32),
+        stream: u64,
+    ) -> Result<bool> {
+        if self.bf16_m32.0 == 0 || m == 0 || !k.is_multiple_of(512) || out_stride < n {
+            return Ok(false);
+        }
+        let mut first = 0u32;
+        while first < m {
+            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let a = input.offset(first as usize * k as usize * 2);
+            let c = output.offset(first as usize * out_stride as usize * 2);
+            super::bf16_gemv_m32(
+                gpu,
+                self.bf16_m32,
+                a,
+                weight.weight,
+                c,
+                [rows, n, k],
+                out_stride,
+                0,
+                stream,
+            )?;
+            first += rows;
+        }
+        Ok(true)
+    }
+
+    /// Serve `m` rows through `fp8_gemv_m32` in chunks of `BF16_GEMV_MAX_M`
+    /// for `--lm-head-dtype fp8` (`K % 512 == 0`). Row-invariant MMA: M=1
+    /// serial and M=2..=32 verify match bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fp8_m32(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        weight: &crate::weight_map::Fp8DenseWeight,
+        output: DevicePtr,
+        (m, n, k): (u32, u32, u32),
+        stream: u64,
+    ) -> Result<bool> {
+        if self.fp8_m32.0 == 0 || m == 0 || !k.is_multiple_of(512) {
+            return Ok(false);
+        }
+        let mut first = 0u32;
+        while first < m {
+            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let a = input.offset(first as usize * k as usize * 2);
+            let c = output.offset(first as usize * n as usize * 2);
+            super::fp8_gemv_m32(gpu, self.fp8_m32, a, weight, c, [rows, n, k], stream)?;
+            first += rows;
+        }
+        Ok(true)
+    }
+
     /// `m` rows of `input` (`[m, k]` BF16) through the BF16 `weight` into
     /// `output` rows `out_stride` elements apart, each row `dense_gemv_bf16`'s
     /// bytes: the wide tiers past `WIDE_MIN_ROWS` rows, `narrow`
@@ -160,6 +269,9 @@ impl Qwen4ExpWideRows {
         (m, n, k, out_stride): (u32, u32, u32, u32),
         stream: u64,
     ) -> Result<()> {
+        if self.try_bf16_m32(gpu, input, weight, output, (m, n, k, out_stride), stream)? {
+            return Ok(());
+        }
         let mut present = Self::present(&self.bf16);
         present[1] |= self.bf16_tile.0 != 0;
         let mut first = 0u32;
@@ -251,9 +363,15 @@ impl Qwen4ExpWideRows {
     }
 
     /// Whether [`Self::w4a16_rows`] takes `m` rows of a `k`-wide NVFP4
-    /// weight in one `qwen4exp_w4_rows_wide` launch.
+    /// weight in one wide launch (`qwen4exp_w4_rows_wide` or `skinny_w4a16`).
     pub fn w4_wide_serves(&self, m: u32, k: u32) -> bool {
         self.w4_wide.serves(m, k)
+            || (self.w4a16_16.0 != 0
+                && super::skinny_mma::serves_rows(
+                    super::skinny_mma::Family::W4a16,
+                    m.min(super::skinny_mma::MAX_ROWS),
+                    k,
+                ))
     }
 
     /// `rows` rows of `input` (`[rows, k]`) through the NVFP4 `w` into
@@ -273,6 +391,21 @@ impl Qwen4ExpWideRows {
         (rows, n, k): (u32, u32, u32),
         stream: u64,
     ) -> Result<()> {
+        if self.w4a16_16.0 != 0
+            && super::skinny_mma::serves_rows(
+                super::skinny_mma::Family::W4a16,
+                rows.min(super::skinny_mma::MAX_ROWS),
+                k,
+            )
+        {
+            for first in (0..rows).step_by(super::skinny_mma::MAX_ROWS as usize) {
+                let m = (rows - first).min(super::skinny_mma::MAX_ROWS);
+                let a = input.offset(first as usize * k as usize * 2);
+                let c = output.offset(first as usize * n as usize * 2);
+                super::w4a16_gemv_batchm(gpu, self.w4a16_16, a, w, c, m, n, k, stream)?;
+            }
+            return Ok(());
+        }
         let narrow_cap = if narrow.scalar_kernel(8).0 != 0 { 8 } else { 4 };
         // `batch16` stands in the 16-row tier's slot; there is no 32.
         let present = [self.w4a16_16.0 != 0, false];

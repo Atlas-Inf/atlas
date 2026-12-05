@@ -104,67 +104,6 @@ impl TransformerModel {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<bool> {
-        self.verify_rows_piece_run(
-            layer_idx,
-            k,
-            wide,
-            seq,
-            kv_cache,
-            seq_lens,
-            block_tables,
-            ctx,
-            stream,
-            PieceStep::Verify,
-            false,
-        )
-    }
-
-    /// [`Self::verify_piece_run`] for the K=γ verify (`verify_d`): keyed
-    /// `VerifyKgamma` because it records EVERY row's DFlash hidden
-    /// (`kgamma_dflash_capture`), where `Verify` records only row k-1.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::model) fn verify_d_piece_run(
-        &self,
-        layer_idx: usize,
-        k: usize,
-        wide: bool,
-        seq: &mut SequenceState,
-        kv_cache: &mut PagedKvCache,
-        seq_lens: &[usize],
-        block_tables: &[Vec<u32>],
-        ctx: &ForwardContext,
-        stream: u64,
-    ) -> Result<bool> {
-        self.verify_rows_piece_run(
-            layer_idx,
-            k,
-            wide,
-            seq,
-            kv_cache,
-            seq_lens,
-            block_tables,
-            ctx,
-            stream,
-            PieceStep::VerifyKgamma,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn verify_rows_piece_run(
-        &self,
-        layer_idx: usize,
-        k: usize,
-        wide: bool,
-        seq: &mut SequenceState,
-        kv_cache: &mut PagedKvCache,
-        seq_lens: &[usize],
-        block_tables: &[Vec<u32>],
-        ctx: &ForwardContext,
-        stream: u64,
-        step: PieceStep,
-        capture_all: bool,
-    ) -> Result<bool> {
         let Some(slot) = seq.ssm_slot_idx() else {
             return Ok(false);
         };
@@ -172,7 +111,7 @@ impl TransformerModel {
         let row_owner = vec![0usize; k];
         self.piece_run(
             layer_idx,
-            step,
+            PieceStep::Verify,
             wide,
             &[slot as u32],
             k,
@@ -209,11 +148,72 @@ impl TransformerModel {
                         stream,
                     )?;
                 }
-                if capture_all {
-                    self.kgamma_dflash_capture(li, k, stream)
+                self.try_dflash_capture(li, k - 1, stream)
+            },
+        )
+    }
+
+    /// [`Self::verify_piece_run`] for the K=γ DFlash2 verify (`verify_d`):
+    /// identical layer loop, capturing all `k` rows into the DFlash2 buffer
+    /// (`kgamma_dflash_capture`) instead of only the last row.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::model) fn verify_dflash_piece_run(
+        &self,
+        layer_idx: usize,
+        k: usize,
+        wide: bool,
+        seq: &mut SequenceState,
+        kv_cache: &mut PagedKvCache,
+        seq_lens: &[usize],
+        block_tables: &[Vec<u32>],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        let Some(slot) = seq.ssm_slot_idx() else {
+            return Ok(false);
+        };
+        let (hidden, residual) = (self.buffers.hidden_states(), self.buffers.residual());
+        let row_owner = vec![0usize; k];
+        self.piece_run(
+            layer_idx,
+            PieceStep::VerifyDflash,
+            wide,
+            &[slot as u32],
+            k,
+            ctx,
+            stream,
+            |li, ctx| {
+                if self.config.layer_type(li) == LayerType::FullAttention {
+                    let mut state: [&mut (dyn LayerState + 'static); 1] =
+                        [seq.layer_states[li].as_mut()];
+                    self.layers[li].decode_multi_seq_rows(
+                        hidden,
+                        residual,
+                        k,
+                        &mut state,
+                        &row_owner,
+                        kv_cache,
+                        seq_lens,
+                        block_tables,
+                        ctx,
+                        stream,
+                    )?;
                 } else {
-                    self.try_dflash_capture(li, k - 1, stream)
+                    self.layers[li].decode_batched(
+                        hidden,
+                        residual,
+                        k,
+                        seq.layer_states[li].as_mut(),
+                        kv_cache,
+                        seq.seq_len,
+                        &mut seq.block_table,
+                        &mut seq.disk_block_ids,
+                        &mut seq.disk_last_offloaded_per_layer,
+                        ctx,
+                        stream,
+                    )?;
                 }
+                self.kgamma_dflash_capture(li, k, stream)
             },
         )
     }
@@ -222,7 +222,9 @@ impl TransformerModel {
     /// a GDN layer runs `decode_verify_multi` over the ragged rows (`ks`)
     /// with its slice of the staged WY tables, an attention layer (wide runs
     /// only) the `r_total` rows through `decode_multi_seq_rows`, as the eager
-    /// loop does. `key` is `verify_batched_graph_key`'s slot/row vector.
+    /// loop does. When `dflash_save_slots` is `Some`, also captures each
+    /// layer's DFlash2 hidden rows into the owner-slot-keyed region.
+    /// `key` is `verify_batched_graph_key`'s slot/row/save-slot vector.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::model) fn verify_batch_piece_run(
         &self,
@@ -230,6 +232,8 @@ impl TransformerModel {
         wide: bool,
         key: &[u32],
         ks: &[usize],
+        off: &[usize],
+        dflash_save_slots: Option<&[usize]>,
         row_owner: &[usize],
         seqs: &mut [&mut SequenceState],
         kv_cache: &mut PagedKvCache,
@@ -241,9 +245,14 @@ impl TransformerModel {
     ) -> Result<bool> {
         let (hidden, residual) = (self.buffers.hidden_states(), self.buffers.residual());
         let r_total = row_owner.len();
+        let step = if dflash_save_slots.is_some() {
+            PieceStep::VerifyBatchDflash
+        } else {
+            PieceStep::VerifyBatch
+        };
         self.piece_run(
             layer_idx,
-            PieceStep::VerifyBatch,
+            step,
             wide,
             key,
             r_total,
@@ -255,7 +264,7 @@ impl TransformerModel {
                     .map(|s| s.layer_states[li].as_mut())
                     .collect();
                 if self.config.layer_type(li) == LayerType::FullAttention {
-                    return self.layers[li].decode_multi_seq_rows(
+                    self.layers[li].decode_multi_seq_rows(
                         hidden,
                         residual,
                         r_total,
@@ -266,19 +275,24 @@ impl TransformerModel {
                         block_tables,
                         ctx,
                         stream,
-                    );
+                    )?;
+                } else {
+                    self.layers[li].decode_verify_multi(
+                        hidden,
+                        residual,
+                        ks.len(),
+                        ks,
+                        &mut states,
+                        kv_cache,
+                        self.verify_wy_slice(wy_tables, li),
+                        ctx,
+                        stream,
+                    )?;
                 }
-                self.layers[li].decode_verify_multi(
-                    hidden,
-                    residual,
-                    ks.len(),
-                    ks,
-                    &mut states,
-                    kv_cache,
-                    self.verify_wy_slice(wy_tables, li),
-                    ctx,
-                    stream,
-                )
+                if dflash_save_slots.is_some() {
+                    self.try_dflash_capture_batched_at(li, ks, off, dflash_save_slots, stream)?;
+                }
+                Ok(())
             },
         )
     }

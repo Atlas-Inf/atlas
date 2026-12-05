@@ -108,9 +108,12 @@ impl StreamingToolDetector {
                     (None, None) => break, // value not closed yet — not complete
                 };
                 let close_at = value_region + rel_close;
-                // Mirror parse_single_b.rs:79-105: key + value are both `.trim()`.
+                // Mirror parse_single_b.rs: key is trimmed; value strips only the
+                // structural wrapper newlines so EOF `\n` and leading tabs survive.
                 let key = self.buffer[key_region..gt_at].trim().to_string();
-                let raw_value = self.buffer[value_region..close_at].trim();
+                let raw_value = super::parse_single_b::strip_xml_param_value(
+                    &self.buffer[value_region..close_at],
+                );
                 let (norm_key, json_value_string) = self.coerce_kv(&key, raw_value);
                 let prefix = if !self.args_open {
                     self.args_open = true;
