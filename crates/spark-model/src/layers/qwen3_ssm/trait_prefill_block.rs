@@ -68,6 +68,17 @@ impl Qwen3SsmLayer {
         let d_conv = ctx.config.linear_conv_kernel_dim;
         let qkvz_size = ctx.config.ssm_qkvz_size();
 
+        // ATLAS_QWEN4EXP_GDN_PREFILL_PROF=1 at T >= 2000, the first 90
+        // calls: the same sync+log as `ctx.profile` under the gdn-prefill
+        // label (its own accumulator — the marks below carry it).
+        static GLEFT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(90);
+        let gp = num_tokens >= 2000
+            && std::env::var("ATLAS_QWEN4EXP_GDN_PREFILL_PROF").as_deref() == Ok("1")
+            && GLEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
+        let mut gacc = gp.then(|| {
+            ctx.gpu.synchronize(stream).ok();
+            std::time::Instant::now()
+        });
         macro_rules! prof {
             ($label:expr, $t0:expr) => {
                 if ctx.profile {
@@ -76,6 +87,15 @@ impl Qwen3SsmLayer {
                         let elapsed = t0.elapsed().as_micros();
                         tracing::info!("  SSM prefill [{}] N={}: {}\u{b5}s", $label, k, elapsed);
                     }
+                }
+                if let Some(t) = gacc.as_mut() {
+                    ctx.gpu.synchronize(stream)?;
+                    tracing::info!(
+                        "gdn-prefill T={k} [{}]: {}us",
+                        $label,
+                        t.elapsed().as_micros()
+                    );
+                    *t = std::time::Instant::now();
                 }
             };
         }

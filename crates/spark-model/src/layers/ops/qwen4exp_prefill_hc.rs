@@ -87,7 +87,10 @@ const UP_MIX_VERIFIED_LT: [usize; 2] = [130000, 130101];
 fn up_mix_exact() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
-        if !spark_runtime::cublaslt::available() {
+        // On HIP the fused kernel is the WMMA `hc_up_mix_bf16_nt` port — it
+        // is the path under test (KL + needles + BFCL gate), not a cuBLASLt
+        // comparison.
+        if cfg!(atlas_hip) || !spark_runtime::cublaslt::available() {
             return true;
         }
         let v = spark_runtime::cublaslt::version();
@@ -164,15 +167,10 @@ pub(super) fn prefill_arm(
     {
         return None;
     }
-    // The fused up+mix pair only exists on the CUDA builds; on HIP the seam
-    // serves alone (the slab tail falls back to the default's calls), so the
-    // lookups are never issued — no unresolved rows in the strict boot audit.
-    let up_mix = crate::layers::try_kernel_gated(
-        !cfg!(atlas_hip),
-        gpu,
-        "hyper_connection",
-        "hc_up_mix_bf16_nt",
-    );
+    // The fused up+mix has a WMMA port on HIP; only the MXFP8 twin is still
+    // CUDA-only, so ITS lookup stays gated — no unresolved rows in the
+    // strict boot audit.
+    let up_mix = crate::layers::try_kernel(gpu, "hyper_connection", "hc_up_mix_bf16_nt");
     let up_mix_mx = crate::layers::try_kernel_gated(
         !cfg!(atlas_hip),
         gpu,
