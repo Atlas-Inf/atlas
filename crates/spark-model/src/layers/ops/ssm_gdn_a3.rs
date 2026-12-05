@@ -97,6 +97,16 @@ pub fn gdn_prefill_fla(
     } else {
         None
     };
+    // ATLAS_QWEN4EXP_GDN_PREFILL_PROF=1 at N >= 2000, the first 90 calls:
+    // gdn-fla T=N [recompute_wu | chunk_delta_h | chunk_fwd_o]: <us>us.
+    static GLEFT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(90);
+    let gp = seq_len >= 2000
+        && std::env::var("ATLAS_QWEN4EXP_GDN_PREFILL_PROF").as_deref() == Ok("1")
+        && GLEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
+    let mut gacc = gp.then(|| {
+        gpu.synchronize(stream).ok();
+        std::time::Instant::now()
+    });
 
     macro_rules! prof {
         ($label:expr, $t0:expr) => {
@@ -105,6 +115,12 @@ pub fn gdn_prefill_fla(
                 let elapsed = t0.elapsed().as_micros();
                 tracing::info!("  SSM prefill [{}] N={}: {}µs", $label, seq_len, elapsed);
                 *$t0 = Some(std::time::Instant::now());
+            }
+            if let Some(t) = gacc.as_mut() {
+                gpu.synchronize(stream)?;
+                let s = $label.strip_prefix("gdn_fla_").unwrap_or($label);
+                tracing::info!("gdn-fla T={seq_len} [{s}]: {}us", t.elapsed().as_micros());
+                *t = std::time::Instant::now();
             }
         };
     }
@@ -411,15 +427,7 @@ pub fn gdn_prefill_fla(
         .arg_ptr(cu_chunks)
         .arg_u32(is_varlen as u32)
         .launch(stream)?;
-    if let Some(t0) = t0 {
-        gpu.synchronize(stream)?;
-        let elapsed = t0.elapsed().as_micros();
-        tracing::info!(
-            "  SSM prefill [gdn_fla_chunk_fwd_o] N={}: {}µs",
-            seq_len,
-            elapsed
-        );
-    }
+    prof!("gdn_fla_chunk_fwd_o", &mut t0);
     Ok(())
 }
 

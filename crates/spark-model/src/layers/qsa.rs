@@ -47,6 +47,8 @@ mod qsa_free;
 mod qsa_key_only;
 #[path = "qsa_select.rs"]
 mod qsa_select;
+#[path = "qsa_select_lists.rs"]
+mod qsa_select_lists;
 #[path = "qsa_select_sp.rs"]
 pub mod qsa_select_sp;
 #[path = "qsa_staged.rs"]
