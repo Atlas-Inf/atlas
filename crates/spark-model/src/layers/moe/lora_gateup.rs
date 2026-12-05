@@ -34,6 +34,15 @@ impl MoeLayer {
     /// row via `sorted_token_ids` inside the shrink kernel (`x_gather=1`). No-op
     /// unless a gate/up delta is installed.
     #[allow(clippy::too_many_arguments)]
+    /// True when no gate/up-proj LoRA deltas exist to fold after gate_up —
+    /// then the fused gate+up+SiLU epilogue is safe (it writes post-SiLU rows
+    /// the fold would otherwise patch first). Mirrors the early-outs below.
+    pub(crate) fn gate_up_lora_free(&self) -> bool {
+        self.lora
+            .as_ref()
+            .is_none_or(|l| l.gate_route.is_none() && l.up_route.is_none())
+    }
+
     pub(crate) fn apply_expert_lora_prefill_gateup(
         &self,
         expert_gate_out: DevicePtr,

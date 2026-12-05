@@ -56,7 +56,7 @@ impl MoeLayer {
         let dense_gemm = gpu.kernel("gemm", "dense_gemm_bf16")?;
         // Resolve the gfx1151 F16-operand twins + whether both resolved; the
         // forward engages them via the n128 launchers when `moe_f16_prefill` holds.
-        let (moe_grouped_gemm_t, moe_fused_gate_up_t, moe_f16_prefill) =
+        let (moe_grouped_gemm_t, moe_fused_gate_up_t, moe_f16_prefill, moe_fused_gate_up_silu_t) =
             crate::layers::ops::moe_f16_prefill_handles(gpu)?;
 
         let optional = super::init_optional::OptionalKernels::resolve(gpu, config);
@@ -190,6 +190,7 @@ impl MoeLayer {
             silu_mul_quant_nvfp4_k: optional.silu_mul_quant_nvfp4_k,
             moe_fused_gate_up_t,
             moe_f16_prefill,
+            moe_fused_gate_up_silu_t,
             moe_fused_gate_up_t_k64: gpu.kernel("moe_w4a16", "moe_w4a16_fused_gate_up_t_k64")?,
             moe_grouped_gemm_e8m0: optional.moe_grouped_gemm_e8m0,
             moe_grouped_gemm_t_e8m0: optional.moe_grouped_gemm_t_e8m0,
