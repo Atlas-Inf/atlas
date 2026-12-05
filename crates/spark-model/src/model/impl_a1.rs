@@ -163,6 +163,14 @@ impl TransformerModel {
             "dense_gemv_fp8w_batch2",
             "dense_gemv_fp8w_batch2",
         );
+        // FP8 batched GEMV (M<=8 chunks) for the same FP8 LM head: one pass
+        // over the weight serves all rows of a batched decode / verify. Absent
+        // kernel -> handle 0 -> the per-row `dense_gemv_fp8w` loop.
+        let dense_gemv_fp8w_batchm_kernel = crate::layers::try_kernel(
+            gpu.as_ref(),
+            "dense_gemv_fp8w_batchm",
+            "dense_gemv_fp8w_batchm",
+        );
         // BF16 dual-GEMV (batch=2) for the K=2 verify lm_head on a BF16 LM
         // head. Every build's kernel is bit-identical to two `dense_gemv_bf16`
         // calls: the strix-hip pair walks 32 lanes per row, the gb10/strix
@@ -749,6 +757,7 @@ impl TransformerModel {
             w4a16_gemv_batch16_kernel,
             dense_gemv_fp8w_kernel,
             dense_gemv_fp8w_batch2_kernel,
+            dense_gemv_fp8w_batchm_kernel,
             dense_gemv_bf16_batch2_kernel,
             lm_head_dp4a_gemv_kernel,
             lm_head_dp4a_quant_kernel,

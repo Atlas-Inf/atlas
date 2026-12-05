@@ -122,17 +122,40 @@ impl TransformerModel {
             return Ok(logits);
         }
         if let Some(ref fp8) = self.lm_head_fp8 {
-            for i in 0..padded_n {
-                ops::dense_gemv_fp8w(
-                    self.gpu.as_ref(),
-                    self.dense_gemv_fp8w_kernel,
-                    normed.offset(i * h * bf16),
-                    fp8,
-                    logits.offset(i * v * bf16),
-                    v as u32,
-                    h as u32,
-                    stream,
-                )?;
+            // The batched tier: one FP8 weight pass serves up to 8 rows, each
+            // row the M=1 GEMV's bytes (same K order, same scale position).
+            if padded_n >= 2 && self.dense_gemv_fp8w_batchm_kernel.0 != 0 {
+                let max_m = ops::DENSE_GEMV_BATCHM_MAX_M as usize;
+                let mut c0 = 0;
+                while c0 < padded_n {
+                    let m = (padded_n - c0).min(max_m);
+                    ops::dense_gemv_fp8w_batchm(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_fp8w_batchm_kernel,
+                        normed.offset(c0 * h * bf16),
+                        fp8,
+                        logits.offset(c0 * v * bf16),
+                        m as u32,
+                        v as u32,
+                        h as u32,
+                        v as u32,
+                        stream,
+                    )?;
+                    c0 += m;
+                }
+            } else {
+                for i in 0..padded_n {
+                    ops::dense_gemv_fp8w(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_fp8w_kernel,
+                        normed.offset(i * h * bf16),
+                        fp8,
+                        logits.offset(i * v * bf16),
+                        v as u32,
+                        h as u32,
+                        stream,
+                    )?;
+                }
             }
         } else if let Some(ref nvfp4) = self.lm_head_nvfp4 {
             // The batch4/8/16 GEMV tiers are byte-identical to M independent

@@ -168,6 +168,10 @@ pub struct TransformerModel {
     /// verify tokens. Bit-identical to two `dense_gemv_fp8w` calls; halves the
     /// FP8 weight bandwidth for the lm_head on the MTP verify path.
     pub(super) dense_gemv_fp8w_batch2_kernel: KernelHandle,
+    /// FP8 E4M3 batched GEMV (M<=8 chunks) for the FP8 LM head: one pass over
+    /// the weight serves all M rows. Bit-identical per row to
+    /// `dense_gemv_fp8w` (same K order, same scale position).
+    pub(super) dense_gemv_fp8w_batchm_kernel: KernelHandle,
     /// BF16 dual-GEMV (batch=2) for a BF16 LM head at K=2 verify;
     /// bit-identical to two `dense_gemv_bf16` calls (see `impl_a1.rs`).
     pub(super) dense_gemv_bf16_batch2_kernel: KernelHandle,

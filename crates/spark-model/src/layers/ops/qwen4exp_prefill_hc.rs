@@ -164,20 +164,35 @@ pub(super) fn prefill_arm(
     {
         return None;
     }
-    let up_mix = crate::layers::try_kernel(gpu, "hyper_connection", "hc_up_mix_bf16_nt");
-    let up_mix_mx = crate::layers::try_kernel(gpu, "hyper_connection", "hc_up_mix_bf16_nt_mx");
-    let exact = up_mix_exact();
+    // The fused up+mix pair only exists on the CUDA builds; on HIP the seam
+    // serves alone (the slab tail falls back to the default's calls), so the
+    // lookups are never issued — no unresolved rows in the strict boot audit.
+    let up_mix = crate::layers::try_kernel_gated(
+        !cfg!(atlas_hip),
+        gpu,
+        "hyper_connection",
+        "hc_up_mix_bf16_nt",
+    );
+    let up_mix_mx = crate::layers::try_kernel_gated(
+        !cfg!(atlas_hip),
+        gpu,
+        "hyper_connection",
+        "hc_up_mix_bf16_nt_mx",
+    );
+    // `up_mix_exact` is a cuBLASLt version check for the fused kernel; with no
+    // fused kernel on this build it has nothing to gate (and would warn).
+    let exact = up_mix.0 == 0 || up_mix_exact();
     let k = HcFastKernels {
         post_stage: crate::layers::try_kernel(gpu, "hyper_connection", "hc_post_stage_bf16"),
-        up_mix: exact.then_some(up_mix),
+        up_mix: (exact && up_mix.0 != 0).then_some(up_mix),
         up_mix_mx: (exact && up_mix_mx.0 != 0).then_some(up_mix_mx),
     };
-    if k.post_stage.0 == 0 || up_mix.0 == 0 {
+    if k.post_stage.0 == 0 {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             tracing::warn!(
                 "ATLAS_QWEN4EXP_PREFILL_HC: this build's hyper_connection module has no \
-                 hc_post_stage_bf16 / hc_up_mix_bf16_nt; the default collapse serves"
+                 hc_post_stage_bf16; the default collapse serves"
             )
         });
         return None;
