@@ -185,8 +185,8 @@ impl MoeLayer {
         *MIN.get_or_init(
             || match std::env::var("ATLAS_HIP_MOE_ROWS_GROUPED_MIN").as_deref() {
                 Ok("0") => usize::MAX,
-                Ok(v) => v.parse().unwrap_or(12).max(9),
-                Err(_) => 12,
+                Ok(v) => v.parse().unwrap_or(20).max(9),
+                Err(_) => 20,
             },
         )
     }
