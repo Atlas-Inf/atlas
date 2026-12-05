@@ -43,8 +43,14 @@ use spark_runtime::kernel_args::KernelLaunch;
 pub(crate) fn requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        super::q38_requested()
-            && parse(std::env::var("ATLAS_QWEN4EXP_PREFILL_W4A4").ok().as_deref())
+        let q38 = super::q38_requested();
+        let w4a4 = parse(std::env::var("ATLAS_QWEN4EXP_PREFILL_W4A4").ok().as_deref());
+        if w4a4 && !q38 {
+            tracing::warn!(
+                "ATLAS_QWEN4EXP_PREFILL_W4A4=1 is inert without ATLAS_QWEN4EXP_PREFILL_MOE=1; set both for routed W4A4 prefill"
+            );
+        }
+        q38 && w4a4
     })
 }
 
