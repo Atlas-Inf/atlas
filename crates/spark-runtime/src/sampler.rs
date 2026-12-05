@@ -480,6 +480,7 @@ pub fn apply_penalties_and_bias(
 }
 
 mod absent;
+mod fast_top_k;
 mod sample_impl;
 pub use absent::{Absent, sample_with_absent};
 pub use sample_impl::{

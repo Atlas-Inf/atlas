@@ -82,6 +82,26 @@ fn sample_core(
     }
     let temperature = params.temperature;
 
+    // ── Fast top-k (exact) ──
+    // With no top-n-sigma filter and a small top_k, the draw below only ever
+    // sees the k best scaled logits, sorted by `draw`'s total order (value
+    // descending, then the lower id). Collecting all ~248K `(id, logit / T)`
+    // pairs and quickselecting them cost ~2 ms a row (a K=3 verify samples
+    // four rows every step). One pass keeping the best k builds the same
+    // sorted vector `draw` would have truncated to, so the pick, the RNG
+    // draw and the recorded entropy are unchanged. Taken only when more than
+    // k logits are finite (otherwise `draw` keeps every one, unsorted).
+    if top_n_sigma <= 0.0 && super::fast_top_k::fast_top_k_enabled() {
+        let k = params.top_k as usize;
+        if k > 0
+            && k <= super::fast_top_k::FAST_TOP_K_MAX
+            && k < n
+            && let Some(logits) = super::fast_top_k::top_k_scaled(&raw_logits, k, temperature)
+        {
+            return draw(logits, params, seed, None);
+        }
+    }
+
     // ── 1. Top-n-sigma: filter noise in logit space (temperature-invariant) ──
     // Keep tokens with logit >= mean - n*sigma. Filters NVFP4 quantization noise.
     if top_n_sigma > 0.0 {
