@@ -15,7 +15,7 @@ KERNELS_VER=${KERNELS_VER:-0.19.1}
 
 # $HOME is a ~32 GB tmpfs: the private caches (60 GB model, 12 GB torch) must live under HF_HOME scratch.
 export HF_HUB_CACHE=$HFC/qwen4-private/hub HF_XET_CACHE=$HFC/qwen4-private/xet HF_XET_LOG_DIR=$OUT/xet-logs
-export TRITON_CACHE_DIR=$HFC/qwen4-private/triton KERNELS_CACHE=$HFC/qwen4-private/kernels
+export DEVLAB_OUT="$OUT" TRITON_CACHE_DIR=$HFC/qwen4-private/triton KERNELS_CACHE=$HFC/qwen4-private/kernels
 mkdir -p "$HF_HUB_CACHE" "$HF_XET_CACHE" "$HF_XET_LOG_DIR" "$TRITON_CACHE_DIR" "$KERNELS_CACHE"
 { echo "--- env"; df -h "$HFC" "$HOME" 2>/dev/null; free -g | head -2; echo "HF_ENDPOINT=${HF_ENDPOINT:-unset} HF_HOME=${HF_HOME:-unset}"; } | tee -a "$RES"
 
@@ -48,9 +48,11 @@ KEEP='^(#|\[|load|kern|quant|peak|PERF|TOP|CALLS|ERR|Traceback|SMOKE|.*Error)'
 for stage in "$@"; do
   log "== stage $stage"
   case "$stage" in
-    smoke)  "$PY" -u "$HERE/check.py" "$SNAP" smoke 1 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
-    perf)   "$PY" -u "$HERE/check.py" "$SNAP" perf 1 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
-    nokern) USE_HUB_KERNELS=NO "$PY" -u "$HERE/check.py" "$SNAP" smoke 0 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
+    smoke)  QWEN4_TAG=smoke "$PY" -u "$HERE/check.py" "$SNAP" smoke 1 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
+    perf)   QWEN4_TAG=perf "$PY" -u "$HERE/check.py" "$SNAP" perf 1 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
+    fixed)  QWEN4_TAG=fixed QWEN4_FIXED_CFG=4,2 "$PY" -u "$HERE/check.py" "$SNAP" perf 1 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
+    fixedblt) QWEN4_TAG=fixedblt QWEN4_FIXED_CFG=4,2 QWEN4_BLAS=cublaslt "$PY" -u "$HERE/check.py" "$SNAP" perf 1 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
+    nokern) QWEN4_TAG=nokern USE_HUB_KERNELS=NO "$PY" -u "$HERE/check.py" "$SNAP" smoke 0 2>&1 | tee "$OUT/$stage.log" | grep -a -E "$KEEP" | tee -a "$RES" ;;
     *) log "unknown stage $stage" ;;
   esac
 done

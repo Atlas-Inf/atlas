@@ -19,6 +19,26 @@ if USE_K:
         except Exception as e:
             P(f"# kernel-fetch FAIL {repo} v{ver}: {type(e).__name__}: {str(e)[:300]}")
 
+# options: QWEN4_BLAS=cublaslt (hipBLASLt instead of rocBLAS), QWEN4_FIXED_CFG=W,S (one Triton config per
+# finegrained-fp8 autotuner = no autotune), QWEN4_TAG names the generated-ids dump for cross-run comparison
+if os.environ.get("QWEN4_BLAS"):
+    torch.backends.cuda.preferred_blas_library(os.environ["QWEN4_BLAS"]); P(f"# preferred_blas_library={os.environ['QWEN4_BLAS']}")
+if USE_K and os.environ.get("QWEN4_FIXED_CFG"):
+    import triton
+    from triton.runtime.autotuner import Autotuner
+    from transformers.integrations.hub_kernels import lazy_load_kernel
+    w, st = (int(x) for x in os.environ["QWEN4_FIXED_CFG"].split(","))
+    kmod = lazy_load_kernel("finegrained-fp8"); pref = kmod.__name__
+    seen = []
+    for name, mm in list(sys.modules.items()):
+        if name.startswith(pref):
+            for an, obj in vars(mm).items():
+                if isinstance(obj, Autotuner) and len(obj.configs) > 1 and id(obj) not in seen:
+                    seen.append(id(obj)); n0 = len(obj.configs)
+                    obj.configs = [triton.Config(dict(obj.configs[0].kwargs), num_warps=w, num_stages=st)]
+                    P(f"# fixed-cfg {name.split('.')[-1]}.{an}: {n0} -> 1 (warps={w}, stages={st}) keys={obj.keys}")
+    P(f"# fixed-cfg patched {len(seen)} autotuners")
+
 from transformers import AutoTokenizer
 # the tiktoken tokenizer at the repo root carries no chat template; tokenizer-compat/ does (same vocab, ids checked below)
 tok = AutoTokenizer.from_pretrained(os.path.join(SNAP, "tokenizer-compat"))
@@ -84,17 +104,28 @@ try:
     _, dt = gen(e, 2); P(f"PERF warm second generate (2 tok) {dt:.2f}s")
     c = calls_during(lambda: gen(e, 3))
     P("CALLS non-transformers/torch python funcs during 3-token generate:")
-    for k, v in c.most_common(25): P(f"CALLS   {v:6d} {k}")
+    hub = [(k, v) for k, v in c.items() if k.startswith(("_fla_", "_mamba_", "_finegrained", "_activation", "_causal")) and "decorators" not in k]
+    for k, v in sorted(hub, key=lambda kv: -kv[1])[:30]: P(f"CALLS   {v:6d} {k}")
+    P("CALLS triton autotuner.run calls:", c.get("triton.runtime.autotuner.run", 0), " jit.run:", c.get("triton.runtime.jit.run", 0))
 except Exception:
     P("ERR", traceback.format_exc()[-1500:])
 
+OUTDIR = os.environ.get("DEVLAB_OUT", "."); TAG = os.environ.get("QWEN4_TAG", "run"); IDS = {}
 for p in ("Explain what a hash map is in two sentences.", "What is the capital of France? Answer in one word, then one fact.", "Write a Python function that returns the nth Fibonacci number."):
     try:
         e = enc_for(p); g, dt = gen(e, 64)
-        n = g.shape[1] - e["input_ids"].shape[1]
+        n = g.shape[1] - e["input_ids"].shape[1]; IDS[p] = g[0, e["input_ids"].shape[1]:].tolist()
         P(f"[{n/dt:.2f} tok/s incl prefill, n={n}] {tok.decode(g[0, e['input_ids'].shape[1]:], skip_special_tokens=True)!r}")
     except Exception:
         P("ERR", traceback.format_exc()[-1500:])
+
+import json
+json.dump(IDS, open(os.path.join(OUTDIR, f"ids_{TAG}.json"), "w"))
+for other in sorted(f for f in os.listdir(OUTDIR) if f.startswith("ids_") and f != f"ids_{TAG}.json"):
+    o = json.load(open(os.path.join(OUTDIR, other)))
+    for p, a in IDS.items():
+        b = o.get(p); d = next((i for i, (x, y) in enumerate(zip(a, b or [])) if x != y), None)
+        P(f"# compare {TAG} vs {other[4:-5]}: prompt {p[:20]!r} first divergence at token {d if d is not None else ('none' if b else 'n/a')} of {len(a)}")
 
 if STAGE == "perf":
     try:
@@ -104,22 +135,27 @@ if STAGE == "perf":
     except Exception:
         P("ERR", traceback.format_exc()[-1500:])
     base = "The quick brown fox jumps over the lazy dog. " * 2000
-    for L in (512, 2048, 8192):
+    for L in (512, 2048, 4096):
         try:
             ids = tok(base, return_tensors="pt")["input_ids"][:, :L].to("cuda")
             e = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
             torch.cuda.reset_peak_memory_stats()
-            _, dt = gen(e, 1)
-            P(f"PERF prefill {L} tok: {dt:.2f}s = {L/dt:.0f} tok/s, peak {torch.cuda.max_memory_allocated()/2**30:.1f} GiB")
+            for tagw in ("first", "second"):
+                _, dt = gen(e, 1)
+                P(f"PERF prefill {L} tok ({tagw} call): {dt:.2f}s = {L/dt:.0f} tok/s, peak {torch.cuda.max_memory_allocated()/2**30:.1f} GiB")
         except Exception:
             P("ERR", traceback.format_exc()[-1200:]); break
     try:
         from torch.profiler import profile, ProfilerActivity
         e = enc_for("Count slowly from one upward.")
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as pr:
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True) as pr:
             gen(e, 12, min_new=12)
         for r in pr.key_averages().table(sort_by="self_device_time_total", row_limit=18, max_name_column_width=70).splitlines():
             P("TOP", r)
+        mmrows = [r for r in pr.key_averages(group_by_input_shape=True) if r.key == "aten::mm"]
+        mmrows.sort(key=lambda r: r.self_device_time_total, reverse=True)
+        for r in mmrows[:12]:
+            P(f"TOP mm shapes {r.input_shapes} calls {r.count} cuda_total {r.self_device_time_total/1000:.1f} ms avg {r.self_device_time_total/r.count:.0f} us")
     except Exception:
         P("ERR profiler", traceback.format_exc()[-800:])
 P(f"peak {torch.cuda.max_memory_allocated()/2**30:.1f} GiB\nSMOKE-DONE")
