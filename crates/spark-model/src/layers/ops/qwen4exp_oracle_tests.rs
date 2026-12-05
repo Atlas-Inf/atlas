@@ -194,12 +194,8 @@ fn make_site(g: &dyn GpuBackend, rng: &mut Rng, inject: bool) -> Site {
     // from zero (`ple.norm_key` measures -0.1067), so a fixture centred on 0
     // would let a kernel that dropped the offset look close. Centre it at
     // -0.1 like the real thing.
-    let norm = bf16_round(
-        &rng.vec(wide, 0.35)
-            .iter()
-            .map(|v| v - 0.1)
-            .collect::<Vec<_>>(),
-    );
+    let raw_norm: Vec<f32> = rng.vec(wide, 0.35).into_iter().map(|v| v - 0.1).collect();
+    let norm = bf16_round(&raw_norm);
     // 1/sqrt(fan_in) keeps the rank-320 projection's output near unit scale at
     // this width, which is where the sigmoid gates are actually informative --
     // a saturated gate would hide a sign error.

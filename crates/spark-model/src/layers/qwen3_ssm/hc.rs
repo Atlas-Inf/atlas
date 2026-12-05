@@ -24,4 +24,10 @@ impl Qwen3SsmLayer {
     pub fn set_ple(&mut self, ple: crate::layers::ple::PleLayer) {
         self.ple = Some(ple);
     }
+
+    pub(super) fn prefill_out_nvfp4_t(&self) -> Option<&crate::weight_map::QuantizedWeight> {
+        self.out_proj_nvfp4_t
+            .as_ref()
+            .filter(|_| !self.nvfp4_decode_only)
+    }
 }

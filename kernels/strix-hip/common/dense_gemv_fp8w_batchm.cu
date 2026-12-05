@@ -52,6 +52,37 @@ __device__ __forceinline__ void mac4_bm(float& acc, unsigned int a32_lo, unsigne
     acc += __bfloat162float(a3) * wf3;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// gfx1151 vector form of the 16-FP8-weight dot: E4M3 (3 mantissa bits) is
+// EXACT in BF16 (7), so `s_fp8_bf16` yields bf16x2 weight pairs `w2[p]`
+// (elements 2p / 2p+1 = byte pair of `b_raw[p>>1]`) and each row's 16-element
+// product runs as 8 `v_dot2_f32_bf16` (2 FMA/instr) instead of 16 LDS
+// `s_fp8_lut` reads + 16 scalar MUL/ADDs — the same pairing as `mac4_bm`
+// (element j <-> weight j), the dot2's pair grouping aside.
+__device__ __forceinline__ float dot16_fp8_bf16(
+    float acc, const unsigned int (&b_raw)[4], const unsigned int (&a_raw0)[4],
+    const unsigned int (&a_raw1)[4], const unsigned short* __restrict__ s_fp8_bf16) {
+    unsigned int w2[8];
+    #pragma unroll
+    for (int p = 0; p < 8; p++) {
+        const unsigned int wb = b_raw[p >> 1];
+        w2[p] = (unsigned int)s_fp8_bf16[(wb >> ((p & 1) * 16)) & 0xFFu]
+              | ((unsigned int)s_fp8_bf16[(wb >> ((p & 1) * 16 + 8)) & 0xFFu] << 16);
+    }
+    #pragma unroll
+    for (int p = 0; p < 4; p++) {
+        asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
+                     : "+v"(acc) : "v"(a_raw0[p]), "v"(w2[p]));
+    }
+    #pragma unroll
+    for (int p = 0; p < 4; p++) {
+        asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
+                     : "+v"(acc) : "v"(a_raw1[p]), "v"(w2[p + 4]));
+    }
+    return acc;
+}
+#endif
+
 extern "C" __global__ void __launch_bounds__(BLOCK_SIZE) dense_gemv_fp8w_batchm(
     const __nv_bfloat16* __restrict__ A,    // [M, K] BF16
     const unsigned char* __restrict__ B,     // [N, K] FP8 E4M3
@@ -75,7 +106,11 @@ extern "C" __global__ void __launch_bounds__(BLOCK_SIZE) dense_gemv_fp8w_batchm(
     // Dequant LUT: one E4M3 decode per byte value, shared by every row and
     // every output — zero branchy scl_fp8_bm inside the K loop.
     __shared__ float s_fp8_lut[256];
+    // BF16 twin of the LUT for the v_dot2 path (E4M3 -> BF16 is exact).
+    __shared__ unsigned short s_fp8_bf16[256];
     s_fp8_lut[threadIdx.x] = scl_fp8_bm((unsigned char)threadIdx.x);
+    s_fp8_bf16[threadIdx.x] =
+        __bfloat16_as_ushort(__float2bfloat16(s_fp8_lut[threadIdx.x]));
     __syncthreads();
 #else
     if (n >= N) return;
@@ -104,33 +139,12 @@ extern "C" __global__ void __launch_bounds__(BLOCK_SIZE) dense_gemv_fp8w_batchm(
         for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
             uint4 b_data = B_vec[kv];
             const unsigned int b_raw[4] = {b_data.x, b_data.y, b_data.z, b_data.w};
-            float wf[16];
-            #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const unsigned int w32 = b_raw[i];
-                wf[i * 4 + 0] = s_fp8_lut[(unsigned char)(w32 & 0xFF)];
-                wf[i * 4 + 1] = s_fp8_lut[(unsigned char)((w32 >> 8) & 0xFF)];
-                wf[i * 4 + 2] = s_fp8_lut[(unsigned char)((w32 >> 16) & 0xFF)];
-                wf[i * 4 + 3] = s_fp8_lut[(unsigned char)((w32 >> 24) & 0xFF)];
-            }
             const __nv_bfloat16* At = A;
             uint4 a_d0 = ((const uint4*)At)[kv * 2];
             uint4 a_d1 = ((const uint4*)At)[kv * 2 + 1];
             const unsigned int a_raw0[4] = {a_d0.x, a_d0.y, a_d0.z, a_d0.w};
             const unsigned int a_raw1[4] = {a_d1.x, a_d1.y, a_d1.z, a_d1.w};
-            float a = acc[0];
-            #pragma unroll
-            for (int i = 0; i < 2; i++) {
-                mac4_bm(a, a_raw0[i * 2], a_raw0[i * 2 + 1],
-                        wf[i * 4 + 0], wf[i * 4 + 1], wf[i * 4 + 2], wf[i * 4 + 3]);
-            }
-            #pragma unroll
-            for (int i = 0; i < 2; i++) {
-                mac4_bm(a, a_raw1[i * 2], a_raw1[i * 2 + 1],
-                        wf[8 + i * 4 + 0], wf[8 + i * 4 + 1],
-                        wf[8 + i * 4 + 2], wf[8 + i * 4 + 3]);
-            }
-            acc[0] = a;
+            acc[0] = dot16_fp8_bf16(acc[0], b_raw, a_raw0, a_raw1, s_fp8_bf16);
         }
     }
     for (unsigned int s = 0; s < steps; s++) {
@@ -148,33 +162,12 @@ extern "C" __global__ void __launch_bounds__(BLOCK_SIZE) dense_gemv_fp8w_batchm(
         if (live && kv < K_VEC) {
             uint4 b_data = B_vec[kv];
             const unsigned int b_raw[4] = {b_data.x, b_data.y, b_data.z, b_data.w};
-            float wf[16];
-            #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const unsigned int w32 = b_raw[i];
-                wf[i * 4 + 0] = s_fp8_lut[(unsigned char)(w32 & 0xFF)];
-                wf[i * 4 + 1] = s_fp8_lut[(unsigned char)((w32 >> 8) & 0xFF)];
-                wf[i * 4 + 2] = s_fp8_lut[(unsigned char)((w32 >> 16) & 0xFF)];
-                wf[i * 4 + 3] = s_fp8_lut[(unsigned char)((w32 >> 24) & 0xFF)];
-            }
             for (unsigned int t = 0; t < m; t++) {
                 uint4 a_d0 = s_a[t][lane * 2];
                 uint4 a_d1 = s_a[t][lane * 2 + 1];
                 const unsigned int a_raw0[4] = {a_d0.x, a_d0.y, a_d0.z, a_d0.w};
                 const unsigned int a_raw1[4] = {a_d1.x, a_d1.y, a_d1.z, a_d1.w};
-                float a = acc[t];
-                #pragma unroll
-                for (int i = 0; i < 2; i++) {
-                    mac4_bm(a, a_raw0[i * 2], a_raw0[i * 2 + 1],
-                            wf[i * 4 + 0], wf[i * 4 + 1], wf[i * 4 + 2], wf[i * 4 + 3]);
-                }
-                #pragma unroll
-                for (int i = 0; i < 2; i++) {
-                    mac4_bm(a, a_raw1[i * 2], a_raw1[i * 2 + 1],
-                            wf[8 + i * 4 + 0], wf[8 + i * 4 + 1],
-                            wf[8 + i * 4 + 2], wf[8 + i * 4 + 3]);
-                }
-                acc[t] = a;
+                acc[t] = dot16_fp8_bf16(acc[t], b_raw, a_raw0, a_raw1, s_fp8_bf16);
             }
         }
         __syncthreads();
