@@ -183,12 +183,8 @@ gated_delta_rule_recompute_wu(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                #pragma unroll
-                for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)(float)sk[(tr + (lane & 15)) * K_DIM + kb + i];
-                #pragma unroll
-                for (int k = 0; k < 16; k++)
-                    bfrag[k] = (__bf16)(float)sk[(tc + (lane & 15)) * K_DIM + kb + k];
+                __builtin_memcpy(&a, &sk[(tr + (lane & 15)) * K_DIM + kb], 32);
+                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIM + kb], 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
@@ -544,12 +540,8 @@ gated_delta_rule_chunk_fwd_o(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                #pragma unroll
-                for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)(float)sq[(tr + (lane & 15)) * K_DIM + kb + i];
-                #pragma unroll
-                for (int k = 0; k < 16; k++)
-                    bfrag[k] = (__bf16)(float)sk[(tc + (lane & 15)) * K_DIM + kb + k];
+                __builtin_memcpy(&a, &sq[(tr + (lane & 15)) * K_DIM + kb], 32);
+                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIM + kb], 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
@@ -576,12 +568,12 @@ gated_delta_rule_chunk_fwd_o(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                #pragma unroll
-                for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)(float)sq[(tr + (lane & 15)) * K_DIM + kb + i];
+                __builtin_memcpy(&a, &sq[(tr + (lane & 15)) * K_DIM + kb], 32);
+                unsigned short braw[16];
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
-                    bfrag[k] = (__bf16)(float)Sb[(kb + k) * V_DIM + tc + (lane & 15)];
+                    braw[k] = __bfloat16_as_ushort(Sb[(kb + k) * V_DIM + tc + (lane & 15)]);
+                __builtin_memcpy(&bfrag, braw, 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
@@ -612,12 +604,14 @@ gated_delta_rule_chunk_fwd_o(
                 // so a non-finite stale bit pattern poisons that output column
                 // for the whole chunk. On gfx1151 this made cold output depend
                 // on earlier requests (#158).
+                unsigned short braw[16];
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
-                    bfrag[k] = (kb + k < ce)
-                        ? (__bf16)(float)
-                            uc_in[base * CHUNK * V_DIM + (kb + k) * v_dim + tc + (lane & 15)]
-                        : (__bf16)0.0f;
+                    braw[k] = (kb + k < ce)
+                        ? __bfloat16_as_ushort(
+                            uc_in[base * CHUNK * V_DIM + (kb + k) * v_dim + tc + (lane & 15)])
+                        : (unsigned short)0;
+                __builtin_memcpy(&bfrag, braw, 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll

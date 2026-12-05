@@ -77,6 +77,21 @@ pub(crate) fn hc_fast() -> bool {
     *FAST.get_or_init(|| std::env::var("ATLAS_QWEN4EXP_HC_FAST").as_deref() == Ok("1"))
 }
 
+/// `ATLAS_QWEN4EXP_FP8_MHC` (read once, default off): quantize each site's
+/// mHC `down_w`/`up_w` to per-row FP8 E4M3 at load so the gfx1151
+/// `hc_pre_{down,finish}_vec{,8}_fp8` decode arms read half the weight
+/// bytes. Opt-in numerics path; off leaves the weights BF16 and the fp8
+/// handles NULL.
+pub(crate) fn fp8_mhc_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("ATLAS_QWEN4EXP_FP8_MHC").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
+}
+
 /// `ATLAS_QWEN4EXP_HC_WIDE=1` (read once, default off): 25..32-token
 /// collapses take `hc_pre_down_vec_wide` — the same chains as
 /// `hc_pre_down_vec_rows`, four per thread instead of two, so the four
