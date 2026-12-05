@@ -68,16 +68,25 @@ impl TransformerModel {
             // Place prefill logits after decode logits
             let prefill_logits_ptr = logits.offset(padded_n * v * bf16);
             if let Some(ref fp8) = self.lm_head_fp8 {
-                ops::dense_gemv_fp8w(
+                if !self.qwen4exp_wide_rows.try_fp8_m32(
                     self.gpu.as_ref(),
-                    self.dense_gemv_fp8w_kernel,
                     prefill_normed,
                     fp8,
                     prefill_logits_ptr,
-                    v as u32,
-                    h as u32,
+                    (1, v as u32, h as u32),
                     stream,
-                )?;
+                )? {
+                    ops::dense_gemv_fp8w(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_fp8w_kernel,
+                        prefill_normed,
+                        fp8,
+                        prefill_logits_ptr,
+                        v as u32,
+                        h as u32,
+                        stream,
+                    )?;
+                }
             } else if let Some(ref nvfp4) = self.lm_head_nvfp4 {
                 ops::w4a16_gemv(
                     self.gpu.as_ref(),

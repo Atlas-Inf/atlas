@@ -26,7 +26,10 @@
 #include <cuda_fp8.h>
 #include <thread>
 
-static const unsigned EL = 256;   // local experts (global ids < 256)
+#ifndef Q4_EL
+#define Q4_EL 256
+#endif
+static const unsigned EL = Q4_EL;   // local experts (global ids < EL); NE when single-GPU
 
 // ── host forms of the device arithmetic ──
 static float e4m3_val(unsigned b) {
@@ -406,8 +409,12 @@ static int check(APool& p, unsigned n_distinct) {
     const bool dok = far == 0;
     printf("  %s  down vs CPU from the GPU activation: %.4f%% exact, %zu beyond one BF16 ulp; rel L2 vs FP64 %.2e\n",
            dok ? "ok " : "BAD", 100.0 * ex / outs, far, std::sqrt(e2 / r2));
-    printf("  %s  EP: %zu bytes of null-table expert rows written (%zu remote rows)\n", rb ? "BAD" : "ok ", rb,
-           d.rows - local);
+    if (EL < NE) {
+        printf("  %s  EP: %zu bytes of null-table expert rows written (%zu remote rows)\n", rb ? "BAD" : "ok ",
+               rb, d.rows - local);
+    } else {
+        printf("  ok   EP: skipped (EL == NE, single-GPU: no remote rows)\n");
+    }
     bad += !aok + !dok + (rb != 0);
 
     // (4) row invariance

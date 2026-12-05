@@ -171,18 +171,7 @@ impl PleLayer {
                     );
                 }
                 let need = slots.len() * 4;
-                let mut staging = self
-                    .slots_staging
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("PLE slots_staging mutex poisoned"))?;
-                if staging.1 < need {
-                    // Grow (never shrink). The old buffer is leaked on the rare regrow:
-                    // a gather that may still read it could be in flight.
-                    let cap = need.max(64 * 1024);
-                    let ptr = gpu.alloc_host_pinned(cap)?;
-                    *staging = (ptr as usize, cap);
-                }
-                let dst = staging.0 as *mut u8;
+                let dst = self.slots_staging_ptr(need, gpu)?;
                 // SAFETY: `dst` is a live pinned allocation of at least `need`
                 // bytes owned by this layer; it is rewritten only here, and this
                 // point is reached only after `release_prev_pins` waited on the
@@ -208,25 +197,35 @@ impl PleLayer {
                 row_base,
                 rows_total,
                 ..
+            }
+            | NgramTable::ResidentFp8 {
+                rows,
+                row_base,
+                rows_total,
+                ..
             } => {
                 // Fully resident packed table: the "slot" IS `row - row_base`
-                // (row_base 0 today), uploaded as u32 like the `Bf16` arm.
-                let bytes: Vec<u8> = ids
-                    .iter()
-                    .map(|r| {
-                        let (base, total) = (*row_base, *rows_total);
-                        anyhow::ensure!(
-                            *r >= base && *r < base + total,
-                            "PLE resident: row id {r} outside [{base}, {})",
-                            base + total
+                // (row_base 0 today), staged through the retained host buffer.
+                let need = ids.len() * 4;
+                let dst = self.slots_staging_ptr(need, gpu)?;
+                let (base, total) = (*row_base, *rows_total);
+                for (i, &r) in ids.iter().enumerate() {
+                    anyhow::ensure!(
+                        r >= base && r < base + total,
+                        "PLE resident: row id {r} outside [{base}, {})",
+                        base + total
+                    );
+                    let slot = (r - base) as u32;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            slot.to_le_bytes().as_ptr(),
+                            dst.add(i * 4),
+                            4,
                         );
-                        Ok((*r - base) as u32)
-                    })
-                    .collect::<Result<Vec<u32>>>()?
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                gpu.copy_h2d_async(&bytes, self.slots_dev, stream)?;
+                    }
+                }
+                let staged: &[u8] = unsafe { std::slice::from_raw_parts(dst as *const u8, need) };
+                gpu.copy_h2d_async_retained(staged, self.slots_dev, stream)?;
                 *rows
             }
             NgramTable::Bf16(w) => {
@@ -274,5 +273,21 @@ impl PleLayer {
             gpu.event_record(*ev, stream)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn slots_staging_ptr(&self, need: usize, gpu: &dyn GpuBackend) -> Result<*mut u8> {
+        let mut staging = self
+            .slots_staging
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PLE slots_staging mutex poisoned"))?;
+        if staging.1 < need {
+            // Grow (never shrink). The old buffer is leaked on the rare regrow:
+            // a gather that may still read it could be in flight.
+            let cap = need.max(64 * 1024);
+            let ptr = gpu.alloc_host_pinned(cap)?;
+            *staging = (ptr as usize, cap);
+        }
+        Ok(staging.0 as *mut u8)
     }
 }

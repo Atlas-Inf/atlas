@@ -145,7 +145,7 @@ w8a16_gemm_n_m128 = "N-major w8a16 GEMM variant (strix-hip only); gb10 resolves 
 thinking_default = true
 thinking_in_tools = true
 default_kv_dtype = "bf16"
-default_num_drafts = 1
+default_num_drafts = 2
 tool_call_parser = "qwen3_coder"
 use_sampling_presets_for_core = true
 use_sampling_preset_penalties_for_core = false
@@ -161,3 +161,6 @@ enable_think_loop_watchdog = false
 eos_ends_thinking = true
 enable_loop_watchdog = false
 enable_stream_loop_guards = false
+
+[expected_absent.dflash2_selector_conf]
+dflash2_candidate_selector_batched_conf = "The conf twin excludes the batched entry (common/dflash2_candidate_selector.cu compiles it only without DF2_SEL_CONF); handle!=0 gated, the per-sequence conf selector serves."

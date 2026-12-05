@@ -61,7 +61,10 @@ impl MoeLayer {
             && rows >= 2
             && rows * top_k * 3 * 4 <= 32 * 1024
             && rows * top_k <= ops::QWEN4EXP_MOE_ROWS_MAX_SLOTS
-            && ctx.config.moe_intermediate_size == ops::QWEN4EXP_MOE_ROWS_SD_INTER as usize
+            && ops::Qwen4ExpMoeRows::shape_fits(
+                ctx.config.hidden_size as u32,
+                ctx.config.moe_intermediate_size as u32,
+            )
             && ctx
                 .config
                 .hidden_size
@@ -266,11 +269,17 @@ impl MoeLayer {
         // the fused kernels skip it and the separate chain fills `shared_out`
         // for the same rows below.
         if k.units_ready() {
-            // A launch takes up to QWEN4EXP_MOE_UNITS_MAX_ROWS rows; each row's
-            // bytes are the same in any chunk (and under ATLAS_QWEN4EXP_MOE_TC
-            // the kernels are row-invariant).
-            for r0 in (0..rows).step_by(ops::QWEN4EXP_MOE_UNITS_MAX_ROWS) {
-                let n = ops::QWEN4EXP_MOE_UNITS_MAX_ROWS.min(rows - r0);
+            // A launch takes up to QWEN4EXP_MOE_UNITS_MAX_ROWS rows (or up to
+            // 128 under TC3 + separate shared expert + ATLAS_QWEN4EXP_WIDE_FAST
+            // so M=65..128 verify reads all routed experts in ONE persistent pass).
+            let max_rows =
+                if k.units_fused.0 != 0 && k.units_plan128 && self.has_separate_shared_expert() {
+                    (ops::QWEN4EXP_MOE_ROWS_MAX_SLOTS / top_k).min(128)
+                } else {
+                    ops::QWEN4EXP_MOE_UNITS_MAX_ROWS
+                };
+            for r0 in (0..rows).step_by(max_rows) {
+                let n = max_rows.min(rows - r0);
                 self.units_experts(input, indices, (r0, n), shared_out, ctx, stream)?;
             }
         } else {

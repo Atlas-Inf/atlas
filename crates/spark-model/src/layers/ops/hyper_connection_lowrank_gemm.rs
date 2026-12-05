@@ -152,6 +152,18 @@ pub(crate) fn hc_gemm(
     // kernel incl. the wide up-projection), so try it unconditionally; any
     // Err lands on the same warn-once + gemm_raw fallback.
     if cfg!(atlas_hip) || n.div_ceil(128) * m.div_ceil(128) < sm_count {
+        // On NVIDIA, call cuBLASLt directly so `ATLAS_BF16_GEMM_CUTLASS=1`
+        // (which runs non-split-K 128x128 tiles and leaves most SMs idle on
+        // skinny N=256 / slab<=2048 shapes) does not starve `hc_low`.
+        #[cfg(not(atlas_hip))]
+        if spark_runtime::cublaslt::available() {
+            match spark_runtime::cublaslt::bf16_gemm_act_weight_t(a.0, w.0, out.0, m, n, k, stream)
+            {
+                Ok(()) => return Ok(()),
+                Err(e) if spark_runtime::cutlass::launch_failed(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
         match crate::layers::ops::cublas_bf16_proj_dense(a, w, out, m, n, k, stream) {
             Ok(()) => return Ok(()),
             // A failed launch may have written part of `out`: never rerun it.

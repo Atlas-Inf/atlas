@@ -284,6 +284,8 @@ pub mod qwen4exp_prefill;
 pub mod qwen4exp_prefill_hc;
 #[path = "ops/qwen4exp_prefill_seam.rs"]
 pub mod qwen4exp_prefill_seam;
+#[path = "ops/qwen4exp_qsa_lean.rs"]
+pub mod qwen4exp_qsa_lean;
 #[path = "ops/qwen4exp_rowinv.rs"]
 pub mod qwen4exp_rowinv;
 #[path = "ops/qwen4exp_w4_rows.rs"]

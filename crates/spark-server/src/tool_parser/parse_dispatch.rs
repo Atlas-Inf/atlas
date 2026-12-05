@@ -293,7 +293,16 @@ fn parse_tool_calls_impl(text: &str, promote_bare_names: bool) -> (Option<String
     // The model dropped the [TOOL_CALLS] prefix in its quantized form but still
     // produces identifier-{json}. Scan for identifier patterns followed by a
     // balanced JSON object and promote them to tool calls.
-    if calls.is_empty() {
+    //
+    // Do not hijack bare XML tool calls (`<function=write_file>...`) whose
+    // parameter bodies contain Go/Rust struct literals such as `Result{ID: ...}`
+    // or `Receipt{}` before Fallback 2b/2c can parse the XML call.
+    if calls.is_empty()
+        && !text.contains("<function=")
+        && !text.contains("<|function=")
+        && !text.contains("<function>")
+        && !text.contains("<invoke name=")
+    {
         let (bc_content, bc_calls) = parse_bare_identifier_json_calls(text);
         if !bc_calls.is_empty() {
             return (bc_content, bc_calls);

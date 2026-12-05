@@ -15,7 +15,7 @@
 use super::trait_decode_batched::GdnStates;
 use super::*;
 use crate::layers::ops::qwen4exp_gdn_defer::{
-    GdnDeferRows, GdnDeferSeq, defer_kernels, exact_defer_requested, gdn_verify_defer_rows,
+    GdnDeferRows, GdnDeferSeq, defer_kernels_for, exact_defer_requested, gdn_verify_defer_rows,
 };
 use crate::layers::ops::qwen4exp_gdn_rows::GDN_VERIFY_KMAX;
 
@@ -77,10 +77,12 @@ impl Qwen3SsmLayer {
             && super::verify_exact_for(levers)
             && self.four_kernel_f32_arm_for(config)
             && (1..=GDN_VERIFY_KMAX).contains(&num_tokens)
-            && {
-                let (v, c) = defer_kernels(gpu);
-                v.0 != 0 && c.0 != 0
-            }
+            && defer_kernels_for(
+                gpu,
+                config.linear_num_key_heads as u32,
+                config.linear_num_value_heads as u32,
+            )
+            .is_some_and(|(v, c)| v.0 != 0 && c.0 != 0)
     }
 
     /// `Ok(true)`: every sequence of the step is pending a deferred commit,
