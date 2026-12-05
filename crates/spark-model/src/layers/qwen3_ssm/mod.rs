@@ -68,6 +68,12 @@ pub struct Qwen3SsmLayer {
     /// Set by `quantize_dense_gdn_to_fp8` (`ATLAS_QWEN4EXP_FP8_GDN=1`); false
     /// everywhere else, where the dispatch is unchanged.
     fp8w_decode_only: bool,
+    /// NVFP4 `qkvz_nvfp4` / `qkvz_nvfp4_t` / `out_proj_nvfp4_t` serve DECODE
+    /// only: prefill skips those arms and runs the BF16 `ssm.in_proj_qkvz` /
+    /// `out_proj_dense` copies instead (`ATLAS_QWEN4EXP_NVFP4_GDN_DECODE=1`;
+    /// gfx1151 keeps BF16 hipBLASLt prefill + fast 4-bit GEMV decode). False
+    /// everywhere else, where the dispatch is unchanged.
+    pub nvfp4_decode_only: bool,
     /// Prefill of `[qkvz_fp8w, out_proj_fp8w]` on BF16 tensor cores
     /// (`prefill_bf16mma.rs`); set up by `prepare_dense_bf16mma`.
     bf16mma: ops::DenseBf16mma,

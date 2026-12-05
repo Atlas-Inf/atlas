@@ -171,6 +171,7 @@ impl Qwen3SsmLayer {
         }
         if ctx.dispatch.cutlass_nvfp4_ssm_out
             && let Some(ref nvfp4_t) = self.out_proj_nvfp4_t
+            && !self.nvfp4_decode_only
         {
             ops::log_cutlass_nvfp4_route(ctx.gpu, "ssm_out_nvfp4", k, h as u32, value_dim as u32);
             ops::cutlass_nvfp4_proj(
@@ -369,7 +370,9 @@ impl Qwen3SsmLayer {
                     stream,
                 )
             }
-        } else if let Some(ref nvfp4_t) = self.out_proj_nvfp4_t {
+        } else if let Some(ref nvfp4_t) = self.out_proj_nvfp4_t
+            && !self.nvfp4_decode_only
+        {
             // Coalesced transposed-NVFP4 path — same provenance argument as the
             // QKVZ arm: `out_proj_nvfp4_t` exists only for native-NVFP4
             // checkpoints, so it is the native precision and reads half the
