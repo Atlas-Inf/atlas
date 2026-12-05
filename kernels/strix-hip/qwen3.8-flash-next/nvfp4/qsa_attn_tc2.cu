@@ -12,18 +12,22 @@
 //     0's q-heads and rows 16..16+gqa-1 kv head 1's -- the split the inherited
 //     warp mapping already makes at 16 -- because every q-head of a row attends
 //     the IDENTICAL selected set (see the gb10 file for why rows are not tiled).
-//   * Each BC=32 key tile is GATHERED through the row's selection list: token t
+//   * Each BC=16 key tile is GATHERED through the row's selection list: token t
 //     of the selected set lives at qsa_key_off(t). The two kv heads differ only
 //     by `kvh * head_dim` within each cached token, so the per-token offsets are
 //     computed once per tile into shared and both heads' loads reuse them.
 //   * K and V are staged per kv head ([2][BC][HDIM_PAD], one buffer, K then V as
 //     in the base kernel); the QK warp for half h and the PV warps for half h read
 //     buffer h.
+//   * Q lives in REGISTERS, not shared: each warp holds the 8 fragments of its
+//     16-step K-half (warp (h, khalf) -> kv head h, K-steps khalf*8..+8), loaded
+//     once before the tile loop. The two khalf warps' partial S sums meet in
+//     smem_S across a barrier (store, sync, add, sync) -- no atomics.
 //   * No causal mask: every selected token is at or below the row's position by
 //     construction. Only the tile tail (c >= tile_len) is masked.
 //
-// LDS: Q 16.5 KB + K/V 33 KB + S 4 KB + P 2.5 KB + misc 0.6 KB = ~57 KB
-// (gfx1151 cap 64 KB).
+// LDS: K/V 16.5 KB + S 2 KB + P 1.5 KB + misc 0.6 KB = ~21 KB (gfx1151 cap
+// 64 KB -> 3 CTAs resident per CU; the BC=32 variant fit only 1).
 //
 // NOT BIT-IDENTICAL to `qsa_prefill_attn_g` (different summation tree, FP16 P):
 // the same numerics class as gb10's tc2, whose gate is ppl + needles.
@@ -34,7 +38,7 @@ typedef __bf16 qtc_v16bf __attribute__((ext_vector_type(16)));
 typedef float  qtc_v8f   __attribute__((ext_vector_type(8)));
 
 #define QTC_BR 32
-#define QTC_BC 32
+#define QTC_BC 16
 #define QTC_HDIM 256
 #define QTC_HDIM_PAD (QTC_HDIM + 8)          // row stride 132 dwords: 16 B aligned rows, no conflicts
 #define QTC_K16 16
@@ -108,7 +112,6 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
     const unsigned int lane_hi = lane_id >> 4;
     const unsigned int q_seq_stride = num_q_heads * head_dim;
 
-    __shared__ __nv_bfloat16 smem_Q[QTC_BR][QTC_HDIM_PAD];
     __shared__ __nv_bfloat16 smem_KV[2][QTC_BC][QTC_HDIM_PAD];   // [kv head][token][d]; K, then V
     __shared__ __nv_bfloat16 smem_P[QTC_BR][QTC_BC + 8];  // 16 B aligned rows for bf16 WMMA
     __shared__ float smem_S[QTC_BR][QTC_BC];
@@ -126,15 +129,23 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
 
     if (tid < QTC_BR) { smem_ml[tid][0] = -1e30f; smem_ml[tid][1] = 0.0f; }
 
-    // Q: M-tile row `row` is head (row & 15) of kv head (row >> 4); rows past gqa are zero.
-    for (unsigned int idx = tid; idx < QTC_BR * QTC_CPR; idx += 128) {
-        const unsigned int row = idx / QTC_CPR, col = (idx % QTC_CPR) * 8;
-        const unsigned int i = row & 15u, h = row >> 4;
-        if (i < gqa) {
-            *((uint4*)&smem_Q[row][col]) =
-                *((const uint4*)&Q[(size_t)r * q_seq_stride + (size_t)(h * gqa + i) * head_dim + col]);
+    // Q in registers: warp (qk_h, qk_khalf) owns kv head qk_h and K-steps
+    // qk_khalf*8 .. +8 of the QK dot. M-tile row `lane_lo` of that half is
+    // q-head lane_lo of kv head qk_h; heads at/above gqa load zeros (they
+    // still take part in the WMMA and their S rows are masked at softmax).
+    const unsigned int qk_h = warp_id >> 1;
+    const unsigned int qk_khalf = warp_id & 1;
+    qtc_v16bf q_frag[QTC_QK_K_STEPS / 2];
+    #pragma unroll
+    for (unsigned int f = 0; f < QTC_QK_K_STEPS / 2; f++) {
+        if (lane_lo < gqa) {
+            __builtin_memcpy(&q_frag[f],
+                &Q[(size_t)r * q_seq_stride
+                   + (size_t)(qk_h * gqa + lane_lo) * head_dim
+                   + (qk_khalf * (QTC_QK_K_STEPS / 2) + f) * QTC_K16],
+                32);
         } else {
-            *((uint4*)&smem_Q[row][col]) = make_uint4(0, 0, 0, 0);
+            __builtin_memset(&q_frag[f], 0, 32);
         }
     }
 
@@ -164,26 +175,33 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
         }
         __syncthreads();
 
-        // S = Q K^T: all 4 warps — warp (h, nt) computes M rows h*16..h*16+15
-        // against key tile nt of kv head h's K (one 16x16 tile each).
+        // S = Q K^T: all 4 warps — warp (h, khalf) computes M rows
+        // h*16..h*16+15 against the ONE 16-wide key tile of kv head h's K,
+        // over its 8 K-step half. The two halves' partials meet in smem_S:
+        // khalf 0 stores, barrier, khalf 1 accumulates — no atomics.
         {
-            const unsigned int qk_h = warp_id >> 1;
-            const unsigned int qk_nt = warp_id & 1;
             const unsigned int qk_m = qk_h * 16;
-            const unsigned int key_row = qk_nt * 16 + lane_lo;
+            const unsigned int key_row = lane_lo;
             qtc_v8f acc_s = qtc_v8f{0,0,0,0,0,0,0,0};
             #pragma unroll
-            for (unsigned int ks = 0; ks < QTC_QK_K_STEPS; ks++) {
-                const unsigned int k_off = ks * QTC_K16;
+            for (unsigned int f = 0; f < QTC_QK_K_STEPS / 2; f++) {
+                const unsigned int k_off = (qk_khalf * (QTC_QK_K_STEPS / 2) + f) * QTC_K16;
                 // 16 contiguous BF16 = two aligned 16 B LDS reads, no casts.
-                qtc_v16bf a, bb;
-                __builtin_memcpy(&a, &smem_Q[qk_m + lane_lo][k_off], 32);
+                qtc_v16bf bb;
                 __builtin_memcpy(&bb, &smem_KV[qk_h][key_row][k_off], 32);
-                acc_s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_s);
+                acc_s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_frag[f], bb, acc_s);
             }
-            const unsigned int col = qk_nt * 16 + lane_lo;
-            #pragma unroll
-            for (int e = 0; e < 8; e++) smem_S[qk_m + 2 * e + lane_hi][col] = acc_s[e];
+            if (qk_khalf == 0) {
+                #pragma unroll
+                for (int e = 0; e < 8; e++)
+                    smem_S[qk_m + 2 * e + lane_hi][lane_lo] = acc_s[e];
+            }
+            __syncthreads();
+            if (qk_khalf != 0) {
+                #pragma unroll
+                for (int e = 0; e < 8; e++)
+                    smem_S[qk_m + 2 * e + lane_hi][lane_lo] += acc_s[e];
+            }
         }
         __syncthreads();
 

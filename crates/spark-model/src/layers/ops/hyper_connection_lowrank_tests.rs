@@ -177,6 +177,10 @@ fn site_weights(g: &dyn GpuBackend, f: &Fixture, site: &str, inject: bool) -> Hc
         } else {
             DevicePtr::NULL
         },
+        down_fp8_w: DevicePtr::NULL,
+        down_fp8_scale: DevicePtr::NULL,
+        up_fp8_w: DevicePtr::NULL,
+        up_fp8_scale: DevicePtr::NULL,
         rank: f.rank,
     }
 }
