@@ -58,6 +58,7 @@ start_ootb() { # label env...
   if ! wait_ready $PORT 900; then
     log "$label SERVE FAILED after $(( $(date +%s) - t_boot ))s"
     grep -aiE "error|panic|fail|unresolved|missing|refus" "$logfile" | tail -25 | cut -c1-300 | tee -a "$RES"
+    grep -a -A14 "unresolved kernel lookup" "$logfile" | head -30 | cut -c1-300 | tee -a "$RES"
     ENGINE_DOWN
     return 1
   fi
