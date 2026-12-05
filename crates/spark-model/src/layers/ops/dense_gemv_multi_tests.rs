@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
-use spark_runtime::gpu::mock::{MockGpuBackend, MockLaunch};
+use spark_runtime::gpu::mock::{MockGpuBackend, MockLaunch, kernel_handle_for};
 
 /// The one launch `dense_gemv_batchm_dual` issues for eight rows of N=4096.
 fn batchm_dual_launch(k: u32) -> MockLaunch {
@@ -25,10 +25,11 @@ fn batchm_dual_launch(k: u32) -> MockLaunch {
 
 #[test]
 fn kda_gate_pair_at_k128_uses_the_short_k_dual_tier() {
-    // MockGpuBackend::kernel resolves every symbol to 0xDEAD; the caller's
-    // generic handle is 7.
+    // MockGpuBackend::kernel resolves each symbol to its own nonzero handle
+    // (`kernel_handle_for`); the caller's generic handle is 7.
     let launch = batchm_dual_launch(128);
-    assert_eq!(launch.func, 0xDEAD);
+    let k128 = kernel_handle_for("dense_gemv_bf16_batchm", "dense_gemv_bf16_batchm_dual_k128");
+    assert_eq!(launch.func, k128.0);
     assert_eq!(launch.grid, [4096 / 16, 1, 2]);
     assert_eq!(launch.block, [256, 1, 1]);
 }
