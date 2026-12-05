@@ -427,7 +427,7 @@ impl MtpHead {
             bf16_concat_rows_k: crate::layers::try_kernel(gpu, "residual_add", "bf16_concat_rows"),
             batched_embed_k: crate::layers::try_kernel(gpu, "embed_from_argmax", "batched_embed"),
             argmax_k: gpu.kernel("argmax", "argmax_bf16")?,
-            fast_argmax: Self::resolve_fast_argmax(gpu),
+            fast_argmax: super::bf16_fused_moe::resolve_fast_argmax(gpu),
             embed_from_argmax_k: gpu.kernel("embed_from_argmax", "embed_from_argmax")?,
             // Slot 0: the deferred draft token; slots 1..=4: the propose
             // graph's per-draft chain ids.

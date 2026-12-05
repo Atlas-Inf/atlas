@@ -5,7 +5,7 @@
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
-use super::{MtpFastArgmax, MtpHead, MtpProposerState, MtpQuantization, ProjectionWeight};
+use super::{MtpHead, MtpProposerState, MtpQuantization, ProjectionWeight};
 use crate::layer::ForwardContext;
 use crate::layers::mtp_meta::{MTP_META_OFFSET, pack_mtp_attn_meta};
 use crate::layers::ops;
@@ -763,32 +763,6 @@ impl MtpHead {
         }
         Ok(token_id)
     }
-    /// `ATLAS_FAST_ARGMAX`: resolve the sliced argmax pair, else `None`.
-    pub(super) fn resolve_fast_argmax(gpu: &dyn GpuBackend) -> Option<MtpFastArgmax> {
-        if std::env::var("ATLAS_FAST_ARGMAX").ok().as_deref() != Some("1") {
-            return None;
-        }
-        let sliced = gpu
-            .kernel("argmax", "argmax_bf16_sliced")
-            .unwrap_or(spark_runtime::gpu::KernelHandle(0));
-        let merge = gpu
-            .kernel("argmax", "argmax_bf16_sliced_merge")
-            .unwrap_or(spark_runtime::gpu::KernelHandle(0));
-        match gpu.alloc(128) {
-            Ok(partials) if sliced.0 != 0 && merge.0 != 0 => {
-                tracing::info!("ATLAS_FAST_ARGMAX=1: 16-CTA sliced argmax for the MTP head");
-                Some(MtpFastArgmax {
-                    sliced,
-                    merge,
-                    partials,
-                })
-            }
-            _ => {
-                tracing::warn!("ATLAS_FAST_ARGMAX=1 ignored: target lacks argmax_bf16_sliced");
-                None
-            }
-        }
-    }
 }
 
 impl MtpHead {
@@ -821,8 +795,22 @@ impl MtpHead {
     ) -> Result<()> {
         if sliding == 0 && ops::attn_shared_scan_on(gpu, nq, nkv, hd, bs) {
             return ops::attn_shared_scan_bf16(
-                gpu, q, k_cache, v_cache, output, block_table, seq_lens, max_blocks, num_seqs, nq,
-                nkv, hd, bs, inv_sqrt_d, q_stride, stream,
+                gpu,
+                q,
+                k_cache,
+                v_cache,
+                output,
+                block_table,
+                seq_lens,
+                max_blocks,
+                num_seqs,
+                nq,
+                nkv,
+                hd,
+                bs,
+                inv_sqrt_d,
+                q_stride,
+                stream,
             );
         }
         ops::paged_decode_attn_bf16(
@@ -847,4 +835,3 @@ impl MtpHead {
         )
     }
 }
-
