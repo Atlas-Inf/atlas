@@ -54,6 +54,35 @@ fn steps_per_chunk() -> usize {
     })
 }
 
+/// Minimum allowed value for `ATLAS_DECODE_SHARE_MAX_CHUNK` so a typo can
+/// never collapse a chunk below one GDN/KV block.
+const MIN_SHARE_CHUNK: usize = 64;
+
+fn parse_max_chunk(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= MIN_SHARE_CHUNK)
+}
+
+/// `ATLAS_DECODE_SHARE_MAX_CHUNK=N` (default off): while sequences are
+/// actively decoding, cap each prefill chunk (both chunk 1 of a text prompt
+/// and continued chunks) to `N` tokens so a deep long-context prefill (e.g.
+/// 254K with 16K solo chunks) does not stall active decoders for tens of
+/// seconds between bursts. Solo prefill (`decoding == false`) keeps the full
+/// `--max-prefill-tokens` chunk size.
+pub(in crate::scheduler) fn max_chunk_while_decoding(decoding: bool) -> Option<usize> {
+    if !decoding {
+        return None;
+    }
+    static CAP: OnceLock<Option<usize>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        parse_max_chunk(
+            std::env::var("ATLAS_DECODE_SHARE_MAX_CHUNK")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// Whether the knob is on. When it is, a new prompt's first chunk also
 /// ends the tick (as under EP), so requests that arrived during that
 /// chunk are admitted before the second one runs.
@@ -138,5 +167,17 @@ mod tests {
     fn off_by_default_never_holds() {
         assert!(!hold_chunk(true));
         assert!(!hold_chunk(false));
+        assert_eq!(max_chunk_while_decoding(true), None);
+        assert_eq!(max_chunk_while_decoding(false), None);
+    }
+
+    #[test]
+    fn max_chunk_parser_rejects_small_or_zero() {
+        assert_eq!(parse_max_chunk(None), None);
+        assert_eq!(parse_max_chunk(Some("0")), None);
+        assert_eq!(parse_max_chunk(Some("32")), None);
+        assert_eq!(parse_max_chunk(Some("bad")), None);
+        assert_eq!(parse_max_chunk(Some("64")), Some(64));
+        assert_eq!(parse_max_chunk(Some(" 4096 ")), Some(4096));
     }
 }
