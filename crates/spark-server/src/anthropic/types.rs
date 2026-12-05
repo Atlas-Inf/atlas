@@ -5,6 +5,37 @@ use serde::{Deserialize, Serialize};
 // ── Anthropic request types ──
 
 #[derive(Debug, Deserialize)]
+pub struct CountTokensRequest {
+    pub model: String,
+    pub messages: Vec<AnthropicMessage>,
+    pub system: Option<SystemContent>,
+    pub tools: Option<Vec<AnthropicTool>>,
+    pub tool_choice: Option<AnthropicToolChoice>,
+    pub thinking: Option<ThinkingConfig>,
+}
+
+impl From<CountTokensRequest> for crate::ir::ChatRequest {
+    fn from(req: CountTokensRequest) -> Self {
+        MessagesRequest {
+            model: req.model,
+            messages: req.messages,
+            system: req.system,
+            tools: req.tools,
+            tool_choice: req.tool_choice,
+            thinking: req.thinking,
+            max_tokens: 0,
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            stop_sequences: Vec::new(),
+            stream: false,
+            metadata: None,
+        }
+        .into()
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MessagesRequest {
     pub model: String,
     pub max_tokens: usize,
@@ -61,9 +92,31 @@ pub struct SystemBlock {
 // filtering is the shape of bug where a serving problem gets debugged in
 // the copy that never runs.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnthropicRole {
+    User,
+    Assistant,
+}
+
+impl<'de> Deserialize<'de> for AnthropicRole {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let role = String::deserialize(deserializer)?;
+        match role.as_str() {
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            _ => Err(<D::Error as serde::de::Error>::custom(format!(
+                "unknown Anthropic message role `{role}`"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AnthropicMessage {
-    pub role: String,
+    pub role: AnthropicRole,
     pub content: AnthropicContent,
 }
 
@@ -120,30 +173,32 @@ pub enum ContentBlock {
 /// Anthropic image source. `type:"base64"` carries `media_type` + `data`;
 /// `type:"url"` carries `url`.
 #[derive(Debug, Deserialize)]
-pub struct ImageSourceBlock {
-    #[serde(rename = "type")]
-    pub source_type: String,
-    #[serde(default)]
-    pub media_type: Option<String>,
-    #[serde(default)]
-    pub data: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImageSourceBlock {
+    Base64 {
+        #[serde(default)]
+        media_type: Option<String>,
+        data: String,
+    },
+    Url {
+        url: String,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 impl ImageSourceBlock {
     /// Build the string the vision encoder consumes: a `data:` URI for
-    /// base64 sources, or the raw URL for url sources. `None` when the
-    /// required fields are missing.
+    /// base64 sources, or the raw URL for url sources. `None` for source
+    /// types Atlas does not model.
     pub(super) fn maybe_get_image_uri(&self) -> Option<String> {
-        match self.source_type.as_str() {
-            "base64" => {
-                let data = self.data.as_ref()?;
-                let mt = self.media_type.as_deref().unwrap_or("image/png");
+        match self {
+            ImageSourceBlock::Base64 { media_type, data } => {
+                let mt = media_type.as_deref().unwrap_or("image/png");
                 Some(format!("data:{mt};base64,{data}"))
             }
-            "url" => self.url.clone(),
-            _ => None,
+            ImageSourceBlock::Url { url } => Some(url.clone()),
+            ImageSourceBlock::Unknown => None,
         }
     }
 }
@@ -183,18 +238,38 @@ pub struct AnthropicTool {
 #[derive(Debug, Deserialize)]
 pub struct AnthropicToolChoice {
     #[serde(rename = "type")]
-    pub choice_type: String,
+    pub choice_type: ToolChoiceType,
     /// Only present when type = "tool".
     #[serde(default)]
     pub name: Option<String>,
 }
 
+/// Anthropic `tool_choice.type`. A closed wire vocabulary: an unknown
+/// variant is rejected at deserialization (the handlers turn that into a
+/// 400) instead of silently degrading to `auto`.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoiceType {
+    Auto,
+    Any,
+    None,
+    Tool,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ThinkingConfig {
     #[serde(rename = "type")]
-    pub thinking_type: String,
+    pub thinking_type: ThinkingType,
     #[serde(default)]
     pub budget_tokens: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingType {
+    Disabled,
+    Enabled,
+    Adaptive,
 }
 
 // ── Anthropic response types ──

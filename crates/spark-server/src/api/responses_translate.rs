@@ -89,7 +89,11 @@ pub(super) async fn translate_chat_response_to_responses(
     store: Option<Arc<crate::response_store::ResponseStore>>,
     input_messages: Vec<crate::openai::IncomingMessage>,
     store_flag: bool,
-    conversation: Option<(Arc<crate::conversation_store::ConversationStore>, String)>,
+    conversation: Option<(
+        Arc<crate::conversation_store::ConversationStore>,
+        String,
+        usize,
+    )>,
 ) -> Response {
     let chat = match outcome {
         super::chat::ChatOutcome::Http(r) => return input_param(r).await,
@@ -158,13 +162,17 @@ pub(super) async fn translate_chat_response_to_responses(
         }),
         total_tokens: chat.usage.prompt_tokens + chat.usage.completion_tokens,
     };
+    let (status, incomplete_details) = chat.choices.first().map_or(("completed", None), |c| {
+        crate::openai::responses_terminal_status(&c.finish_reason)
+    });
     let resp_id = format!("resp_{}", chat.id);
     let resp = crate::openai::ResponsesResponse {
         id: resp_id.clone(),
         object: "response",
         created_at: chat.created,
         model: chat.model.clone(),
-        status: "completed",
+        status,
+        incomplete_details,
         error: None,
         output,
         reasoning: None,
@@ -202,18 +210,11 @@ pub(super) async fn translate_chat_response_to_responses(
     }
 
     // Conversation append: new user items + assistant reply.
-    if let Some((conv_store, conv_id)) = conversation {
-        let prior = conv_store.get(&conv_id).map(|s| s.items.len()).unwrap_or(0);
+    if let Some((conv_store, conv_id, prefix_len)) = conversation {
         let mut batch: Vec<serde_json::Value> = input_messages
             .iter()
-            .skip(prior)
-            .map(|m| {
-                serde_json::json!({
-                    "type": "message",
-                    "role": m.role,
-                    "content": [{"type": "input_text", "text": m.content.text}],
-                })
-            })
+            .skip(prefix_len)
+            .flat_map(crate::openai::IncomingMessage::to_conversation_items)
             .collect();
         let assistant_text = chat
             .choices
@@ -236,11 +237,17 @@ pub(super) async fn translate_chat_response_to_responses(
             }
             batch.push(item);
         }
+        batch.extend(resp.output.iter().filter_map(|item| match item {
+            crate::openai::ResponsesOutputItem::FunctionCall { .. } => {
+                serde_json::to_value(item).ok()
+            }
+            _ => None,
+        }));
         if !batch.is_empty()
-            && let Err(e) = conv_store.add_items(&conv_id, batch)
+            && let Err(e) = conv_store.append_items(&conv_id, batch)
         {
             tracing::warn!(
-                "responses_translate: conversation_store.add_items failed for {conv_id}: {e:?}"
+                "responses_translate: conversation_store.append_items failed for {conv_id}: {e:?}"
             );
         }
     }
