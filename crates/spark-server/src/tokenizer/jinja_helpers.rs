@@ -239,7 +239,7 @@ pub(crate) fn build_jinja_env_with(
 /// defaults. This bridges the two so Atlas's `<tools>` prompt block is
 /// byte-identical to transformers/vLLM.
 #[derive(Clone, Debug)]
-struct PythonJsonFormatter;
+pub(super) struct PythonJsonFormatter;
 
 fn python_tojson(value: minijinja::Value) -> Result<minijinja::Value, minijinja::Error> {
     let mut buf = Vec::new();

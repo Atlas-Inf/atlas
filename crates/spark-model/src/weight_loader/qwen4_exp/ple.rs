@@ -293,6 +293,7 @@ pub(super) fn load(
             &dims,
             shards,
             rows_per,
+            head_dim,
             dtype,
             single.is_some(),
             nvfp4,

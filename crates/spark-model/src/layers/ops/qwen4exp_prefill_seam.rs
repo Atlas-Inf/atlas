@@ -80,6 +80,14 @@ pub fn clear_pending() {
     PENDING.with(|p| p.set(None));
 }
 
+/// Inspect any pending deferred post (`block_out`, `num_tokens`) without
+/// consuming it — used by DFlash capture on `qwen4_exp` so capture layers can
+/// fold the pending post in registers for only the captured tail rows without
+/// blocking cross-layer seam deferral.
+pub fn peek_pending() -> Option<(DevicePtr, u32)> {
+    PENDING.with(|p| p.get().map(|pp| (pp.block_out, pp.num_tokens)))
+}
+
 /// Leave this layer's final `hc_post(block_out)` to the next layer's
 /// collapse. `false`: not deferred -- the caller posts now.
 pub fn defer_post(

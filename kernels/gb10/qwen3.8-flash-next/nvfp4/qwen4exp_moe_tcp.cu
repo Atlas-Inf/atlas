@@ -81,7 +81,7 @@ __device__ __forceinline__ void tcp_sb(float (&acc)[TCP_MT][TCP_NT][4], const un
 
 // ── gate/up + SiLU: warp w = projection w & 1, rows WR (w >> 1) of the
 // 2 WR-row block, outputs n0 .. n0 + 31 ──
-template <bool CLAMP>
+template <bool CLAMP, unsigned H = C8_H, unsigned I = C8_I>
 __device__ __forceinline__ void tcp_gate_up(
     const __nv_bfloat16* __restrict__ A, const unsigned long long* __restrict__ gate_packed_ptrs,
     const unsigned long long* __restrict__ gate_scale_ptrs, const float* __restrict__ gate_scale2_vals,
@@ -89,7 +89,7 @@ __device__ __forceinline__ void tcp_gate_up(
     const float* __restrict__ up_scale2_vals, __nv_bfloat16* __restrict__ act,
     const int* __restrict__ expert_offsets, const int* __restrict__ sorted_token_ids, unsigned num_experts
 ) {
-    constexpr unsigned K = C8_H, ROW = K / 2, K16 = K / 16, SB = K / 128, QSB = SB / 4;
+    constexpr unsigned K = H, ROW = K / 2, K16 = K / 16, SB = K / 128, QSB = SB / 4;
     constexpr unsigned TCP_MT = TCP_GU_MT, TCP_NT = TCP_GU_NT, NO = 8 * TCP_NT, WR = 16 * TCP_MT, BR = 2 * WR;  // rows a warp, a block
     const unsigned e = blockIdx.z;
     if (blockDim.x != 128) __trap();
@@ -148,7 +148,7 @@ __device__ __forceinline__ void tcp_gate_up(
         for (unsigned i = threadIdx.x; i < BR * NO; i += blockDim.x) {
             const int r = m0 + (int)(i / NO);
             if (r < m_rows)
-                act[(size_t)(m_start + r) * C8_I + n0 + i % NO] =
+                act[(size_t)(m_start + r) * I + n0 + i % NO] =
                     __float2bfloat16(tc_silu_up<CLAMP>(s_gu[0][i / NO][i % NO], s_gu[1][i / NO][i % NO], true));
         }
         __syncthreads();
@@ -173,14 +173,25 @@ extern "C" __global__ void __launch_bounds__(128, 2) qwen4exp_moe_tcp_gate_up_nc
     tcp_gate_up<false>(TCP_GU_PASS);
 }
 
+// Qwen4-35B-A3B: H = 2048, I = 512.
+extern "C" __global__ void __launch_bounds__(128, 2) qwen4exp_moe_tcp_gate_up_2048(TCP_GU_ARGS) {
+    tcp_gate_up<true, 2048u, 512u>(TCP_GU_PASS);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) qwen4exp_moe_tcp_gate_up_nc_2048(TCP_GU_ARGS) {
+    tcp_gate_up<false, 2048u, 512u>(TCP_GU_PASS);
+}
+
 // ── down: warp w = rows 64 (w >> 1) of the 128-row block, outputs
 // n0 + 32 (w & 1) .. + 31; one chain over K ──
-extern "C" __global__ void __launch_bounds__(128, 2) qwen4exp_moe_tcp_down(
-    const __nv_bfloat16* __restrict__ act, const unsigned long long* __restrict__ packed_ptrs,
-    const unsigned long long* __restrict__ scale_ptrs, const float* __restrict__ scale2_vals,
+#define TCP_DN_ARGS                                                            \
+    const __nv_bfloat16* __restrict__ act, const unsigned long long* __restrict__ packed_ptrs, \
+    const unsigned long long* __restrict__ scale_ptrs, const float* __restrict__ scale2_vals,   \
     __nv_bfloat16* __restrict__ C, const int* __restrict__ expert_offsets, unsigned int num_experts
-) {
-    constexpr unsigned K = C8_I, ROW = K / 2, K16 = K / 16, SB = K / 128, TCP_MT = TCP_DN_MT, TCP_NT = TCP_DN_NT, WR = 16 * TCP_MT, BR = 2 * WR;
+#define TCP_DN_PASS act, packed_ptrs, scale_ptrs, scale2_vals, C, expert_offsets, num_experts
+
+template <unsigned H = C8_H, unsigned I = C8_I>
+__device__ __forceinline__ void tcp_down(TCP_DN_ARGS) {
+    constexpr unsigned K = I, ROW = K / 2, K16 = K / 16, SB = K / 128, TCP_MT = TCP_DN_MT, TCP_NT = TCP_DN_NT, WR = 16 * TCP_MT, BR = 2 * WR;
     const unsigned e = blockIdx.z;
     if (blockDim.x != 128) __trap();
     if (e >= num_experts) return;
@@ -219,8 +230,16 @@ extern "C" __global__ void __launch_bounds__(128, 2) qwen4exp_moe_tcp_down(
                 if (r >= m_rows) continue;
 #pragma unroll
                 for (unsigned nt = 0; nt < TCP_NT; nt++)
-                    *(unsigned*)(C + (size_t)(m_start + r) * C8_H + n0 + 8 * nt + 2 * t) =
+                    *(unsigned*)(C + (size_t)(m_start + r) * H + n0 + 8 * nt + 2 * t) =
                         tc_bf16x2(acc[mt][nt][2 * h] * s2, acc[mt][nt][2 * h + 1] * s2);
             }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) qwen4exp_moe_tcp_down(TCP_DN_ARGS) {
+    tcp_down<>(TCP_DN_PASS);
+}
+// Qwen4-35B-A3B: H = 2048, I = 512.
+extern "C" __global__ void __launch_bounds__(128, 2) qwen4exp_moe_tcp_down_2048(TCP_DN_ARGS) {
+    tcp_down<2048u, 512u>(TCP_DN_PASS);
 }

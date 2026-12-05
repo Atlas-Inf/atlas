@@ -1141,4 +1141,26 @@ pub trait TransformerLayer: Send + Sync {
     fn free_state(&self, _gpu: &dyn GpuBackend, _state: &mut dyn LayerState) -> Result<()> {
         Ok(())
     }
+
+    /// Collapse `num_rows` mHC highway rows at `streams` through this layer's
+    /// attention-site pre-mixer into BF16 `[num_rows, hidden_size]` at `y_out`.
+    /// Returns `Ok(true)` when this layer carries low-rank mHC weights and
+    /// populated `y_out`, `Ok(false)` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_attn_pre_readout(
+        &self,
+        _gpu: &dyn GpuBackend,
+        _streams: DevicePtr,
+        _y_out: DevicePtr,
+        _post_out: DevicePtr,
+        _comb_out: DevicePtr,
+        _scratch: DevicePtr,
+        _num_rows: u32,
+        _hidden_size: u32,
+        _norm_eps: f32,
+        _hc_rows: u32,
+        _stream: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }

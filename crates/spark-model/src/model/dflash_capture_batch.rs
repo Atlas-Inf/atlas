@@ -66,6 +66,44 @@ impl TransformerModel {
                 ks.len()
             );
         }
+        if ks.len() > 1 && self.qwen4_dflash_use_next_pre() {
+            let total_rows = ks
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| off[i] + k.min(kmax))
+                .max()
+                .unwrap_or(0);
+            if let Some(tmp) = self.qwen4_dflash_next_pre_into_norm(
+                layer_idx,
+                &self.buffers,
+                0,
+                total_rows,
+                stream,
+            )? {
+                let row_bytes = h * bf16;
+                for (i, &k) in ks.iter().enumerate() {
+                    let region = slots.map(|s| s[i]).unwrap_or(i);
+                    anyhow::ensure!(
+                        region < nseq,
+                        "DFlash batched capture owner slot {region} exceeds capacity {nseq}"
+                    );
+                    let take = k.min(kmax);
+                    if take > 0 {
+                        let seq_base = dst.offset(region * kmax * ctx_slot_bytes);
+                        self.gpu.copy_d2d_2d_async(
+                            tmp.offset(off[i] * row_bytes),
+                            row_bytes,
+                            seq_base.offset(slot * row_bytes),
+                            ctx_slot_bytes,
+                            row_bytes,
+                            take,
+                            stream,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        }
         for (i, &k) in ks.iter().enumerate() {
             let region = slots.map(|s| s[i]).unwrap_or(i);
             anyhow::ensure!(
@@ -74,6 +112,7 @@ impl TransformerModel {
             );
             let seq_base = dst.offset(region * kmax * ctx_slot_bytes);
             self.dflash_capture_rows(
+                layer_idx,
                 off[i],
                 k.min(kmax),
                 seq_base.offset(slot * h * bf16),
@@ -218,6 +257,7 @@ impl TransformerModel {
             "try_dflash_capture_all: k={k} exceeds dflash_hidden_save_rows={kmax}"
         );
         self.dflash_capture_rows(
+            layer_idx,
             0,
             k.min(kmax),
             dst.offset(slot * h * bf16),
