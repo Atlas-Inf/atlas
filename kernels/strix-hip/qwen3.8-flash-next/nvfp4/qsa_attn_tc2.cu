@@ -112,12 +112,14 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
     const unsigned int lane_hi = lane_id >> 4;
     const unsigned int q_seq_stride = num_q_heads * head_dim;
 
-    __shared__ __nv_bfloat16 smem_KV[2][QTC_BC][QTC_HDIM_PAD];   // [kv head][token][d]; K, then V
+    // [kv head][token][d]: single-buffered to keep total LDS ~23 KB (< 32 KB
+    // -> 2-3 CTAs/CU on gfx1151); one WAR barrier after PV orders K overwrite.
+    __shared__ __nv_bfloat16 smem_KV[2][QTC_BC][QTC_HDIM_PAD];
     __shared__ __nv_bfloat16 smem_P[QTC_BR][QTC_BC + 8];  // 16 B aligned rows for bf16 WMMA
-    __shared__ float smem_S[QTC_BR][QTC_BC];
+    __shared__ float smem_S[2][QTC_BR][QTC_BC];           // [K-half]: partial sums meet in softmax
     __shared__ float smem_ml[QTC_BR][2];
     __shared__ float smem_resc[QTC_BR];
-    __shared__ unsigned long long smem_off[QTC_BC];             // per-token offset, kv head 0
+    __shared__ unsigned long long smem_off[2][QTC_BC];    // [tile buf] per-token offset, kv head 0
 
     const unsigned int pv_warp_m  = (warp_id & 1) * 16;
     const unsigned int pv_n_start = (warp_id >> 1) * QTC_PV_N_TILES;
@@ -150,19 +152,27 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
     }
 
     const unsigned int num_kv_blocks = (seq_len + QTC_BC - 1) / QTC_BC;
+
+    // Per-token key offsets are pipelined one tile ahead: `smem_off[0]` (for
+    // tile 0) is filled before the loop; inside each tile the threads idle
+    // during softmax (tid in [QTC_BR, QTC_BR + QTC_BC)) fill the NEXT tile's
+    // offsets, and the post-V-gather barrier publishes them before the next
+    // K gather reads them — no dedicated offset barrier in the loop.
+    if (tid < QTC_BC) {
+        const unsigned int tile_len0 = min(QTC_BC, seq_len);
+        smem_off[0][tid] = (tid < tile_len0)
+            ? qsa_tc2_hip_key_off(tid, topk_ratio, ratio, ratio_p2, ratio_sh, ratio_mask,
+                                  complete, block_size, bs_p2, bs_sh, bs_mask,
+                                  my_list, block_table, page_stride, row_elems)
+            : 0ull;
+    }
+    __syncthreads();   // publishes smem_off[0] (and smem_ml) before tile 0
+
     for (unsigned int kv_block = 0; kv_block < num_kv_blocks; kv_block++) {
         const unsigned int kv_start = kv_block * QTC_BC;
         const unsigned int tile_len = min(kv_start + QTC_BC, seq_len) - kv_start;
-
-        if (tid < QTC_BC) {
-            const unsigned int t = kv_start + tid;
-            smem_off[tid] = (tid < tile_len)
-                ? qsa_tc2_hip_key_off(t, topk_ratio, ratio, ratio_p2, ratio_sh, ratio_mask,
-                                      complete, block_size, bs_p2, bs_sh, bs_mask,
-                                      my_list, block_table, page_stride, row_elems)
-                : 0ull;
-        }
-        __syncthreads();   // also orders the previous tile's PV reads before this K overwrite
+        const unsigned int buf = kv_block & 1u;
+        const unsigned long long* tile_off = smem_off[buf];
 
         // K gather: [kvh][c][col], kv head h at +h*head_dim inside each token.
         for (unsigned int idx = tid; idx < 2u * QTC_BC * QTC_CPR; idx += 128) {
@@ -170,15 +180,15 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
             const unsigned int rem = idx % (QTC_BC * QTC_CPR);
             const unsigned int c = rem / QTC_CPR, col = (rem % QTC_CPR) * 8;
             *((uint4*)&smem_KV[h][c][col]) = (c < tile_len)
-                ? *((const uint4*)&K[smem_off[c] + (unsigned long long)h * head_dim + col])
+                ? *((const uint4*)&K[tile_off[c] + (unsigned long long)h * head_dim + col])
                 : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
         // S = Q K^T: all 4 warps — warp (h, khalf) computes M rows
         // h*16..h*16+15 against the ONE 16-wide key tile of kv head h's K,
-        // over its 8 K-step half. The two halves' partials meet in smem_S:
-        // khalf 0 stores, barrier, khalf 1 accumulates — no atomics.
+        // over its 8 K-step half. The two halves' partials land in disjoint
+        // `smem_S` buffers and are summed by softmax — no mid-QK barrier.
         {
             const unsigned int qk_m = qk_h * 16;
             const unsigned int key_row = lane_lo;
@@ -191,30 +201,25 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
                 __builtin_memcpy(&bb, &smem_KV[qk_h][key_row][k_off], 32);
                 acc_s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_frag[f], bb, acc_s);
             }
-            if (qk_khalf == 0) {
-                #pragma unroll
-                for (int e = 0; e < 8; e++)
-                    smem_S[qk_m + 2 * e + lane_hi][lane_lo] = acc_s[e];
-            }
-            __syncthreads();
-            if (qk_khalf != 0) {
-                #pragma unroll
-                for (int e = 0; e < 8; e++)
-                    smem_S[qk_m + 2 * e + lane_hi][lane_lo] += acc_s[e];
-            }
+            #pragma unroll
+            for (int e = 0; e < 8; e++)
+                smem_S[qk_khalf][qk_m + 2 * e + lane_hi][lane_lo] = acc_s[e];
         }
         __syncthreads();
 
-        // Per-row online softmax (one thread per M row), exactly the base kernel's.
+        // Per-row online softmax (one thread per M row), exactly the base
+        // kernel's, except S is the sum of the two K-half buffers (the same
+        // FP32 pair the old += accumulated — bit-identical). The scaled row
+        // is parked back in `smem_S[0]` for the expf pass.
         if (tid < QTC_BR) {
             const unsigned int rr = tid;
             const bool row_valid = (rr & 15u) < gqa;
             float rmax = -1e30f;
             #pragma unroll
             for (unsigned int c = 0; c < QTC_BC; c++) {
-                float s = smem_S[rr][c] * inv_sqrt_d;
+                float s = (smem_S[0][rr][c] + smem_S[1][rr][c]) * inv_sqrt_d;
                 if (c >= tile_len || !row_valid) s = -1e30f;
-                smem_S[rr][c] = s;
+                smem_S[0][rr][c] = s;
                 rmax = fmaxf(rmax, s);
             }
             const float m_old = smem_ml[rr][0];
@@ -224,7 +229,7 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
             float sum = 0.0f;
             #pragma unroll
             for (unsigned int c = 0; c < QTC_BC; c++) {
-                const float p = __expf(smem_S[rr][c] - m_new);
+                const float p = __expf(smem_S[0][rr][c] - m_new);
                 smem_P[rr][c] = __float2bfloat16(p);
                 sum += p;
             }
@@ -232,14 +237,26 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
             smem_ml[rr][1] = l_old * resc + sum;
             smem_resc[rr] = resc;
         }
+        // Threads idle during softmax precompute the next tile's key offsets.
+        if (tid >= QTC_BR && tid < QTC_BR + QTC_BC && kv_block + 1 < num_kv_blocks) {
+            const unsigned int t2 = tid - QTC_BR;
+            const unsigned int next_start = kv_start + QTC_BC;
+            const unsigned int next_len = min(next_start + QTC_BC, seq_len) - next_start;
+            smem_off[1 - buf][t2] = (t2 < next_len)
+                ? qsa_tc2_hip_key_off(next_start + t2, topk_ratio, ratio, ratio_p2, ratio_sh,
+                                      ratio_mask, complete, block_size, bs_p2, bs_sh, bs_mask,
+                                      my_list, block_table, page_stride, row_elems)
+                : 0ull;
+        }
 
-        // V gather into the same buffer (QK is done: the barrier above covers WAR).
+        // V gather into the same tile's buffer (QK is done: the barrier above
+        // covers WAR on this buffer, and publishes smem_off[1 - buf]).
         for (unsigned int idx = tid; idx < 2u * QTC_BC * QTC_CPR; idx += 128) {
             const unsigned int h = idx / (QTC_BC * QTC_CPR);
             const unsigned int rem = idx % (QTC_BC * QTC_CPR);
             const unsigned int c = rem / QTC_CPR, col = (rem % QTC_CPR) * 8;
             *((uint4*)&smem_KV[h][c][col]) = (c < tile_len)
-                ? *((const uint4*)&V[smem_off[c] + (unsigned long long)h * head_dim + col])
+                ? *((const uint4*)&V[tile_off[c] + (unsigned long long)h * head_dim + col])
                 : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
@@ -273,7 +290,7 @@ extern "C" __global__ __launch_bounds__(128) void qsa_prefill_attn_tc2(
                 acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_o[nt]);
             }
         }
-        // The next iteration's first barrier orders these reads before the next K gather.
+        __syncthreads();   // WAR barrier before next tile's K gather overwrites smem_KV
     }
     __syncthreads();
 
