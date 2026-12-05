@@ -170,7 +170,7 @@ fn production_seam_prepares_then_returns_native_rows_before_generic_serial_dispa
     // (propose_batch admission/fallback gates) stays in ../dflash_head.rs.
     let staged = include_str!("batch_propose.rs");
     let plan = staged.find("packed_query_tokens").unwrap();
-    let upload = staged.find("copy_h2d(&query_bytes").unwrap();
+    let upload = staged.find("copy_h2d_async_retained(&query_bytes").unwrap();
     let embed = staged.find("ops::batched_embed").unwrap();
 
     let stage = staged.find("self.run_batched_layer_stage").unwrap();

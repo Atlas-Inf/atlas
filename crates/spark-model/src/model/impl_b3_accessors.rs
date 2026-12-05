@@ -107,6 +107,12 @@ impl TransformerModel {
         &self.config
     }
 
+    /// Read-only view of the target's padded transposed NVFP4 `lm_head` twin
+    /// for post-construction sharing with the DFlash drafter.
+    pub(crate) fn lm_head_nvfp4_t_ref(&self) -> Option<(crate::weight_map::QuantizedWeight, u32)> {
+        self.lm_head_nvfp4_t
+    }
+
     /// Install a DFlash drafter as the active proposer, replacing whatever
     /// MTP proposer (if any) `TransformerModel::new` built. The target's
     /// hidden-state capture buffer is already allocated when the config's

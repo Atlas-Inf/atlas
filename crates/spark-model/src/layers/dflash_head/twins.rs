@@ -105,6 +105,15 @@ pub struct DflashTwins {
     /// MXFP8 twin of the shared BF16 lm_head (`ATLAS_DFLASH_MXFP8_HEAD=1`,
     /// superseded by the NVFP4 head), up to 32 rows.
     pub lm_head_mx: Option<Mxfp8Weight>,
+    /// CUTLASS SM120 SFB + static `input_scale` for a target NVFP4 `lm_head`
+    /// (`ATLAS_DFLASH_HEAD_CUTLASS_W4A4=1`), used on wide batched proposes (`m >= 32`)
+    /// when `vocab_size` is a multiple of 128.
+    pub lm_head_cutlass: Option<(spark_runtime::cutlass::Nvfp4WeightSfb, f32)>,
+    /// Read-only view of the target's padded transposed NVFP4 `lm_head` twin
+    /// plus its `w4a16_gemm_t` kernel (`ATLAS_DFLASH_HEAD_TGEMM=1`), used on
+    /// wide batched proposes (`m >= 32`) for any vocab (including unaligned
+    /// vocabs like 248077 padded to 248192). Zero extra GPU memory.
+    pub lm_head_nvfp4_t: Option<(QuantizedWeight, u32, spark_runtime::gpu::KernelHandle)>,
     /// NVFP4 twins of `[fc, fused_kv_weight]` (`ATLAS_DFLASH_CTX_NVFP4=1`).
     pub ctx_q4: Option<[QuantizedWeight; 2]>,
     /// `ATLAS_DFLASH_CTX_ASYNC_POS=1`: the context precompute's position
@@ -124,7 +133,7 @@ pub struct LayerMxfp8 {
     pub down_proj: Mxfp8Weight,
 }
 
-fn env_on(name: &str) -> bool {
+pub(super) fn env_on(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
 }
 
@@ -311,67 +320,6 @@ impl BlockDiffusionDraftHead {
             return Ok(());
         }
         self.drafter_dense_gemm(gpu, input, w, out, m, n, k, stream)
-    }
-
-    /// Drafter-owned twin of a BF16 shared lm_head. A target NVFP4 head
-    /// (`lm_head_nvfp4`) already drafts from packed weights, so it gets none.
-    fn install_head_twin(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
-        if self.lm_head_nvfp4.is_some() || self.lm_head_shared.0 == 0 {
-            return Ok(());
-        }
-        let head = DenseWeight {
-            weight: self.lm_head_shared,
-        };
-        let (vocab, h) = (self.vocab_size, self.hidden_size);
-        if env_on("ATLAS_DFLASH_NVFP4_HEAD") {
-            let stream = gpu.default_stream();
-            self.twins.lm_head_q4 = Some(crate::weight_map::quantize_to_nvfp4(
-                &head,
-                vocab,
-                h,
-                gpu,
-                gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?,
-                gpu.kernel(
-                    "quantize_nvfp4",
-                    crate::weight_loader::glm5_mode::weight_quantizer()?,
-                )?,
-                stream,
-            )?);
-            gpu.synchronize(stream)?;
-        } else if env_on("ATLAS_DFLASH_MXFP8_HEAD") {
-            self.twins.lm_head_mx = Some(self.quantize_mxfp8(gpu, &head, vocab, h)?);
-            gpu.synchronize(gpu.default_stream())?;
-        }
-        Ok(())
-    }
-
-    /// Drafter logits `out[rows, vocab] = input[rows, H] · lm_headᵀ` for a
-    /// BF16 shared head: the NVFP4 twin on the tensor-core tiers (32-row
-    /// pieces: the NVFP4 head read twice still beats one BF16 read), else the
-    /// MXFP8 twin (≤32 rows), else the BF16 head.
-    pub(super) fn project_head(
-        &self,
-        gpu: &dyn GpuBackend,
-        input: DevicePtr,
-        out: DevicePtr,
-        rows: u32,
-        stream: u64,
-    ) -> Result<()> {
-        let (vocab, h) = (self.vocab_size as u32, self.hidden_size as u32);
-        if let Some(q4) = self.twins.lm_head_q4.as_ref()
-            && self.nvfp4_rows(gpu, q4, input, out, rows, vocab, h, stream)?
-        {
-            return Ok(());
-        }
-        if let Some(mx) = self.twins.lm_head_mx.as_ref()
-            && self.mxfp8_rows(gpu, mx, input, out, rows, vocab, h, stream)?
-        {
-            return Ok(());
-        }
-        let head = DenseWeight {
-            weight: self.lm_head_shared,
-        };
-        self.drafter_dense_gemm(gpu, input, &head, out, rows, vocab, h, stream)
     }
 
     fn install_mxfp8_layers(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
