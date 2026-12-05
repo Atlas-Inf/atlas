@@ -105,32 +105,10 @@ impl Qwen3AttentionLayer {
         let k_contiguous = ctx.buffers.ssm_qkvz();
         let v_contiguous = k_contiguous.offset(num_tokens * kv_dim * bf16);
         let q_contiguous = ctx.buffers.ssm_deinterleaved();
-        // Defensive memset (audit fix #B2): clear the V region BEFORE the
-        // V-projection GEMM runs. Historical comment on the aliasing math
-        // notes a prior "stale V on chunk-1+" regression when the V GEMM
-        // under-wrote the region. Zeroing first is ~5 µs at 9k tokens and
-        // rules that class of bug out forever.
-        //
-        // Prefix-cache-recompute fix (iteration 4): this memset MUST precede
-        // `prefill_attention_paged_qkv` — that function runs the V GEMM and
-        // writes V to exactly this `v_contiguous` region (paged_qkv.rs).
-        // When the memset ran AFTER the projection it clobbered the
-        // freshly-projected V with zeros, so every chunk-1+/recompute block
-        // got V≡0 written into the paged cache. Validated via the BF16 KV
-        // checksum probe: recompute-suffix `v_ssq=0` vs cache-OFF `v_ssq≠0`
-        // at the first full-attention layer (L3). On the cache-hit recompute
-        // path this produced nondeterministic turn-3 output (zero-V positions
-        // contribute nothing to attention; combined with the partial boundary
-        // block the result diverged run-to-run).
-        ctx.gpu
-            .memset_async(v_contiguous, 0, num_tokens * kv_dim * bf16, stream)?;
-
-        // ── Standard Q/K/V projection (non-MLA models) ──
-        if self.mla.is_none() {
-            self.prefill_attention_paged_qkv(
-                normed, n, h, nkv, hd, q_proj_dim, kv_dim, num_tokens, bf16, ctx, stream,
-            )?;
-        } // end if self.mla.is_none() (standard projection path)
+        // ── Standard Q/K/V projection (MLA returned above) ──
+        self.prefill_attention_paged_qkv(
+            normed, n, h, nkv, hd, q_proj_dim, kv_dim, num_tokens, bf16, ctx, stream,
+        )?;
         // B1 fused K-path: save the post-GEMM RAW K to scratch BEFORE k_norm
         // and RoPE mutate `k_contiguous`. After the existing chain writes
         // (incorrectly-triple-rounded K + correct V) to the paged cache, we
@@ -184,28 +162,6 @@ impl Qwen3AttentionLayer {
                 q_proj_dim as u32,
                 stream,
             )?;
-        } else if let Some(mla_ref) = self.mla.as_ref() {
-            // MLA: swap Q from [nope|rope] to [rope|nope] per head so RoPE rotates correct dims
-            let mla_nope_sz = mla_ref.nope;
-            let mla_rope_sz = mla_ref.rope;
-            for t in 0..num_tokens {
-                for head_idx in 0..nq as usize {
-                    let src = qg_out.offset((t * q_dim + head_idx * hd as usize) * bf16);
-                    let dst = q_contiguous.offset((t * q_dim + head_idx * hd as usize) * bf16);
-                    ctx.gpu.copy_d2d_async(
-                        src.offset(mla_nope_sz * bf16),
-                        dst,
-                        mla_rope_sz * bf16,
-                        stream,
-                    )?;
-                    ctx.gpu.copy_d2d_async(
-                        src,
-                        dst.offset(mla_rope_sz * bf16),
-                        mla_nope_sz * bf16,
-                        stream,
-                    )?;
-                }
-            }
         } else {
             ctx.gpu
                 .copy_d2d_async(qg_out, q_contiguous, num_tokens * q_dim * bf16, stream)?;
@@ -338,9 +294,7 @@ impl Qwen3AttentionLayer {
             .map(|m| m.slot_stacked)
             .or(meta_for_single.map(|m| m.slot))
             .unwrap();
-        if self.mla.is_some() {
-            // MLA: RoPE already applied inside the MLA block to rope portions only.
-        } else if self.rope_disabled {
+        if self.rope_disabled {
             // Nemotron-H: the HF reference applies no rotary embeddings in
             // attention — position lives in the Mamba layers.
         } else if !self.yarn_inv_freq.is_null() {
@@ -359,42 +313,6 @@ impl Qwen3AttentionLayer {
                     .unwrap_or(ctx.config.rotary_dim() as u32),
                 stream,
             )?;
-        } else if let Some(ref mla) = self.mla {
-            // unreachable but keeps the else chain valid
-            if !mla.yarn_inv_freq.is_null() {
-                ops::rope_yarn(
-                    ctx.gpu,
-                    self.rope_yarn_k,
-                    q_contiguous,
-                    k_contiguous,
-                    bmeta_positions,
-                    n,
-                    nq,
-                    nkv,
-                    hd,
-                    ctx.config.rotary_dim() as u32,
-                    mla.yarn_inv_freq,
-                    ctx.config.rope_theta as f32,
-                    stream,
-                )?;
-            } else {
-                ops::rope(
-                    ctx.gpu,
-                    self.rope_k,
-                    q_contiguous,
-                    k_contiguous,
-                    bmeta_positions,
-                    n,
-                    nq,
-                    nkv,
-                    hd,
-                    self.rotary_dim_override
-                        .unwrap_or(ctx.config.rotary_dim() as u32),
-                    self.rope_theta_override
-                        .unwrap_or(ctx.config.rope_theta as f32),
-                    stream,
-                )?;
-            }
         } else if self.rope_proportional && self.rope_proportional_k.0 != 0 {
             let rope_angles = self
                 .rotary_dim_override
@@ -509,7 +427,7 @@ impl Qwen3AttentionLayer {
         // floor region — section 8's paged attention reads the original
         // cached K/V at those positions, which is exactly what we want.
         let wf = kv_write_floor.min(num_tokens);
-        if self.mla.is_none() && wf < num_tokens {
+        if wf < num_tokens {
             self.write_kv_cache(
                 ctx.gpu,
                 k_contiguous.offset(wf * kv_dim * bf16),
