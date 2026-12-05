@@ -427,8 +427,14 @@ impl MtpHead {
             bf16_concat_rows_k: crate::layers::try_kernel(gpu, "residual_add", "bf16_concat_rows"),
             batched_embed_k: crate::layers::try_kernel(gpu, "embed_from_argmax", "batched_embed"),
             argmax_k: gpu.kernel("argmax", "argmax_bf16")?,
+            fast_argmax: super::bf16_fused_moe::resolve_fast_argmax(gpu),
             embed_from_argmax_k: gpu.kernel("embed_from_argmax", "embed_from_argmax")?,
-            draft_token_id_dev: gpu.alloc(4)?,
+            // Slot 0: the deferred draft token; slots 1..=4: the propose
+            // graph's per-draft chain ids.
+            draft_token_id_dev: gpu.alloc(4 * 5)?,
+            chain_slot: std::sync::atomic::AtomicU32::new(0),
+            chain_embed_ready: std::sync::atomic::AtomicBool::new(false),
+            propose_graphs: super::propose_graph::ProposeGraphs::new(),
             last_conf_bits: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             dense_gemv_k,
             dense_gemv_fp8w_k,

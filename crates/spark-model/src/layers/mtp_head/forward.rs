@@ -27,6 +27,26 @@ fn mtp_dbg_l2(gpu: &dyn spark_runtime::gpu::GpuBackend, p: DevicePtr, n: usize) 
 }
 
 impl MtpHead {
+    /// Argmax over `vocab` BF16 logits: the sliced 16-CTA pair when
+    /// `ATLAS_FAST_ARGMAX=1` resolved its kernels, else the single-CTA
+    /// `argmax_bf16`. Both write one u32 to `out`; the sliced pair is
+    /// graph-safe and produces the identical lowest-index max.
+    fn argmax(
+        &self,
+        gpu: &dyn GpuBackend,
+        logits: DevicePtr,
+        out: DevicePtr,
+        vocab: u32,
+        stream: u64,
+    ) -> Result<()> {
+        match &self.fast_argmax {
+            Some(f) => ops::argmax_bf16_sliced(
+                gpu, f.sliced, f.merge, logits, f.partials, out, vocab, stream,
+            ),
+            None => ops::argmax_bf16(gpu, self.argmax_k, logits, out, vocab, stream),
+        }
+    }
+
     /// MTP forward pass for a single token.
     ///
     /// When `draft_embed_target` is `Some(ptr)`, the draft token's embedding
@@ -49,6 +69,7 @@ impl MtpHead {
         stream: u64,
         draft_embed_target: Option<DevicePtr>,
         grammar_bitmask: Option<&[i32]>,
+        graphed: Option<&super::propose_graph::GraphStep>,
     ) -> Result<u32> {
         let h = ctx.config.hidden_size as u32;
         let nq = ctx.config.num_attention_heads as u32;
@@ -60,7 +81,14 @@ impl MtpHead {
         let embed_out = ctx.buffers.ssm_qkvz(); // reuse scratch
         let row_bytes = h as usize * 2;
         let src = self.embed_tokens.weight.offset(token as usize * row_bytes);
-        ctx.gpu.copy_d2d_async(src, embed_out, row_bytes, stream)?;
+        // The propose graph's previous draft already gathered this
+        // draft's embedding into `embed_out` on device.
+        if !self
+            .chain_embed_ready
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            ctx.gpu.copy_d2d_async(src, embed_out, row_bytes, stream)?;
+        }
 
         // 2. RMSNorm embedding and hidden separately
         let normed_embed = ctx.buffers.ssm_deinterleaved();
@@ -252,35 +280,42 @@ impl MtpHead {
             )?;
         }
 
-        // 8. Upload attention metadata for MTP KV cache
+        // 8. Attention metadata for the MTP KV cache. The graphed path reads
+        // a slab the caller already packed + uploaded (`propose_graph`); the
+        // eager path grows the block table and uploads the single slab here.
         let mut kv_cache = self.kv_cache.lock();
         let bs = kv_cache.block_size();
-        let blocks_needed = (state.seq_len / bs) + 1;
-        while state.block_table.len() < blocks_needed {
-            state.block_table.push(kv_cache.alloc_block()?);
-        }
+        let (meta_base, max_blocks) = if let Some(g) = graphed {
+            (g.meta_base, g.max_blocks)
+        } else {
+            let blocks_needed = (state.seq_len / bs) + 1;
+            while state.block_table.len() < blocks_needed {
+                state.block_table.push(kv_cache.alloc_block()?);
+            }
 
-        let meta_base = ctx.buffers.scratch().offset(MTP_META_OFFSET); // after target metadata
-        let max_blocks = state.block_table.len() as u32;
+            let meta_base = ctx.buffers.scratch().offset(MTP_META_OFFSET); // after target metadata
+            let max_blocks = state.block_table.len() as u32;
 
-        // Batch all metadata into a single H2D copy (saves 3 CUDA API calls).
-        let block_idx = state.block_table[state.seq_len / bs];
-        let global_slot = (block_idx as i64) * (bs as i64) + ((state.seq_len % bs) as i64);
-        let actual_seq_len = (state.seq_len + 1) as i32;
+            // Batch all metadata into a single H2D copy (saves 3 CUDA API calls).
+            let block_idx = state.block_table[state.seq_len / bs];
+            let global_slot = (block_idx as i64) * (bs as i64) + ((state.seq_len % bs) as i64);
+            let actual_seq_len = (state.seq_len + 1) as i32;
 
-        // The slab grows with the block table, i.e. with the context length, so
-        // the destination bound is the tail of the shared scratch arena past
-        // `MTP_META_OFFSET`. `pack_mtp_attn_meta` refuses up front rather than
-        // letting a long context write past the arena — this call site had no
-        // bound at all before, while its batched twin `propose_batch` did.
-        let meta_buf = pack_mtp_attn_meta(
-            position as u32,
-            global_slot,
-            actual_seq_len,
-            &state.block_table,
-            ctx.buffers.scratch_bytes().saturating_sub(MTP_META_OFFSET),
-        )?;
-        ctx.gpu.copy_h2d_async(&meta_buf, meta_base, stream)?;
+            // The slab grows with the block table, i.e. with the context length, so
+            // the destination bound is the tail of the shared scratch arena past
+            // `MTP_META_OFFSET`. `pack_mtp_attn_meta` refuses up front rather than
+            // letting a long context write past the arena — this call site had no
+            // bound at all before, while its batched twin `propose_batch` did.
+            let meta_buf = pack_mtp_attn_meta(
+                position as u32,
+                global_slot,
+                actual_seq_len,
+                &state.block_table,
+                ctx.buffers.scratch_bytes().saturating_sub(MTP_META_OFFSET),
+            )?;
+            ctx.gpu.copy_h2d_async(&meta_buf, meta_base, stream)?;
+            (meta_base, max_blocks)
+        };
 
         // RoPE
         ops::rope(
@@ -671,8 +706,32 @@ impl MtpHead {
                 best_tok
             }
         } else {
-            ops::argmax_bf16(ctx.gpu, self.argmax_k, logits, out_ptr, v, stream)?;
-            if let Some(embed_target) = draft_embed_target {
+            self.argmax(ctx.gpu, logits, out_ptr, v, stream)?;
+            let chain = self.chain_slot.load(std::sync::atomic::Ordering::Relaxed);
+            if chain != 0 && draft_embed_target.is_none() {
+                // Propose-graph device chain: no readback here. The draft id
+                // goes to its chain slot; a draft that is not the last also
+                // gathers the next draft's input embedding into the scratch
+                // the next `forward_one` embeds into. `propose_graphed` reads
+                // every slot back with one copy after the last draft.
+                let i = (chain & !super::CHAIN_LAST) as usize - 1;
+                let slot = self.draft_token_id_dev.offset(4 * (1 + i));
+                if chain & super::CHAIN_LAST != 0 {
+                    ctx.gpu.copy_d2d_async(out_ptr, slot, 4, stream)?;
+                } else {
+                    ops::embed_from_argmax(
+                        ctx.gpu,
+                        self.embed_from_argmax_k,
+                        out_ptr,
+                        self.embed_tokens.weight,
+                        ctx.buffers.ssm_qkvz(),
+                        slot,
+                        h,
+                        stream,
+                    )?;
+                }
+                0u32
+            } else if let Some(embed_target) = draft_embed_target {
                 // GPU-side embedding: write draft embedding to verify input buffer
                 // and token ID to deferred readback buffer. No D2H sync needed.
                 ops::embed_from_argmax(
@@ -696,10 +755,12 @@ impl MtpHead {
             }
         };
 
-        state.seq_len += 1;
-        // Pair-key bookkeeping (ATLAS_MTP_CATCHUP gap detection): this call
-        // wrote the pair for sequence key `position - 1` at the row above.
-        state.last_pair_key = Some(position.saturating_sub(1));
+        if graphed.is_none() {
+            state.seq_len += 1;
+            // Pair-key bookkeeping (ATLAS_MTP_CATCHUP gap detection): this call
+            // wrote the pair for sequence key `position - 1` at the row above.
+            state.last_pair_key = Some(position.saturating_sub(1));
+        }
         Ok(token_id)
     }
 }

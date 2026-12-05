@@ -299,6 +299,8 @@ mod tree_verify;
 // Shared harness for the oracle-parity tests, split for the 500-LoC cap.
 #[path = "ops/dflash2_selector_build.rs"]
 mod dflash2_selector_build;
+#[path = "ops/fast_argmax.rs"]
+mod fast_argmax;
 #[cfg(test)]
 #[path = "ops/grammar_bitmask_tests.rs"]
 mod grammar_bitmask_tests;
@@ -359,6 +361,7 @@ pub use dp4a::*;
 pub use embeddings::*;
 pub use exl3_coopmk::*;
 pub use exl3_ops::*;
+pub use fast_argmax::*;
 pub use fp8_gemv_batch::*;
 pub use fp8_gemv_rows::*;
 pub use fp8_moe::*;

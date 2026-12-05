@@ -40,6 +40,15 @@ pub(super) const MTP_CATCHUP_RING_ROWS: usize = 512;
 pub(super) const EP_CMD_BUF_BYTES: usize = 256;
 pub(super) const EP_MIN_STRIDE: usize = 64;
 
+/// `ATLAS_FAST_ARGMAX` handles: the 16-CTA `argmax_bf16_sliced` plus its
+/// 1-CTA merge, and the 128 B buffer of the 16 (value, index) partials.
+#[derive(Debug)]
+pub(super) struct FastArgmax {
+    pub(super) sliced: KernelHandle,
+    pub(super) merge: KernelHandle,
+    pub(super) partials: DevicePtr,
+}
+
 pub struct TransformerModel {
     pub(super) config: ModelConfig,
     /// Which GEMM implementation each projection takes, resolved from the
@@ -192,6 +201,9 @@ pub struct TransformerModel {
     /// Batched argmax (one block per row). 0 when the kernel set lacks it.
     pub(super) argmax_batch_kernel: KernelHandle,
     pub(super) argmax_logits_kernel: KernelHandle, // FP32 argmax for logits
+    /// The sliced argmax pair, `Some` under `ATLAS_FAST_ARGMAX=1` when the
+    /// target ships it.
+    pub(super) fast_argmax: Option<FastArgmax>,
     pub(super) batched_embed_kernel: KernelHandle,
     pub(super) fill_slots_kernel: KernelHandle,
     /// Cached CUDA graph for single-sequence decode (layer loop + norm + LM head).

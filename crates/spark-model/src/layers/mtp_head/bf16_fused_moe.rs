@@ -4,9 +4,11 @@
 //! `new.rs` for the 500-LoC cap).
 
 use anyhow::Result;
-use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
-use super::{MtpHead, MtpQuantization, ProjectionWeight};
+use spark_runtime::gpu::KernelHandle;
+
+use super::{MtpBf16FusedMoe, MtpFastArgmax, MtpHead, MtpQuantization, ProjectionWeight};
 
 impl MtpHead {
     /// The fused BF16 MoE for a BF16 head (`ATLAS_MTP_BF16_FUSED_MOE=0`
@@ -86,12 +88,29 @@ impl MtpHead {
     }
 }
 
-/// See `MtpHead::moe_bf16_fused`.
-#[derive(Clone, Copy)]
-pub(super) struct MtpBf16FusedMoe {
-    pub(super) gate_ptrs: DevicePtr,
-    pub(super) up_ptrs: DevicePtr,
-    pub(super) down_ptrs: DevicePtr,
-    pub(super) gate_up_k: KernelHandle,
-    pub(super) silu_down_k: KernelHandle,
+pub(super) fn resolve_fast_argmax(gpu: &dyn GpuBackend) -> Option<MtpFastArgmax> {
+    if std::env::var("ATLAS_FAST_ARGMAX").ok().as_deref() == Some("1") {
+        let sliced = gpu
+            .kernel("argmax", "argmax_bf16_sliced")
+            .unwrap_or(KernelHandle(0));
+        let merge = gpu
+            .kernel("argmax", "argmax_bf16_sliced_merge")
+            .unwrap_or(KernelHandle(0));
+        match gpu.alloc(128) {
+            Ok(partials) if sliced.0 != 0 && merge.0 != 0 => {
+                tracing::info!("ATLAS_FAST_ARGMAX=1: 16-CTA sliced argmax for the MTP head");
+                Some(MtpFastArgmax {
+                    sliced,
+                    merge,
+                    partials,
+                })
+            }
+            _ => {
+                tracing::warn!("ATLAS_FAST_ARGMAX=1 ignored: target lacks argmax_bf16_sliced");
+                None
+            }
+        }
+    } else {
+        None
+    }
 }
