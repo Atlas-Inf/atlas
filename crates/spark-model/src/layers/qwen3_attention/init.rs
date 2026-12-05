@@ -177,6 +177,7 @@ impl Qwen3AttentionLayer {
             k_weight: k_nvfp4.map(QuantWeight::Nvfp4),
             v_weight: v_nvfp4.map(QuantWeight::Nvfp4),
             o_weight: None,
+            fp8w_decode_only: false,
             o_dense_bf16: None,
             mx8_rt: None,
             mla: None,

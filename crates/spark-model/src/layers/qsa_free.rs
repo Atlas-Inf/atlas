@@ -202,3 +202,43 @@ impl QsaIndexer {
 #[cfg(test)]
 #[path = "qsa_free_tests.rs"]
 pub(super) mod tests;
+
+/// `ATLAS_QWEN4EXP_PREFILL_PROF=1` stage clock for `prefill_select`: sync +
+/// µs log at `rows >= 2000`, the first 30 calls (each mark syncs — not for
+/// serving).
+pub(super) fn qsa_prof_start(
+    rows: usize,
+    gpu: &dyn GpuBackend,
+    stream: u64,
+) -> Result<Option<std::time::Instant>> {
+    static LEFT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(30);
+    if rows < 2000
+        || std::env::var("ATLAS_QWEN4EXP_PREFILL_PROF").as_deref() != Ok("1")
+        || LEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) <= 0
+    {
+        return Ok(None);
+    }
+    gpu.synchronize(stream)?;
+    Ok(Some(std::time::Instant::now()))
+}
+
+/// One mark of the `qsa_prof_start` clock: `qsa-prefill T={rows} [{name}]`.
+pub(super) fn qsa_prof_mark(
+    t: &std::cell::Cell<Option<std::time::Instant>>,
+    gpu: &dyn GpuBackend,
+    stream: u64,
+    rows: usize,
+    name: &str,
+) -> Result<()> {
+    if let Some(t0) = t.get() {
+        gpu.synchronize(stream)?;
+        tracing::info!(
+            "qsa-prefill T={} [{}]: {}us",
+            rows,
+            name,
+            t0.elapsed().as_micros()
+        );
+        t.set(Some(std::time::Instant::now()));
+    }
+    Ok(())
+}

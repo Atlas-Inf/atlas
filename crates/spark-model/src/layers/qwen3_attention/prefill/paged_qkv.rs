@@ -193,6 +193,9 @@ impl Qwen3AttentionLayer {
             ),
         };
 
+        // ATLAS_QWEN4EXP_FP8_QSA: the FP8 copy is a decode weight — hide it
+        // from every arm below so prefill keeps the BF16 GEMMs.
+        let weight_opt = weight_opt.filter(|_| !self.fp8w_decode_only);
         // ATLAS_QWEN4EXP_PREFILL_BF16_PROJ: BF16 at decode's weight values,
         // on the pass's row-invariant k-chain.
         if crate::layers::ops::qwen4exp_rowinv::active()

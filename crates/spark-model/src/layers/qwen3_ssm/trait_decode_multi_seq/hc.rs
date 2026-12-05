@@ -125,14 +125,16 @@ impl Qwen3SsmLayer {
             ple.forward_seqs(&mut rows, streams, ctx, stream)?;
         }
 
-        // ATLAS_QWEN4EXP_BATCH_PROF=1: per-stage wall clock at n >= 4, the
-        // first 240 layer calls (each mark syncs — not for serving).
+        // ATLAS_QWEN4EXP_BATCH_PROF=1: per-stage wall clock at n >= 4 —
+        // 150 calls each at n <= 4 and n > 4 (each mark syncs — not for serving).
         static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static PROF_LEFT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(240);
+        static REM_4: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(150);
+        static REM_8: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(150);
+        let rem = if n <= 4 { &REM_4 } else { &REM_8 };
         let prof = n >= 4
             && *PROF
                 .get_or_init(|| std::env::var("ATLAS_QWEN4EXP_BATCH_PROF").as_deref() == Ok("1"))
-            && PROF_LEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
+            && rem.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
         let mut t = if prof {
             ctx.gpu.synchronize(stream).ok();
             Some(std::time::Instant::now())
