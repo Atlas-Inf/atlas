@@ -30,6 +30,7 @@ if ! "$V/bin/python" -c "import torch, transformers, kernels" 2>/dev/null; then
   tail -3 "$OUT/pip.log"
 fi
 PY=$V/bin/python
+"$PY" -c "import tiktoken" 2>/dev/null || "$V/bin/pip" install -q tiktoken >>"$OUT/pip.log" 2>&1
 log "$($PY -c 'import torch,transformers,kernels,triton;print("torch",torch.__version__,"hip",torch.version.hip,"arch",torch.cuda.get_device_properties(0).gcnArchName,"transformers",transformers.__version__,"kernels",kernels.__version__,"triton",triton.__version__)' 2>&1 | tail -1)"
 $PY -m pip freeze 2>/dev/null | grep -i -E "^(torch|triton|kernels|transformers|accelerate|huggingface|hf.xet|safetensors|flash)" | tee -a "$RES"
 
