@@ -206,6 +206,15 @@ impl MoeLayer {
         let mut t0 = if ctx.profile {
             ctx.gpu.synchronize(stream)?;
             Some(std::time::Instant::now())
+        } else if num_tokens >= 2000
+            && std::env::var("ATLAS_QWEN4EXP_PREFILL_PROF").as_deref() == Ok("1")
+            && {
+                static L: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(30);
+                L.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0
+            }
+        {
+            ctx.gpu.synchronize(stream)?;
+            Some(std::time::Instant::now())
         } else {
             None
         };

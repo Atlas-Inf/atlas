@@ -35,6 +35,11 @@ __device__ __forceinline__ v8f atlas_wmma_bf16_w32(v16bf a, v16bf b, v8f c) {
 #endif
 
 #define K_DIM 128
+// +8 halves (+4 floats) of row padding: 128*2 B rows alias every bank (0 mod
+// 128 B), 136*2 B rows stride banks by 16 B — kills the 16-way conflicts.
+#define K_DIMP (K_DIM + 8)
+#define V_DIMP (V_DIM + 8)
+#define CHUNKP (CHUNK + 4)
 #define V_DIM 128
 #define CHUNK 64
 // Floor for the linear gate before log-space cumsum — see the gb10 source;
@@ -126,15 +131,15 @@ gated_delta_rule_recompute_wu(
 
     extern __shared__ char smem_raw[];
     __nv_bfloat16* sk = (__nv_bfloat16*)smem_raw;       // [CHUNK*K_DIM] bf16
-    float* kk = (float*)(sk + CHUNK * K_DIM);           // [CHUNK*CHUNK] f32 Gram
+    float* kk = (float*)(sk + CHUNK * K_DIMP);           // [CHUNK*CHUNK] f32 Gram
     float* L = kk;                                     // aliased strict-lower (see gb10)
-    float* gc = L + CHUNK * CHUNK;                      // [CHUNK]
+    float* gc = L + CHUNK * CHUNKP;                      // [CHUNK]
 
 #ifdef GDN_VEC_STAGE
     if (k_dim == K_DIM && (((unsigned long long)(key + kh * k_dim)) & 15ull) == 0 && qk_stride % 8 == 0) {
         for (unsigned int e = tid; e < CHUNK * K_DIM / 8; e += blockDim.x) {
             unsigned int i = (e * 8) / K_DIM, j = (e * 8) % K_DIM;
-            ((uint4*)sk)[e] = (i < ce)
+            *(uint4*)&sk[i * K_DIMP + j] = (i < ce)
                 ? *(const uint4*)&key[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + j]
                 : make_uint4(0, 0, 0, 0);
         }
@@ -142,7 +147,7 @@ gated_delta_rule_recompute_wu(
 #endif
     for (unsigned int idx = tid; idx < CHUNK * k_dim; idx += blockDim.x) {
         unsigned int i = idx / k_dim, j = idx % k_dim;
-        sk[i * K_DIM + j] = (i < ce)
+        sk[i * K_DIMP + j] = (i < ce)
             ? key[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + j]
             : __float2bfloat16(0.0f);
     }
@@ -183,13 +188,13 @@ gated_delta_rule_recompute_wu(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                __builtin_memcpy(&a, &sk[(tr + (lane & 15)) * K_DIM + kb], 32);
-                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIM + kb], 32);
+                __builtin_memcpy(&a, &sk[(tr + (lane & 15)) * K_DIMP + kb], 32);
+                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIMP + kb], 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++)
-                kk[(tr + 2 * e + (lane >> 4)) * CHUNK + tc + (lane & 15)] = acc[e];
+                kk[(tr + 2 * e + (lane >> 4)) * CHUNKP + tc + (lane & 15)] = acc[e];
         }
     }
     __syncthreads();
@@ -199,7 +204,7 @@ gated_delta_rule_recompute_wu(
         unsigned int i = p / CHUNK, l = p % CHUNK;
         if (i < ce && l < i) {
             float bi = beta[(unsigned long long)(cs + i) * gb_stride + vh];
-            L[i * CHUNK + l] = bi * expf(gc[i] - gc[l]) * kk[l * CHUNK + i];
+            L[i * CHUNKP + l] = bi * expf(gc[i] - gc[l]) * kk[l * CHUNKP + i];
         }
     }
     __syncthreads();
@@ -228,7 +233,7 @@ gated_delta_rule_recompute_wu(
                 float x = acc[jb + r];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (q < r) x -= L[(jb + r) * CHUNK + jb + q] * xb[q];
+                    if (q < r) x -= L[(jb + r) * CHUNKP + jb + q] * xb[q];
                 }
                 xb[r] = x;
                 acc[jb + r] = x;
@@ -240,7 +245,7 @@ gated_delta_rule_recompute_wu(
                 float a = acc[i];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (jb + q < ce) a -= L[i * CHUNK + jb + q] * xb[q];
+                    if (jb + q < ce) a -= L[i * CHUNKP + jb + q] * xb[q];
                 }
                 acc[i] = a;
             }
@@ -253,7 +258,7 @@ gated_delta_rule_recompute_wu(
         for (unsigned int i = 0; i < CHUNK; i++) {
             if (i < ce) {
                 float bi = beta[(unsigned long long)(cs + i) * gb_stride + vh];
-                acc[i] = bi * expf(gc[i]) * (float)sk[i * K_DIM + wtid];
+                acc[i] = bi * expf(gc[i]) * (float)sk[i * K_DIMP + wtid];
             }
         }
         #pragma unroll
@@ -266,7 +271,7 @@ gated_delta_rule_recompute_wu(
                 float x = acc[jb + r];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (q < r) x -= L[(jb + r) * CHUNK + jb + q] * xb[q];
+                    if (q < r) x -= L[(jb + r) * CHUNKP + jb + q] * xb[q];
                 }
                 xb[r] = x;
                 acc[jb + r] = x;
@@ -278,7 +283,7 @@ gated_delta_rule_recompute_wu(
                 float a = acc[i];
                 #pragma unroll
                 for (unsigned int q = 0; q < RL_BLK; q++) {
-                    if (jb + q < ce) a -= L[i * CHUNK + jb + q] * xb[q];
+                    if (jb + q < ce) a -= L[i * CHUNKP + jb + q] * xb[q];
                 }
                 acc[i] = a;
             }
@@ -560,9 +565,9 @@ gated_delta_rule_chunk_fwd_o(
 
     extern __shared__ char smem_raw[];
     __nv_bfloat16* sq = (__nv_bfloat16*)smem_raw;          // [CHUNK*K_DIM]
-    __nv_bfloat16* sk = sq + CHUNK * K_DIM;                // [CHUNK*K_DIM]
-    float* kq = (float*)(sk + CHUNK * K_DIM);              // [CHUNK*CHUNK] f32
-    float* gc = kq + CHUNK * CHUNK;                        // [CHUNK]
+    __nv_bfloat16* sk = sq + CHUNK * K_DIMP;                // [CHUNK*K_DIM]
+    float* kq = (float*)(sk + CHUNK * K_DIMP);              // [CHUNK*CHUNK] f32
+    float* gc = kq + CHUNK * CHUNKP;                        // [CHUNK]
     float* egc = gc + CHUNK;                               // [CHUNK]
 
 #ifdef GDN_VEC_STAGE
@@ -572,11 +577,11 @@ gated_delta_rule_chunk_fwd_o(
             unsigned int i = (e * 8) / K_DIM, j = (e * 8) % K_DIM;
             if (i < ce) {
                 unsigned long long off = (unsigned long long)(cs + i) * qk_stride + kh * k_dim + j;
-                ((uint4*)sq)[e] = *(const uint4*)&query[off];
-                ((uint4*)sk)[e] = *(const uint4*)&key[off];
+                *(uint4*)&sq[i * K_DIMP + j] = *(const uint4*)&query[off];
+                *(uint4*)&sk[i * K_DIMP + j] = *(const uint4*)&key[off];
             } else {
-                ((uint4*)sq)[e] = make_uint4(0, 0, 0, 0);
-                ((uint4*)sk)[e] = make_uint4(0, 0, 0, 0);
+                *(uint4*)&sq[i * K_DIMP + j] = make_uint4(0, 0, 0, 0);
+                *(uint4*)&sk[i * K_DIMP + j] = make_uint4(0, 0, 0, 0);
             }
         }
     } else
@@ -585,11 +590,11 @@ gated_delta_rule_chunk_fwd_o(
         unsigned int i = idx / k_dim, j = idx % k_dim;
         if (i < ce) {
             unsigned long long off = (unsigned long long)(cs + i) * qk_stride + kh * k_dim + j;
-            sq[i * K_DIM + j] = query[off];
-            sk[i * K_DIM + j] = key[off];
+            sq[i * K_DIMP + j] = query[off];
+            sk[i * K_DIMP + j] = key[off];
         } else {
-            sq[i * K_DIM + j] = __float2bfloat16(0.0f);
-            sk[i * K_DIM + j] = __float2bfloat16(0.0f);
+            sq[i * K_DIMP + j] = __float2bfloat16(0.0f);
+            sk[i * K_DIMP + j] = __float2bfloat16(0.0f);
         }
     }
     for (unsigned int i = tid; i < ce; i += blockDim.x) {
@@ -610,15 +615,15 @@ gated_delta_rule_chunk_fwd_o(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                __builtin_memcpy(&a, &sq[(tr + (lane & 15)) * K_DIM + kb], 32);
-                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIM + kb], 32);
+                __builtin_memcpy(&a, &sq[(tr + (lane & 15)) * K_DIMP + kb], 32);
+                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIMP + kb], 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++) {
                 const unsigned int r = tr + 2 * e + (lane >> 4);
                 const unsigned int cl = tc + (lane & 15);
-                kq[r * CHUNK + cl] =
+                kq[r * CHUNKP + cl] =
                     (r < ce && cl <= r) ? expf(gc[r] - gc[cl]) * acc[e] : 0.0f;
             }
         }
@@ -642,10 +647,10 @@ gated_delta_rule_chunk_fwd_o(
             if (fast_S) {
                 const uint4* src = (const uint4*)(Sb + khalf * 64 * V_DIM);
                 for (unsigned int e = tid; e < 64 * V_DIM / 8; e += blockDim.x)
-                    ((uint4*)s_S)[e] = src[e];
+                    *(uint4*)&s_S[((e * 8) / V_DIM) * V_DIMP + (e * 8) % V_DIM] = src[e];
             } else {
                 for (unsigned int e = tid; e < 64 * V_DIM; e += blockDim.x)
-                    s_S[e] = Sb[khalf * 64 * V_DIM + e];
+                    s_S[(e / V_DIM) * V_DIMP + (e % V_DIM)] = Sb[khalf * 64 * V_DIM + e];
             }
             __syncthreads();
             #pragma unroll
@@ -655,12 +660,12 @@ gated_delta_rule_chunk_fwd_o(
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
                     braw[k] = __bfloat16_as_ushort(
-                        s_S[(kb + k) * V_DIM + tc + (lane & 15)]);
+                        s_S[(kb + k) * V_DIMP + tc + (lane & 15)]);
                 __builtin_memcpy(&bfrag, braw, 32);
                 v16bf a;
-                __builtin_memcpy(&a, &sq[(tr0 + (lane & 15)) * K_DIM + khalf * 64 + kb], 32);
+                __builtin_memcpy(&a, &sq[(tr0 + (lane & 15)) * K_DIMP + khalf * 64 + kb], 32);
                 acc_o1[0] = atlas_wmma_bf16_w32(a, bfrag, acc_o1[0]);
-                __builtin_memcpy(&a, &sq[(tr0 + 32 + (lane & 15)) * K_DIM + khalf * 64 + kb], 32);
+                __builtin_memcpy(&a, &sq[(tr0 + 32 + (lane & 15)) * K_DIMP + khalf * 64 + kb], 32);
                 acc_o1[1] = atlas_wmma_bf16_w32(a, bfrag, acc_o1[1]);
             }
             __syncthreads();
@@ -680,13 +685,12 @@ gated_delta_rule_chunk_fwd_o(
         const __nv_bfloat16* uc = uc_in + base * CHUNK * V_DIM;
         if (v_dim == V_DIM && ((((unsigned long long)uc) & 15ull) == 0)) {
             for (unsigned int e = tid; e < CHUNK * V_DIM / 8; e += blockDim.x)
-                ((uint4*)s_uc)[e] = ((e * 8) / V_DIM < ce)
-                    ? ((const uint4*)uc)[e]
-                    : make_uint4(0, 0, 0, 0);
+                *(uint4*)&s_uc[((e * 8) / V_DIM) * V_DIMP + (e * 8) % V_DIM] =
+                    ((e * 8) / V_DIM < ce) ? ((const uint4*)uc)[e] : make_uint4(0, 0, 0, 0);
         } else {
             for (unsigned int e = tid; e < CHUNK * v_dim; e += blockDim.x) {
                 const unsigned int i = e / v_dim;
-                s_uc[i * V_DIM + (e % v_dim)] =
+                s_uc[i * V_DIMP + (e % v_dim)] =
                     (i < ce) ? uc[i * v_dim + (e % v_dim)] : __float2bfloat16(0.0f);
             }
         }
@@ -701,11 +705,11 @@ gated_delta_rule_chunk_fwd_o(
                 v16bf a, bfrag;
                 #pragma unroll
                 for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)kq[(tr + (lane & 15)) * CHUNK + kb + i];
+                    a[i] = (__bf16)kq[(tr + (lane & 15)) * CHUNKP + kb + i];
                 unsigned short braw[16];
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
-                    braw[k] = __bfloat16_as_ushort(s_uc[(kb + k) * V_DIM + tc + (lane & 15)]);
+                    braw[k] = __bfloat16_as_ushort(s_uc[(kb + k) * V_DIMP + tc + (lane & 15)]);
                 __builtin_memcpy(&bfrag, braw, 32);
                 acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }

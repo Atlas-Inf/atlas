@@ -80,13 +80,19 @@ pub fn gdn_prefill_fla(
     let (kd, vd) = (k_dim, v_dim);
     // smem byte sizes — identical formulas to the GATE-B example (validated).
     // L aliases the kk Gram (disjoint triangles) — one C*C*4 buffer, not two.
-    let smem_wu = C * kd * 2 + C * C * 4 + C * 4;
+    // gfx1151 pads sk rows +8 halves and the Gram +4 floats (136*2 B / 68*4 B
+    // rows break the 128 B bank alias that cost 16-way conflicts).
+    let smem_wu = if cfg!(atlas_scale) || cfg!(atlas_hip) {
+        C * (kd + 8) * 2 + C * (C + 4) * 4 + C * 4
+    } else {
+        C * kd * 2 + C * C * 4 + C * 4
+    };
     let smem_dh = 2 * (C * (2 * kd + vd) * 2) + 2 * C * 4 + 2 * (C + 1) * 4;
     // The gfx1151 fwd_o port drops the S_c staging (32KB bf16) and the ucb copy
     // (16KB) — both are read from global — keeping sq + sk/o1 + kq + gc/egc ≈
     // 48.5KB, under RDNA3.5's 64KB LDS cap. The full layout would fail to launch.
-    let smem_fo = if cfg!(atlas_scale) {
-        C * kd * 2 + C * kd * 2 + C * C * 4 + 2 * C * 4
+    let smem_fo = if cfg!(atlas_scale) || cfg!(atlas_hip) {
+        C * (kd + 8) * 2 + C * (kd + 8) * 2 + C * (C + 4) * 4 + 2 * C * 4
     } else {
         C * kd * 2 + C * kd * 2 + C * C * 4 + C * vd * 2 + kd * vd * 2 + 2 * C * 4
     };

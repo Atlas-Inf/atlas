@@ -23,9 +23,10 @@ const HC_V_TWIN_MIN: u32 = 5;
 /// Tokens the row-grouped `_vec_rows` twins take in one launch (HC_V_ROWS_MAX).
 pub(super) const HC_V_ROWS_MAX: u32 = 32;
 const HC_V_DOWN_CPT: u32 = 2; // chains per thread
-// The `_fp8` twins keep the BF16 kernels' 2-weights-per-lane geometry
-// (ushort loads; CPT = 8 only filled 8 CTAs and spilled acc[8][8]).
-const HC_V_DOWN_CPT_FP8: u32 = 2;
+// The `_fp8` twins load 4 fp8 bytes per lane (uint32, a full 128 B wave
+// sector) and run block = 64: rows * 8 threads = 33 CTAs fill all CUs.
+const HC_V_DOWN_CPT_FP8: u32 = 4;
+const HC_V_DOWN_BLOCK_FP8: u32 = 64;
 // `hc_pre_down_vec_wide` (ATLAS_QWEN4EXP_HC_WIDE): its HC_V_WIDE_* defines.
 const HC_V_WIDE_G: u32 = 8;
 const HC_V_WIDE_DOWN_CPT: u32 = 4;
@@ -211,17 +212,21 @@ pub(super) fn hc_pre_vec(
     }
     // `inj_out` NULL is the model-level head: no injection rows.
     let rows = rank + if inj_out.is_null() { 0 } else { hc_mult };
-    let (cpt, down_groups) = if wide {
-        (HC_V_WIDE_DOWN_CPT, num_tokens.div_ceil(HC_V_WIDE_G))
+    let (cpt, down_groups, down_block) = if wide {
+        (
+            HC_V_WIDE_DOWN_CPT,
+            num_tokens.div_ceil(HC_V_WIDE_G),
+            HC_V_DOWN_BLOCK,
+        )
     } else if fp8_arm {
-        (HC_V_DOWN_CPT_FP8, groups)
+        (HC_V_DOWN_CPT_FP8, groups, HC_V_DOWN_BLOCK_FP8)
     } else {
-        (HC_V_DOWN_CPT, groups)
+        (HC_V_DOWN_CPT, groups, HC_V_DOWN_BLOCK)
     };
     let down_threads = rows * (32 / cpt);
     let down_launch = KernelLaunch::new(gpu, k_down)
-        .grid([down_threads.div_ceil(HC_V_DOWN_BLOCK), down_groups, 1])
-        .block([HC_V_DOWN_BLOCK, 1, 1])
+        .grid([down_threads.div_ceil(down_block), down_groups, 1])
+        .block([down_block, 1, 1])
         .arg_ptr(normed);
     let down_launch = if fp8_arm {
         down_launch.arg_ptr(w.down_fp8_w).arg_ptr(w.down_fp8_scale)
