@@ -133,11 +133,12 @@ impl Qwen3AttentionLayer {
         input: DevicePtr,
         out: DevicePtr,
         m: u32,
+        reuse_input: bool,
         stream: u64,
     ) -> Option<Result<()>> {
         self.try_mx8(ctx, weight, input, out, m as usize, false, stream)
             .or_else(|| self.try_q2_prefill(ctx, weight, input, out, m, stream))
-            .or_else(|| self.try_fp8_bf16mma(ctx, weight, input, out, m, stream))
+            .or_else(|| self.try_fp8_bf16mma(ctx, weight, input, out, m, reuse_input, stream))
     }
 
     /// Arm the collapse that writes rows `[row0, row0 + rows)` of `x`

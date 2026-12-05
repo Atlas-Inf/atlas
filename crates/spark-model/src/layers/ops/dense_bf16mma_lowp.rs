@@ -163,6 +163,9 @@ pub struct LowpArgs {
     pub group: u16,
     pub codes: DevicePtr,
     pub scales: DevicePtr,
+    /// Reuse activations already quantized into `codes`/`scales` on this
+    /// stream. Only call-site-proven producer/consumer chains may set this.
+    pub reuse_input: bool,
 }
 
 /// The MX handoff's K granularity: its scales stage eight 64-K stages at a time.
@@ -317,9 +320,19 @@ impl DenseBf16mma {
             && !lowp.scales.is_null()
     }
 
-    /// Quantizes `input[m, k]` per token into the scratch: NVFP4 codes +
-    /// block scales, or E4M3 codes; returns the per-token scale pointer
+    /// Per-token scale pointer for a quantized `[m, k]` activation scratch
     /// (after the block scales, 16-byte aligned).
+    pub(super) fn token_scales(nvfp4: bool, lowp: &LowpArgs, [m, k]: [u32; 2]) -> DevicePtr {
+        let block_scales = if nvfp4 {
+            m as usize * (k as usize / 16)
+        } else {
+            0
+        };
+        lowp.scales.offset(block_scales.next_multiple_of(16))
+    }
+
+    /// Quantizes `input[m, k]` per token into the scratch: NVFP4 codes +
+    /// block scales, or E4M3 codes; returns the per-token scale pointer.
     pub(super) fn quantize(
         &self,
         gpu: &dyn GpuBackend,
@@ -328,14 +341,15 @@ impl DenseBf16mma {
         input: DevicePtr,
         lowp: &LowpArgs,
         [m, k]: [u32; 2],
+        static_scale: f32,
         stream: u64,
     ) -> Result<DevicePtr> {
-        let (kernel, block_scales) = match (nvfp4, tiled) {
-            (true, false) => (self.quant_nvfp4, m as usize * (k as usize / 16)),
-            (true, true) => (self.quant_nvfp4_kt, m as usize * (k as usize / 16)),
-            (false, _) => (self.quant_fp8, 0),
+        let kernel = match (nvfp4, tiled) {
+            (true, false) => self.quant_nvfp4,
+            (true, true) => self.quant_nvfp4_kt,
+            (false, _) => self.quant_fp8,
         };
-        let token_scales = lowp.scales.offset(block_scales.next_multiple_of(16));
+        let token_scales = Self::token_scales(nvfp4, lowp, [m, k]);
         let launch = KernelLaunch::new(gpu, kernel)
             .grid([m, 1, 1])
             .block([256, 1, 1])
@@ -346,8 +360,12 @@ impl DenseBf16mma {
             false => launch,
         };
         let launch = launch.arg_ptr(token_scales).arg_u32(k);
-        match nvfp4 && tiled {
-            true => launch.arg_u32(m).launch(stream)?,
+        let launch = match nvfp4 && tiled {
+            true => launch.arg_u32(m),
+            false => launch,
+        };
+        match nvfp4 {
+            true => launch.arg_f32(static_scale).launch(stream)?,
             false => launch.launch(stream)?,
         }
         Ok(token_scales)
@@ -385,6 +403,9 @@ impl DenseBf16mma {
         }
     }
 }
+
+#[path = "dense_bf16mma_static_scale.rs"]
+pub(super) mod static_scale;
 
 #[cfg(test)]
 mod tests {

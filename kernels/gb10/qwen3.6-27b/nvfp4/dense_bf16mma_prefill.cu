@@ -1014,7 +1014,7 @@ dense_w8a8_fp8(const unsigned char* __restrict__ aq, const float* __restrict__ a
 
 // Loads this thread's blocks of row x; returns the row's amax (all threads).
 __device__ __forceinline__ float dl_load_row(const __nv_bfloat16* __restrict__ x, unsigned int K, uint4 (&v)[DL_QB][2],
-                                             float (&bmax)[DL_QB]) {
+                                             float (&bmax)[DL_QB], bool need_amax) {
     __shared__ float red[8];
     float am = 0.0f;
     #pragma unroll
@@ -1033,6 +1033,7 @@ __device__ __forceinline__ float dl_load_row(const __nv_bfloat16* __restrict__ x
             am = fmaxf(am, bmax[i]);
         }
     }
+    if (!need_amax) return 0.0f;
     #pragma unroll
     for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = am;
@@ -1050,13 +1051,16 @@ __device__ __forceinline__ float dl_load_row(const __nv_bfloat16* __restrict__ x
 template <bool KT>
 __device__ __forceinline__ void dl_quant_nvfp4_body(const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q,
                                                     unsigned char* __restrict__ s, float* __restrict__ ag,
-                                                    unsigned int K, unsigned int M)
+                                                    unsigned int K, unsigned int M, float fixed_scale)
 {
     const unsigned long long r = blockIdx.x;
     uint4 v[DL_QB][2];
     float bmax[DL_QB];
-    const float sc = dl_pow2_scale(dl_load_row(x + r * K, K, v, bmax), 6.0f * 448.0f);
-    const float gl = 1.0f / sc;                          // exact: a power of two
+    const float amax = dl_load_row(x + r * K, K, v, bmax, fixed_scale <= 0.0f);
+    // fixed_scale > 0 is the checkpoint's calibrated input_scale. The
+    // dynamic path's scale is a power of two, so its reciprocal is exact.
+    const float sc = fixed_scale > 0.0f ? fixed_scale : dl_pow2_scale(amax, 6.0f * 448.0f);
+    const float gl = __fdiv_rn(1.0f, sc);
     if (threadIdx.x == 0) ag[r] = sc;
     #pragma unroll
     for (int i = 0; i < DL_QB; i++) {
@@ -1079,19 +1083,19 @@ __device__ __forceinline__ void dl_quant_nvfp4_body(const __nv_bfloat16* __restr
 
 extern "C" __global__ void __launch_bounds__(256)
 dl_quant_nvfp4(const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q, unsigned char* __restrict__ s,
-               float* __restrict__ ag, unsigned int K)
+               float* __restrict__ ag, unsigned int K, float fixed_scale)
 {
     atlas_pdl_enter();
-    dl_quant_nvfp4_body<false>(x, q, s, ag, K, 0);
+    dl_quant_nvfp4_body<false>(x, q, s, ag, K, 0, fixed_scale);
 }
 
 // dl_quant_nvfp4 into the K-tiled layout of dz_body (M rows, K % 64 == 0).
 extern "C" __global__ void __launch_bounds__(256)
 dl_quant_nvfp4_kt(const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q, unsigned char* __restrict__ s,
-                  float* __restrict__ ag, unsigned int K, unsigned int M)
+                  float* __restrict__ ag, unsigned int K, unsigned int M, float fixed_scale)
 {
     atlas_pdl_enter();
-    dl_quant_nvfp4_body<true>(x, q, s, ag, K, M);
+    dl_quant_nvfp4_body<true>(x, q, s, ag, K, M, fixed_scale);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -1102,7 +1106,7 @@ dl_quant_fp8(const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q,
     const unsigned long long r = blockIdx.x;
     uint4 v[DL_QB][2];
     float bmax[DL_QB];
-    const float sc = dl_pow2_scale(dl_load_row(x + r * K, K, v, bmax), 448.0f);
+    const float sc = dl_pow2_scale(dl_load_row(x + r * K, K, v, bmax, true), 448.0f);
     const float inv = 1.0f / sc;
     if (threadIdx.x == 0) ag[r] = sc;
     #pragma unroll

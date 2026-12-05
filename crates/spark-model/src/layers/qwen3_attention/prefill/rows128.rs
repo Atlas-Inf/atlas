@@ -18,7 +18,8 @@
 //! audits are unchanged. They are process-wide: the lever is read once and a
 //! process drives one GPU backend.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
@@ -122,6 +123,7 @@ pub(super) fn launch(
     tiles: Tiles,
     pools: Pools,
     [q, output, block_table_ptrs]: [DevicePtr; 3],
+    direct_block_table: DevicePtr,
     batch_size: u32,
     [cu_seqlens, kv_lens, state_end, pack_streams]: [DevicePtr; 4],
     [q_len, kv_len, q_offset]: [u32; 3],
@@ -154,7 +156,7 @@ pub(super) fn launch(
     // The TMA kernel's boxes are 16-row pages of [num_kv_heads * 256] BF16 rows.
     let row = num_kv_heads as usize * 256;
     let maps = (tma.0 != 0 && cache_block_size == 16 && pools.block_stride == 16 * row * 2)
-        .then(|| tensor_maps(&pools, row))
+        .then(|| tensor_maps_cached(&pools, row))
         .transpose()?
         .flatten();
     let kernel = if maps.is_some() { tma } else { plain };
@@ -180,11 +182,35 @@ pub(super) fn launch(
         .arg_u32(cache_block_size)
         .arg_u32(sliding_window)
         .arg_u32(1u32)
-        .arg_f32(inv_sqrt_d);
+        .arg_f32(inv_sqrt_d)
+        .arg_ptr(direct_block_table);
     if let Some([km, vm]) = &maps {
         l = l.arg_tensormap(km).arg_tensormap(vm);
     }
     l.launch(stream)
+}
+
+type TensorMapKey = (u64, u64, usize, usize, usize);
+
+/// Tensor maps are a function of the immutable pool base addresses and layout.
+/// Cache them: building both maps costs a driver call per layer otherwise.
+#[cfg(feature = "cuda")]
+fn tensor_maps_cached(p: &Pools, row: usize) -> Result<Option<[[u8; 128]; 2]>> {
+    static MAPS: OnceLock<Mutex<HashMap<TensorMapKey, [[u8; 128]; 2]>>> = OnceLock::new();
+    let key = (p.k.0, p.v.0, p.blocks, p.block_stride, row);
+    let cache = MAPS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key).copied() {
+        return Ok(Some(hit));
+    }
+    let Some(maps) = tensor_maps(p, row)? else {
+        return Ok(None);
+    };
+    cache.lock().unwrap().insert(key, maps);
+    Ok(Some(maps))
+}
+#[cfg(not(feature = "cuda"))]
+fn tensor_maps_cached(p: &Pools, row: usize) -> Result<Option<[[u8; 128]; 2]>> {
+    tensor_maps(p, row)
 }
 
 /// The K and V tensor maps (`[blocks * 16] x [row]` BF16, 16 x 64 boxes,
