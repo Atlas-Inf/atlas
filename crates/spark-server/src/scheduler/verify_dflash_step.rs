@@ -567,41 +567,39 @@ pub(super) fn propose_after_verify(
             && copy_drafts::skip::propose_dflash(a, 15);
         let proposal: anyhow::Result<Vec<u32>> = if copied {
             Ok(Vec::new())
-        } else {
-            if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {
-                let one_token = [a.last_token];
-                let one_position = [a.seq.seq_len];
-                let one_stash = [bonus_token_idx];
-                let mut one_seq = [&mut a.seq];
-                match model.run_mtp_propose_batched(
-                    &one_token,
-                    &one_position,
-                    &one_stash,
-                    next_num_drafts,
-                    &mut one_seq,
-                    0,
-                    None,
-                    // B1 arm is entered only when this seq's mask is None.
-                    None,
-                ) {
-                    Ok(Some(mut all)) if all.len() == 1 => Ok(all.remove(0)),
-                    Ok(Some(all)) => Err(anyhow::anyhow!(
-                        "DFlash B1 parity proposer returned {} sequence rows",
-                        all.len()
-                    )),
-                    Ok(None) => Err(anyhow::anyhow!("DFlash B1 parity proposer declined")),
-                    Err(error) => Err(error),
-                }
-            } else {
-                model.run_mtp_propose_multi(
-                    a.last_token,
-                    a.seq.seq_len,
-                    next_num_drafts,
-                    &mut a.seq,
-                    0,
-                    _mtp_grammar_mask.as_deref(),
-                )
+        } else if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {
+            let one_token = [a.last_token];
+            let one_position = [a.seq.seq_len];
+            let one_stash = [bonus_token_idx];
+            let mut one_seq = [&mut a.seq];
+            match model.run_mtp_propose_batched(
+                &one_token,
+                &one_position,
+                &one_stash,
+                next_num_drafts,
+                &mut one_seq,
+                0,
+                None,
+                // B1 arm is entered only when this seq's mask is None.
+                None,
+            ) {
+                Ok(Some(mut all)) if all.len() == 1 => Ok(all.remove(0)),
+                Ok(Some(all)) => Err(anyhow::anyhow!(
+                    "DFlash B1 parity proposer returned {} sequence rows",
+                    all.len()
+                )),
+                Ok(None) => Err(anyhow::anyhow!("DFlash B1 parity proposer declined")),
+                Err(error) => Err(error),
             }
+        } else {
+            model.run_mtp_propose_multi(
+                a.last_token,
+                a.seq.seq_len,
+                next_num_drafts,
+                &mut a.seq,
+                0,
+                _mtp_grammar_mask.as_deref(),
+            )
         };
         match proposal {
             // A copy already installed this round's drafts (skip-propose);
