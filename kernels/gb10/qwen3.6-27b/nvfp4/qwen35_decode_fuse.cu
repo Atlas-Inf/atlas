@@ -44,7 +44,9 @@
 #include "../../common/atlas_pdl.cuh"
 
 #define Q35F_D 128
+#ifndef Q35F_REPEAT
 #define Q35F_REPEAT 3
+#endif
 #define Q35F_DCONV 4
 
 // The conv kernel's contraction (bias null: acc starts at 0) and SiLU for one
