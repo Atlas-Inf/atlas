@@ -168,13 +168,18 @@ impl Qwen3AttentionLayer {
             ),
         };
 
+        // ATLAS_QWEN4EXP_FP8_QSA: the FP8 copy is a decode weight — hide it
+        // from every fp8 arm so prefill keeps the BF16 GEMMs.
+        let weight_opt = weight_opt.filter(|_| !self.fp8w_decode_only);
         // Native MXFP8 / keep-packed Q2_0: not GEMM-ready as stored.
-        if let Some(r) = self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, stream) {
+        if let Some(r) = self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, false, stream) {
             return r;
         }
 
-        let use_t_pipelined =
-            std::env::var("ATLAS_ATTN_PREFILL_T_PIPE").ok().as_deref() == Some("1");
+        static T_PIPELINED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_t_pipelined = *T_PIPELINED.get_or_init(|| {
+            std::env::var("ATLAS_ATTN_PREFILL_T_PIPE").ok().as_deref() == Some("1")
+        });
         if ctx.dispatch.cutlass_nvfp4_attn_qkv(label)
             && let Some(nvfp4_t) = nvfp4_t
         {
@@ -348,6 +353,7 @@ impl Qwen3AttentionLayer {
                         group: crate::layers::ops::LowpMix::ATTN_QKV,
                         codes: ctx.buffers.ffn_act_a(),
                         scales: ctx.buffers.ffn_act_scale(),
+                        reuse_input: false,
                     },
                     normed,
                     nvfp4_t,

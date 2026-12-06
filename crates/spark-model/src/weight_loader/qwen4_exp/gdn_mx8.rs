@@ -26,7 +26,7 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
-use super::mx8_common::{self, MX8_GROUP, module};
+use super::mx8_common::{self, MX8_GROUP, module_or_quantize};
 use crate::layer::TransformerLayer;
 use crate::layers::FfnComponent;
 use crate::layers::Qwen3SsmLayer;
@@ -41,13 +41,15 @@ use crate::weight_map::{
     dense_keep_f32, free_loader_source, interleave_ba,
 };
 
-/// True when layer `lp`'s GDN projections are MXFP8 in the store.
+/// True when layer `lp`'s GDN projections are MXFP8 in the store, or BF16 with
+/// opt-in `ATLAS_QWEN4EXP_BF16_TO_MXFP8` enabled.
 pub(super) fn present(store: &WeightStore, lp: &str) -> bool {
     let w = format!("{lp}.linear_attn.in_proj_qkv");
-    store
+    let native = store
         .get(&format!("{w}.weight"))
         .is_ok_and(|t| t.dtype == WeightDtype::FP8E4M3)
-        && store.contains(&format!("{w}.weight_scale"))
+        && store.contains(&format!("{w}.weight_scale"));
+    native || (mx8_common::bf16_to_mx8_gdn() && mx8_common::bf16_present(store, &w))
 }
 
 /// Copy `a` then `b` (each `rows * row_bytes`) into one new buffer.
@@ -89,13 +91,29 @@ pub(super) fn build(
         config.ssm_qkvz_size()
     );
     let la = format!("{lp}.linear_attn");
-    let qkv = module(store, &format!("{la}.in_proj_qkv"), qkv_rows, h)?;
-    let z = module(store, &format!("{la}.in_proj_z"), z_rows, h)?;
-    let out = module(store, &format!("{la}.out_proj"), h, z_rows)?;
+    let allow_bf16 = mx8_common::bf16_to_mx8_gdn();
+    let qkv_m = module_or_quantize(
+        store,
+        gpu,
+        &format!("{la}.in_proj_qkv"),
+        qkv_rows,
+        h,
+        allow_bf16,
+    )?;
+    let z_m = module_or_quantize(
+        store,
+        gpu,
+        &format!("{la}.in_proj_z"),
+        z_rows,
+        h,
+        allow_bf16,
+    )?;
+    let out_m = module_or_quantize(store, gpu, &format!("{la}.out_proj"), h, z_rows, allow_bf16)?;
 
     // Head range slice on data + scales: Q/K/V independently, Z as one block.
-    let (qkv_l, qkv_lrows) = shard_mxfp8_rows(qkv, &dims.qkv_segments(), h, dims.tp_rank, tp, gpu)?;
-    let (z_l, z_lrows) = shard_mxfp8_rows(z, &[z_rows], h, dims.tp_rank, tp, gpu)?;
+    let (qkv_l, qkv_lrows) =
+        shard_mxfp8_rows(qkv_m.ptrs, &dims.qkv_segments(), h, dims.tp_rank, tp, gpu)?;
+    let (z_l, z_lrows) = shard_mxfp8_rows(z_m.ptrs, &[z_rows], h, dims.tp_rank, tp, gpu)?;
     ensure!(
         qkv_lrows == local_qkv && z_lrows == local_z,
         "MXFP8 GDN layer {layer_idx}: local rows {qkv_lrows}+{z_lrows} != {local_qkv}+{local_z}"
@@ -107,30 +125,21 @@ pub(super) fn build(
     };
     if tp > 1 {
         // `concat` built the kept [Q|K|V|Z] buffers; the fresh per-segment
-        // slices are dead (~20 MB/layer). At tp=1 they alias the store
-        // tensors, which `reclaim` below releases instead.
+        // slices are dead (~20 MB/layer). At tp=1 they alias `qkv_m`/`z_m`,
+        // which `release` below frees/reclaims instead.
         for p in [qkv_l[0], qkv_l[1], z_l[0], z_l[1]] {
             let _ = gpu.free(p);
         }
     }
-    let (out_l, out_lk) = shard_mxfp8_row_parallel(out, h, z_rows, dims.tp_rank, tp, gpu)?;
+    let (out_l, out_lk) = shard_mxfp8_row_parallel(out_m.ptrs, h, z_rows, dims.tp_rank, tp, gpu)?;
     ensure!(
         out_lk == local_z,
         "MXFP8 GDN layer {layer_idx}: out_proj local k {out_lk} != local value_dim {local_z}"
     );
+    qkv_m.release(store, gpu, &format!("{la}.in_proj_qkv"))?;
+    z_m.release(store, gpu, &format!("{la}.in_proj_z"))?;
     if tp > 1 {
-        // The full modules are dead once the local slices exist.
-        for part in ["in_proj_qkv", "in_proj_z", "out_proj"] {
-            for t in ["weight", "weight_scale"] {
-                store.reclaim(gpu, &format!("{la}.{part}.{t}"))?;
-            }
-        }
-    } else {
-        for part in ["in_proj_qkv", "in_proj_z"] {
-            for t in ["weight", "weight_scale"] {
-                store.reclaim(gpu, &format!("{la}.{part}.{t}"))?;
-            }
-        }
+        out_m.release(store, gpu, &format!("{la}.out_proj"))?;
     }
 
     // β/α gates: BF16 (expanded at load), interleaved FULL heads then sliced

@@ -223,6 +223,18 @@ impl PleLayer {
             )
             .context("PLE row gather (nvfp4)");
         }
+        if let Some(scale) = self.fp8_const_scale {
+            return spark_runtime::kernel_args::KernelLaunch::new(gpu, self.embed_fp8_const_k)
+                .grid([(num_tokens * heads) as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(self.slots_dev)
+                .arg_ptr(DevicePtr(table_va))
+                .arg_f32(scale)
+                .arg_ptr(self.emb)
+                .arg_u32(self.head_dim as u32)
+                .launch(stream)
+                .context("PLE row gather (resident fp8)");
+        }
         match self.scale_va {
             Some(scale) => ops::batched_embed_fp8(
                 gpu,

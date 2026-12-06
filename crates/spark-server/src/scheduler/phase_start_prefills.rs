@@ -80,7 +80,8 @@ pub(super) fn start_new_requests(
     let want_varlen_defer = chunked
         && !model.is_ep()
         && active.is_empty()
-        && (new_reqs.len() >= 2 || !prefilling.is_empty())
+        && (new_reqs.len() >= 2
+            || (!prefilling.is_empty() && !sched.levers.prefill_queue_first_chunk))
         && spark_model::layers::ops::prefill_varlen_enabled();
     // Always-mixed chunk-0 fuse: when decodes are active and ATLAS_HOLO_ALWAYS_MIXED
     // is on, DEFER a new request's chunk-0 (admit it to `prefilling` with
@@ -298,19 +299,17 @@ pub(super) fn start_new_requests(
             } else {
                 None
             };
-            // When no active sequences are decoding, process as much of the
-            // prompt as buffers allow — avoids per-token paged decode fallback
-            // in chunk 2+. Capped at max_batch_tokens (buffer capacity).
-            // The actual chunked-MLA implementation currently identifies the
-            // GLM semantic-index path; the C4 sparse selector is an additional
-            // opt-in, not inferred from arena size or request concurrency.
+            // Solo idle prompts may expand up to `max_batch_tokens` unless
+            // sparse GLM locks geometry; active decoders cap text chunk 1 via
+            // `ATLAS_DECODE_SHARE_MAX_CHUNK`.
             let glm_c4_sparse = model.supports_chunked_mla()
                 && spark_model::model::glm_c4::sparse_enabled("glm5_next");
-            let budget = initial_budget::initial_chunk_budget(
+            let budget = initial_budget::capped_initial_chunk_budget(
                 max_prefill_tokens,
                 max_batch_tokens,
                 active.is_empty() && prefilling.is_empty(),
                 glm_c4_sparse,
+                !active.is_empty() && !req.has_image_pixels(),
             );
             // ATLAS_PREFILL_QUEUE_FIRST_CHUNK: behind a prefill in flight, a
             // prompt longer than one chunk waits for its turn (`queue_first`);

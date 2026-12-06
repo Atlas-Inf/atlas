@@ -119,3 +119,16 @@ fn an_unallocated_tensor_is_left_to_the_caller() {
     assert!(back == data[8192..]);
     std::fs::remove_file(path).ok();
 }
+
+/// The `O_DIRECT` probe accepts normal page-aligned staging buffers and
+/// rejects an `EFAULT`-producing address (SCALE 1.8 `cuMemHostAlloc` regression).
+#[test]
+fn direct_io_probe_accepts_valid_buffer_and_rejects_efault() {
+    let (path, file, _) = scratch("probe", 8192);
+    let gpu = MockGpuBackend::new();
+    let up = PinnedUploader::new(&gpu).unwrap();
+    assert!(up.supports_direct_io(&path));
+    // Passing a null destination triggers EFAULT from pread(2) on every Unix.
+    assert!(!unsafe { probe_direct_pread_fd(file.as_raw_fd(), std::ptr::null_mut()) });
+    std::fs::remove_file(path).ok();
+}

@@ -262,6 +262,34 @@ pub fn verify_graph_key(pairs: &[(u32, u32)], wy_tables_null: bool) -> Vec<u32> 
     key
 }
 
+/// Trailing sentinel appended when DFlash owner-slot captures are baked into a
+/// batched-verify CUDA graph (`verify_graph_key_with_dflash`). Distinct from
+/// `u32::MAX` and `u32::MAX - 1` (the plain WY sentinel), so DFlash keys are
+/// disjoint from plain keys and cannot be borrowed by `graph_borrow`.
+pub const DFLASH_GRAPH_KEY_TAG: u32 = 0xDF1A_5400;
+
+/// [`verify_graph_key`], extended with each sequence's DFlash hidden-save slot
+/// when the batched verify captures post-layer hiddens into fixed slot-indexed
+/// regions (`try_dflash_capture_batched_at`). Baking the save-slot vector into
+/// the key ensures a replayed graph only writes into the exact same exclusive
+/// owner regions (same slots in the same order).
+/// (Enntity/atlas 0d71e9941.)
+pub fn verify_graph_key_with_dflash(
+    pairs: &[(u32, u32)],
+    wy_tables_null: bool,
+    dflash_save_slots: Option<&[usize]>,
+) -> Vec<u32> {
+    let mut key = verify_graph_key(pairs, wy_tables_null);
+    if let Some(slots) = dflash_save_slots {
+        key.reserve(slots.len() + 1);
+        for &s in slots {
+            key.push(s as u32);
+        }
+        key.push(DFLASH_GRAPH_KEY_TAG);
+    }
+    key
+}
+
 #[cfg(test)]
 #[path = "verify_key_tests.rs"]
 mod tests;

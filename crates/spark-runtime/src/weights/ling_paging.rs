@@ -7,11 +7,12 @@
 //! only. No CUDA pointer or lifetime promise is exposed here. A future GPU
 //! consumer must retain [`LingPage`] as its explicit mapping owner until the
 //! GPU work has completed. The checkpoint files must not be modified or
-//! truncated while any returned page is alive, as required by `memmap2`.
+//! truncated while any returned page is alive.
 
 use super::{DeferredTensor, WeightDtype};
 use anyhow::{Context, Result, bail};
-use memmap2::{Mmap, MmapOptions};
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use memmap2::{Mmap as ShardMapping, MmapOptions};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -56,14 +57,14 @@ impl LingPageKind {
 
 /// An immutable host view over one validated tensor range.
 ///
-/// The `Arc<Mmap>` is deliberately retained by each page. This makes the
-/// mapping lifetime explicit for callers that later hand `bytes()` to a GPU
-/// operation. This type does not expose a raw pointer or claim that a CUDA
-/// operation may outlive the page. The source shard must remain unchanged
-/// while this page is alive.
+/// The backing shard mapping is deliberately retained via `Arc` by each page.
+/// This makes the mapping lifetime explicit for callers that later hand
+/// `bytes()` to a GPU operation. This type does not expose a raw pointer or
+/// claim that a CUDA operation may outlive the page. The source shard must
+/// remain unchanged while this page is alive.
 #[derive(Clone)]
 pub struct LingPage {
-    mapping: Arc<Mmap>,
+    mapping: Arc<ShardMapping>,
     range: Range<usize>,
     path: Arc<PathBuf>,
     kind: LingPageKind,
@@ -119,7 +120,7 @@ impl LingPage {
 /// this reader and all [`LingPage`] values it returns.
 pub struct LingPagingReader {
     max_mapped_shards: usize,
-    mappings: HashMap<PathBuf, Arc<Mmap>>,
+    mappings: HashMap<PathBuf, Arc<ShardMapping>>,
 }
 
 impl LingPagingReader {
@@ -208,7 +209,7 @@ impl LingPagingReader {
     }
 }
 
-fn map_private_read_only(path: &Path) -> Result<Mmap> {
+fn map_private_read_only(path: &Path) -> Result<ShardMapping> {
     let file =
         std::fs::File::open(path).with_context(|| format!("open Ling shard {}", path.display()))?;
     let file_len = file
@@ -224,21 +225,164 @@ fn map_private_read_only(path: &Path) -> Result<Mmap> {
             path.display()
         )
     })?;
+    map_shard_file(&file, map_len, path)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn map_shard_file(file: &std::fs::File, map_len: usize, path: &Path) -> Result<ShardMapping> {
     // SAFETY: `LingPagingReader`'s public contract requires the checkpoint
     // shards to remain unchanged and untruncated for the lifetime of every
     // returned page. `file` is opened read-only and remains alive for the
     // mapping call. `map_copy_read_only` creates a private, read-only mapping;
-    // the returned Mmap owns that mapping after this function returns.
+    // the returned mapping owns it after this function returns.
     unsafe {
         MmapOptions::new()
             .len(map_len)
-            .map_copy_read_only(&file)
+            .map_copy_read_only(file)
             .with_context(|| format!("MAP_PRIVATE Ling shard {}", path.display()))
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct ShardMapping {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `ShardMapping` owns an immutable read-only `MAP_PRIVATE` mapping of a
+// shard that the caller keeps unchanged for the mapping's lifetime.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+unsafe impl Send for ShardMapping {}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+unsafe impl Sync for ShardMapping {}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl std::ops::Deref for ShardMapping {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to a live read-only mapping of `self.len` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Drop for ShardMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came from a successful `mmap`.
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShiftedReservePlan {
+    align: usize,
+    mapped_len: usize,
+    reserve_len: usize,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn contpte_reserve_plan(map_len: usize, page_size: usize) -> Result<ShiftedReservePlan> {
+    if page_size == 0 || !page_size.is_power_of_two() {
+        bail!("invalid system page size {page_size}");
+    }
+    // 2 MiB is a multiple of ARM64 CONT_PTES * page_size across 4 KiB (64 KiB),
+    // 16 KiB (2 MiB), and 64 KiB (2 MiB) kernels, and matches 2 MiB PMD THPs.
+    let min_align = page_size
+        .checked_mul(32)
+        .ok_or_else(|| anyhow::anyhow!("contiguous-PTE alignment overflow"))?;
+    let align = (2 * 1024 * 1024).max(min_align);
+    let mapped_len = map_len
+        .checked_add(page_size - 1)
+        .map(|n| n & !(page_size - 1))
+        .ok_or_else(|| anyhow::anyhow!("Ling shard page rounding overflow"))?;
+    let reserve_len = mapped_len
+        .checked_add(align)
+        .ok_or_else(|| anyhow::anyhow!("Ling shard reserve size overflow"))?;
+    Ok(ShiftedReservePlan {
+        align,
+        mapped_len,
+        reserve_len,
+    })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn contpte_shifted_target(guard_addr: usize, align: usize, page_size: usize) -> usize {
+    let aligned = (guard_addr + align - 1) & !(align - 1);
+    aligned + page_size
+}
+
+/// Map a shard `MAP_PRIVATE` with its base shifted by one base page off ARM64
+/// contiguous-PTE (`PTE_CONT`) and 2 MiB PMD boundaries.
+///
+/// On Linux aarch64 with `CONFIG_ARM64_CONTPTE=y` and GB10 hardware ATS,
+/// folding 16 contiguous 4 KiB PTEs of a large file folio into a 64 KiB
+/// `PTE_CONT` entry lets concurrent GPU ATS faults on subpages `1..15` silently
+/// read subpage `0`. Placing `va_base % align == page_size` breaks the
+/// `(va >> PAGE_SHIFT) % CONT_PTES == pfn % CONT_PTES` condition for buddy
+/// large folios while keeping 4 KiB tensor alignment and zero-copy ATS access.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn map_shard_file(file: &std::fs::File, map_len: usize, path: &Path) -> Result<ShardMapping> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+    let page_size_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = usize::try_from(page_size_raw)
+        .map_err(|_| anyhow::anyhow!("invalid system page size {page_size_raw}"))?;
+    let plan = contpte_reserve_plan(map_len, page_size)
+        .with_context(|| format!("compute shifted VA span for Ling shard {}", path.display()))?;
+    // SAFETY: Reserve a private `PROT_NONE` VA span, overlay `[target, target +
+    // mapped_len)` strictly inside it with `MAP_FIXED`, and unmap the unused
+    // prefix and suffix. `file` is read-only and stays open during `mmap`.
+    unsafe {
+        let guard = libc::mmap(
+            std::ptr::null_mut(),
+            plan.reserve_len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if guard == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("reserve VA space for Ling shard {}", path.display()));
+        }
+        let guard_addr = guard as usize;
+        let target = contpte_shifted_target(guard_addr, plan.align, page_size);
+        let mapped = libc::mmap(
+            target as *mut libc::c_void,
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE | libc::MAP_FIXED,
+            file.as_raw_fd(),
+            0,
+        );
+        if mapped == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            libc::munmap(guard, plan.reserve_len);
+            return Err(err).with_context(|| format!("MAP_PRIVATE Ling shard {}", path.display()));
+        }
+        let prefix = target - guard_addr;
+        if prefix > 0 {
+            libc::munmap(guard, prefix);
+        }
+        let mapped_end = target + plan.mapped_len;
+        let reserve_end = guard_addr + plan.reserve_len;
+        if reserve_end > mapped_end {
+            libc::munmap(mapped_end as *mut libc::c_void, reserve_end - mapped_end);
+        }
+        Ok(ShardMapping {
+            ptr: mapped as *const u8,
+            len: map_len,
+        })
+    }
+}
+
 fn checked_range(
-    mapping: &Mmap,
+    mapping: &ShardMapping,
     tensor: &DeferredTensor,
     kind: LingPageKind,
 ) -> Result<Range<usize>> {
@@ -267,137 +411,5 @@ fn checked_range(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{LingPageKind, LingPagingReader};
-    use crate::weights::{DeferredTensor, WeightDtype};
-    use std::fs::File;
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
-
-    /// Small dependency-free temporary directory used by the synthetic shard
-    /// tests. The production crate intentionally has no `tempfile` dependency.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("atlas-ling-paging-{}-{serial}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn shard(path: &std::path::Path, bytes: &[u8]) {
-        let mut file = File::create(path).unwrap();
-        // Synthetic safetensors-like prefix: an 8-byte header length followed
-        // by a small header payload. DeferredTensor.offset is absolute, just as
-        // the production loader records it.
-        file.write_all(&8u64.to_le_bytes()).unwrap();
-        file.write_all(b"{}      ").unwrap();
-        file.write_all(bytes).unwrap();
-    }
-
-    fn tensor(path: &Path, offset: u64, shape: Vec<usize>, dtype: WeightDtype) -> DeferredTensor {
-        DeferredTensor {
-            path: path.to_path_buf(),
-            offset,
-            shape,
-            dtype,
-        }
-    }
-
-    #[test]
-    fn maps_a_shard_once_and_returns_the_exact_immutable_range() {
-        let dir = TempDir::new();
-        let path = dir.path().join("model-00001.safetensors");
-        shard(&path, &[0x11, 0x22, 0x33, 0x44]);
-        let t = tensor(&path, 16, vec![4], WeightDtype::FP8E4M3);
-        let mut reader = LingPagingReader::new(1).unwrap();
-
-        let first = reader.page(&t).unwrap();
-        assert_eq!(first.kind(), LingPageKind::E4M3Weight);
-        assert_eq!(first.bytes(), &[0x11, 0x22, 0x33, 0x44]);
-        assert_eq!(reader.mapped_shards(), 1);
-
-        let second = reader.e4m3_weight(&t).unwrap();
-        assert_eq!(second.bytes(), first.bytes());
-        assert_eq!(reader.mapped_shards(), 1);
-    }
-
-    #[test]
-    fn validates_bf16_and_f32_scale_ranges_without_conversion() {
-        let dir = TempDir::new();
-        let path = dir.path().join("model-00001.safetensors");
-        let raw = [0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f];
-        shard(&path, &raw);
-        let mut reader = LingPagingReader::new(1).unwrap();
-
-        let bf16 = reader
-            .bf16_scale(&tensor(&path, 16, vec![1], WeightDtype::BF16))
-            .unwrap();
-        assert_eq!(bf16.kind(), LingPageKind::Bf16Scale);
-        assert_eq!(bf16.bytes(), &raw[..2]);
-        let f32 = reader
-            .f32_scale(&tensor(&path, 18, vec![1], WeightDtype::FP32))
-            .unwrap();
-        assert_eq!(f32.kind(), LingPageKind::F32Scale);
-        assert_eq!(f32.bytes(), &raw[2..6]);
-    }
-
-    #[test]
-    fn rejects_unsupported_dtype_and_out_of_bounds_ranges() {
-        let dir = TempDir::new();
-        let path = dir.path().join("model-00001.safetensors");
-        shard(&path, &[0; 4]);
-        let mut reader = LingPagingReader::new(1).unwrap();
-
-        assert!(
-            reader
-                .page(&tensor(&path, 16, vec![4], WeightDtype::Int32))
-                .is_err()
-        );
-        assert!(
-            reader
-                .page(&tensor(&path, 16, vec![5], WeightDtype::FP8E4M3))
-                .is_err()
-        );
-        assert_eq!(reader.mapped_shards(), 0);
-    }
-
-    #[test]
-    fn enforces_the_shard_mapping_bound() {
-        let dir = TempDir::new();
-        let first = dir.path().join("model-00001.safetensors");
-        let second = dir.path().join("model-00002.safetensors");
-        shard(&first, &[1]);
-        shard(&second, &[2]);
-        let mut reader = LingPagingReader::new(1).unwrap();
-        reader
-            .page(&tensor(&first, 16, vec![1], WeightDtype::FP8E4M3))
-            .unwrap();
-        assert!(
-            reader
-                .page(&tensor(&second, 16, vec![1], WeightDtype::FP8E4M3))
-                .is_err()
-        );
-        assert_eq!(reader.mapped_shards(), 1);
-    }
-
-    #[test]
-    fn rejects_a_zero_mapping_bound() {
-        assert!(LingPagingReader::new(0).is_err());
-    }
-}
+#[path = "ling_paging_tests.rs"]
+mod tests;

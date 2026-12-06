@@ -47,9 +47,8 @@ pub fn lower_responses_to_chat(
 
     if let Some(instr) = r.instructions.clone() {
         // Per the Responses spec, `instructions` becomes a synthetic
-        // system message at position 0. No scanning, no dropping of
-        // prior synthetic-system messages — the resumed transcript is
-        // attached verbatim.
+        // system message at position 0. The handler excludes this
+        // request-scoped message from the persisted transcript.
         messages.insert(0, IncomingMessage::synthetic_system(instr));
     }
     match &r.input {
@@ -58,8 +57,10 @@ pub fn lower_responses_to_chat(
         }
         serde_json::Value::Array(items) => {
             for it in items {
-                if let Some(m) = IncomingMessage::from_responses_input_item(it) {
-                    messages.push(m);
+                if let Some(m) = IncomingMessage::from_responses_input_item(it)
+                    .map_err(LowerResponsesError::BadRequest)?
+                {
+                    IncomingMessage::push_responses_message(&mut messages, m);
                 }
             }
         }
@@ -147,6 +148,7 @@ pub fn lower_responses_to_chat(
             }
         }
     };
+    let response_format = lower_text_format(r.text)?;
     Ok(ChatCompletionRequest {
         model: r.model,
         adapter: None,
@@ -213,7 +215,7 @@ pub fn lower_responses_to_chat(
             }
         },
         stop: Vec::new(),
-        response_format: None,
+        response_format,
         min_tokens: 0,
         ignore_eos: false,
         disable_mtp: false,
@@ -237,4 +239,27 @@ pub fn lower_responses_to_chat(
         web_search_options: None,
         reasoning_effort: None,
     })
+}
+
+fn lower_text_format(
+    text: Option<serde_json::Value>,
+) -> Result<Option<ResponseFormat>, LowerResponsesError> {
+    let Some(format) =
+        text.and_then(|mut text| text.get_mut("format").map(serde_json::Value::take))
+    else {
+        return Ok(None);
+    };
+    // Responses flattens json_schema fields while chat nests them.
+    let normalized = if format.get("type").and_then(|v| v.as_str()) == Some("json_schema") {
+        serde_json::json!({"type": "json_schema", "json_schema": format})
+    } else {
+        format
+    };
+    match serde_json::from_value::<ResponseFormat>(normalized) {
+        Ok(ResponseFormat::Text) => Ok(None),
+        Ok(format) => Ok(Some(format)),
+        Err(e) => Err(LowerResponsesError::BadRequest(format!(
+            "invalid text.format: {e}"
+        ))),
+    }
 }

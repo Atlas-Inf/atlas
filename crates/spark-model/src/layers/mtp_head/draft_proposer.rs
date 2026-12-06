@@ -39,6 +39,34 @@ impl DraftProposer for MtpHead {
         let mut current_token = last_token;
         let mut current_hidden = target_hidden;
 
+        // ATLAS_MTP_PROPOSE_GRAPH=1 (default off): the whole multi-draft
+        // chain replays as one CUDA graph (`propose_graph.rs`). Same kernels
+        // on the same inputs; declines/fails open to the eager loop.
+        if super::propose_graph::propose_graph_on()
+            && num_drafts > 1
+            && num_drafts <= 4
+            && grammar_bitmask.is_none()
+            && draft_embed_target.is_none()
+            && crate::speculative::draft_conf_tau() <= 0.0
+            && ctx.levers.shadow_topk == 0
+            && self.propose_graph_fits(ctx, num_drafts)
+        {
+            match self.propose_graphed(
+                last_token,
+                target_hidden,
+                position,
+                num_drafts,
+                mtp_state,
+                ctx,
+                stream,
+            ) {
+                Ok(d) => return Ok(d),
+                Err(e) => {
+                    tracing::warn!("ATLAS_MTP_PROPOSE_GRAPH falling back to eager: {e:#}");
+                }
+            }
+        }
+
         for i in 0..num_drafts {
             // Only the LAST draft gets GPU-side embedding (it's the one
             // used in the next verify step).
@@ -68,6 +96,7 @@ impl DraftProposer for MtpHead {
                 stream,
                 embed_target,
                 mask_for_draft,
+                None,
             )?;
             tracing::debug!(
                 "MTP propose[{i}]: token={current_token} pos={} mtp_seq_len={} → draft={draft}",

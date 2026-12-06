@@ -39,7 +39,9 @@
 #ifndef QBA_MINB
 #define QBA_MINB 4     // CTAs per SM the register budget targets (62 regs, no spills)
 #endif
+#ifndef QBA_MAX_GROUPS
 #define QBA_MAX_GROUPS 12
+#endif
 
 extern "C" __global__ void __launch_bounds__(256, QBA_MINB) qwen4exp_ba_gates_prefill_rows(
     const __nv_bfloat16* __restrict__ A,  // [M, K_stride] activations

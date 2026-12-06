@@ -77,16 +77,26 @@ impl Model for TransformerModel {
         self.glm_verify_sample_supported()
     }
 
+    fn verify_local_candidates(&self) -> bool {
+        !self.glm_verify_sample_supported() && self.local_verify_candidates_on()
+    }
+
     fn verify_split_candidates(
         &self,
         rows: usize,
         temperature: f32,
         specials: &[u32],
     ) -> Result<Vec<crate::model::SplitRow>> {
+        if !self.glm_verify_sample_supported() && self.local_verify_candidates_on() {
+            return self.local_verify_candidates(rows, temperature, specials);
+        }
         self.glm_verify_candidates(rows, temperature, specials)
     }
 
     fn verify_split_full_rows(&self, rows: usize, out: &mut [u8]) -> Result<()> {
+        if !self.glm_verify_sample_supported() && self.local_verify_candidates_on() {
+            return self.local_verify_full_rows(rows, out);
+        }
         self.glm_verify_full_rows(rows, out)
     }
 
@@ -632,18 +642,32 @@ impl Model for TransformerModel {
             .min()
     }
     fn verify_max_drafts(&self) -> Option<usize> {
-        // ATLAS_QWEN4EXP_MTP_DEPTH replaces the GDN layers' default ceiling
-        // (`model/qwen4exp_mtp_depth.rs`).
-        if let Some(depth) = self.levers.qwen4exp_mtp_depth {
-            return Some(depth);
+        // No DFlash drafter and no lever: the built-in MTP head on
+        // Qwen4-35B-A3B (h=2048) measured its optimum at K=3 on GB10 (K=2 and
+        // K=4 both slower); effective_verify_max_drafts consults the layers'
+        // own ceiling below.
+        if self.levers.qwen4exp_mtp_depth.is_none()
+            && !self.dflash_drafter()
+            && self.config.model_type == "qwen4_exp"
+            && self.config.hidden_size == 2048
+            && self.levers.qwen4exp_exact_verify
+            && self.levers.qwen4exp_batch_fast
+        {
+            return super::exact_verify::max_drafts(&self.levers, false, Some(2));
         }
         let layers = self
             .layers
             .iter()
             .filter_map(|l| l.verify_max_drafts())
             .min();
+        let ceiling = super::qwen4exp_mtp_depth::effective_verify_max_drafts(
+            &self.config.model_type,
+            self.dflash_drafter(),
+            self.levers.qwen4exp_mtp_depth,
+            layers,
+        );
         // ATLAS_EXACT_VERIFY: at most the widest exact verify (`exact_verify.rs`).
-        super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), layers)
+        super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), ceiling)
     }
     fn verify_bit_exact(&self) -> bool {
         super::exact_verify::verify_bit_exact(&self.levers) || self.ling_verify_bit_exact()

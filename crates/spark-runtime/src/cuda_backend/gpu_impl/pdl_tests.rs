@@ -308,9 +308,22 @@ fn pdl_target_kernels_wait_exactly_when_listed() {
     let gb10 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/gb10");
     let listed_anywhere = |name: &str| PDL_TARGETS.iter().any(|t| t.lists(name));
     for target in PDL_TARGETS {
-        for quant in std::fs::read_dir(gb10.join(kernel_source(&gb10, target.model))).unwrap() {
+        let model_dir = gb10.join(target.model);
+        let source_dir = gb10.join(kernel_source(&gb10, target.model));
+        let own_quants: Vec<std::ffi::OsString> = std::fs::read_dir(&model_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.ok()?.path();
+                p.is_dir().then(|| p.file_name().unwrap().to_os_string())
+            })
+            .collect();
+        for quant in std::fs::read_dir(&source_dir).unwrap() {
             let quant = quant.unwrap().path();
             if !quant.is_dir() {
+                continue;
+            }
+            if !own_quants.is_empty() && !own_quants.iter().any(|q| q == quant.file_name().unwrap())
+            {
                 continue;
             }
             let mut defined = Vec::new();

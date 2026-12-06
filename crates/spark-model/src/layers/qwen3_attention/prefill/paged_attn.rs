@@ -160,6 +160,31 @@ impl Qwen3AttentionLayer {
         } else {
             // ATLAS_QWEN4EXP_PREFILL_ROWINV: one kernel at every width.
             let use_br64 = n >= 256 || crate::layers::ops::qwen4exp_rowinv::active();
+            if self.kv_dtype == KvCacheDtype::Bf16
+                && use_br64
+                && hd == 256
+                && super::rows128::available(ctx.gpu, super::rows128::Tiles::PerHead)
+            {
+                super::rows128::launch(
+                    ctx.gpu,
+                    super::rows128::Tiles::PerHead,
+                    super::rows128::Pools {
+                        k: kv_cache.k_pool_ptr(self.attn_layer_idx),
+                        v: kv_cache.v_pool_ptr(self.attn_layer_idx),
+                        blocks: kv_cache.num_blocks(),
+                        block_stride: kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx),
+                    },
+                    [q_contiguous, attn_out, DevicePtr::NULL],
+                    meta.block_table,
+                    1,
+                    [DevicePtr::NULL; 4],
+                    [n, kv_len, seq_len_start as u32],
+                    [nq, nkv, hd, bs_u, self.sliding_window.unwrap_or(0)],
+                    inv_sqrt_d,
+                    stream,
+                )?;
+                return Ok(PagedAttnOutcome::Continue);
+            }
             let (fp8_k_scale, fp8_v_scale) = self.effective_fp8_scales();
             match (self.kv_dtype, use_br64) {
                 (KvCacheDtype::Nvfp4, true) => ops::prefill_attention_paged_nvfp4_64(

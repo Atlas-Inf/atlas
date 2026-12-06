@@ -150,6 +150,7 @@ impl DraftProposer for MultiModuleMtpHead {
                 stream,
                 embed_target,
                 mask_for_draft,
+                None,
             )?;
 
             tracing::debug!(

@@ -163,7 +163,18 @@ impl MoeLayer {
                        n: u32,
                        k: u32|
          -> Result<()> {
-            if num_tokens == 1 {
+            if exact
+                && self.wide_rows.try_bf16_m32(
+                    ctx.gpu,
+                    activation,
+                    weight,
+                    output,
+                    (num_tokens, n, k, n),
+                    stream,
+                )?
+            {
+                Ok(())
+            } else if num_tokens == 1 {
                 ops::dense_gemv(
                     ctx.gpu,
                     self.dense_gemv,
@@ -174,10 +185,11 @@ impl MoeLayer {
                     k,
                     stream,
                 )
-            } else if ctx.dispatch.cublas_gemm {
-                // Multi-token shared expert: cuBLASLt BF16 beats the hand-written
-                // mma.sync GEMM. The single-token arm above stays on the GEMV —
-                // decode-sized shapes do not repay cuBLAS heuristic overhead.
+            } else if cfg!(atlas_hip) || ctx.dispatch.cublas_gemm {
+                // Multi-token shared expert: cuBLASLt / hipBLASLt BF16 beats
+                // the scalar/hand-written GEMM (64 ms -> ~12 ms on gfx1151).
+                // The single-token arm above stays on the GEMV — decode-sized
+                // shapes do not repay cuBLAS heuristic overhead.
                 ops::cublas_bf16_proj_dense(
                     activation,
                     weight.weight,

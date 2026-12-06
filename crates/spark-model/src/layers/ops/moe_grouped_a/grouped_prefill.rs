@@ -508,3 +508,50 @@ pub fn moe_w4a16_fused_gate_up_n128(
         .arg_u32(k)
         .launch(stream)
 }
+
+/// Fused gate+up+SiLU grouped GEMM — gfx1151 `..._silu_t_f16a` twin.
+///
+/// Same signature/args as [`moe_w4a16_fused_gate_up_n128`] (its `c_up` is
+/// unused by the kernel) but N_TILE is 64, so grid.x covers `ceil(n_out/64)`
+/// columns and the kernel writes `silu(gate) * up` into `c_gate` — the buffer
+/// the following `down` reads, so the caller skips `silu_mul` entirely.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_w4a16_fused_gate_up_silu_n64(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    a: DevicePtr,
+    gate_packed_ptrs: DevicePtr,
+    gate_scale_ptrs: DevicePtr,
+    gate_scale2_vals: DevicePtr,
+    up_packed_ptrs: DevicePtr,
+    up_scale_ptrs: DevicePtr,
+    up_scale2_vals: DevicePtr,
+    c_gate: DevicePtr,
+    c_up: DevicePtr,
+    expert_offsets: DevicePtr,
+    sorted_token_ids: DevicePtr,
+    num_experts: u32,
+    n_out: u32,
+    k: u32,
+    max_m_tiles: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(n_out, 64), max_m_tiles, num_experts])
+        .block([128, 1, 1])
+        .arg_ptr(a)
+        .arg_ptr(gate_packed_ptrs)
+        .arg_ptr(gate_scale_ptrs)
+        .arg_ptr(gate_scale2_vals)
+        .arg_ptr(up_packed_ptrs)
+        .arg_ptr(up_scale_ptrs)
+        .arg_ptr(up_scale2_vals)
+        .arg_ptr(c_gate)
+        .arg_ptr(c_up)
+        .arg_ptr(expert_offsets)
+        .arg_ptr(sorted_token_ids)
+        .arg_u32(num_experts)
+        .arg_u32(n_out)
+        .arg_u32(k)
+        .launch(stream)
+}

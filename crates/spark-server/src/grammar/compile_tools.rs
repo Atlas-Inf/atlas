@@ -284,6 +284,80 @@ pub(crate) fn schema_param_names(schema: &serde_json::Value) -> Option<Vec<Strin
     Some(props.keys().cloned().collect())
 }
 
+/// True when a tool schema accepts NO parameters at all (`properties: {}` with
+/// `additionalProperties` absent or `false`, or no `properties` with explicit
+/// `additionalProperties: false`). Matches the zero-argument tool shape used by
+/// OpenAI/MCP/RigMark tools such as `run_tests()` and `format_go()`.
+pub(crate) fn schema_has_no_parameters(schema: &serde_json::Value) -> bool {
+    let additional_allowed = matches!(
+        schema.get("additionalProperties"),
+        Some(serde_json::Value::Bool(true)) | Some(serde_json::Value::Object(_))
+    );
+    if additional_allowed {
+        return false;
+    }
+    match schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    {
+        Some(props) => props.is_empty(),
+        None => schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false)),
+    }
+}
+
+/// True when a tool schema declares at least one required parameter.
+pub(crate) fn schema_has_required_parameters(schema: &serde_json::Value) -> bool {
+    schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|req| !req.is_empty())
+}
+
+/// Build one structural-tag entry for a Qwen3-Coder XML tool call:
+/// - zero-parameter tools (`properties: {}`, `additionalProperties != true`):
+///   allow only `<tool_call>\n<function=NAME>\n</function>\n</tool_call>`
+///   (forcing `</function>` immediately instead of coercing hallucinated
+///   `<parameter=...>` tags).
+/// - optional-only tools (no `required` keys): allow either zero parameters or
+///   one-or-more `<parameter=KEY>VALUE</parameter>` blocks before `</function>`.
+/// - required-parameter tools: require at least one `<parameter=...>` block.
+fn qwen3_coder_tag_entry(
+    name: &str,
+    schema: &serde_json::Value,
+    value_close: &str,
+) -> serde_json::Value {
+    let begin = format!("<tool_call>\n<function={name}>\n");
+    if schema_has_no_parameters(schema) {
+        return serde_json::json!({
+            "type": "tag",
+            "begin": begin,
+            "content": {"type": "const_string", "value": ""},
+            "end": "</function>\n</tool_call>",
+        });
+    }
+    let param_names = schema_param_names(schema);
+    let body_ebnf = xml_param_value_body_ebnf(value_close, param_names.as_deref());
+    if !schema_has_required_parameters(schema) {
+        let optional_ebnf = body_ebnf.replacen(
+            "root ::= param (\"\\n\" param)*",
+            "root ::= (param (\"\\n\" param)* \"\\n\")?",
+            1,
+        );
+        return serde_json::json!({
+            "type": "tag",
+            "begin": begin,
+            "content": {"type": "grammar", "grammar": optional_ebnf},
+            "end": "</function>\n</tool_call>",
+        });
+    }
+    serde_json::json!({
+        "type": "tag",
+        "begin": begin,
+        "content": {"type": "grammar", "grammar": body_ebnf},
+        "end": "\n</function>\n</tool_call>",
+    })
+}
+
 impl GrammarEngine {
     // ── Tool call grammars ──
 
@@ -504,84 +578,14 @@ impl GrammarEngine {
         }
 
         for st in &sanitized_tools {
-            let begin = format!("<tool_call>\n<function={}>\n", st.name);
-            let end = "\n</function>\n</tool_call>";
-            // Tier-0 (Epoch 3, 2026-05-26): switch to RAW EBNF
-            // (`grammar` content type) for the qwen3_coder body.
-            // Previous attempts (regex `\S` Kleene-sandwich, regex `+`
-            // quantifier with `[^ \t\r\n<][^<]*`, json_schema style
-            // qwen_xml with minLength:1) ALL failed to enforce
-            // non-empty parameter values under live opencode load
-            // because xgrammar's regex-to-FSM lowering treats `*`/`+`
-            // as quantifier edges with ε-transitions — the sole `\S`
-            // anchor is skipped — and the json_schema converter has
-            // a separate ε-edge bug for `[^]{1,}` minLength.
-            //
-            // EBNF rule INLINING (per B5's analysis of llama.cpp's
-            // GBNF: rule body for `min,max` quantifiers is inlined
-            // verbatim into the parent rule at compile time, so no
-            // ε-transition can skip the first occurrence) is the
-            // correct primitive for structural non-empty. Writing
-            // the value rule as `first-char rest` where `first-char`
-            // is a SINGLE TERMINAL CLASS (no quantifier) forces the
-            // FSM to consume one matching byte before continuing.
-            //
-            // EBNF below:
-            // - root      = one or more <parameter=KEY>VALUE</parameter> blocks separated by \n
-            // - paramname = [a-zA-Z_] [a-zA-Z_0-9]*
-            // - value     = MUST start with non-WS non-`<` byte, then any non-`<` bytes
-            //
-            // Param-name regex covers all valid Qwen3-Coder param names.
-            // Value rule rejects empty AND whitespace-only AND
-            // `<`-starting values, which structurally eliminates the
-            // close-tag-as-first-body-token failure mode without
-            // requiring sampler-level intervention.
-            //
-            // F2-revert (2026-05-26): F2 had relaxed the grammar to allow
-            // `<` mid-value (`rest_part ::= [^<] | "<" [^/]`) to admit
-            // Rust generics / shell redirects / HTML in tool args. Live
-            // Wave-3 opencode testing showed the relaxation let the
-            // model fall into XML-attribute syntax (emitting
-            // `filePath="..." content="..."` inside what was supposed to
-            // be a `<parameter=filePath>` body), creating a worse drift
-            // mode than the original "1-char garbage" Epoch-3 failure.
-            // SUPERSEDED by BUG#2 (2026-06-02): the strict `[^<]*` revert was
-            // live until now (the F2-revert comment above is historical). It
-            // refused `>`/`><`/`</X` content tokens (esp. via under-masked MTP
-            // drafts) and emit_step turned each refusal into a lost turn — the
-            // dominant opencode webserver_ok gap. Replaced by the
-            // QWEN3_CODER_VALUE_BODY_EBNF negative-prefix ladder (allows `<`
-            // content up to the literal `</parameter>` close). The F2
-            // XML-attribute-drift risk is re-introduced in principle; BUG#1
-            // graceful disengage keeps any residual refusal non-fatal, and the
-            // live N=10 A/B is the gate for whether the ladder must be reverted.
-            // Parser-side recovery (`tool_parser/parse_single_b.rs`, Tier-5c
-            // re-roll) remains as defense in depth.
-            // BUG#2 (2026-06-02): value EBNF built dynamically from the
-            // trait-supplied `value_close` via ebnf_until_close_ladder() (SSOT,
-            // no hard-coded per-model ladder). Allows `<`/`</X` value content
-            // (real code) up to the literal close, replacing the strict
-            // `[^<]`/`"<" [^/]` rule that refused `>`,`><`,`</X` mid-value.
-            // Value body via the negative-prefix-ladder EBNF (bug#2). NOTE
-            // (2026-06-02): `any_text` was trialled to remove the grammar
-            // "alignment tax" on content but it let the model FREELANCE/ramble
-            // without completing the tool call (finish=length) — the exact
-            // failure the strict structure prevents. Kept the EBNF; the
-            // content-glue it can induce is largely tolerated (Rust is
-            // whitespace-insensitive; SC1 repairs TOML). The real webserver_ok
-            // gap is being re-measured via the harness aggregate, not probes.
-            // Echo-attractor fix (2026-07-09): the sanitized schema's property
-            // names now constrain the `<parameter=NAME>` key slot (see
-            // `xml_param_value_body_ebnf`). Previously the schema was
-            // discarded here and any identifier was key-legal.
-            let param_names = schema_param_names(&st.schema);
-            let body_ebnf = xml_param_value_body_ebnf(value_close, param_names.as_deref());
-            tag_entries.push(serde_json::json!({
-                "type": "tag",
-                "begin": begin,
-                "content": {"type": "grammar", "grammar": body_ebnf},
-                "end": end,
-            }));
+            // Tier-0 (Epoch 3, 2026-05-26): raw EBNF (`grammar` content type)
+            // for qwen3_coder parameter bodies with non-empty values and the
+            // BUG#2 negative-prefix ladder; echo-attractor key-slot constraint
+            // (2026-07-09); zero-parameter and optional-only tool handling
+            // (2026-12-01) so tools like `run_tests()` / `format_go()` can
+            // close `</function>` immediately instead of being mask-coerced
+            // into hallucinated `<parameter=...>` tags.
+            tag_entries.push(qwen3_coder_tag_entry(&st.name, &st.schema, value_close));
         }
 
         if tag_entries.is_empty() {
@@ -679,19 +683,7 @@ impl GrammarEngine {
                 );
                 let tag_entries_fallback: Vec<serde_json::Value> = sanitized_tools
                     .iter()
-                    .map(|st| {
-                        // Echo-attractor fix (2026-07-09): per-tool key-slot
-                        // constraint, mirroring the primary path above.
-                        let param_names = schema_param_names(&st.schema);
-                        let body_ebnf =
-                            xml_param_value_body_ebnf(value_close, param_names.as_deref());
-                        serde_json::json!({
-                            "type": "tag",
-                            "begin": format!("<tool_call>\n<function={}>\n", st.name),
-                            "content": {"type": "grammar", "grammar": body_ebnf},
-                            "end": "\n</function>\n</tool_call>",
-                        })
-                    })
+                    .map(|st| qwen3_coder_tag_entry(&st.name, &st.schema, value_close))
                     .collect();
                 self.compile_structural_tag_raw(
                     &triggers,

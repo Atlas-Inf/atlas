@@ -145,6 +145,24 @@ pub fn step_verify_k3(
         // DFlash drafter proposes on raw argmax; verify on the SAME (GOLD)
         // basis so verifier/drafter judge identically. No rep_pen/DRY here.
         (v0_argmax, v1_argmax, v2_argmax)
+    } else if model.verify_local_candidates()
+        && a.temperature > 0.0
+        && !verify_ctx.sampling.force_temp_zero
+        && let Ok(p) = crate::scheduler::verify_pipeline_helper::split_verify_picks(
+            model,
+            &[v0_argmax, v1_argmax, v2_argmax],
+            &drafts[..2],
+            a,
+            verify_ctx,
+        )
+    {
+        // `ATLAS_VERIFY_CANDIDATES`: the same picks from per-row candidates
+        // (rows past the first rejected draft are not picked: unused).
+        (
+            p.first().copied().unwrap_or(v0_argmax),
+            p.get(1).copied().unwrap_or(v1_argmax),
+            p.get(2).copied().unwrap_or(v2_argmax),
+        )
     } else {
         // MTP path: full pre-sample pipeline (rep_pen + DRY) unchanged.
         let processed = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
@@ -299,24 +317,7 @@ pub fn step_verify_k3(
             tracing::error!("trim_proposer_state: {e:#}");
         }
         let t_propose = Instant::now();
-        let _mtp_grammar_mask = mtp_grammar_mask_for(a);
-        match model.run_mtp_propose_multi(
-            v2,
-            a.seq.seq_len,
-            crate::scheduler::spec_step::effective_drafts_under_grammar(
-                a,
-                a.mtp_acct.depth_drafts(num_drafts, sched.levers.depth()),
-            ),
-            &mut a.seq,
-            0,
-            _mtp_grammar_mask.as_deref(),
-        ) {
-            Ok(d) if !d.is_empty() => a.pending_drafts = d,
-            Ok(_) => {}
-            Err(e) => {
-                tracing::error!("run_mtp_propose_multi: {e:#}");
-            }
-        }
+        k3_propose(model, a, sched, v2, num_drafts);
         sched
             .timing
             .record(crate::scheduler::mtp_timing::Phase::Propose, t_propose);
@@ -359,24 +360,7 @@ pub fn step_verify_k3(
             return;
         }
         let t_propose = Instant::now();
-        let _mtp_grammar_mask = mtp_grammar_mask_for(a);
-        match model.run_mtp_propose_multi(
-            v1,
-            a.seq.seq_len,
-            crate::scheduler::spec_step::effective_drafts_under_grammar(
-                a,
-                a.mtp_acct.depth_drafts(num_drafts, sched.levers.depth()),
-            ),
-            &mut a.seq,
-            0,
-            _mtp_grammar_mask.as_deref(),
-        ) {
-            Ok(d) if !d.is_empty() => a.pending_drafts = d,
-            Ok(_) => {}
-            Err(e) => {
-                tracing::error!("run_mtp_propose_multi: {e:#}");
-            }
-        }
+        k3_propose(model, a, sched, v1, num_drafts);
         sched
             .timing
             .record(crate::scheduler::mtp_timing::Phase::Propose, t_propose);
@@ -416,24 +400,7 @@ pub fn step_verify_k3(
             return;
         }
         let t_propose = Instant::now();
-        let _mtp_grammar_mask = mtp_grammar_mask_for(a);
-        match model.run_mtp_propose_multi(
-            v0,
-            a.seq.seq_len,
-            crate::scheduler::spec_step::effective_drafts_under_grammar(
-                a,
-                a.mtp_acct.depth_drafts(num_drafts, sched.levers.depth()),
-            ),
-            &mut a.seq,
-            0,
-            _mtp_grammar_mask.as_deref(),
-        ) {
-            Ok(d) if !d.is_empty() => a.pending_drafts = d,
-            Ok(_) => {}
-            Err(e) => {
-                tracing::error!("run_mtp_propose_multi: {e:#}");
-            }
-        }
+        k3_propose(model, a, sched, v0, num_drafts);
         sched
             .timing
             .record(crate::scheduler::mtp_timing::Phase::Propose, t_propose);

@@ -7,6 +7,8 @@ use super::types::TransformerModel;
 
 #[path = "impl_b3_dflash/ctx_len.rs"]
 mod ctx_len;
+#[path = "impl_b3_dflash/qwen4_tap.rs"]
+mod qwen4_tap;
 
 impl TransformerModel {
     /// A DFlash drafter is installed: the target captures hidden rows for it
@@ -19,9 +21,11 @@ impl TransformerModel {
     /// capture storage whose rows are `dst_stride` bytes apart. mHC targets
     /// (GLM-5) keep the residual in the FP32 highway and `hidden_states` holds
     /// only the next sublayer's mixed input, so they contract the highway by
-    /// stream mean — the reference DFlash target hidden — instead.
+    /// stream mean — or, on `qwen4_exp`, the next layer's mixed `hc_pre`
+    /// read-out row — instead.
     pub(super) fn dflash_capture_rows(
         &self,
+        layer_idx: usize,
         row0: usize,
         rows: usize,
         dst: spark_runtime::gpu::DevicePtr,
@@ -33,8 +37,15 @@ impl TransformerModel {
             return Ok(());
         }
         let trace = std::env::var("ATLAS_DFLASH_CAPTURE_TRACE").as_deref() == Ok("1");
-        let result =
-            self.dflash_capture_rows_inner(&self.buffers, row0, rows, dst, dst_stride, stream);
+        let result = self.dflash_capture_rows_inner(
+            layer_idx,
+            &self.buffers,
+            row0,
+            rows,
+            dst,
+            dst_stride,
+            stream,
+        );
         if trace && result.is_ok() {
             // Debug only: synchronous readback of the first captured row.
             self.gpu.synchronize(stream)?;
@@ -46,15 +57,24 @@ impl TransformerModel {
                 .map(|v| v * v)
                 .sum::<f32>()
                 .sqrt();
-            tracing::info!(row0, rows, dst_stride, norm, "DFlash capture trace");
+            tracing::info!(
+                layer_idx,
+                row0,
+                rows,
+                dst_stride,
+                norm,
+                "DFlash capture trace"
+            );
         }
         result
     }
 
     /// [`Self::dflash_capture_rows`] from the rows of `arena` (the model's,
     /// or a pipelined half-chunk's).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::model) fn dflash_capture_rows_inner(
         &self,
+        layer_idx: usize,
         arena: &spark_runtime::buffers::BufferArena,
         row0: usize,
         rows: usize,
@@ -77,16 +97,59 @@ impl TransformerModel {
             );
         }
         if hc > 1 {
+            if let Some(tmp) =
+                self.qwen4_dflash_next_pre_into_norm(layer_idx, arena, row0, rows, stream)?
+            {
+                return self.gpu.copy_d2d_2d_async(
+                    tmp,
+                    h * 2,
+                    dst,
+                    dst_stride,
+                    h * 2,
+                    rows,
+                    stream,
+                );
+            }
+            let elem_bytes = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
+            if elem_bytes == 4
+                && let Some((block_out, _)) =
+                    crate::layers::ops::qwen4exp_prefill_seam::peek_pending()
+            {
+                let pending_k = crate::layers::try_shipped_kernel(
+                    self.gpu.as_ref(),
+                    "hc_post_stage_inject",
+                    "hc_contract_strided_pending",
+                );
+                anyhow::ensure!(
+                    pending_k.0 != 0,
+                    "DFlash mHC pending-post capture kernel unavailable"
+                );
+                anyhow::ensure!(
+                    dst_stride.is_multiple_of(2),
+                    "DFlash capture stride must be BF16-aligned"
+                );
+                return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), pending_k)
+                    .grid([rows as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(arena.hc_streams().offset(row0 * hc * h * 4))
+                    .arg_ptr(block_out.offset(row0 * h * 2))
+                    .arg_ptr(arena.hc_post().offset(row0 * hc * 4))
+                    .arg_ptr(dst)
+                    .arg_u32(h as u32)
+                    .arg_u32(hc as u32)
+                    .arg_u32((dst_stride / 2) as u32)
+                    .launch(stream);
+            }
             static KERNEL: std::sync::OnceLock<spark_runtime::gpu::KernelHandle> =
                 std::sync::OnceLock::new();
             let kernel = match KERNEL.get() {
                 Some(k) => *k,
                 None => *KERNEL.get_or_init(|| {
-                    // Only glm-5.3-flash's hyper_connection.cu carries the
-                    // strided contract; probing it for another mHC model
+                    // Only glm-5.3-flash and qwen4_exp hyper_connection.cu carry
+                    // the strided contract; probing it for another mHC model
                     // leaves a permanently-failed row in the boot audit.
                     crate::layers::try_kernel_gated(
-                        self.config.model_type == "glm5_next",
+                        matches!(self.config.model_type.as_str(), "glm5_next" | "qwen4_exp"),
                         self.gpu.as_ref(),
                         "hyper_connection",
                         &crate::layers::ops::hc_kernel_name(
@@ -104,9 +167,7 @@ impl TransformerModel {
             return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), kernel)
                 .grid([rows as u32, 1, 1])
                 .block([256, 1, 1])
-                .arg_ptr(arena.hc_streams().offset(
-                    row0 * hc * h * crate::layers::ops::hc_elem_bytes(&self.config.model_type),
-                ))
+                .arg_ptr(arena.hc_streams().offset(row0 * hc * h * elem_bytes))
                 .arg_ptr(dst)
                 .arg_u32(h as u32)
                 .arg_u32(hc as u32)
@@ -236,6 +297,7 @@ impl TransformerModel {
                 && let Some(row) = crate::layers::dflash_head::own_capture_row(proc_count, sp_row0)
             {
                 self.dflash_capture_rows(
+                    layer_idx,
                     row_base + row,
                     1,
                     own_row.offset(slot_idx * h * bf16),
@@ -248,6 +310,7 @@ impl TransformerModel {
             };
             dstate.note_capture(&plan);
             return self.dflash_capture_rows(
+                layer_idx,
                 row_base + plan.src_row(&pass),
                 plan.rows(),
                 acc_base.offset(plan.dst_slot() * n_capture * h * bf16 + slot_idx * h * bf16),
@@ -289,14 +352,14 @@ impl TransformerModel {
         let n_capture = self.dflash_capture_layers.len();
         let acc_base = dstate.ctx_hidden_acc;
         let acc_rows = dstate.ctx_acc_rows;
-        let src_base = self.buffers.hidden_states();
         // First-append policy is shared by every target, independently of
         // the compacted/carry window's retention policy below.
         if let Some(own_row) = dstate.own_row
             && let Some(row) = crate::layers::dflash_head::own_capture_row(proc_count, 0)
         {
             self.dflash_capture_rows(
-                row,
+                layer_idx,
+                row_base + row,
                 1,
                 own_row.offset(slot_idx * h * bf16),
                 n_capture * h * bf16,
@@ -349,15 +412,21 @@ impl TransformerModel {
                 slide.drop_n,
             );
         }
-        for t in plan.skip..proc_count {
-            let row = plan.first_row + (t - plan.skip);
-            if row >= acc_rows {
-                break; // accumulator capacity; retention is enforced by the slide
-            }
-            let src = src_base.offset(t * h * bf16);
-            let dst_offset = row * n_capture * h * bf16 + slot_idx * h * bf16;
-            self.gpu
-                .copy_d2d_async(src, acc_base.offset(dst_offset), h * bf16, stream)?;
+        let cap_rows = proc_count
+            .saturating_sub(plan.skip)
+            .min(acc_rows.saturating_sub(plan.first_row));
+        if cap_rows > 0 {
+            let row_bytes = h * bf16;
+            let dst_stride = n_capture * row_bytes;
+            let dst = acc_base.offset(plan.first_row * dst_stride + slot_idx * row_bytes);
+            self.dflash_capture_rows(
+                layer_idx,
+                row_base + plan.skip,
+                cap_rows,
+                dst,
+                dst_stride,
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -401,7 +470,14 @@ impl TransformerModel {
         };
         let h = self.config.hidden_size;
         let bf16 = 2usize;
-        self.dflash_capture_rows(token_idx, 1, dst.offset(slot * h * bf16), h * bf16, stream)
+        self.dflash_capture_rows(
+            layer_idx,
+            token_idx,
+            1,
+            dst.offset(slot * h * bf16),
+            h * bf16,
+            stream,
+        )
     }
 
     /// Capture `hidden_states[token_idx]` for every DFlash capture layer into

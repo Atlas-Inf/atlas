@@ -25,7 +25,19 @@
     cuGetErrorString(r_, &s_); fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, s_ ? s_ : "?"); exit(1); } } while (0)
 
 typedef unsigned long long u64;
-static const unsigned H = 2560, I = 640, TOPK = 10, NE = 512, MAXR = 64;
+#ifndef Q4_H
+#define Q4_H 2560
+#endif
+#ifndef Q4_I
+#define Q4_I 640
+#endif
+#ifndef Q4_TOPK
+#define Q4_TOPK 10
+#endif
+#ifndef Q4_NE
+#define Q4_NE 512
+#endif
+static const unsigned H = Q4_H, I = Q4_I, TOPK = Q4_TOPK, NE = Q4_NE, MAXR = 64;
 static std::string g_dir = ".";
 static std::mt19937 g_rng(20261006);
 
@@ -79,11 +91,28 @@ static std::vector<unsigned short> rand_bf16(size_t n, float scale) {
 }
 
 struct Proj { unsigned char* packed; unsigned char* scale; float s2; };
+// SLAB=1: every projection is carved from 1 GiB allocations instead of its
+// own cudaMalloc (an expert's packed weights are 0.8 MB: below a 2 MB page).
+static unsigned char* slab_put(const std::vector<unsigned char>& h) {
+    static unsigned char* base = nullptr;
+    static size_t off = 0, cap = 0;
+    const size_t need = (h.size() + 511) & ~(size_t)255;
+    if (off + need > cap) {
+        cap = (size_t)1 << 30; off = 0;
+        CK(cudaMalloc(&base, cap));
+    }
+    unsigned char* p = base + off;
+    off += need;
+    CK(cudaMemcpy(p, h.data(), h.size(), cudaMemcpyHostToDevice));
+    return p;
+}
 static Proj make_proj(unsigned n, unsigned k) {
     std::vector<unsigned char> c((size_t)n * k / 2), s((size_t)n * k / 16);
     for (auto& x : c) x = (unsigned char)g_rng();
     for (auto& x : s) { x = (unsigned char)(g_rng() & 0x7F); if (x == 0x7F) x = 0x7E; }
     std::uniform_real_distribution<float> d(0.5f, 2.0f);
+    static const bool slab = getenv("SLAB") && atoi(getenv("SLAB"));
+    if (slab) return {slab_put(c), slab_put(s), d(g_rng) / 448.f};
     return {dput(c), dput(s), d(g_rng) / 448.f};
 }
 

@@ -267,9 +267,12 @@ pub(super) fn continue_in_progress_prefills(
     // mHC highway models run every batched path per-stream against shared
     // scratch the highway replaces — serialize instead (#753 item B v1).
     let hc_serial = model.hc_mult() > 0;
+    let (skip_batch_prefill, skip_batch_mixed) =
+        queued_first::blocks_lockstep_batch(prefilling, sched.levers.prefill_srpt);
     let can_batch_prefill_only = !q12_dispatch_disabled
         && !any_collecting
         && !hc_serial
+        && !skip_batch_prefill
         && prefilling.len() >= 2
         && active.is_empty()
         && !model.is_ep();
@@ -284,6 +287,7 @@ pub(super) fn continue_in_progress_prefills(
         && !q12_dispatch_disabled
         && !any_collecting
         && !hc_serial
+        && !skip_batch_mixed
         && prefilling.len() >= 2
         && !active.is_empty()
         && !single_active_with_spec

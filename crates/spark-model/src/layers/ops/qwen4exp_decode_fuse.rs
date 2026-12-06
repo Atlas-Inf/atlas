@@ -113,20 +113,34 @@ pub struct GdnDecode {
     pub out: DevicePtr,
 }
 
-/// Geometry the fused kernel is written for: 128-wide heads, three value
-/// heads per key head (one thread-block cluster per key head), a 4-tap conv.
+/// Geometry the fused kernel is written for: 128-wide heads, two or three
+/// value heads per key head (one thread-block cluster per key head), a 4-tap
+/// conv. Flash-Next is 3:1; Qwen4-35B-A3B is 2:1.
 pub(super) const GDN_D: u32 = 128;
-const GDN_REPEAT: u32 = 3;
+pub(super) const GDN_REPEAT: u32 = 3;
+const GDN_REPEAT_QWEN4: u32 = 2;
 const GDN_DCONV: u32 = 4;
+
+/// The value-head/key-head ratio when it is one the qwen4exp fused kernels
+/// ship. `None` keeps the caller on its unfused chain.
+pub(super) fn qwen4exp_gdn_repeat(nk: u32, nv: u32) -> Option<u32> {
+    if nk != 0 && nv == GDN_REPEAT * nk {
+        Some(GDN_REPEAT)
+    } else if nk != 0 && nv == GDN_REPEAT_QWEN4 * nk {
+        Some(GDN_REPEAT_QWEN4)
+    } else {
+        None
+    }
+}
 
 /// Launch geometry of the fused GDN kernels for `nv` value heads: on gb10 a
 /// `GDN_D`-thread block per value head, grouped into clusters of `GDN_REPEAT`
 /// by `__cluster_dims__`; gfx1151 has no clusters, so its port
 /// (kernels/strix-hip/.../qwen4exp_decode_fuse.cu) runs each cluster as one
 /// `GDN_REPEAT * GDN_D`-thread block.
-pub(super) fn gdn_grid_x_block(nv: u32) -> (u32, u32) {
+pub(super) fn gdn_grid_x_block(nv: u32, repeat: u32) -> (u32, u32) {
     if cfg!(atlas_hip) {
-        (nv / GDN_REPEAT, GDN_REPEAT * GDN_D)
+        (nv / repeat, repeat * GDN_D)
     } else {
         (nv, GDN_D)
     }
@@ -152,9 +166,19 @@ pub fn gdn_decode(
     if !on(GDN)? {
         return Ok(false);
     }
-    static K: OnceLock<KernelHandle> = OnceLock::new();
-    let k = kernel(&K, gpu, "qwen4exp_gdn_decode_fused");
-    launch_gdn_fused(gpu, k, b, nk, nv, kd, vd, d_conv, ba_k, l2_eps, eps, stream)
+    let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
+        return Ok(false);
+    };
+    static K3: OnceLock<KernelHandle> = OnceLock::new();
+    static K2: OnceLock<KernelHandle> = OnceLock::new();
+    let k = if repeat == GDN_REPEAT {
+        kernel(&K3, gpu, "qwen4exp_gdn_decode_fused")
+    } else {
+        kernel(&K2, gpu, "qwen4exp_gdn_decode_fused_r2")
+    };
+    launch_gdn_fused(
+        gpu, k, b, repeat, nk, nv, kd, vd, d_conv, ba_k, l2_eps, eps, stream,
+    )
 }
 
 /// One launch of a fused GDN decode kernel (`qwen4exp_gdn_decode_fused`, or
@@ -166,6 +190,7 @@ pub(super) fn launch_gdn_fused(
     gpu: &dyn GpuBackend,
     k: KernelHandle,
     b: &GdnDecode,
+    repeat: u32,
     nk: u32,
     nv: u32,
     kd: u32,
@@ -178,13 +203,13 @@ pub(super) fn launch_gdn_fused(
 ) -> Result<bool> {
     let conv_dim = 2 * nk * kd + nv * vd;
     let fits = k.0 != 0
-        && gdn_geometry_fits(nk, nv, kd, vd, d_conv, ba_k)
+        && gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, ba_k, repeat)
         && aligned(&[b.conv_state, b.ba_in, b.ba_w], 16)
         && aligned(&[b.qkvz.offset(conv_dim as usize * 2), b.norm_w, b.out], 8);
     if !fits {
         return Ok(false);
     }
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, repeat);
     KernelLaunch::new(gpu, k)
         .grid([grid_x, 1, 1])
         .block([block, 1, 1])
@@ -220,10 +245,29 @@ pub(super) fn gdn_geometry_fits(
     d_conv: u32,
     ba_k: u32,
 ) -> bool {
+    // Any served grouping (nv / nk in 2..=GDN_REPEAT): qwen3.6-35b-a3b's
+    // head_repeat=2 verify/defer (#477) and Flash-Next's 3 both go through
+    // here; a launch that needs one exact grouping checks
+    // `gdn_geometry_fits_repeat` instead.
+    nk != 0
+        && nv.is_multiple_of(nk)
+        && (2..=GDN_REPEAT).contains(&(nv / nk))
+        && gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, ba_k, nv / nk)
+}
+
+pub(super) fn gdn_geometry_fits_repeat(
+    nk: u32,
+    nv: u32,
+    kd: u32,
+    vd: u32,
+    d_conv: u32,
+    ba_k: u32,
+    repeat: u32,
+) -> bool {
     kd == GDN_D
         && vd == GDN_D
         && nk != 0
-        && nv == GDN_REPEAT * nk
+        && nv == repeat * nk
         && d_conv == GDN_DCONV
         && ba_k.is_multiple_of(8)
 }
@@ -379,6 +423,15 @@ pub fn moe_blend_hc_post(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4exp_gdn_repeat_covers_flash_next_and_qwen4() {
+        assert_eq!(qwen4exp_gdn_repeat(16, 48), Some(3));
+        assert_eq!(qwen4exp_gdn_repeat(16, 32), Some(2));
+        assert_eq!(qwen4exp_gdn_repeat(8, 16), Some(2));
+        assert_eq!(qwen4exp_gdn_repeat(16, 40), None);
+        assert_eq!(qwen4exp_gdn_repeat(0, 0), None);
+    }
 
     #[test]
     fn parse_groups() {

@@ -55,8 +55,10 @@ fn user_image_block_is_carried() {
         vec![&ImageData::Base64("data:image/png;base64,AAA".into())]
     );
     assert_eq!(text_of(&user.content), "what is this?");
-    // Canonical part order: images first, then the joined text.
-    assert!(matches!(user.content[0], ContentPart::Image(_)));
+    // Wire order is preserved: the text block precedes the image block.
+    assert_eq!(user.content.len(), 2);
+    assert!(matches!(&user.content[0], ContentPart::Text(t) if t == "what is this?"));
+    assert!(matches!(user.content[1], ContentPart::Image(_)));
 }
 
 #[test]
@@ -369,7 +371,8 @@ fn response_maps_reasoning_text_tools_and_usage() {
     assert_eq!(json["id"], "msg_abc");
     assert_eq!(json["model"], "m");
     assert_eq!(json["stop_reason"], "tool_use");
-    assert_eq!(json["usage"]["input_tokens"], 10);
+    // Anthropic's input_tokens excludes cache reads: 10 prompt − 3 cached.
+    assert_eq!(json["usage"]["input_tokens"], 7);
     assert_eq!(json["usage"]["output_tokens"], 5);
     // B5: prefix-cache hits surface as Anthropic cache accounting.
     assert_eq!(json["usage"]["cache_read_input_tokens"], 3);

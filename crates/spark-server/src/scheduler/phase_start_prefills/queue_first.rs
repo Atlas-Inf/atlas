@@ -56,10 +56,15 @@ pub(super) fn first_chunk(
     one_chunk: bool,
     yields: bool,
 ) -> FirstChunk {
-    let queue = yields || (queue_lever && in_flight && !one_chunk);
+    // `ATLAS_PREFILL_QUEUE_FIRST_CHUNK=1` queues multi-chunk arrivals behind
+    // any prefill in flight on BOTH multi-rank and single-GPU worlds so a new
+    // prompt's first chunk does not jump ahead of an almost-finished tail (e.g.
+    // 4x18K staggered C4 on 27B TP=1). Layer-yield queuing stays multi-rank.
+    let queue_explicit = queue_lever && in_flight && !one_chunk;
+    let queue_yield = yields && multi_rank;
     if defer {
         FirstChunk::Defer
-    } else if queue && multi_rank && !vision && !beams {
+    } else if (queue_explicit || queue_yield) && !vision && !beams {
         FirstChunk::Queue
     } else {
         FirstChunk::Inline
@@ -133,10 +138,10 @@ mod tests {
     }
 
     #[test]
-    fn one_gpu_image_prompts_and_beams_keep_the_inline_chunk() {
+    fn one_gpu_explicit_queue_queues_while_image_prompts_and_beams_keep_inline() {
         assert_eq!(
             decide((false, true, false, true, false, false)),
-            FirstChunk::Inline
+            FirstChunk::Queue
         );
         assert_eq!(
             decide((false, true, true, true, true, false)),

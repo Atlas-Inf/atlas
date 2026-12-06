@@ -1038,6 +1038,13 @@ impl Qwen3AttentionLayer {
             collapse()?;
         } else {
             // ATLAS_QWEN4EXP_PREFILL_SP_ROUTE: this rank's rows route first.
+            let ffn_row0 = sp.map_or(0, |sp| sp.row0);
+            let ffn_mx = if !diag_this {
+                self.ffn
+                    .w8a8_producer(ctx, normed2, num_tokens, ffn_row0, n as usize)?
+            } else {
+                None
+            };
             let route = |s| sp.map_or(Ok(()), |sp| self.ffn.route_local_rows(normed2, sp, ctx, s));
             crate::layers::qwen4exp_sp_pipe::collapse_and_gather_then(
                 sp,
@@ -1049,6 +1056,9 @@ impl Qwen3AttentionLayer {
                 collapse,
                 route,
             )?;
+            if let Some(p) = ffn_mx {
+                p.finish();
+            }
         }
 
         // Qwen: the FFN site's own `hc_pre` already normed this, exactly as

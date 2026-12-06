@@ -41,6 +41,7 @@ impl DenseFfnLayer {
             group,
             codes: ctx.buffers.ffn_act_a(),
             scales: ctx.buffers.ffn_act_scale(),
+            reuse_input: false,
         };
         self.bf16mma.gate_up_silu(
             ctx.gpu,

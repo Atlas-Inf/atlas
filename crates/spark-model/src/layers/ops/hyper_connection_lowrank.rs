@@ -45,6 +45,18 @@ use crate::layers::qwen3_attention::HcLowRank;
 /// for 27.7 ms of a 422 ms window.
 pub(super) const HC_DECODE_MAX_T: u32 = 8;
 
+/// `ATLAS_HC_DECODE_MAX_T`: deploy-time override for the decode split cut
+/// (default `HC_DECODE_MAX_T`); A/Bs e.g. T=8 mHC on the GEMM path.
+pub(super) fn hc_decode_max_t() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("ATLAS_HC_DECODE_MAX_T")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(HC_DECODE_MAX_T)
+    })
+}
+
 /// `ATLAS_QWEN4EXP_NO_HC_GEMM=1`: revert the large-T collapse to the fused
 /// FP32 kernel (deploy-time kill switch; the GEMM path rounds `normed` to
 /// BF16 before the projections).
@@ -127,7 +139,7 @@ pub fn hc_pre_lowrank(
         return Ok(());
     }
     // ATLAS_QWEN4EXP_PREFILL_ROWINV: the prefill formulation at every width.
-    let split = num_tokens <= HC_DECODE_MAX_T && !super::qwen4exp_rowinv::active();
+    let split = num_tokens <= hc_decode_max_t() && !super::qwen4exp_rowinv::active();
     if split && !scratch.is_null() {
         return hc_pre_split(
             gpu,
@@ -224,7 +236,7 @@ pub fn hc_head_lowrank(
         return Ok(());
     }
     // ATLAS_QWEN4EXP_PREFILL_ROWINV: the prefill formulation at every width.
-    let split = num_tokens <= HC_DECODE_MAX_T && !super::qwen4exp_rowinv::active();
+    let split = num_tokens <= hc_decode_max_t() && !super::qwen4exp_rowinv::active();
     if split && !scratch.is_null() {
         return hc_pre_split(
             gpu,

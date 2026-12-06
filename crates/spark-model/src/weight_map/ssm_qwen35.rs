@@ -370,26 +370,6 @@ pub(crate) fn load_moe_qwen35_fp8_experts(
         }
     }
 
-    // Also load shared expert as FP8
-    let shared_prefix = format!("{p}.shared_expert");
-    let _shared_fp8 = Fp8ExpertWeight {
-        gate_proj: load_fp8_block_scaled_as_fp8weight(
-            store,
-            &format!("{shared_prefix}.gate_proj"),
-            gpu,
-        )?,
-        up_proj: load_fp8_block_scaled_as_fp8weight(
-            store,
-            &format!("{shared_prefix}.up_proj"),
-            gpu,
-        )?,
-        down_proj: load_fp8_block_scaled_as_fp8weight(
-            store,
-            &format!("{shared_prefix}.down_proj"),
-            gpu,
-        )?,
-    };
-
     Ok(fp8_experts)
 }
 

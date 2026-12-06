@@ -79,6 +79,16 @@ impl Qwen3AttentionLayer {
                 Ok(a8)
             })
             .transpose()?;
+        // The producer must actually reach `try_fp8_bf16mma`: the row-invariant
+        // arms above return before it. Reusing scratch those arms never wrote
+        // would read stale activations.
+        let q_fp8_bf16mma = !crate::layers::ops::qwen4exp_rowinv::active()
+            && self
+                .q_weight
+                .as_ref()
+                .and_then(|w| w.as_fp8())
+                .and_then(|w| self.fp8_bf16mma_slot(w, n, ctx.levers))
+                .is_some();
         let qg_out = ctx.buffers.qkv_output();
         self.prefill_one_proj(
             Proj::Q,
@@ -88,6 +98,7 @@ impl Qwen3AttentionLayer {
             q_proj_dim as u32,
             h,
             (a4, a8),
+            false,
             ctx,
             stream,
         )?;
@@ -115,6 +126,7 @@ impl Qwen3AttentionLayer {
             nkv * hd,
             h,
             (a4, a8),
+            q_fp8_bf16mma,
             ctx,
             stream,
         )?;
@@ -138,6 +150,7 @@ impl Qwen3AttentionLayer {
             nkv * hd,
             h,
             (a4, a8),
+            q_fp8_bf16mma && v_in == normed,
             ctx,
             stream,
         )?;
@@ -163,6 +176,7 @@ impl Qwen3AttentionLayer {
         out_dim: u32,
         h: u32,
         (a4, a8): (Option<(DevicePtr, DevicePtr)>, Option<DevicePtr>),
+        reuse_lowp_input: bool,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
@@ -193,6 +207,9 @@ impl Qwen3AttentionLayer {
             ),
         };
 
+        // ATLAS_QWEN4EXP_FP8_QSA: the FP8 copy is a decode weight — hide it
+        // from every arm below so prefill keeps the BF16 GEMMs.
+        let weight_opt = weight_opt.filter(|_| !self.fp8w_decode_only);
         // ATLAS_QWEN4EXP_PREFILL_BF16_PROJ: BF16 at decode's weight values,
         // on the pass's row-invariant k-chain.
         if crate::layers::ops::qwen4exp_rowinv::active()
@@ -213,7 +230,9 @@ impl Qwen3AttentionLayer {
             return Ok(());
         }
         // Native MXFP8 / keep-packed Q2_0: not GEMM-ready as stored.
-        if let Some(r) = self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, stream) {
+        if let Some(r) =
+            self.try_unpacked_prefill(ctx, weight_opt, normed, out, n, reuse_lowp_input, stream)
+        {
             return r;
         }
 
@@ -382,6 +401,7 @@ impl Qwen3AttentionLayer {
                         group: crate::layers::ops::LowpMix::ATTN_QKV,
                         codes: ctx.buffers.ffn_act_a(),
                         scales: ctx.buffers.ffn_act_scale(),
+                        reuse_input: false,
                     },
                     normed,
                     nvfp4_t,

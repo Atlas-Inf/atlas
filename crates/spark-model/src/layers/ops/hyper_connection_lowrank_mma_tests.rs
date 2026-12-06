@@ -112,6 +112,10 @@ fn hc_mma_rows_are_invariant_and_accurate() {
         down_w: upload(g, &down),
         up_w: upload(g, &up),
         inject_w: upload(g, &inject),
+        down_fp8_w: DevicePtr::NULL,
+        down_fp8_scale: DevicePtr::NULL,
+        up_fp8_w: DevicePtr::NULL,
+        up_fp8_scale: DevicePtr::NULL,
         rank: RANK,
     };
     let nx = upload(g, &normed);

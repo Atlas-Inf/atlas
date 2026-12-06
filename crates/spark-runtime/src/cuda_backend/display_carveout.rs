@@ -30,7 +30,7 @@ static ARENA: Mutex<Option<CarveoutArena>> = Mutex::new(None);
 fn exported() -> Option<(i32, usize)> {
     static EXPORTED: OnceLock<Option<(i32, usize)>> = OnceLock::new();
     *EXPORTED.get_or_init(|| match carveout::from_env() {
-        Ok(Some((fd, size))) if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 => Some((fd, size)),
+        Ok(Some((fd, size))) if fd_open(fd) => Some((fd, size)),
         Ok(Some((fd, _))) => {
             tracing::warn!(
                 "{} names fd {fd}, which is not open; no carveout",
@@ -44,6 +44,18 @@ fn exported() -> Option<(i32, usize)> {
             None
         }
     })
+}
+
+/// Whether `fd` is open in this process. The carveout is a GB10 (Linux RM)
+/// object, so on other platforms no fd ever names one.
+#[cfg(unix)]
+fn fd_open(fd: i32) -> bool {
+    unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+}
+
+#[cfg(not(unix))]
+fn fd_open(_fd: i32) -> bool {
+    false
 }
 
 pub(super) fn capacity() -> usize {
