@@ -88,7 +88,15 @@ impl TransformerModel {
             "glm_sp_dflash_capture",
             self.buffers.max_batch_tokens() * h * 2,
         )?;
-        self.dflash_capture_rows_inner(ctx.buffers, 0, sp.rows, sp.local(rows, h), h * 2, stream)?;
+        self.dflash_capture_rows_inner(
+            layer,
+            ctx.buffers,
+            0,
+            sp.rows,
+            sp.local(rows, h),
+            h * 2,
+            stream,
+        )?;
         sp.all_gather(rows, h, ctx, stream)?;
         Ok(Some(glm_sp::capture_from(rows)))
     }

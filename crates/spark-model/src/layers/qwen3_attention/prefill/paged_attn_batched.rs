@@ -137,6 +137,7 @@ impl Qwen3AttentionLayer {
                 tiles,
                 pools,
                 [q_contiguous, attn_out, block_table_ptrs],
+                DevicePtr::NULL,
                 batch_size,
                 [
                     cu_seqlens,

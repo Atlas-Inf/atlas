@@ -294,6 +294,7 @@ __device__ __forceinline__ void rows128_body(
     const unsigned int sliding_window,
     const unsigned int causal_mask_enabled,
     const float inv_sqrt_d,
+    const int* __restrict__ direct_block_table,
     const CUtensorMap* kmap, const CUtensorMap* vmap
 ) {
     using namespace rows128;
@@ -306,7 +307,7 @@ __device__ __forceinline__ void rows128_body(
     const unsigned q_head = GQA ? 0u : blockIdx.x;
     const unsigned kv_head = GQA ? blockIdx.x / CS : q_head / G;
     if (b >= batch_size || (GQA ? kv_head >= num_kv_heads : q_head >= num_q_heads)) return;
-    const int* const __restrict__ block_table = block_table_ptrs[b];
+    const int* const __restrict__ block_table = direct_block_table != nullptr ? direct_block_table : block_table_ptrs[b];
     unsigned q_base_b, q_len_eff = q_len;
     if (cu_seqlens != nullptr) {
         q_base_b = (unsigned)cu_seqlens[b];
@@ -630,11 +631,12 @@ __device__ __forceinline__ void rows128_body(
         const unsigned int q_len, unsigned int kv_len,                                               \
         unsigned int q_offset, const unsigned int num_q_heads, const unsigned int num_kv_heads,     \
         const unsigned int head_dim, const unsigned int cache_block_size,                           \
-        const unsigned int sliding_window, const unsigned int causal_mask_enabled, const float inv_sqrt_d
+        const unsigned int sliding_window, const unsigned int causal_mask_enabled, const float inv_sqrt_d, \
+        const int* __restrict__ direct_block_table
 #define ROWS128_ARGS                                                                                \
     Q, K_cache, V_cache, O, block_table_ptrs, batch_size, cu_seqlens, kv_lens, state_end,           \
         pack_streams, q_len, kv_len, q_offset, num_q_heads, num_kv_heads, head_dim, cache_block_size, \
-        sliding_window, causal_mask_enabled, inv_sqrt_d
+        sliding_window, causal_mask_enabled, inv_sqrt_d, direct_block_table
 
 extern "C" __global__ void __launch_bounds__(256, 1) prefill_paged_bf16_rows128(ROWS128_PARAMS) {
     rows128_body<false, false>(ROWS128_ARGS, nullptr, nullptr);

@@ -84,3 +84,72 @@ fn token_refund_restores_budget() {
     lim.refund_tokens("k", 500);
     assert!(lim.admit("k", 500).allowed);
 }
+
+#[test]
+fn identity_map_stops_growing_at_cap_when_every_key_is_active() {
+    let lim = RateLimiter::with_config(cfg(60, 0));
+    for i in 0..MAX_KEYS {
+        assert!(lim.admit(&format!("xff:{i}"), 0).allowed);
+    }
+    assert_eq!(lim.inner.lock().keys.len(), MAX_KEYS);
+
+    for i in 0..10 {
+        let d = lim.admit(&format!("xff:new-{i}"), 0);
+        assert!(d.allowed, "a new identity past the cap fails open");
+    }
+    assert_eq!(lim.inner.lock().keys.len(), MAX_KEYS);
+}
+
+#[test]
+fn identities_past_the_cap_share_one_budget_without_rescanning() {
+    let lim = RateLimiter::with_config(cfg(1, 0));
+    for i in 0..MAX_KEYS {
+        assert!(lim.admit(&format!("xff:{i}"), 0).allowed);
+    }
+
+    assert!(lim.admit("xff:new-a", 0).allowed);
+    assert!(!lim.admit("xff:new-a", 0).allowed);
+    assert!(!lim.admit("xff:new-b", 0).allowed);
+
+    let map = lim.inner.lock();
+    assert_eq!(map.keys.len(), MAX_KEYS);
+    assert!(map.next_evictable > Instant::now());
+}
+
+fn retry_after_is_wait_until_next_request_fits() {
+    let lim = RateLimiter::with_config(cfg(60, 0));
+    for _ in 0..60 {
+        assert!(lim.admit("k", 0).allowed);
+    }
+    let d = lim.admit("k", 0);
+    assert!(!d.allowed);
+    assert!(matches!(d.denied_by, Some(DenialReason::Requests)));
+    assert_eq!(d.retry_after_secs, 1);
+    assert_eq!(d.requests.reset_secs, 60);
+}
+
+#[test]
+fn retry_after_is_wait_until_token_cost_fits() {
+    // 6000 TPM refills 100 tokens/s; 200 more tokens fit after 2s.
+    let lim = RateLimiter::with_config(cfg(0, 6000));
+    assert!(lim.admit("k", 6000).allowed);
+    let d = lim.admit("k", 200);
+    assert!(!d.allowed);
+    assert!(matches!(d.denied_by, Some(DenialReason::Tokens)));
+    assert_eq!(d.retry_after_secs, 2);
+    assert_eq!(d.tokens.reset_secs, 60);
+}
+
+#[test]
+fn retry_after_waits_for_both_buckets_when_both_are_short() {
+    // 60 requests x 100 tokens drains both buckets. The 61st request fits
+    // the request bucket after 1s, but its 200 tokens need 2s at 100/s.
+    let lim = RateLimiter::with_config(cfg(60, 6000));
+    for _ in 0..60 {
+        assert!(lim.admit("k", 100).allowed);
+    }
+    let d = lim.admit("k", 200);
+    assert!(!d.allowed);
+    assert!(matches!(d.denied_by, Some(DenialReason::Requests)));
+    assert_eq!(d.retry_after_secs, 2);
+}

@@ -139,4 +139,107 @@ impl Qwen3SsmLayer {
         let h = ctx.config.hidden_size;
         qwen4exp_w8a8::Producer::arm(ctx.buffers, x, total, row0, rows, h)
     }
+
+    /// The `prefill_block_segs` fused-arm early-out: wires `deinterleaved`'s
+    /// z_base and the caller's buffers into [`Self::try_fused_gnorm_mx8_out_proj`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefill_fused_gnorm_out(
+        &self,
+        deinterleaved: DevicePtr,
+        key_dim: usize,
+        bf16: usize,
+        gdn_out_buf: DevicePtr,
+        out_proj_buf: DevicePtr,
+        nv: u32,
+        vd: u32,
+        eps: f32,
+        num_tokens: usize,
+        value_dim: usize,
+        qkvz_size: u32,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
+        self.try_fused_gnorm_mx8_out_proj(
+            gdn_out_buf,
+            z_base,
+            out_proj_buf,
+            nv,
+            vd,
+            eps,
+            num_tokens,
+            value_dim,
+            qkvz_size,
+            ctx,
+            stream,
+        )
+    }
+
+    /// Fused GDN sigmoid gated-RMSNorm (`head_dim == 128`) -> MXFP8 E4M3 +
+    /// cuBLASLt tiled scales -> W8A8 `out_proj` GEMM, eliminating the
+    /// intermediate `[T, value_dim]` BF16 write/read and `mxfp8_quant_act_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_fused_gnorm_mx8_out_proj(
+        &self,
+        gdn_out: DevicePtr,
+        z_base: DevicePtr,
+        out_proj_buf: DevicePtr,
+        nv: u32,
+        vd: u32,
+        eps: f32,
+        num_tokens: usize,
+        value_dim: usize,
+        qkvz_size: u32,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        if ctx.config.output_gate_type != "sigmoid"
+            || vd != 128
+            || num_tokens == 0
+            || !value_dim.is_multiple_of(32)
+            || crate::layers::glm_sp::current().is_some()
+            || crate::layers::ple::dump::tapping()
+            || std::env::var_os("ATLAS_GDN_DUMP").is_some()
+        {
+            return Ok(false);
+        }
+        let Some(mx8) = self.mx8.as_ref() else {
+            return Ok(false);
+        };
+        let Some(out_op) = mx8.w8a8.as_ref().and_then(|w| w.find(&mx8.out)) else {
+            return Ok(false);
+        };
+        let k = crate::layers::try_shipped_kernel(
+            ctx.gpu,
+            "mxfp8_fused_epilogue",
+            "gated_rms_norm_prefill_warp_sigmoid_mx",
+        );
+        if k.0 == 0 {
+            return Ok(false);
+        }
+        let Ok(act) = ops::mx_act_scratch(ctx.buffers, num_tokens, value_dim) else {
+            return Ok(false);
+        };
+        let inner_pad = ops::mx_lt_inner_pad(value_dim) as u32;
+        let items = (nv as u64) * (num_tokens as u64);
+        spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k)
+            .grid([items.div_ceil(8) as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(gdn_out)
+            .arg_ptr(z_base)
+            .arg_ptr(self.ssm.norm.weight)
+            .arg_ptr(act.q)
+            .arg_ptr(act.sf)
+            .arg_u32(vd)
+            .arg_f32(eps)
+            .arg_u32(value_dim as u32)
+            .arg_u32(qkvz_size)
+            .arg_u32(nv)
+            .arg_u32(num_tokens as u32)
+            .arg_u32(inner_pad)
+            .launch(stream)?;
+        out_op.gemm(act, out_proj_buf, num_tokens, stream)?;
+        self.ssm_tp_all_reduce(out_proj_buf, num_tokens, ctx, stream)?;
+        Ok(true)
+    }
 }

@@ -1,0 +1,1 @@
+../../qwen3.6-27b/nvfp4/attn_shared_scan.cu

@@ -63,7 +63,15 @@ case "$ATLAS_TARGET_HW" in
     echo "hipcc -> $ATLAS_HIPCC  (native HIP, $ATLAS_TARGET_HW/$ATLAS_TARGET_MODEL/$ATLAS_TARGET_QUANT)"
     ;;
   strix)
-    : "${SCALE_HOME:=$HOME/scale171/scale-1.7.1-Linux}"
+    if [ -z "${SCALE_HOME:-}" ]; then
+      for cand in $(ls -d "$HOME"/scale*/scale-*-Linux /opt/scale/scale-*-Linux /opt/scale 2>/dev/null | sort -r); do
+        if [ -f "$cand/bin/scaleenv" ] && [ -d "$cand/targets/gfx1151" ]; then
+          SCALE_HOME="$cand"
+          break
+        fi
+      done
+      : "${SCALE_HOME:=$HOME/scale171/scale-1.7.1-Linux}"
+    fi
     export SCALE_HOME
     export CUDA_PATH="$SCALE_HOME/targets/gfx1151"
     export CUDA_HOME="$CUDA_PATH"

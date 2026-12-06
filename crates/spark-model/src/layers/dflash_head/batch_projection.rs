@@ -34,8 +34,13 @@ impl BlockDiffusionDraftHead {
         // NVFP4 only when gamma <= 8, else the FP8/BF16 dense arm. Keying on
         // total_rows sent gamma=8 DFlash2 through NVFP4 weights while its
         // serial layer ran BF16 (reiner job 307 parity: 88.5 % draft tokens).
+        // On non-Lightning generic DFlash, past `nvfp4_skinny_max_m()` rows
+        // (e.g. `ATLAS_DFLASH_SKINNY_MAX_M=16`, or wide C=16..48 proposes of
+        // 128..384 rows), let cuBLASLt BF16 Tensor Cores serve all [B*gamma]
+        // rows in ONE GEMM instead of looping 16-row skinny waves.
         if matches!(self.quant, super::DflashQuantization::Nvfp4Weights)
             && super::nvfp4::drafter_nvfp4_tier(self.gamma as u32).is_some()
+            && (self.startup.native_batch_authoritative || total_rows <= Self::nvfp4_skinny_max_m())
             && let Some(weight) = weight_nvfp4
         {
             let kernel = match total_rows {

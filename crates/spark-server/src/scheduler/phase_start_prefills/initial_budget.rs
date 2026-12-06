@@ -16,9 +16,40 @@ pub(super) fn initial_chunk_budget(
     if idle { arena } else { configured }
 }
 
+/// Apply `ATLAS_DECODE_SHARE_MAX_CHUNK` to chunk 1 when another sequence is
+/// actively decoding and this prompt carries no image pixels (vision prompts
+/// require their pad runs to fit inside one chunk).
+pub(super) fn capped_initial_chunk_budget(
+    configured: usize,
+    arena: usize,
+    idle: bool,
+    glm_c4_sparse: bool,
+    cap_for_active_decoders: bool,
+) -> usize {
+    let base = initial_chunk_budget(configured, arena, idle, glm_c4_sparse);
+    match super::super::phase_continue_prefills::decode_share::max_chunk_while_decoding(
+        cap_for_active_decoders,
+    ) {
+        Some(cap) => base.min(cap),
+        None => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::initial_chunk_budget;
+    use super::{capped_initial_chunk_budget, initial_chunk_budget};
+
+    #[test]
+    fn capped_budget_matches_base_when_env_unset_or_no_active_decoders() {
+        assert_eq!(
+            capped_initial_chunk_budget(16384, 16384, true, false, false),
+            16384
+        );
+        assert_eq!(
+            capped_initial_chunk_budget(16384, 16384, false, false, true),
+            16384
+        );
+    }
 
     #[test]
     fn sparse_glm_idle_and_busy_respect_configured_budget() {

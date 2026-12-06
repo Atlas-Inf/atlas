@@ -89,6 +89,15 @@ pub(super) fn k4_diag_enabled() -> bool {
     *ON.get_or_init(|| read_value_switch("ATLAS_K4_DIAG"))
 }
 
+/// Per-layer DFlash capture trace diagnostic (`ATLAS_DFLASH_CAPTURE_TRACE=1`).
+/// Syncs the stream and performs a blocking D2H inside the capture helper, so
+/// it must disable CUDA graph capture when armed.
+/// (Enntity/atlas 0d71e9941.)
+pub(super) fn dflash_capture_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| read_value_switch("ATLAS_DFLASH_CAPTURE_TRACE"))
+}
+
 /// Verify argmax D2H arm: `ATLAS_VERIFY_D2H_DEFAULT_STREAM=1` restores the
 /// original default-stream copy. Read once per process (was a per-step
 /// `std::env::var` in the D2H tail).
@@ -259,15 +268,19 @@ impl TransformerModel {
         seqs: &[&mut SequenceState],
         ks: &[usize],
         wy_tables_null: bool,
+        dflash_save_slots: Option<&[usize]>,
     ) -> Option<Vec<u32>> {
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(seqs.len());
         for (i, s) in seqs.iter().enumerate() {
             pairs.push((s.ssm_slot_idx()? as u32, *ks.get(i)? as u32));
         }
-        Some(crate::speculative::verify_key::verify_graph_key(
-            &pairs,
-            wy_tables_null,
-        ))
+        Some(
+            crate::speculative::verify_key::verify_graph_key_with_dflash(
+                &pairs,
+                wy_tables_null,
+                dflash_save_slots,
+            ),
+        )
     }
 
     /// Stage the per-GDN-layer WY pointer tables (`[h|Hi0..Hi6]` ×

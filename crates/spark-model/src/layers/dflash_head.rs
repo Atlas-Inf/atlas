@@ -70,6 +70,9 @@ pub struct DflashKernels {
     /// Batched twin (grid.x = n_seqs) — KernelHandle(0) on older PTX;
     /// the batched tail falls back to the per-seq loop then.
     pub dflash2_candidate_selector_batched: KernelHandle,
+    /// Batched confidence twin (grid.x = n_seqs, DF2_SEL_CONF) — KernelHandle(0)
+    /// when absent.
+    pub dflash2_candidate_selector_batched_conf: KernelHandle,
     /// NVFP4 GEMM for the final logits when the shared lm_head is NVFP4
     /// (e.g. Holo): a BF16 `dense_gemm` on NVFP4-packed bytes reads garbage
     /// (and ~4× OOB → CUDA-700). `.0 == 0` when the target lm_head is BF16.
@@ -955,6 +958,7 @@ mod context_window;
 pub(crate) mod layer_attention;
 mod markov_slots;
 use markov_slots::{MARKOV_BAN_DEPTH_OFFSET, MARKOV_PREV_BYTES};
+mod head_twins;
 mod twins;
 pub use twins::{ConvTwinKind, DflashTwins, LayerMxfp8};
 

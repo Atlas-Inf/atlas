@@ -51,6 +51,18 @@ impl TransformerModel {
                     stream,
                 )
             }
+            HeadArith::Gemv
+                if self.qwen4exp_wide_rows.try_bf16_m32(
+                    gpu,
+                    input,
+                    &weight,
+                    out,
+                    (rows32, n32, h32, pitch as u32),
+                    stream,
+                )? =>
+            {
+                Ok(())
+            }
             // Under an exact verify (`ModelLevers::exact_verify`, qwen4_exp or
             // qwen3_5) too: the batch-M rows are `dense_gemv_bf16`'s bytes.
             HeadArith::Gemv

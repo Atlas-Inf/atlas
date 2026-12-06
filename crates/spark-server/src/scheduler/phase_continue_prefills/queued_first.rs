@@ -39,9 +39,14 @@ pub(super) fn run(
     sched: &crate::scheduler::sched_ctx::SchedCtx,
     completed_indices: &mut Vec<(usize, Option<u32>)>,
 ) -> bool {
-    let Some(chunk_len) = p.queued_first_chunk.take() else {
+    let Some(mut chunk_len) = p.queued_first_chunk.take() else {
         return false;
     };
+    if p.paused.is_none()
+        && let Some(cap) = super::decode_share::max_chunk_while_decoding(!active.is_empty())
+    {
+        chunk_len = chunk_len.min(cap);
+    }
     let total = p.prompt_tokens.len();
     let is_last = chunk_len >= total;
     if p.paused.is_none() {
@@ -129,4 +134,29 @@ pub(super) fn abandoned(p: &PrefillInProgress) -> bool {
         .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
     p.queued_first_chunk.is_some()
         && (cancelled || matches!(&p.sink, ResponseSink::Streaming(tx) if tx.is_closed()))
+}
+
+/// Returns `(skip_prefill_only_batch, skip_mixed_batch)` when queued first
+/// chunks (`ATLAS_PREFILL_QUEUE_FIRST_CHUNK`) or `ATLAS_PREFILL_SRPT=1`
+/// (without varlen batching) should stay on the single-stream SRPT path
+/// instead of lockstep round-robin batching. Equal-length chunk-0 co-dispatch
+/// (`ATLAS_PREFILL_CODISPATCH=1`) remains eligible when nothing has started.
+pub(super) fn blocks_lockstep_batch(
+    prefilling: &[PrefillInProgress],
+    prefill_srpt: bool,
+) -> (bool, bool) {
+    let any_queued_first = prefilling.iter().any(|p| p.queued_first_chunk.is_some());
+    let varlen_batch = spark_model::layers::ops::prefill_varlen_enabled();
+    let codispatch_ready = prefilling.iter().all(|p| p.chunk_offset == 0)
+        && prefilling
+            .iter()
+            .all(|p| p.prompt_tokens.len() == prefilling[0].prompt_tokens.len())
+        && std::env::var("ATLAS_PREFILL_CODISPATCH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    let srpt_serial = prefill_srpt && !varlen_batch;
+    (
+        any_queued_first || (srpt_serial && !codispatch_ready),
+        any_queued_first || srpt_serial,
+    )
 }

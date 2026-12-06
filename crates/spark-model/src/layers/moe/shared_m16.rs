@@ -95,6 +95,19 @@ impl MoeLayer {
             ops::w4a16_gemm_n128(ctx.gpu, kernel, input, weight, output, rows, n, k, stream)
         };
         if !feature.enabled() || !shared_eligible(ctx.config, rows, r) {
+            if rows >= 128 && self.w4a16_gemm_t_m128.0 != 0 {
+                return ops::w4a16_gemm_n128_m128(
+                    ctx.gpu,
+                    self.w4a16_gemm_t_m128,
+                    input,
+                    weight,
+                    output,
+                    rows,
+                    n,
+                    k,
+                    stream,
+                );
+            }
             return launch(self.w4a16_gemm_t);
         }
         let (owner, capacity) = projection.owner(ctx);

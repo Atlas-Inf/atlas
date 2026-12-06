@@ -74,6 +74,7 @@ fn thinking_token_budget_channel() {
 fn reasoning_effort_channel() {
     for (effort, expect) in [
         ("none", ThinkingDirective::Off),
+        ("off", ThinkingDirective::Off),
         ("minimal", ThinkingDirective::OnEffort(EffortLevel::Minimal)),
         ("low", ThinkingDirective::OnEffort(EffortLevel::Low)),
         ("medium", ThinkingDirective::OnEffort(EffortLevel::Medium)),
@@ -104,6 +105,7 @@ fn top_level_reasoning_effort_channel() {
     // the nested object — `"none"` included, which forces thinking OFF.
     for (effort, expect) in [
         ("none", ThinkingDirective::Off),
+        ("off", ThinkingDirective::Off),
         ("minimal", ThinkingDirective::OnEffort(EffortLevel::Minimal)),
         ("low", ThinkingDirective::OnEffort(EffortLevel::Low)),
         ("medium", ThinkingDirective::OnEffort(EffortLevel::Medium)),
@@ -259,13 +261,14 @@ fn chat_template_kwargs_reasoning_effort_channel() {
     );
     assert_eq!(req.client_reasoning_effort(), Some(ReasoningEffort::Low));
 
-    // "none" through kwargs forces thinking OFF like the other channels.
-    let mut b = base_body();
-    b["chat_template_kwargs"] = serde_json::json!({"reasoning_effort": "none"});
-    assert_eq!(
-        chat_req(b).client_thinking_directive(),
-        ThinkingDirective::Off
-    );
+    // "none" and "off" through kwargs force thinking OFF like the other channels.
+    for effort in ["none", "off"] {
+        let mut b = base_body();
+        b["chat_template_kwargs"] = serde_json::json!({"reasoning_effort": effort});
+        let req = chat_req(b);
+        assert_eq!(req.client_thinking_directive(), ThinkingDirective::Off);
+        assert_eq!(req.client_reasoning_effort(), None);
+    }
 
     // A redundant `enable_thinking: true` beside an effort string must NOT
     // swallow the effort's budget tier: before the F1 fix this returned
@@ -331,7 +334,9 @@ fn unknown_effort_fails_validation() {
     assert!(chat_req(b).validate_reasoning_effort().is_err());
 
     // Every accepted spelling passes on every channel.
-    for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+    for effort in [
+        "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ] {
         let mut b = base_body();
         b["reasoning_effort"] = serde_json::json!(effort);
         assert!(chat_req(b).validate_reasoning_effort().is_ok());

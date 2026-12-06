@@ -259,7 +259,7 @@ pub(super) fn parse_default_chat_template_kwargs(
             Some((template_effort, directive)) => (template_effort, Some(directive)),
             None => anyhow::bail!(
                 "--default-chat-template-kwargs reasoning_effort {v:?}: expected one of \
-                 none, minimal, low, medium, high, xhigh, max"
+                 none, off, minimal, low, medium, high, xhigh, max"
             ),
         },
     };

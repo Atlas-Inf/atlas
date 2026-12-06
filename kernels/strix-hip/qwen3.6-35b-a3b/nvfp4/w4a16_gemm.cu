@@ -24,6 +24,15 @@
 
 typedef __bf16 v16bf __attribute__((ext_vector_type(16)));
 typedef float  v8f   __attribute__((ext_vector_type(8)));
+#if defined(__SCALE__)
+typedef short atlas_v16i16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f atlas_wmma_bf16_w32(v16bf a, v16bf b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(atlas_v16i16, a), __builtin_bit_cast(atlas_v16i16, b), c);
+}
+#else
+#define atlas_wmma_bf16_w32(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32((a), (b), (c))
+#endif
 
 // Standard E4M3 (1-4-3, bias 7) decode via pure bit-math. On real NVIDIA this is
 // byte-identical to (float)__nv_fp8_e4m3; on SCALE/gfx1151 the built-in
@@ -156,7 +165,7 @@ extern "C" __global__ void w4a16_gemm(
             v16bf b;
             #pragma unroll
             for (int k = 0; k < 16; k++) b[k] = (__bf16)(float)smem_B[k][nb * 16 + (lane_id & 15)];
-            acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]);
+            acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]);
         }
         __syncthreads();
     }
@@ -308,7 +317,7 @@ extern "C" __global__ void w4a16_gemm_s64(
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
                     b[k] = (__bf16)(float)sB[16 * s + k][nb * 16 + (lane_id & 15)];
-                acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]);
+                acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]);
             }
         }
         __syncthreads();
@@ -433,7 +442,7 @@ extern "C" __global__ void w4a16_gemm_t(
                 _Pragma("unroll") \
                 for (int k = 0; k < 16; k++) \
                     b[k] = (__bf16)(float)smem_B_bf16[nc][h * 16 + k]; \
-                acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]); \
+                acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]); \
             } \
         } \
     } while(0)
@@ -534,7 +543,7 @@ extern "C" __global__ void fp8_gemm_t(
                 _Pragma("unroll") \
                 for (int k = 0; k < 16; k++) \
                     b[k] = (__bf16)(float)atlas_e4m3_to_f32(smem_B[(b_buf)][nc][h * 16 + k]); \
-                acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]); \
+                acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]); \
             } \
         } \
     } while(0)
@@ -680,7 +689,7 @@ extern "C" __global__ void fp8_fp8_gemm_t(
                 _Pragma("unroll") \
                 for (int k = 0; k < 16; k++) \
                     b[k] = (__bf16)(float)atlas_e4m3_to_f32(smem_Bf[(b_buf)][nc][h * 16 + k]); \
-                acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]); \
+                acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]); \
             } \
         } \
     } while(0)
@@ -831,7 +840,7 @@ extern "C" __global__ void w4a16_gemm_t_k64(
                 _Pragma("unroll") \
                 for (int k = 0; k < 16; k++) \
                     b[k] = (__bf16)(float)smem_B_bf16_k64[nc][h * 16 + k]; \
-                acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]); \
+                acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]); \
             } \
         } \
     } while(0)
@@ -975,7 +984,7 @@ void w4a16_gemm_t_m128(
                     _Pragma("unroll") \
                     for (int k = 0; k < 16; k++) \
                         b[k] = (__bf16)(float)smem_B_bf16[nc][h * 16 + k]; \
-                    acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]); \
+                    acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]); \
                 } \
             } \
         } \
@@ -1095,7 +1104,7 @@ void fp8_gemm_t_m128(
                     _Pragma("unroll") \
                     for (int k = 0; k < 16; k++) \
                         b[k] = (__bf16)(float)atlas_e4m3_to_f32(smem_B[(b_buf)][nc][h * 16 + k]); \
-                    acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]); \
+                    acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]); \
                 } \
             } \
         } \
@@ -1207,7 +1216,7 @@ void fp8_fp8_gemm_t_m128(
                     _Pragma("unroll") \
                     for (int k = 0; k < 16; k++) \
                         b[k] = (__bf16)(float)atlas_e4m3_to_f32(smem_Bf[(b_buf)][nc][h * 16 + k]); \
-                    acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[nb]); \
+                    acc[nb] = atlas_wmma_bf16_w32(a, b, acc[nb]); \
                 } \
             } \
         } \

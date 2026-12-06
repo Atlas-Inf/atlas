@@ -265,7 +265,7 @@ impl ReasoningEffort {
 /// control — keeps high < xhigh (2E vs 4E).
 pub fn parse_wire_effort(s: &str) -> Option<(Option<ReasoningEffort>, ThinkingDirective)> {
     Some(match s {
-        "none" => (None, ThinkingDirective::Off),
+        "none" | "off" => (None, ThinkingDirective::Off),
         "minimal" => (
             Some(ReasoningEffort::Minimal),
             ThinkingDirective::OnEffort(EffortLevel::Minimal),

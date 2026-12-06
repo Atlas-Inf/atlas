@@ -1,0 +1,1 @@
+../../strix-hip/common/w8a16_gemv_batch4.cu

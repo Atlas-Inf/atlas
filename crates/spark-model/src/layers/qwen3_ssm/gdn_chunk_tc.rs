@@ -104,6 +104,38 @@ impl Qwen3SsmLayer {
         Ok(true)
     }
 
+    /// Single-stream `gdn_chunk_tc` entry for `trait_prefill_block.rs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_gdn_chunk_tc_single(
+        &self,
+        h_state: DevicePtr,
+        qkv: DevicePtr,
+        gate_beta: DevicePtr,
+        output: DevicePtr,
+        num_tokens: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let gdn_bufs = crate::layer::GdnPrefillBuffers {
+            qkv,
+            gate_beta,
+            output,
+            z: DevicePtr::NULL,
+            z_stride: 0,
+            total_len: num_tokens,
+        };
+        let scan = ChunkTcScan {
+            h_state,
+            h_state_is_table: false,
+            batch: 1,
+            seq_len: num_tokens as u32,
+            cu_seqlens: None,
+            h_init: DevicePtr::NULL,
+        };
+        self.try_gdn_chunk_tc(&gdn_bufs, scan, ctx, stream)?;
+        Ok(())
+    }
+
     /// conv1d + SiLU for `batch` streams in one launch (score pass): stream b
     /// over rows `[cu[b], cu[b + 1])` of the projection rows from pass row
     /// `row0` into `gdn_bufs.qkv`, its window read from the conv state in the

@@ -166,24 +166,43 @@ pub(crate) fn encode_sse_response(
     let chunk_id = super::new_chunk_id();
     let role_chunk = super::ChatCompletionChunk::role_chunk(&model, &chunk_id);
     let role_json = serde_json::to_string(&role_chunk).unwrap_or_default();
-    let role_event = futures::stream::once(async move {
-        Ok::<_, std::convert::Infallible>(Event::default().data(role_json))
-    });
     let done_event = futures::stream::once(async {
         Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"))
     });
+    // The role prologue rides with the first delta, as vLLM and SGLang send
+    // it, not at admission: a client that times its first token from the
+    // first chunk carrying a choice (AA-AgentPerf does, for any server it
+    // does not know) otherwise bills the whole prefill to decode, and every
+    // client sees a TTFT of a few ms. `ATLAS_SSE_EAGER_ROLE=1` sends it at
+    // admission as before.
+    let mut role_pending = Some(role_json);
+    let eager = eager_role_chunk().then(|| role_pending.take()).flatten();
+    let role_event = futures::stream::iter(
+        eager.map(|r| Ok::<_, std::convert::Infallible>(Event::default().data(r))),
+    );
     let token_stream = deltas.flat_map(move |d| {
-        let events: Vec<Result<Event, std::convert::Infallible>> =
+        let mut events: Vec<Result<Event, std::convert::Infallible>> = Vec::new();
+        if let Some(r) = role_pending.take() {
+            events.push(Ok(Event::default().data(r)));
+        }
+        events.extend(
             delta_to_chunk_events(&d, &model, &chunk_id, include_usage)
                 .into_iter()
-                .map(Ok)
-                .collect();
+                .map(Ok),
+        );
         futures::stream::iter(events)
     });
     let full_stream = role_event.chain(token_stream).chain(done_event);
     Sse::new(full_stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// `ATLAS_SSE_EAGER_ROLE=1`: stream the role chunk at admission (before
+/// prefill) instead of with the first delta.
+fn eager_role_chunk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_SSE_EAGER_ROLE").ok().as_deref() == Some("1"))
 }
 
 #[cfg(test)]

@@ -170,7 +170,7 @@ impl Qwen3SsmLayer {
             return Ok(());
         }
         if ctx.dispatch.cutlass_nvfp4_ssm_out
-            && let Some(ref nvfp4_t) = self.out_proj_nvfp4_t
+            && let Some(nvfp4_t) = self.prefill_out_nvfp4_t()
         {
             ops::log_cutlass_nvfp4_route(ctx.gpu, "ssm_out_nvfp4", k, h as u32, value_dim as u32);
             ops::cutlass_nvfp4_proj(
@@ -369,7 +369,7 @@ impl Qwen3SsmLayer {
                     stream,
                 )
             }
-        } else if let Some(ref nvfp4_t) = self.out_proj_nvfp4_t {
+        } else if let Some(nvfp4_t) = self.prefill_out_nvfp4_t() {
             // Coalesced transposed-NVFP4 path — same provenance argument as the
             // QKVZ arm: `out_proj_nvfp4_t` exists only for native-NVFP4
             // checkpoints, so it is the native precision and reads half the
@@ -442,5 +442,57 @@ impl Qwen3SsmLayer {
             )
         }
         .map_err(|e| anyhow::anyhow!("ssm prefill: out_proj GEMM failed: {e}"))
+    }
+}
+impl Qwen3SsmLayer {
+    /// Step 9 of `prefill_block_segs`: the batched gated RMSNorm launch and
+    /// its `ATLAS_GDN_DUMP` hook (post-gnorm value-space dump; downstream
+    /// `prefill_out_proj_dispatch` consumes `normed` as
+    /// `[num_tokens, value_dim]` rows).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefill_gated_rms_norm(
+        &self,
+        gdn_out_buf: DevicePtr,
+        z_base: DevicePtr,
+        normed_out_buf: DevicePtr,
+        num_tokens: usize,
+        value_dim: usize,
+        nv: usize,
+        vd: usize,
+        eps: f32,
+        k: u32,
+        qkvz_size: u32,
+        ssm_layer_idx: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        ops::gated_rms_norm_prefill(
+            ctx.gpu,
+            [
+                self.gated_rms_norm_prefill_k,
+                self.gated_rms_norm_prefill_warp_k,
+            ],
+            gdn_out_buf,
+            z_base,
+            &self.ssm.norm,
+            normed_out_buf,
+            nv as u32,
+            vd as u32,
+            eps,
+            k,
+            value_dim as u32,
+            qkvz_size,
+            stream,
+        )?;
+        super::debug::maybe_dump_gdn_buf(
+            ctx.gpu,
+            normed_out_buf,
+            (num_tokens - 1) * value_dim * 2,
+            value_dim,
+            ssm_layer_idx,
+            "gnorm",
+            &super::debug::DUMP_GNORM,
+            stream,
+        )
     }
 }

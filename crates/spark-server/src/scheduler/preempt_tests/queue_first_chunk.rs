@@ -240,18 +240,28 @@ fn off_by_default_the_first_chunk_runs_at_admission() {
     assert_eq!(chunks(&model), vec![(0, 16), (0, 16), (16, 16)]);
 }
 
-/// One GPU keeps the inline chunk with the lever on: its batched prefill
-/// steps advance every prompt together, and nothing waits on a worker.
+/// One GPU stays inline by default (`queue_first_chunk = false`) and queues
+/// the newcomer's first chunk when the lever is explicitly enabled so a
+/// staggered arrival cannot hijack an active single-GPU prefill or decoder.
 #[test]
-fn one_gpu_keeps_the_inline_first_chunk() {
-    let model = PreemptStubModel::default();
-    let mut t = Tick::new(&model, true, false);
+fn one_gpu_queues_first_chunk_when_lever_enabled_and_stays_inline_by_default() {
+    let model_off = PreemptStubModel::default();
+    let mut t_off = Tick::new(&model_off, false, false);
     let (a, _ra) = request(40);
     let (b, _rb) = request(36);
-    t.admit(vec![a]);
-    t.admit(vec![b]);
-    assert_eq!(t.queue(), vec![(40, 16, None), (36, 16, None)]);
-    assert_eq!(chunks(&model), vec![(0, 16), (0, 16)]);
+    t_off.admit(vec![a]);
+    t_off.admit(vec![b]);
+    assert_eq!(t_off.queue(), vec![(40, 16, None), (36, 16, None)]);
+    assert_eq!(chunks(&model_off), vec![(0, 16), (0, 16)]);
+
+    let model_on = PreemptStubModel::default();
+    let mut t_on = Tick::new(&model_on, true, false);
+    let (c, _rc) = request(40);
+    let (d, _rd) = request(36);
+    t_on.admit(vec![c]);
+    t_on.admit(vec![d]);
+    assert_eq!(t_on.queue(), vec![(40, 16, None), (36, 0, Some(16))]);
+    assert_eq!(chunks(&model_on), vec![(0, 16)]);
 }
 
 /// A burst admitted in one tick with nothing in flight: the first prompt

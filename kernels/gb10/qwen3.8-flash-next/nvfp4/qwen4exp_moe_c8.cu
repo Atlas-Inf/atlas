@@ -239,7 +239,7 @@ __device__ __forceinline__ void c8_dn_chunk(
 #pragma unroll
             for (unsigned g = 0; g < OG; g++) x[r][g] = 0.0f;
         c8_dn_step<R, OG>(s_w, s_s, s2, act, q_row, k16, x);
-        if (c == 0) c8_dn_step<R, OG>(s_w, s_s, s2, act, q_row, k16 + 32, x);
+        if (c == 0 && k16 + 32u < (C8_I / 16u)) c8_dn_step<R, OG>(s_w, s_s, s2, act, q_row, k16 + 32, x);
 #pragma unroll
         for (unsigned r = 0; r < R; r++)
 #pragma unroll

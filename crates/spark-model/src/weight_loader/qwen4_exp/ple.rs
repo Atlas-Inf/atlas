@@ -43,7 +43,7 @@ use crate::layers::ple::{PleIdDims, PleWeights};
 #[cfg(feature = "cuda")]
 use crate::weight_map::{dense, dense_keep_f32};
 #[cfg(feature = "cuda")]
-use host::{bf16_scalar, fp16_host, i64_host};
+use host::{bf16_or_f32_scalar, fp16_host, i64_host};
 
 /// Resident rows in the pinned arena. A forward's gather pins at most one
 /// scratch span of rows at once — `scratch_tokens * ngram_heads` — because
@@ -293,6 +293,7 @@ pub(super) fn load(
             &dims,
             shards,
             rows_per,
+            head_dim,
             dtype,
             single.is_some(),
             nvfp4,
@@ -346,7 +347,7 @@ pub(super) fn load(
     // factor — fluent output, wrong logits.
     if matches!(dtype, spark_runtime::weights::WeightDtype::FP8E4M3) {
         let name = format!("{lp}.ple_embedding.ngram_embedding.weight_scale");
-        let scale = bf16_scalar(store, &name, gpu)?;
+        let scale = bf16_or_f32_scalar(store, &name, gpu)?;
         cache
             .set_constant_scale(scale)
             .context("PLE: FP8 per-tensor scale")?;

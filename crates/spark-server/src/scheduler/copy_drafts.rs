@@ -87,6 +87,7 @@ use super::dflash_conf_width::{COPY_CONF, COPY_REPLY_CONF, is_copy};
 use super::dflash_width::MAX_DRAFTS;
 
 pub(super) mod mtp;
+pub(super) mod skip;
 
 /// Positions indexed at most: the 512K context limit (a longer context
 /// copies from its first 512K positions).
@@ -103,7 +104,7 @@ const NONE: u32 = u32::MAX;
 
 /// The copy-draft knobs; `None` from [`settings`] with copy drafts off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Settings {
+pub(super) struct Settings {
     match_len: usize,
     max: usize,
     reply_match: usize,
@@ -129,8 +130,11 @@ impl Settings {
                 .unwrap_or(default)
         };
         let match_len = num("ATLAS_DFLASH_COPY_MATCH", 8, &|v| (2..=64).contains(&v));
+        // Cap is the verify's draft budget: up to 15 at the 16-row width
+        // when ATLAS_DFLASH_COPY_SKIP_PROPOSE fills it with copies (the
+        // drafter's 7 is unrelated). Default stays MAX_DRAFTS.
         let max = num("ATLAS_DFLASH_COPY_MAX", MAX_DRAFTS, &|v| {
-            (1..=MAX_DRAFTS).contains(&v)
+            (1..=15).contains(&v)
         });
         Self {
             match_len,

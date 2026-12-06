@@ -255,3 +255,97 @@ extern "C" __global__ void argmax_fp32(
     }
     if (tid == 0) out[0] = s_idx[0];
 }
+// Sliced BF16 argmax (ATLAS_FAST_ARGMAX): 16 CTAs each reduce a contiguous
+// vocabulary slice to one (max value, lowest index) partial, then
+// `argmax_bf16_merge` reduces the 16 partials on a single warp. Two ~5 us
+// launches replace the ~35 us single-CTA `argmax_bf16` — same strided
+// first-strict-max scan per CTA, same lower-index tie-break at every merge
+// level, so the result is the identical index `argmax_bf16` returns
+// (bit-identical for every input). Graph-safe: fixed shapes, partials at a
+// fixed caller-provided address.
+//
+// `partials`: u32[2 * 16] scratch — (f32 max bits, u32 index) a slice.
+// Grid: (16, 1, 1)  Block: (1024, 1, 1)
+extern "C" __global__ void argmax_bf16_sliced(
+    const __nv_bfloat16* __restrict__ logits,
+    unsigned int* __restrict__ partials,
+    unsigned int n
+) {
+    __shared__ float s_val[1024];
+    __shared__ unsigned int s_idx[1024];
+
+    const unsigned int slice_len = (n + 15u) / 16u;
+    const unsigned int start = blockIdx.x * slice_len;
+    if (start >= n) {
+        if (threadIdx.x == 0) {
+            partials[2 * blockIdx.x] = 0xFF800000u;  // -inf bits
+            partials[2 * blockIdx.x + 1] = 0u;
+        }
+        return;
+    }
+    const unsigned int slice_n = (n - start) < slice_len ? (n - start) : slice_len;
+    const __nv_bfloat16* row = logits + start;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int stride = blockDim.x;
+
+    float local_max = -1e30f;
+    unsigned int local_idx = 0;
+    for (unsigned int i = tid; i < slice_n; i += stride) {
+        float v = __bfloat162float(row[i]);
+        if (v > local_max) {
+            local_max = v;
+            local_idx = i;
+        }
+    }
+
+    s_val[tid] = local_max;
+    s_idx[tid] = local_idx;
+    __syncthreads();
+
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            // Same lower-index-on-ties merge as argmax_bf16.
+            if (s_val[tid + s] > s_val[tid] ||
+                (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
+                s_val[tid] = s_val[tid + s];
+                s_idx[tid] = s_idx[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        partials[2 * blockIdx.x] = __float_as_uint(s_val[0]);
+        partials[2 * blockIdx.x + 1] = start + s_idx[0];
+    }
+}
+
+// Merge the 16 (value, index) partials of `argmax_bf16_sliced` into one
+// u32 argmax id — lowest index wins on ties, exactly as the single-CTA
+// kernel's merge.
+// Grid: (1, 1, 1)  Block: (32, 1, 1)
+extern "C" __global__ void argmax_bf16_sliced_merge(
+    const unsigned int* __restrict__ partials,
+    unsigned int* __restrict__ out
+) {
+    const unsigned int lane = threadIdx.x;
+    float v = -1e30f;
+    unsigned int idx = 0xFFFFFFFFu;
+    if (lane < 16u) {
+        v = __uint_as_float(partials[2 * lane]);
+        idx = partials[2 * lane + 1];
+    }
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFu, v, offset);
+        const unsigned int oi = __shfl_down_sync(0xFFFFu, idx, offset);
+        if (ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    if (lane == 0) {
+        out[0] = idx;
+    }
+}

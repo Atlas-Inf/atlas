@@ -27,7 +27,7 @@ pub use prefill_meta::{AttnMetadataDev, BatchedAttnMetadata, GdnPrefillBuffers};
 mod transformer_layer;
 pub use transformer_layer::{
     KvRows, TransformerLayer, VERIFY_WY_LAYER_STRIDE_BYTES, VERIFY_WY_TABLE_SEQS,
-    VERIFY_WY_TABLE_STRIDE_BYTES, VERIFY_WY_TABLES_PER_LAYER,
+    VERIFY_WY_TABLE_STRIDE_BYTES, VERIFY_WY_TABLES_PER_LAYER, verify_batch_max_seqs,
 };
 
 /// Per-layer persistent state tracked across decode steps.

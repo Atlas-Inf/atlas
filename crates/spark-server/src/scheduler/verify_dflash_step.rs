@@ -242,8 +242,38 @@ pub(super) fn verify_dflash_tail(
     // decode's pipeline against the state serial decode would hold there
     // (`exact_picks`), never the raw argmax.
     let exact = scored.is_none() && !split_rows && exact_picks(raw, model.verify_bit_exact());
+    // `ATLAS_VERIFY_CANDIDATES` (single-GPU head) under an exact verify: a
+    // sampled row picked from the row's candidates, exactly as from the whole
+    // row (the span ends at the first rejected draft, as `exact`'s does).
+    let local = scored.is_none()
+        && !split_rows
+        && model.verify_local_candidates()
+        && a.temperature > 0.0
+        && !verify_ctx.sampling.force_temp_zero
+        && exact;
     let mut verified = if let Some(scored) = &scored {
         scored.tokens.clone()
+    } else if local {
+        match crate::scheduler::verify_pipeline_helper::split_verify_picks(
+            model,
+            &verified_argmax,
+            drafts,
+            a,
+            verify_ctx,
+        ) {
+            Ok(picks) => picks,
+            Err(e) => {
+                tracing::warn!("verify candidates: {e:#}; picking whole rows");
+                crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
+                    model,
+                    &verified_argmax,
+                    drafts,
+                    a,
+                    verify_ctx,
+                    0,
+                )
+            }
+        }
     } else if exact {
         crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
             model,
@@ -525,42 +555,56 @@ pub(super) fn propose_after_verify(
         if defer_propose && _mtp_grammar_mask.is_none() {
             return Some(next_num_drafts);
         }
-        let proposal: anyhow::Result<Vec<u32>> =
-            if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {
-                let one_token = [a.last_token];
-                let one_position = [a.seq.seq_len];
-                let one_stash = [bonus_token_idx];
-                let mut one_seq = [&mut a.seq];
-                match model.run_mtp_propose_batched(
-                    &one_token,
-                    &one_position,
-                    &one_stash,
-                    next_num_drafts,
-                    &mut one_seq,
-                    0,
-                    None,
-                    // B1 arm is entered only when this seq's mask is None.
-                    None,
-                ) {
-                    Ok(Some(mut all)) if all.len() == 1 => Ok(all.remove(0)),
-                    Ok(Some(all)) => Err(anyhow::anyhow!(
-                        "DFlash B1 parity proposer returned {} sequence rows",
-                        all.len()
-                    )),
-                    Ok(None) => Err(anyhow::anyhow!("DFlash B1 parity proposer declined")),
-                    Err(error) => Err(error),
-                }
-            } else {
-                model.run_mtp_propose_multi(
-                    a.last_token,
-                    a.seq.seq_len,
-                    next_num_drafts,
-                    &mut a.seq,
-                    0,
-                    _mtp_grammar_mask.as_deref(),
-                )
-            };
+        // ATLAS_DFLASH_COPY_SKIP_PROPOSE=1: a prompt-lookup copy replaces
+        // this round's propose entirely (the drafter never runs; the copy
+        // carries COPY_CONF confidences so `settle` books it as a copy
+        // round). Unified ctx is required: commit_ctx above keeps the ctx
+        // tail fed while proposes are skipped.
+        let copied = dflash_verify_raw_argmax
+            && !native_mtp
+            && sched.levers.dflash_unified_ctx
+            && _mtp_grammar_mask.is_none()
+            && copy_drafts::skip::propose_dflash(a, 15);
+        let proposal: anyhow::Result<Vec<u32>> = if copied {
+            Ok(Vec::new())
+        } else if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {
+            let one_token = [a.last_token];
+            let one_position = [a.seq.seq_len];
+            let one_stash = [bonus_token_idx];
+            let mut one_seq = [&mut a.seq];
+            match model.run_mtp_propose_batched(
+                &one_token,
+                &one_position,
+                &one_stash,
+                next_num_drafts,
+                &mut one_seq,
+                0,
+                None,
+                // B1 arm is entered only when this seq's mask is None.
+                None,
+            ) {
+                Ok(Some(mut all)) if all.len() == 1 => Ok(all.remove(0)),
+                Ok(Some(all)) => Err(anyhow::anyhow!(
+                    "DFlash B1 parity proposer returned {} sequence rows",
+                    all.len()
+                )),
+                Ok(None) => Err(anyhow::anyhow!("DFlash B1 parity proposer declined")),
+                Err(error) => Err(error),
+            }
+        } else {
+            model.run_mtp_propose_multi(
+                a.last_token,
+                a.seq.seq_len,
+                next_num_drafts,
+                &mut a.seq,
+                0,
+                _mtp_grammar_mask.as_deref(),
+            )
+        };
         match proposal {
+            // A copy already installed this round's drafts (skip-propose);
+            // its COPY_CONF confidences must survive to `settle`.
+            Ok(_) if copied => {}
             Ok(d) if !d.is_empty() => a.set_proposed_drafts(d),
             Ok(_) => {
                 if native_mtp {

@@ -283,6 +283,9 @@ impl Qwen3SsmLayer {
         // ATLAS_QWEN4EXP_PREFILL_SP_PIPE: the MoE input's gather goes out
         // slab by slab while this collapse runs; _SP_ROUTE routes this rank's
         // rows before the join.
+        let ffn_mx = self
+            .ffn
+            .w8a8_producer(ctx, hidden, num_tokens, row0, n as usize)?;
         let route = |s| sp.map_or(Ok(()), |sp| self.ffn.route_local_rows(hidden, sp, ctx, s));
         crate::layers::qwen4exp_sp_pipe::collapse_and_gather_then(
             sp,
@@ -363,6 +366,9 @@ impl Qwen3SsmLayer {
             },
             route,
         )?;
+        if let Some(p) = ffn_mx {
+            p.finish();
+        }
         stage!("hc_pre_ffn");
         let moe_out = match sp {
             Some(sp) => self.ffn.forward_prefill_sp(hidden, sp, ctx, stream)?,

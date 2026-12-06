@@ -1074,6 +1074,7 @@ impl Qwen3SsmLayer {
         )? {
         } else if let Some(ref dense_out) = self.out_proj_dense
             && !self.fp8w_decode_only
+            && !self.nvfp4_decode_only
         {
             if num_tokens <= 8
                 && ctx.levers.gdn_fp8_decode

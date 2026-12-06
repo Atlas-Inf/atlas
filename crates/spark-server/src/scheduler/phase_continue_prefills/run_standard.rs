@@ -67,10 +67,16 @@ pub(super) fn run_standard_chunk_loop(
     // is a no-op and the chunk cap is unchanged (byte-identical resting path).
     // MLA keeps its forced full-remaining chunk (correctness gate above) — the
     // slice budget never applies there.
+    let decode_chunk_cap = if p.paused.is_none() {
+        super::decode_share::max_chunk_while_decoding(!active.is_empty())
+    } else {
+        None
+    };
     let cap = if force_single_chunk {
         effective_max
     } else {
-        effective_max.min(slice_budget)
+        let c = effective_max.min(slice_budget);
+        decode_chunk_cap.map_or(c, |m| c.min(m))
     };
     let mut chunk_len = remaining.min(cap);
     // Land a chunk boundary on `ssm_tail_boundary` so the SSM snapshot saved

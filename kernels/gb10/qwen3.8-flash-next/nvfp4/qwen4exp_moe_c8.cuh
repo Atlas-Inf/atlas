@@ -16,8 +16,12 @@
 #define C8_WS_UNITS 16u
 #define C8_WS_ROWS (C8_WS_UNITS + 3u * C8_UNITS_MAX)
 #define C8_SHARED 0xFFFFFFFFu
+#ifndef C8_H
 #define C8_H 2560u
+#endif
+#ifndef C8_I
 #define C8_I 640u
+#endif
 
 __device__ __forceinline__ float c8_dec_e4m3(unsigned char b) {
     __nv_fp8_e4m3 f;

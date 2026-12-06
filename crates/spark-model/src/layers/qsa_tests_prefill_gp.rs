@@ -82,7 +82,7 @@ fn qsa_prefill_attn_gp_matches_g_bitwise() {
             stream,
         )
         .unwrap();
-        let slab = ops::qwen4exp_prefill::QsaAttnSlab {
+        let slab = ops::qwen4exp_qsa_lean::QsaAttnSlab {
             q: q_dev,
             k_cache: k_dev,
             v_cache: v_dev,
