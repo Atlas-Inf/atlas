@@ -228,7 +228,7 @@ impl<'a> Dfly<'a> {
         )
     }
 
-    /// Batched multi-lane draft through [`Dfly::forward_multi`]; the lookup
+    /// Batched multi-lane draft through `Dfly::forward_multi`; the lookup
     /// embeds the concatenated lane-major query ids in one call.
     pub fn draft_multi(
         &mut self,

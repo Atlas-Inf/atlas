@@ -838,10 +838,7 @@ impl GrammarEngine {
             // at `arg_key>`, while the zero-argument end consumes `tool_call>`.
             let (begin, end) = if has_no_parameters {
                 let end = call_close.strip_prefix("</").unwrap_or(&call_close);
-                (
-                    format!("{call_open}{name}{separator}</"),
-                    end.to_string(),
-                )
+                (format!("{call_open}{name}{separator}</"), end.to_string())
             } else {
                 (
                     format!("{call_open}{name}{separator}<"),
