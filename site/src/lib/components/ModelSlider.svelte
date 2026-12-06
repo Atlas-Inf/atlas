@@ -5,16 +5,17 @@
   import vendorsRaw from '$lib/models.generated.json';
   import { models as mcopy, recipesUrl } from '$lib/data.js';
 
-  // Flagship first: Qwen3.8 leads its vendor, then Qwen3.6, Qwen3.5.
+  // Flagship first: Qwen4 leads Qwen, then Qwen3.8, Qwen3.6, Qwen3.5.
   // Nemotron-3.5 Lightning leads Nemotron.
   const rankSub = (n) => {
-    if (n === 'Qwen3.8') return 0;
-    if (n === 'Qwen3.6') return 1;
-    if (n === 'Qwen3.5') return 2;
+    if (n === 'Qwen4') return 0;
+    if (n === 'Qwen3.8') return 1;
+    if (n === 'Qwen3.6') return 2;
+    if (n === 'Qwen3.5') return 3;
     if (n === 'Nemotron-3.5 Lightning') return 0;
     if (n === 'Nemotron-3 Nano') return 1;
     if (n === 'Nemotron-3 Super') return 2;
-    return 3;
+    return 4;
   };
   const vendors = vendorsRaw.map((v) => ({
     ...v,

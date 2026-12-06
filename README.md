@@ -70,8 +70,8 @@ One multi-model binary auto-selects the right kernels from `config.json` at star
 
 | Model | HuggingFace ID | Params / active | Architecture | Launch / Recipe | tok/s |
 |---|---|---|---:|---|---:|
-| **Qwen4-35B-A3B (NVFP4)** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | GDN + QSA + mHC + 256-expert MoE + PLE, DFlash2 / MTP | `ghcr.io/atlas-inf/atlas-gb10:latest` · `./serve-amd.sh` | **112-133** GB10 (3.7K prefill) · **88.0** Strix |
-| **Qwen4-35B-A3B (FP8)** | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | Native official FP8 MoE + SM120 W8A8 prefill, 1M ctx | `ghcr.io/atlas-inf/atlas-gb10:latest` | Native FP8 on GB10 |
+| **Qwen4-35B-A3B (NVFP4)** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | GDN + QSA + mHC + 256-expert MoE + PLE, DFlash2 / MTP | `@atlas/qwen4-35b-a3b-nvfp4-dflash2` · `./serve-amd.sh` | **112-133** GB10 (3.7K prefill) · **92.0** Strix |
+| **Qwen4-35B-A3B (FP8)** | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | Native official FP8 MoE + SM120 W8A8 prefill, 1M ctx | `@atlas/qwen4-35b-a3b-fp8` | Native FP8 on GB10 |
 | **Qwen4-35B Dense** | `Qwen/Qwen4-35B` *(day-0 target)* | 35B dense | GDN + QSA + H=5120 mHC + PLE + dense SwiGLU | GB10 & Strix Halo targets | Ready for drop |
 | **Qwen3.6-35B-A3B** | `nvidia/Qwen3.6-35B-A3B-NVFP4` | 35B / 3B | GDN + attn + MoE, MTP K=2 / DFlash2 γ=3 | `@atlas/qwen3.6-35b-a3b-nvfp4` (`-dflash2`) | **138.8** MTP / **121.8** DFlash2 (#1 AA-AgentPerf) |
 | **Qwen3.8-27B** | `nvidia/Qwen3.8-27B-NVFP4` | 27B dense | GDN + attn hybrid, exact DFlash2 / QAD / MTP | `@atlas/qwen3.8-27b-nvfp4-dflash2-exact` | **38.8** DFlash2 · **23.6** MTP |
@@ -98,28 +98,15 @@ And this is only the beginning. The plug-and-play design has already carried AMD
 
 ### 1. NVIDIA GB10 (DGX Spark), one command to serve
 
-Serve **Qwen4-35B-A3B** directly with the multi-model GB10 image (`ghcr.io/atlas-inf/atlas-gb10:latest`):
+Install `sparkrun` once (`uvx sparkrun setup install`, or `curl -fsSL https://atlasinference.dev/quickstart.sh | sh`) and launch **Qwen4-35B-A3B** or any verified recipe:
 
 ```bash
-# Qwen4-35B-A3B (Official FP8 native MoE, port 8888)
-docker run --gpus all --rm -p 8888:8888 \
-  -v ~/.cache/huggingface:/root/.cache/huggingface \
-  ghcr.io/atlas-inf/atlas-gb10:latest \
-  serve --model Qwen/Qwen4-35B-A3B-FP8 --port 8888
+# Qwen4-35B-A3B flagships (port 8888, ghcr.io/atlas-inf/atlas-gb10:latest)
+sparkrun run @atlas/qwen4-35b-a3b-nvfp4-dflash2 --hosts localhost     # 112-133 tok/s DFlash2, C=1..48, 3.7K prefill
+sparkrun run @atlas/qwen4-35b-a3b-nvfp4 --hosts localhost             # NVFP4 + native MTP K=3 (no drafter)
+sparkrun run @atlas/qwen4-35b-a3b-fp8 --hosts localhost               # Official Qwen FP8 native MoE + SM120 W8A8
 
-# Qwen4-35B-A3B NVFP4 + DFlash2 (112-133 tok/s decode, 3.7K tok/s 8K prefill)
-docker run --gpus all --rm -p 8888:8888 \
-  -v ~/.cache/huggingface:/root/.cache/huggingface \
-  -e ATLAS_PLE_RESIDENT=1 -e ATLAS_QWEN4_35B_PDL=1 \
-  -e ATLAS_DFLASH_CONF_WIDTH=1 -e ATLAS_QWEN4EXP_HC_MMA=1 \
-  -e ATLAS_QWEN4EXP_WIDE_FAST=1 -e ATLAS_GDN_CHUNK_TC=1 \
-  ghcr.io/atlas-inf/atlas-gb10:latest \
-  serve --model RadixArk/Qwen4-35B-A3B-NVFP4 --dflash --port 8888
-```
-
-Or launch any turnkey `sparkrun` recipe (`uvx sparkrun setup install`, or `curl -fsSL https://atlasinference.dev/quickstart.sh | sh`):
-
-```bash
+# Other GB10 flagships (same multi-model image)
 sparkrun run @atlas/qwen3.6-35b-a3b-nvfp4 --hosts localhost           # 138.8 tok/s MTP (#1 AA-AgentPerf)
 sparkrun run @atlas/qwen3.6-35b-a3b-nvfp4-dflash2 --hosts localhost   # 121.8 tok/s DFlash2 (#1 AA-AgentPerf)
 sparkrun run @atlas/qwen3.8-27b-nvfp4-dflash2-exact --hosts localhost # 38.8 tok/s exact DFlash2 (stock NVFP4)
