@@ -162,6 +162,10 @@ pub(crate) fn parse_hy4(raw: &Value) -> Result<ModelConfig> {
             obj.remove(key);
         }
     }
+    // HY4 ships `engram_vocab_size` as a per-layer-head JSON array; the scalar
+    // `ModelConfig::engram_vocab_size` (DeepSeek-V4.1) collides on deserialize.
+    // HY4 reads the array through `Hy4Config::engram_layer_head_vocab_sizes`.
+    obj.remove("engram_vocab_size");
     let mut c: ModelConfig =
         serde_json::from_value(normalized).context("hy_v4_flash core dimensions")?;
     for key in [
