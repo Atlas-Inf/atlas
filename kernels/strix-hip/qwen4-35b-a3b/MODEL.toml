@@ -315,24 +315,11 @@ embed_overlay_routed_bf16 = "Same feature."
 lmhead_overlay_routed_bf16 = "Same feature."
 lmhead_overlay_routed_f32 = "Same feature."
 
-[expected_absent.qwen4exp_moe_rows]
-qwen4exp_moe_rows_plan = "Originals-layout MoE row-dedup planner (gb10 only); strix-hip uses resolved moe_shared_expert_fused_t::_t_rows."
-qwen4exp_moe_rows_gate_up = "Originals-layout MoE row-dedup gate/up (gb10 only); strix-hip uses _t_rows."
-qwen4exp_moe_rows_silu_down = "Originals-layout MoE row-dedup silu/down (gb10 only); strix-hip uses _t_rows."
-qwen4exp_moe_rows_silu_down_512 = "I=512 silu/down twin of the same gb10-only family (Qwen4-35B-A3B geometry); plan/gate_up are absent too, so the rows path is never taken (usable() needs all three)."
-qwen4exp_moe_rows_silu_down_nc_512 = "No-clamp I=512 twin; same gb10-only family."
-
 [expected_absent.mxfp8_gemv]
 mxfp8_gemv_tc8 = "MXFP8 tensor-core drafter GEMV (gb10 only, dflash_head/from_weights_kernels.rs); handle 0 keeps the resolved BF16/FP8 drafter projections."
 mxfp8_gemv_tc16 = "16-row twin; same fallback."
 mxfp8_gemv_tc32 = "32-row twin; same fallback."
 mxfp8_quantize_bf16 = "Activation quantizer for the MXFP8 drafter GEMVs; only used when they resolve."
-
-[expected_absent.qwen4exp_wide_rows]
-qwen4exp_bf16_rows16 = "16-row BF16 GEMV twin (gb10 only); strix-hip chunks resolved dense_gemv_bf16_batchm."
-qwen4exp_bf16_rows32 = "32-row BF16 GEMV twin (gb10 only); strix-hip chunks resolved dense_gemv_bf16_batchm."
-qwen4exp_qg_rows16 = "16-row Q+gate GEMV twin (gb10 only); strix-hip chunks resolved w4a16_gemv_qg_batch4."
-qwen4exp_qg_rows32 = "32-row Q+gate GEMV twin (gb10 only); strix-hip chunks resolved w4a16_gemv_qg_batch4."
 
 [behavior]
 thinking_default = true
