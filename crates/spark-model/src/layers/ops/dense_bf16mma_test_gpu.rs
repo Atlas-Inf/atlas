@@ -26,6 +26,7 @@ pub(super) const NO_LOWP: LowpArgs = LowpArgs {
     group: 0,
     codes: DevicePtr::NULL,
     scales: DevicePtr::NULL,
+    reuse_input: false,
 };
 
 /// A transposed NVFP4 table: `[K/2, N]` packed (low nibble = even k),

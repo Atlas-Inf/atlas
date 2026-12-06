@@ -40,7 +40,8 @@ impl Qwen3AttentionLayer {
             return Ok(o_out);
         }
         // Native MXFP8 / keep-packed Q2_0: not GEMM-ready as stored.
-        if let Some(r) = self.try_unpacked_prefill(ctx, o_weight, attn_out, o_out, n, stream) {
+        if let Some(r) = self.try_unpacked_prefill(ctx, o_weight, attn_out, o_out, n, false, stream)
+        {
             r?;
             return Ok(o_out);
         }
@@ -267,6 +268,7 @@ impl Qwen3AttentionLayer {
                         group: crate::layers::ops::LowpMix::ATTN_O,
                         codes: ctx.buffers.ffn_act_a(),
                         scales: ctx.buffers.ffn_act_scale(),
+                        reuse_input: false,
                     },
                     attn_out,
                     nvfp4_t,
@@ -453,10 +455,7 @@ impl Qwen3AttentionLayer {
         // ATLAS_QWEN4EXP_PREFILL_BF16_PROJ: the BF16 o_proj, row-invariant too.
         let rowinv = self.rowinv_bf16[3].filter(|_| crate::layers::ops::qwen4exp_rowinv::active());
         let fp8 = self.o_fp8.filter(|_| n > 128 && earlier_arms_skip);
-        if rowinv.is_none() && fp8.is_none() {
-            return Ok(false);
-        }
-        if !pipe::rs_offered() {
+        if (rowinv.is_none() && fp8.is_none()) || !pipe::rs_offered() {
             return Ok(false);
         }
         let (row_in, row_out) = (kd as usize * 2, h as usize * 2);
