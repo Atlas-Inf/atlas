@@ -175,21 +175,11 @@ impl MoeLayer {
         self.forward_prefill_grouped(input, num_tokens, defer_shared_hc, ctx, stream)
     }
 
-    /// ATLAS_HIP_MOE_ROWS_GROUPED_MIN (default 12, `0` = off): the row count
-    /// at which `forward_rows` on native HIP hands the batch to the grouped
-    /// prefill body — every active expert read once instead of once per
-    /// 8-row lane. `.max(9)` keeps plain C1–C8 decode and the K=2 verify
-    /// arms on their proven paths byte-for-byte.
-    fn hip_rows_grouped_min() -> usize {
-        static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *MIN.get_or_init(
-            || match std::env::var("ATLAS_HIP_MOE_ROWS_GROUPED_MIN").as_deref() {
-                Ok("0") => usize::MAX,
-                Ok(v) => v.parse().unwrap_or(20).max(9),
-                Err(_) => 20,
-            },
-        )
-    }
+    /// Row count at which `forward_rows` on native HIP hands a wide verify
+    /// batch to the grouped prefill body (every active expert read once
+    /// instead of once per 8-row lane), keeping plain C1–C8 decode and K=2
+    /// verify on their proven paths byte-for-byte.
+    const HIP_MOE_ROWS_GROUPED_MIN: usize = 20;
 
     /// Whether a wide `forward_rows` batch on native HIP takes the grouped
     /// prefill body instead of the per-8-row lanes: only the NVFP4/F16
@@ -197,7 +187,7 @@ impl MoeLayer {
     /// (`forward_rows`' own reduce tail is skipped by the early return).
     pub(super) fn rows_grouped_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
         cfg!(atlas_hip)
-            && rows >= Self::hip_rows_grouped_min()
+            && rows >= Self::HIP_MOE_ROWS_GROUPED_MIN
             && !self.rows_pair_eligible(rows, ctx)
             && self.bf16_gate_weight_ptrs.is_none()
             && self.fp8_gate_weight_ptrs.is_none()
