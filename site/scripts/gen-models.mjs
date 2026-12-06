@@ -123,6 +123,7 @@ const VENDOR_META = {
 };
 
 const FAMILY_DISPLAY = {
+  'qwen4': 'Qwen4',
   'qwen3.8': 'Qwen3.8',
   'qwen3.6': 'Qwen3.6',
   'qwen3.5': 'Qwen3.5',
@@ -144,6 +145,7 @@ const FAMILY_DISPLAY = {
 };
 
 const VENDOR_OF_FAMILY = {
+  'qwen4': 'Qwen',
   'qwen3.8': 'Qwen',
   'qwen3.6': 'Qwen',
   'qwen3.5': 'Qwen',
@@ -211,6 +213,7 @@ function recipeDisplay(stem) {
     if (lp === 'vl') return 'VL';
     if (lp === 'it') return 'IT';
     if (lp === 'dspark') return 'DSpark';
+    if (lp === 'dflash2') return 'DFlash2';
     if (lp === 'flash') return 'Flash';
     if (lp === 'dense' || lp === 'single') return p[0].toUpperCase() + p.slice(1);
     // param-style tokens: 80b, a3b, a10b, a12b, 0.8b, 122b -> uppercase
@@ -222,6 +225,11 @@ function recipeDisplay(stem) {
 }
 
 function recipeRank(stem) {
+  // Qwen4: DFlash2 NVFP4 flagship first, then MTP NVFP4, then official FP8
+  if (stem === 'qwen4-35b-a3b-nvfp4-dflash2') return 0;
+  if (stem === 'qwen4-35b-a3b-nvfp4') return 1;
+  if (stem === 'qwen4-35b-a3b-fp8') return 2;
+
   // Qwen3.8: 27B default ranks first, then latency/throughput, then Flash
   if (stem === 'qwen3.8-27b-nvfp4') return 0;
   if (stem === 'qwen3.8-27b-nvfp4-latency') return 1;
