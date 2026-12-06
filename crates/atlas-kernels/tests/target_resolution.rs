@@ -486,3 +486,6 @@ fn deepseek_v41_resolves_to_its_own_target_on_v4s_kernels() {
     let overlay = std::fs::read_to_string(overlay).expect("V4.1 overlay kernel");
     assert!(overlay.contains("#include \"../../glm-5.3-flash/nvfp4/mxfp8_gemv.cu\""));
 }
+
+#[path = "target_resolution/hy4.rs"]
+mod hy4;

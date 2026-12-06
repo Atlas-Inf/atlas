@@ -105,10 +105,12 @@ mod tests {
         let reasoning = "plan <tool_call>write_file<arg_key>path</arg_key>\
             <arg_value>/tmp/x</arg_value></tool_call> more";
 
-        let (preserved, calls) = extract_hoisted_tool_calls(Some(reasoning), Some("poolside_v1"));
+        for parser in ["poolside_v1", "hy4"] {
+            let (preserved, calls) = extract_hoisted_tool_calls(Some(reasoning), Some(parser));
 
-        assert_eq!(preserved.as_deref(), Some(reasoning));
-        assert!(calls.is_empty());
+            assert_eq!(preserved.as_deref(), Some(reasoning));
+            assert!(calls.is_empty());
+        }
     }
 
     #[test]

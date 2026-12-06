@@ -39,6 +39,10 @@ pub struct ModelConfig {
     #[serde(default)]
     pub vocab_size: usize,
 
+    /// HY4-specific topology parsed only for hy_v4_flash checkpoints.
+    #[serde(default)]
+    pub hy4: Option<Hy4Config>,
+
     // ── Full attention ──
     #[serde(default)]
     pub num_attention_heads: usize,
@@ -966,3 +970,6 @@ pub(crate) fn validate_config(config: &ModelConfig) -> Result<()> {
 
     Ok(())
 }
+
+mod hy4;
+pub use hy4::{Hy4Attention, Hy4Config, Hy4Mlp, Hy4Rope, Hy4Ropes};

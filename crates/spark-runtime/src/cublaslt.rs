@@ -23,7 +23,9 @@ pub use fp8::{
     fp8_gemm_act_weight_t_mx_pinned, fp8_gemm_act_weight_t_rowwise,
 };
 mod mx_algo;
-pub use grouped::bf16_grouped_gemm_act_weight_t;
+pub use grouped::{
+    bf16_grouped_gemm_act_weight_t, bf16_grouped_gemm_act_weight_t_strided_in_order,
+};
 pub use mx_algo::{fp8_gemm_mx_pinned_prepare, fp8_gemm_mx_prepare};
 // The MXFP8 kernel choice's introspection, for tests and benches only.
 #[cfg(any(test, feature = "test-utils"))]
@@ -40,7 +42,10 @@ pub use gemm_bf16::{Bf16Epilogue, bf16_gemm_act_weight_t_epi};
 mod kchain_pin;
 pub use fixed_algo::{bf16_fixed_algo_description, bf16_gemm_act_weight_t_fixed};
 use gemm_bf16::gemm_bf16;
-pub use kchain_pin::{bf16_gemm_act_weight_t_kchain, bf16_gemm_act_weight_t_kchain_any};
+pub use kchain_pin::{
+    bf16_gemm_act_weight_t_in_order_no_workspace, bf16_gemm_act_weight_t_kchain,
+    bf16_gemm_act_weight_t_kchain_any,
+};
 
 // The BF16 Atlas-kernel fallback (installed when cuBLASLt is a stub) lives in
 // the `bf16_fallback` sibling (≤500 LoC split); re-exported so

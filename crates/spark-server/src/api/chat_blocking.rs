@@ -410,7 +410,7 @@ pub(super) fn extract_hoisted_tool_calls(
     let Some(reasoning) = reasoning_content else {
         return (None, Vec::new());
     };
-    if parser_name == Some("poolside_v1") {
+    if matches!(parser_name, Some("poolside_v1" | "hy4")) {
         return (Some(reasoning.to_string()), Vec::new());
     }
 
@@ -554,10 +554,12 @@ mod tests {
         let reasoning = "plan <tool_call>write_file<arg_key>path</arg_key>\
             <arg_value>/tmp/x</arg_value></tool_call> more";
 
-        let (preserved, calls) = extract_hoisted_tool_calls(Some(reasoning), Some("poolside_v1"));
+        for parser in ["poolside_v1", "hy4"] {
+            let (preserved, calls) = extract_hoisted_tool_calls(Some(reasoning), Some(parser));
 
-        assert_eq!(preserved.as_deref(), Some(reasoning));
-        assert!(calls.is_empty());
+            assert_eq!(preserved.as_deref(), Some(reasoning));
+            assert!(calls.is_empty());
+        }
     }
 
     #[test]

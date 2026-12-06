@@ -65,6 +65,7 @@ pub(crate) mod dspark_pool;
 mod dspark_pool_tests;
 pub mod exact_verify;
 mod final_norm;
+pub(crate) mod hy4;
 pub(crate) mod impl_a1;
 pub(crate) mod impl_a1_init;
 mod impl_a1_spec_init;
