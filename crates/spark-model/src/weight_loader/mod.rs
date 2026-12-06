@@ -14,11 +14,14 @@
 //!   - `nemotron`: Nemotron-H (Mamba-2 + MoE + Attention)
 //!   - `gemma4`: Gemma-4 (pure attention, GeGLU, sliding + full attention)
 
+mod bailing_moe_v3;
 pub(crate) mod deepseek_v4;
+mod deepseek_v41;
 pub mod dflash_loader;
 pub mod dflash_preshrink;
 mod gemma4;
 pub(crate) mod glm5;
+mod inkling2;
 mod laguna;
 mod longcat;
 mod minimax;
@@ -33,7 +36,9 @@ pub(crate) mod qwen4_exp;
 mod ricursive;
 mod step3p7;
 
+pub use bailing_moe_v3::BailingMoeV3WeightLoader;
 pub use deepseek_v4::DeepSeekV4WeightLoader;
+pub use deepseek_v41::DeepSeekV41WeightLoader;
 pub use dflash_loader::{
     DflashConfig, DflashLayerWeights, DflashSubConfig, DflashWeights, load_dflash_weights,
     store_has_dflash_weights,
@@ -41,6 +46,7 @@ pub use dflash_loader::{
 pub use gemma4::Gemma4WeightLoader;
 pub use glm5::Glm5WeightLoader;
 pub use glm5::mode as glm5_mode;
+pub use inkling2::Inkling2WeightLoader;
 pub use laguna::LagunaWeightLoader;
 pub use longcat::LongcatWeightLoader;
 pub use minimax::MinimaxM2WeightLoader;
@@ -231,7 +237,8 @@ pub trait ModelWeightLoader {
     /// Whether the fast weight loader may pack this model's shards into one
     /// slab allocation per shard (`FastSafetensorsLoader::pack_slab`). The
     /// opt-in requires the load path to never `gpu.free` a store-owned
-    /// tensor pointer; single-GPU only (TP/EP paths are not audited).
+    /// tensor pointer. The loader decides for its topology too: one whose
+    /// TP/EP paths are not audited returns `false` there.
     fn slab_pack_weights(&self, _config: &ModelConfig) -> bool {
         false
     }
@@ -272,13 +279,16 @@ pub trait ModelWeightLoader {
         Ok(None)
     }
     /// Size per-forward activation state the layers share once the arena's
-    /// `max_tokens` is known (Ricursive value residuals). Default: none.
+    /// `max_tokens` and the decode batch's `max_seqs` are known (Ricursive
+    /// value residuals, Inkling 2's per-row stack and per-sequence tables).
+    /// Default: none.
     fn attach_layer_buffers(
         &self,
         _layers: &mut [Box<dyn TransformerLayer>],
         _config: &ModelConfig,
         _gpu: &dyn GpuBackend,
         _max_tokens: usize,
+        _max_seqs: usize,
     ) -> Result<()> {
         Ok(())
     }

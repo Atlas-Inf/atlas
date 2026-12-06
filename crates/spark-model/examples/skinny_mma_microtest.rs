@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Row-invariance and accuracy gate for the `ATLAS_SKINNY_MMA` kernels
-//! (`kernels/gb10/qwen3.6-27b/nvfp4/skinny_mma.cu`, `layers/ops/skinny_mma.rs`).
+//! (`kernels/gb10/common/skinny_mma.cu`, `layers/ops/skinny_mma.rs`).
 //!
 //! 1. BYTES. On every served Qwen3.8-27B shape, an M-row call (M =
 //!    1..=`MAX_ROWS`, past 16 rows several 16-row launches) must write
@@ -21,6 +21,8 @@
 //!   ATLAS_TARGET_HW=gb10 ATLAS_TARGET_MODEL=qwen3.8-27b ATLAS_TARGET_QUANT=nvfp4 \
 //!   cargo run -p spark-model --release --features cuda,gpu-examples \
 //!     --example skinny_mma_microtest
+//!
+//! (`ATLAS_TARGET_MODEL=inkling-2-mini` runs it on Inkling 2 Mini's set.)
 
 use anyhow::Result;
 use half::bf16;
@@ -30,6 +32,10 @@ use spark_runtime::cuda_backend::AtlasCudaBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
+#[path = "skinny_mma_microtest_parts/host.rs"]
+mod host;
+use host::*;
+
 const ROWS: usize = MAX_ROWS as usize;
 const SCALE2: f32 = 0.0123;
 const SENTINEL: u8 = 0xA5;
@@ -38,133 +44,9 @@ const SHARED: [(usize, usize); 4] = [(5, 0), (12, 3), (15, 9), (70, 3)];
 /// Rows checked against FP64.
 const ACC_ROWS: usize = 2;
 
-/// `(label, family, N, K, heads, head_dim)`; heads/head_dim only for Q+gate.
-const SHAPES: &[(&str, Family, usize, usize, u32, u32)] = &[
-    (
-        "w4 gate/up  [17408 x 5120]",
-        Family::W4a16,
-        17408,
-        5120,
-        0,
-        0,
-    ),
-    (
-        "w4 down     [5120 x 17408]",
-        Family::W4a16,
-        5120,
-        17408,
-        0,
-        0,
-    ),
-    (
-        "w4 gdn qkvz [16384 x 5120]",
-        Family::W4a16,
-        16384,
-        5120,
-        0,
-        0,
-    ),
-    (
-        "w4 o_proj   [ 5120 x 6144]",
-        Family::W4a16,
-        5120,
-        6144,
-        0,
-        0,
-    ),
-    (
-        "w4 k/v      [ 1024 x 5120]",
-        Family::W4a16,
-        1024,
-        5120,
-        0,
-        0,
-    ),
-    (
-        "w4 lm_head [248077 x 5120]",
-        Family::W4a16,
-        248_077,
-        5120,
-        0,
-        0,
-    ),
-    (
-        "w4 tail     [10307 x 2560]",
-        Family::W4a16,
-        10307,
-        2560,
-        0,
-        0,
-    ),
-    (
-        "qg q+gate   [12288 x 5120]",
-        Family::Qg,
-        12288,
-        5120,
-        24,
-        256,
-    ),
-    ("qg tail     [  500 x 1024]", Family::Qg, 500, 1024, 5, 50),
-    (
-        "w8 gdn qkvz [16384 x 5120]",
-        Family::W8a16,
-        16384,
-        5120,
-        0,
-        0,
-    ),
-    (
-        "w8 gdn out  [ 5120 x 6144]",
-        Family::W8a16,
-        5120,
-        6144,
-        0,
-        0,
-    ),
-    (
-        "w8 tail     [10308 x 2048]",
-        Family::W8a16,
-        10308,
-        2048,
-        0,
-        0,
-    ),
-];
-
-struct Lcg(u64);
-impl Lcg {
-    fn f(&mut self) -> f64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
-    }
-    fn byte(&mut self) -> u8 {
-        (self.f() * 256.0) as u8
-    }
-    /// Roughly normal, with a heavy tail (one value in 64 up to ~+-200).
-    fn act(&mut self) -> f32 {
-        let n = (0..4).map(|_| self.f()).sum::<f64>() - 2.0;
-        let big = self.f() < 1.0 / 64.0;
-        (n * if big { 120.0 } else { 1.2 }) as f32
-    }
-}
-
-fn e4m3(b: u8) -> f64 {
-    let (s, e, m) = (b >> 7, (b >> 3) & 0xF, b & 7);
-    let v = if e == 0 {
-        m as f64 / 8.0 * 2f64.powi(-6)
-    } else {
-        (1.0 + m as f64 / 8.0) * 2f64.powi(e as i32 - 7)
-    };
-    if s == 1 { -v } else { v }
-}
-const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-fn e2m1(code: u8) -> f64 {
-    let v = E2M1[(code & 7) as usize];
-    if code & 8 != 0 { -v } else { v }
-}
+#[path = "skinny_mma_microtest_parts/shapes.rs"]
+mod shapes;
+use shapes::SHAPES;
 
 struct Shape {
     family: Family,
@@ -182,20 +64,6 @@ struct Ops {
     a: DevicePtr,
     w: DevicePtr,
     s: DevicePtr,
-}
-
-fn up(g: &dyn GpuBackend, bytes: &[u8]) -> Result<DevicePtr> {
-    let p = g.alloc(bytes.len().max(1))?;
-    g.copy_h2d(bytes, p)?;
-    Ok(p)
-}
-fn down(g: &dyn GpuBackend, p: DevicePtr, n: usize) -> Result<Vec<u8>> {
-    let mut b = vec![0u8; n];
-    g.copy_d2h(p, &mut b)?;
-    Ok(b)
-}
-fn a_bytes(a: &[u16]) -> Vec<u8> {
-    a.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 impl Ops {
@@ -357,28 +225,11 @@ fn gemv_today(g: &dyn GpuBackend, sh: &Shape, op: &Ops, t: usize, c: DevicePtr) 
     l.launch(0)
 }
 
-/// (RMS error / output RMS, max error / output RMS, share not correctly rounded).
-fn errors(got: &[u8], want: &[f64]) -> (f64, f64, f64) {
-    let rms = (want.iter().map(|v| v * v).sum::<f64>() / want.len() as f64).sqrt();
-    let (mut se, mut mx, mut off) = (0f64, 0f64, 0usize);
-    for (b, &w) in got.chunks_exact(2).zip(want) {
-        let v = bf16::from_bits(u16::from_le_bytes([b[0], b[1]]));
-        let e = (v.to_f64() - w).abs();
-        se += e * e;
-        mx = mx.max(e);
-        off += usize::from(v != bf16::from_f64(w));
-    }
-    (
-        (se / want.len() as f64).sqrt() / rms,
-        mx / rms,
-        off as f64 / want.len() as f64,
-    )
-}
-
 fn main() -> Result<()> {
-    let set = atlas_kernels::ptx_for_model("qwen3.8-27b")
-        .or_else(|| atlas_kernels::ptx_for_model("qwen3.6-27b"))
-        .expect("no qwen3.8-27b or qwen3.6-27b ptx set: build with ATLAS_TARGET_MODEL=qwen3.8-27b");
+    let set = ["qwen3.8-27b", "qwen3.6-27b", "inkling-2-mini"]
+        .into_iter()
+        .find_map(atlas_kernels::ptx_for_model)
+        .expect("no qwen3.8-27b, qwen3.6-27b or inkling-2-mini ptx set: build with ATLAS_TARGET_MODEL=qwen3.8-27b");
     println!("kernel set: {}", set.target.model);
     let backend = AtlasCudaBackend::new(0, &set.modules)?;
     let g: &dyn GpuBackend = &backend;

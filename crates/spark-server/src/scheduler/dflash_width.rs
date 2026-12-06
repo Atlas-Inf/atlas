@@ -14,7 +14,10 @@
 //!
 //! `ATLAS_DFLASH_FIXED_WIDTH=w` pins the width instead (cost sweeps).
 //! `ATLAS_DFLASH_CONF_WIDTH=1` sizes it from the drafter's confidence in
-//! this step's drafts where that is measured (`dflash_conf_width`).
+//! this step's drafts where that is measured (`dflash_conf_width`). With it,
+//! the chain, and the pair under `ATLAS_GLM_PAIR_LIVE_WIDTHS=1`
+//! (`dflash_pair_live`), let each owner verify its own number of drafts
+//! inside the uniform batch ([`choose_live`]).
 
 use std::sync::OnceLock;
 
@@ -30,24 +33,48 @@ use std::sync::OnceLock;
 /// Past eight sequences the depth narrows with the batch so a step's rows
 /// stay within one exact batched verify (128 rows, `VERIFY_ROW_CAP`):
 /// [`wide_depth`].
+///
+/// An operator's `ATLAS_DFLASH_BATCH_DEPTH` table also bounds two sequences
+/// (Inkling 2: 4 rows each keep a two-sequence verify inside the 8-row
+/// batched kernels, 66 ms against 107 ms for 16 rows on one GB10).
 pub(crate) fn batch_depth(nd: usize, n: usize, held: impl Iterator<Item = usize>) -> usize {
+    batch_depth_with(nd, n, held, table().1.then(|| wide_depth(n)))
+}
+
+/// [`batch_depth`] over its table input: `pinned` is the operator's depth
+/// for `n`, when a table was given.
+fn batch_depth_with(
+    nd: usize,
+    n: usize,
+    held: impl Iterator<Item = usize>,
+    pinned: Option<usize>,
+) -> usize {
     match n {
         0 | 1 => nd,
-        2 => held.min().map_or(nd, |h| nd.min(h.max(MAX_DRAFTS))),
+        2 => {
+            let d = held.min().map_or(nd, |h| nd.min(h.max(MAX_DRAFTS)));
+            pinned.map_or(d, |p| d.min(p).max(1))
+        }
         _ => nd.min(wide_depth(n)).max(1),
     }
+}
+
+/// The depth table and whether the operator gave it.
+fn table() -> &'static (Vec<(usize, usize)>, bool) {
+    static T: OnceLock<(Vec<(usize, usize)>, bool)> = OnceLock::new();
+    T.get_or_init(|| {
+        match parse_depths(std::env::var("ATLAS_DFLASH_BATCH_DEPTH").ok().as_deref()) {
+            Some(t) => (t, true),
+            None => (WIDE_DEPTHS.to_vec(), false),
+        }
+    })
 }
 
 /// Draft depth for `n` live sequences: `ATLAS_DFLASH_BATCH_DEPTH`
 /// (`n:depth,...`, ascending; the first entry whose `n` covers the batch
 /// applies, the last beyond it) or [`WIDE_DEPTHS`].
 pub(crate) fn wide_depth(n: usize) -> usize {
-    static T: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
-    let table = T.get_or_init(|| {
-        parse_depths(std::env::var("ATLAS_DFLASH_BATCH_DEPTH").ok().as_deref())
-            .unwrap_or_else(|| WIDE_DEPTHS.to_vec())
-    });
-    depth_for(table, n)
+    depth_for(&table().0, n)
 }
 
 /// Measured on the 27B (Qwen3.8-27B NVFP4 + DFlash2, one GB10, exact batched
@@ -75,9 +102,12 @@ fn depth_for(table: &[(usize, usize)], n: usize) -> usize {
 
 /// Whether `n` live sequences speculate at all: a depth of 0 in the table
 /// is plain batched decode, which past the speculation width delivers more
-/// (every verify row costs about a decode row; see [`WIDE_DEPTHS`]).
+/// (every verify row costs about a decode row; see [`WIDE_DEPTHS`]). The
+/// default table speculates at two; an `ATLAS_DFLASH_BATCH_DEPTH` table may
+/// stop there (Inkling 2's per-sequence DSpark proposes lose to plain decode
+/// from two sequences: 32 vs 43 tok/s on GB10).
 pub(crate) fn spec_width_ok(n: usize) -> bool {
-    n <= 2 || wide_depth(n) > 0
+    n <= 1 || wide_depth(n) > 0
 }
 
 fn parse_depths(spec: Option<&str>) -> Option<Vec<(usize, usize)>> {
@@ -212,10 +242,29 @@ pub(super) fn on_chain() -> bool {
     VERIFY_RANKS.get().is_some_and(|&ranks| ranks > 2)
 }
 
-/// A lone owner's 2-row verify takes a slower path than its 3-row one: the
-/// pair's 2026-09-28 sweep measured it 10.3 ms slower. The chain has not
-/// measured it; it is priced the same.
+/// What a lone owner's 2-row verify costs over its 3-row one on the fused
+/// two-row path (`moe::forward_k2`): the pair's 2026-09-28 sweep measured
+/// 10.3 ms. The chain has not measured it and is charged the same. A pair
+/// under expert TP has no such path ([`lone_two_on_row_line`]).
 pub(super) const LONE_TWO_ROWS_MS: f32 = 10.3;
+
+/// Whether the verify runs on a two-rank pair under expert TP, set once at
+/// startup ([`set_pair_expert_tp`]); unset is not.
+static PAIR_EXPERT_TP: OnceLock<bool> = OnceLock::new();
+
+/// Record that the verify runs on a two-rank pair under expert TP.
+pub(crate) fn set_pair_expert_tp(on: bool) {
+    let _ = PAIR_EXPERT_TP.set(on);
+}
+
+/// Whether a lone owner's 2-row verify is priced on its row line instead of
+/// carrying [`LONE_TWO_ROWS_MS`]: on the pair under expert TP, where it runs
+/// the grouped path its 3-row verify does and measured 42.0 ms against 47.4
+/// (SparkGLM 0.3.2, prose, 2026-11-11, `ATLAS_DFLASH_FIXED_WIDTH=1`). A
+/// single GPU and a pair without expert TP still take the fused path.
+pub(super) fn lone_two_on_row_line() -> bool {
+    !on_chain() && PAIR_EXPERT_TP.get().copied().unwrap_or(false)
+}
 
 /// Verify step cost in ms on the TP4 chain for `owners` owners of `rows`
 /// rows each: per owner count, a fixed part and a cost per owner-row, fitted
@@ -258,6 +307,30 @@ pub(super) fn chain_step_ms_live(owners: usize, rows: usize, live: usize) -> f32
     chain_step_ms(owners, rows) - dead * saved.max(0.0)
 }
 
+/// Whose measured step costs price a batch with dead rows ([`choose_live`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveLane {
+    /// The TP4 chain's ([`chain_step_ms_live`]).
+    Chain,
+    /// The pair's, under `ATLAS_GLM_PAIR_LIVE_WIDTHS`
+    /// (`dflash_pair_live::step_ms_live`).
+    Pair,
+}
+
+impl LiveLane {
+    /// The lane of a verify that runs on the chain or not (`on_chain`), the
+    /// pair's switch on or not (`pair_live`). The chain's is its own
+    /// whatever the switch says; a pair without the switch has none, and its
+    /// owners share one width.
+    pub(super) fn of(on_chain: bool, pair_live: bool) -> Option<Self> {
+        if on_chain {
+            Some(Self::Chain)
+        } else {
+            pair_live.then_some(Self::Pair)
+        }
+    }
+}
+
 /// Measured verify step cost in ms for `owners` sequences of `rows` rows
 /// each: median scheduler step interval (verify + re-propose) on GLM-5.3
 /// Flash TP2 GB10, prose, 2026-09-28 (`ATLAS_DFLASH_FIXED_WIDTH` sweeps; 5..=8
@@ -267,9 +340,13 @@ fn step_ms(owners: usize, rows: usize) -> f32 {
         return chain_step_ms(owners, rows.clamp(2, 8));
     }
     // Rows 2..=8, owners 1..=8. A lone owner's 2-row verify takes a slower
-    // path than 3 rows. Owners x rows past the 32-row verify budget never
-    // run (infinite cost).
+    // path than 3 rows, except on the pair under expert TP, where it is the
+    // 3-row cell less the 5.4 ms measured on 2026-11-11. Owners x rows past
+    // the 32-row verify budget never run (infinite cost).
     const X: f32 = f32::INFINITY;
+    if owners <= 1 && rows <= 2 && lone_two_on_row_line() {
+        return 68.1;
+    }
     const MS: [[f32; 7]; 8] = [
         [83.8, 73.5, 81.7, 88.7, 97.0, 104.1, 111.2],
         [93.2, 109.4, 123.1, 144.0, 155.3, 165.2, 175.9],
@@ -336,19 +413,22 @@ pub(crate) fn choose<'a>(
     enabled().then(|| best(owners.map(|(survival, _)| survival), max))
 }
 
-/// With dead rows (the chain; `glm_long_owner::DEAD_ROW`): the batch width
-/// and each owner's verified drafts (1..=width, in `owners` order), from the
-/// drafter's confidence (`dflash_conf_width::choose_live`). `None` leaves
-/// [`choose`] in place: off the chain, a pinned width, or unmeasured drafts.
+/// With dead rows (`glm_long_owner::DEAD_ROW`; the chain, and the pair
+/// under `ATLAS_GLM_PAIR_LIVE_WIDTHS`): the batch width and each owner's
+/// verified drafts (1..=width, in `owners` order), from the drafter's
+/// confidence (`dflash_conf_width::choose_live`) at that lane's step costs
+/// ([`LiveLane`]). `None` leaves [`choose`] in place: a pair without the
+/// switch, a pinned width, or unmeasured drafts.
 pub(crate) fn choose_live<'a>(
     owners: impl ExactSizeIterator<Item = &'a [f32]> + Clone,
     max: usize,
 ) -> Option<(usize, Vec<usize>)> {
     let max = max.min(MAX_DRAFTS);
-    if max == 0 || fixed().is_some() || !on_chain() {
+    if max == 0 || fixed().is_some() {
         return None;
     }
-    super::dflash_conf_width::choose_live(owners, max)
+    let lane = LiveLane::of(on_chain(), super::dflash_pair_live::enabled())?;
+    super::dflash_conf_width::choose_live(owners, max, lane)
 }
 
 /// The width maximizing the owners' expected tokens per step millisecond.

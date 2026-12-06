@@ -5,12 +5,14 @@
 use super::*;
 
 mod deepseek_v4;
+mod deepseek_v41;
 mod glm5_next;
 use serde_json::json;
 mod laguna;
 mod minimax;
 mod mistral_effort;
 mod nemotron_3_5_super_vl;
+mod qwen4;
 mod qwen_dense;
 mod qwen_dense_parity;
 

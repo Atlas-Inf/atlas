@@ -28,6 +28,9 @@ impl Qwen3AttentionLayer {
         if self.oproj_reduce_scatter_piped(attn_out, o_out, [n, h, nq * hd], ctx, stream)? {
             return Ok(o_out);
         }
+        // ATLAS_QWEN4EXP_FP8_QSA: the FP8 copy is a decode weight — hide it
+        // from every fp8 arm so prefill keeps the BF16 GEMMs.
+        let o_weight = self.o_weight.as_ref().filter(|_| !self.fp8w_decode_only);
         // ATLAS_QWEN4EXP_PREFILL_BF16_PROJ: BF16 at decode's weight values,
         // on the pass's row-invariant k-chain.
         if crate::layers::ops::qwen4exp_rowinv::active()
@@ -37,8 +40,7 @@ impl Qwen3AttentionLayer {
             return Ok(o_out);
         }
         // Native MXFP8 / keep-packed Q2_0: not GEMM-ready as stored.
-        if let Some(r) =
-            self.try_unpacked_prefill(ctx, self.o_weight.as_ref(), attn_out, o_out, n, stream)
+        if let Some(r) = self.try_unpacked_prefill(ctx, o_weight, attn_out, o_out, n, false, stream)
         {
             r?;
             return Ok(o_out);
@@ -84,12 +86,12 @@ impl Qwen3AttentionLayer {
             ops::log_cutlass_nvfp4_route(ctx.gpu, "attn_o", n, h, nq * hd);
             ops::cutlass_nvfp4_proj(ctx, attn_out, nvfp4_t, o_out, n, h, nq * hd, stream)?;
         } else if ctx.dispatch.cutlass_nvfp4_attn_o
-            && let Some(fp8w) = self.o_weight.as_ref().and_then(|w| w.as_fp8())
+            && let Some(fp8w) = o_weight.and_then(|w| w.as_fp8())
         {
             ops::log_cutlass_nvfp4_route(ctx.gpu, "attn_o", n, h, nq * hd);
             ops::cutlass_nvfp4_proj_from_fp8(ctx, attn_out, fp8w, o_out, n, h, nq * hd, stream)?;
         } else if ctx.dispatch.cublas_gemm
-            && let Some(fp8w) = self.o_weight.as_ref().and_then(|w| w.as_fp8())
+            && let Some(fp8w) = o_weight.and_then(|w| w.as_fp8())
         {
             // cuBLASLt BF16 (3x the hand-written mma.sync GEMM on GB10).
             ops::cublas_bf16_proj(
@@ -104,7 +106,7 @@ impl Qwen3AttentionLayer {
                 stream,
             )?;
         } else if force_w8a8
-            && let Some(fp8w) = self.o_weight.as_ref().and_then(|w| w.as_fp8())
+            && let Some(fp8w) = o_weight.and_then(|w| w.as_fp8())
             && self.per_token_group_quant_fp8_k.0 != 0
             && self.fp8_gemm_t_blockscaled_k.0 != 0
         {
@@ -162,7 +164,7 @@ impl Qwen3AttentionLayer {
                 nq * hd,
                 stream,
             )?;
-        } else if let Some(fp8w) = self.o_weight.as_ref().and_then(|w| w.as_fp8())
+        } else if let Some(fp8w) = o_weight.and_then(|w| w.as_fp8())
             && fp8w.scale_format == crate::weight_map::WeightQuantFormat::Fp8BlockScaled
             && (n > 128 || self.o_fp8w_t.is_none())
             && self.w8a16_gemm_n_m128_k.0 != 0
@@ -216,10 +218,8 @@ impl Qwen3AttentionLayer {
                 nq * hd,
                 stream,
             )?;
-        } else if self.o_weight.as_ref().and_then(|w| w.as_fp8()).is_some()
-            && self.w8a16_gemm_k.0 != 0
-        {
-            let fp8w = self.o_weight.as_ref().and_then(|w| w.as_fp8()).unwrap();
+        } else if o_weight.and_then(|w| w.as_fp8()).is_some() && self.w8a16_gemm_k.0 != 0 {
+            let fp8w = o_weight.unwrap().as_fp8().unwrap();
             ops::w8a16_gemm(
                 ctx.gpu,
                 self.w8a16_gemm_k,
@@ -268,6 +268,7 @@ impl Qwen3AttentionLayer {
                         group: crate::layers::ops::LowpMix::ATTN_O,
                         codes: ctx.buffers.ffn_act_a(),
                         scales: ctx.buffers.ffn_act_scale(),
+                        reuse_input: false,
                     },
                     attn_out,
                     nvfp4_t,
@@ -454,10 +455,7 @@ impl Qwen3AttentionLayer {
         // ATLAS_QWEN4EXP_PREFILL_BF16_PROJ: the BF16 o_proj, row-invariant too.
         let rowinv = self.rowinv_bf16[3].filter(|_| crate::layers::ops::qwen4exp_rowinv::active());
         let fp8 = self.o_fp8.filter(|_| n > 128 && earlier_arms_skip);
-        if rowinv.is_none() && fp8.is_none() {
-            return Ok(false);
-        }
-        if !pipe::rs_offered() {
+        if (rowinv.is_none() && fp8.is_none()) || !pipe::rs_offered() {
             return Ok(false);
         }
         let (row_in, row_out) = (kd as usize * 2, h as usize * 2);

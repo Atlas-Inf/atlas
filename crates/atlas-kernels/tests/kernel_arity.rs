@@ -67,6 +67,36 @@ fn expected_arity(model: &str, module: &str, kernel: &str, family_pin: usize) ->
     family_pin
 }
 
+/// Extract PTX text from either an ASCII PTX blob or a CUDA fatbin (`0xBA55ED50`).
+fn blob_ptx(blob: &[u8]) -> Option<String> {
+    if let Ok(ptx) = std::str::from_utf8(blob) {
+        return Some(ptx.to_owned());
+    }
+    if !blob.starts_with(b"\x50\xed\x55\xba") {
+        return None; // SCALE / HIP / Metal binary — NVIDIA-only test
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "atlas-arity-{}-{}.fatbin",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, blob).expect("write temp fatbin for cuobjdump");
+    let out = std::process::Command::new("cuobjdump")
+        .arg("--dump-ptx")
+        .arg(&path)
+        .output()
+        .expect("run cuobjdump --dump-ptx on compiled fatbin");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "cuobjdump --dump-ptx failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Count `.param` declarations of a PTX `.entry` by name.
 fn ptx_param_count(ptx: &str, kernel: &str) -> Option<usize> {
     // `.visible .entry <name>(` then `.param ...` lines until `)`.
@@ -96,14 +126,17 @@ fn w4a16_launch_family_arity_pins() {
     let mut checked = 0usize;
     for set in atlas_kernels::available_targets() {
         for (module, blob) in &set.modules {
-            let Ok(ptx) = std::str::from_utf8(blob) else {
-                continue; // binary object (SCALE/Metal) — NVIDIA-only test
+            if !PINS.iter().any(|&(m, _, _)| m == *module) {
+                continue;
+            }
+            let Some(ptx) = blob_ptx(blob) else {
+                continue;
             };
             for &(pin_module, kernel, family_pin) in PINS {
                 if *module != pin_module {
                     continue;
                 }
-                if let Some(count) = ptx_param_count(ptx, kernel) {
+                if let Some(count) = ptx_param_count(&ptx, kernel) {
                     let want = expected_arity(set.target.model, module, kernel, family_pin);
                     assert_eq!(
                         count, want,
@@ -155,11 +188,14 @@ fn dflash2_candidate_selector_arity_pin() {
     let mut checked = 0usize;
     for set in atlas_kernels::available_targets() {
         for (module, blob) in &set.modules {
-            let Ok(ptx) = std::str::from_utf8(blob) else {
+            if !module.contains("dflash2") && !module.contains("selector") {
+                continue;
+            }
+            let Some(ptx) = blob_ptx(blob) else {
                 continue;
             };
             for (kernel, pin) in SELECTOR_PINS {
-                if let Some(count) = ptx_param_count(ptx, kernel) {
+                if let Some(count) = ptx_param_count(&ptx, kernel) {
                     assert_eq!(
                         count, pin,
                         "PTX arity drift: {module}::{kernel} on target {} has {count} params, \
@@ -227,14 +263,14 @@ fn exl3_reconstruct_arity_pin() {
     let mut checked = 0usize;
     for set in atlas_kernels::available_targets() {
         for (module, blob) in &set.modules {
-            let Ok(ptx) = std::str::from_utf8(blob) else {
-                continue;
-            };
             if *module != "exl3" {
                 continue;
             }
+            let Some(ptx) = blob_ptx(blob) else {
+                continue;
+            };
             for &(kernel, arity) in ENTRIES {
-                if let Some(count) = ptx_param_count(ptx, kernel) {
+                if let Some(count) = ptx_param_count(&ptx, kernel) {
                     assert_eq!(
                         count, arity,
                         "PTX arity drift: {module}::{kernel} on target {} has \

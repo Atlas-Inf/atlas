@@ -29,6 +29,8 @@
 mod cached_run;
 #[path = "phase_continue_prefills/decode_share.rs"]
 pub(super) mod decode_share;
+#[path = "phase_continue_prefills/layer_yield.rs"]
+pub(super) mod layer_yield;
 #[path = "phase_continue_prefills/prefill_waves.rs"]
 mod prefill_waves;
 #[path = "phase_continue_prefills/queued_first.rs"]
@@ -230,8 +232,7 @@ pub(super) fn continue_in_progress_prefills(
             think_start_token,
             tool_call_start_token,
             tool_call_end_token,
-            sched.limits.max_seq_len,
-            sched.limits.glm_tool_boundary,
+            sched.limits,
         );
         return did_mixed_step;
     }
@@ -266,9 +267,12 @@ pub(super) fn continue_in_progress_prefills(
     // mHC highway models run every batched path per-stream against shared
     // scratch the highway replaces — serialize instead (#753 item B v1).
     let hc_serial = model.hc_mult() > 0;
+    let (skip_batch_prefill, skip_batch_mixed) =
+        queued_first::blocks_lockstep_batch(prefilling, sched.levers.prefill_srpt);
     let can_batch_prefill_only = !q12_dispatch_disabled
         && !any_collecting
         && !hc_serial
+        && !skip_batch_prefill
         && prefilling.len() >= 2
         && active.is_empty()
         && !model.is_ep();
@@ -283,6 +287,7 @@ pub(super) fn continue_in_progress_prefills(
         && !q12_dispatch_disabled
         && !any_collecting
         && !hc_serial
+        && !skip_batch_mixed
         && prefilling.len() >= 2
         && !active.is_empty()
         && !single_active_with_spec
@@ -308,8 +313,7 @@ pub(super) fn continue_in_progress_prefills(
             think_start_token,
             tool_call_start_token,
             tool_call_end_token,
-            sched.limits.max_seq_len,
-            sched.limits.glm_tool_boundary,
+            sched.limits,
         );
         return did_mixed_step;
     }
@@ -342,8 +346,7 @@ pub(super) fn continue_in_progress_prefills(
             think_start_token,
             tool_call_start_token,
             tool_call_end_token,
-            sched.limits.max_seq_len,
-            sched.limits.glm_tool_boundary,
+            sched.limits,
         );
         return did_mixed_step;
     }
@@ -351,9 +354,8 @@ pub(super) fn continue_in_progress_prefills(
     // Process the FIRST in-progress prefill. When no active decode
     // sequences, run all remaining chunks in a tight loop to minimize
     // TTFT. Otherwise, run 1 chunk and yield to decode.
-    if let Some(p) = prefilling.first_mut() {
-        let idx = 0usize;
-
+    let idx = layer_yield::next(prefilling);
+    if let Some(p) = prefilling.get_mut(idx) {
         // Two-phase SSM prefill: when the full sequence hasn't started
         // chunking yet (chunk_offset == 0) and is longer than one chunk,
         // use the two-phase path for better SSM state quality.
@@ -487,8 +489,7 @@ pub(super) fn continue_in_progress_prefills(
         think_start_token,
         tool_call_start_token,
         tool_call_end_token,
-        sched.limits.max_seq_len,
-        sched.limits.glm_tool_boundary,
+        sched.limits,
     );
 
     did_mixed_step

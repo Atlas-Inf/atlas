@@ -20,8 +20,8 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, GraphHandle, KernelHandle};
 use spark_runtime::kv_cache::PagedKvCache;
 
 use super::super::block_mgmt::{
-    apply_evicted_blocks, ensure_blocks_through_decode, ensure_blocks_through_prefill,
-    extract_layer_refs, reuse_prefix_match_disk_ids,
+    apply_evicted_blocks, ensure_blocks_through_decode, extract_layer_refs,
+    reuse_prefix_match_disk_ids,
 };
 use super::super::prefix_share::adopt_prefix_match;
 use super::super::ssm_pool::SsmStatePool;
@@ -114,15 +114,7 @@ impl TransformerModel {
                 cap
             );
         }
-        ensure_blocks_through_prefill(
-            seq,
-            blocks_needed - 1,
-            &mut kv_cache,
-            self.prefix_cache.as_ref(),
-            self.gpu.as_ref(),
-            stream,
-            self.levers.kv_poison,
-        )?;
+        self.ensure_prefill_blocks(seq, blocks_needed - 1, &mut kv_cache, stream)?;
 
         // ── Marconi: try to restore SSM state and skip cached prefix ──
         // With intermediate checkpoints, ssm_snapshot_tokens may be less than
@@ -210,7 +202,7 @@ impl TransformerModel {
                 false
             }
         } else {
-            let has_ssm_layers = self.config.num_ssm_layers() > 0;
+            let has_ssm_layers = self.config.snapshot_prefix_state();
             if kv_write_start > 0 && has_ssm_layers {
                 // SSM models: can't reuse KV without SSM snapshot — the SSM state
                 // is recomputed from scratch, producing different hidden states than
@@ -334,7 +326,7 @@ impl TransformerModel {
             pack.put_prefix_at("positions", 0, &stg.positions, proc_count)?;
             pack.put_prefix_at("slots", slot_offset, &stg.slots, proc_count)?;
 
-            let devs = if marconi_skip {
+            let devs = if marconi_skip || self.config.model_type == "bailing_moe_v3_vl" {
                 let bt_start = (pack.high_water() + 3) & !3;
                 pack.put_at("block_table", bt_start, &seq.block_table)?;
                 let sl_start = (pack.high_water() + 3) & !3;
@@ -424,7 +416,16 @@ impl TransformerModel {
         let diag_prefill = self.profile && proc_count > 1; // Only with --profile
         // ATLAS_LAYER_H_PREFILL: per-layer hidden sums, eager path only.
         let probe_hp = std::env::var("ATLAS_LAYER_H_PREFILL").as_deref() == Ok("1");
+        let hc_elem = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
+        let pending_dflash_cap = hc_elem == 4
+            && !self.qwen4_dflash_use_next_pre()
+            && self
+                .gpu
+                .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");
         for (i, layer) in self.layers.iter().enumerate() {
+            let _no_defer = (self.config.dflash_capture_layers.contains(&i)
+                && (!pending_dflash_cap || probe_hp))
+                .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             layer
                 .prefill(
                     hidden,

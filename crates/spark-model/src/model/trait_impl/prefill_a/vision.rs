@@ -15,16 +15,46 @@ use super::super::super::types::TransformerModel;
 use crate::traits::SequenceState;
 
 impl TransformerModel {
+    /// Encode `items` on `stream`. A tower that borrows the arena's lendable
+    /// span gets it around the encode: every earlier pass has finished, and
+    /// the span is zeroed and the device idle again before the next pass.
+    pub(in crate::model) fn vision_forward_items(
+        &self,
+        ve: &crate::layers::VisionTower,
+        items: &[&crate::VisionItem],
+        stream: u64,
+    ) -> Result<Vec<(usize, usize, usize)>> {
+        let gpu = self.gpu.as_ref();
+        if !ve.borrows_arena() {
+            return ve.forward_items(items, gpu, stream);
+        }
+        let bytes = ve.lent_scratch_bytes();
+        self.buffers.lend(bytes, gpu)?;
+        let encoded = ve.forward_items(items, gpu, stream);
+        let returned = self.buffers.return_lent(bytes, gpu, stream);
+        let encoded = encoded?;
+        returned?;
+        Ok(encoded)
+    }
+
     pub(in crate::model) fn prepare_vision_embed_dispatch(
         &self,
         seq: &mut SequenceState,
         images: Vec<crate::VisionItem>,
     ) -> Result<()> {
+        self.prepare_vision_embed_dispatch_on_stream(seq, images, self.gpu.default_stream())
+    }
+
+    pub(in crate::model) fn prepare_vision_embed_dispatch_on_stream(
+        &self,
+        seq: &mut SequenceState,
+        images: Vec<crate::VisionItem>,
+        stream: u64,
+    ) -> Result<()> {
         let ve = match &self.vision_encoder {
             Some(ve) => ve,
             None => return Ok(()),
         };
-        let stream = self.gpu.default_stream();
         // ONE batched ViT forward over all images in this request — block GEMM
         // weights read once over Σpatches instead of N× (the per-image loop also
         // overwrote buf_out row 0 every call, corrupting multi-image requests).
@@ -41,7 +71,7 @@ impl TransformerModel {
             item_refs.push(it);
         }
         let _vt0 = std::time::Instant::now();
-        let per_image = ve.forward_items(&item_refs, self.gpu.as_ref(), stream)?;
+        let per_image = self.vision_forward_items(ve, &item_refs, stream)?;
         if std::env::var("ATLAS_VISION_TIMING").is_ok() {
             self.gpu.synchronize(stream).ok();
             tracing::info!(
@@ -96,11 +126,20 @@ impl TransformerModel {
         &self,
         per_request: &[Vec<crate::VisionItem>],
     ) -> Result<Vec<(usize, usize, usize, usize)>> {
+        self.prepare_vision_embed_batched_on_stream(per_request, self.gpu.default_stream())
+    }
+
+    /// [`Self::prepare_vision_embed_batched_dispatch`] on `stream` (the score
+    /// path encodes on its pass's stream).
+    pub(in crate::model) fn prepare_vision_embed_batched_on_stream(
+        &self,
+        per_request: &[Vec<crate::VisionItem>],
+        stream: u64,
+    ) -> Result<Vec<(usize, usize, usize, usize)>> {
         let ve = match &self.vision_encoder {
             Some(ve) => ve,
             None => return Ok(Vec::new()),
         };
-        let stream = self.gpu.default_stream();
         // Flatten all requests' images, recording each request's (start, count).
         let mut flat_items: Vec<&crate::VisionItem> = Vec::new();
         let mut req_bounds: Vec<(usize, usize)> = Vec::with_capacity(per_request.len());
@@ -121,7 +160,7 @@ impl TransformerModel {
             group_cursor += group_count;
             per_req_groups.push(groups);
         }
-        let per_image = ve.forward_items(&flat_items, self.gpu.as_ref(), stream)?;
+        let per_image = self.vision_forward_items(ve, &flat_items, stream)?;
         let total_merged: usize = per_image.iter().map(|(_, _, mp)| *mp).sum();
         // Per-request slice descriptors (request order matches the flatten order,
         // so row offsets accumulate Σ merged_p of earlier requests).

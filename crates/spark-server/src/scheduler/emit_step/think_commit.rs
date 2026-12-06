@@ -67,7 +67,10 @@ impl CommitEnv {
 /// is not an end token the cut is named or it would wire "stop". Then
 /// `<|im_start|>` ([`im_start_stop`]). Returns true when the turn ended.
 pub(in crate::scheduler) fn hard_stop(a: &mut ActiveSeq, tok: u32, env: &CommitEnv) -> bool {
-    if tool_response_stop_enabled() && env.limits.tool_response_hard_stop == Some(tok) {
+    if tool_response_stop_enabled()
+        && env.limits.tool_response_hard_stop == Some(tok)
+        && honors_model_end(a)
+    {
         a.output_tokens.push(tok);
         a.finished = true;
         a.guard_stop = Some(GUARD_STOP_TOOL_RESPONSE);
@@ -79,14 +82,34 @@ pub(in crate::scheduler) fn hard_stop(a: &mut ActiveSeq, tok: u32, env: &CommitE
     im_start_stop(a, tok, env)
 }
 
+/// Whether this request still ends at one of the model's own end tokens.
+/// `ignore_eos` (vLLM) leaves them all out of `eos_tokens`: the request must
+/// then run to `max_tokens`, so the `<tool_response>` cut (a guard for a turn
+/// the model should already have ended) does not apply, as the
+/// `<|im_start|>` stop already does not ([`im_start_stop`]). Measured: with
+/// the cut on, 17 of 168 AA-AgentPerf exact-policy turns ended short and the
+/// run was invalid.
+fn honors_model_end(a: &ActiveSeq) -> bool {
+    spark_model::traits::EosBan::model_end_ids()
+        .iter()
+        .any(|&id| id != u32::MAX && a.eos_tokens.contains(&id))
+}
+
 /// `<think>` / `</think>` met OUTSIDE a thinking block consume the token: it
 /// was fed to the model but is never recorded. A spontaneous `<think>` opens a
 /// block whose budget decays with each thinking-loop watchdog fire, so a model
 /// that keeps re-entering is cut sooner each time; a stray `</think>` is
 /// skipped, and 50 in a row end the turn (`GUARD_STOP_THINK_SKIP`: it is not an
 /// end token, so an unnamed cut would wire "stop"). Returns true when the
-/// token was consumed.
+/// token was consumed. A model whose blocks open with a header
+/// ([`SchedLimits::message_open`]) runs [`message_gate`] instead.
+///
+/// [`SchedLimits::message_open`]: crate::scheduler::limits::SchedLimits::message_open
 pub(in crate::scheduler) fn think_gate(a: &mut ActiveSeq, tok: u32, env: &CommitEnv) -> bool {
+    if let Some(open) = env.limits.message_open {
+        message_gate(a, tok, open, env);
+        return false;
+    }
     if !a.inside_thinking && a.think_start_token == Some(tok) {
         let decayed = a.spontaneous_think_budget >> a.think_watchdog_fires.min(4);
         a.inside_thinking = true;
@@ -127,6 +150,31 @@ pub(in crate::scheduler) fn think_gate(a: &mut ActiveSeq, tok: u32, env: &Commit
         a.think_skip_count = 0;
     }
     false
+}
+
+/// [`think_gate`] for a turn of blocks, each opened by `open` (Inkling 2's
+/// `<|message_model|>`) and closed by the think end (`<|end_message|>`).
+/// Nothing is consumed: the chat paths' rewrite reads every marker. The
+/// token after a header decides the turn's reasoning once: the think start
+/// opens it (and is its first token), anything else means the answer began
+/// and no later block is the reasoning. A close outside the reasoning ends an
+/// answer or tool block, so it is never a stray. A request that did not ask
+/// for thinking still gets the server ceiling for the block it cannot see.
+fn message_gate(a: &mut ActiveSeq, tok: u32, open: u32, env: &CommitEnv) {
+    if a.inside_thinking || a.think_ended || a.output_tokens.last() != Some(&open) {
+        return;
+    }
+    if a.think_start_token != Some(tok) {
+        a.think_ended = true;
+        return;
+    }
+    a.inside_thinking = true;
+    if !a.enable_thinking {
+        a.thinking_budget = atlas_kernels::thinking_ceiling(a.spontaneous_think_budget);
+    }
+    if !env.quiet {
+        tracing::debug!(budget = ?a.thinking_budget, "message header opened the reasoning block");
+    }
 }
 
 /// The tool-call bookkeeping of a token past [`think_gate`], outside `<think>`

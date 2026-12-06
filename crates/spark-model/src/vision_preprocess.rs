@@ -12,12 +12,14 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgb, RgbImage};
 
 mod glm_sizing;
 mod qwen_sizing;
+mod score_image;
 pub(crate) use glm_sizing::glm_pixel_budget;
 pub(crate) use glm_sizing::{
     derive_glm_max_patches, glm_max_item_tokens, glm_max_sequence_patches, glm_resize_or_pad,
     glm_target_size,
 };
 pub(crate) use qwen_sizing::qwen_fit;
+pub use score_image::{MAX_SCORE_IMAGE_BYTES, MAX_SCORE_IMAGE_PIXELS, preprocess_score_image};
 
 /// SigLIP normalization — matches HF's Qwen2VLImageProcessor
 /// (`image_mean = image_std = (0.5, 0.5, 0.5)` → pixels mapped to [-1, 1]).
@@ -242,7 +244,7 @@ pub(crate) fn patch_coordinates(
 }
 
 pub(crate) fn normalize_channel(vcfg: &VisionConfig, channel: usize, raw: u8) -> f32 {
-    let (mean, std) = if vcfg.is_glm5_next {
+    let (mean, std) = if vcfg.is_glm5_next || vcfg.is_bailing_vl {
         (GLM_MEAN[channel], GLM_STD[channel])
     } else {
         (MEAN[channel], STD[channel])
@@ -260,6 +262,9 @@ fn still_target(
     orig_w: u32,
     max_pixels: Option<usize>,
 ) -> Result<(u32, u32)> {
+    if vcfg.is_inkling2 {
+        return inkling2::canvas(vcfg, orig_h, orig_w, max_pixels);
+    }
     if vcfg.is_glm5_next {
         return glm_target_size(
             vcfg,
@@ -314,7 +319,11 @@ fn preprocess_probed(probed: ProbedImage, vcfg: &VisionConfig) -> Result<(Vec<f3
     let _slot = probe::decode_slot(probed.decoded_bytes);
     let img = decode_bytes(&probed.bytes, probed.fmt)?;
     drop(probed.bytes);
-    let img = img.into_rgb8();
+    let img = if vcfg.is_inkling2 {
+        inkling2::to_rgb(img)
+    } else {
+        img.into_rgb8()
+    };
     let (orig_w, orig_h) = (img.width(), img.height());
     let (th, tw) = still_target(vcfg, orig_h, orig_w, max_pixels)?;
     // The probe sized the oriented image with the same function: the grid
@@ -326,13 +335,26 @@ fn preprocess_probed(probed: ProbedImage, vcfg: &VisionConfig) -> Result<(Vec<f3
         probed.target.1
     );
 
+    if vcfg.is_inkling2 {
+        return inkling2::patchify(vcfg, &img, max_pixels);
+    }
+    patchify_rgb(img, vcfg, th, tw, max_pixels)
+}
+
+fn patchify_rgb(
+    img: RgbImage,
+    vcfg: &VisionConfig,
+    th: u32,
+    tw: u32,
+    max_pixels: Option<usize>,
+) -> Result<(Vec<f32>, usize, usize)> {
+    let (orig_w, orig_h) = (img.width(), img.height());
     let img = if vcfg.is_glm5_next {
         let allow_upscale = vcfg.temporal_patch_size * orig_h as usize * (orig_w as usize)
             < glm_pixel_budget(vcfg, max_pixels, false).0;
         glm_resize_or_pad(&img, th, tw, allow_upscale)
     } else {
-        // Resize with CatmullRom — closest BICUBIC match in the `image` crate,
-        // matching HF's `Qwen2VLImageProcessor` which uses PIL resample=3 (BICUBIC).
+        // CatmullRom is the `image` crate's closest match to HF's PIL bicubic resampler.
         image::imageops::resize(&img, tw, th, image::imageops::FilterType::CatmullRom)
     };
 
@@ -383,6 +405,7 @@ pub fn image_pad_count(grid_h: usize, grid_w: usize, spatial_merge_size: usize) 
     (grid_h / sms) * (grid_w / sms)
 }
 
+mod inkling2;
 mod probe;
 pub use probe::{ProbedImage, decode_gated, probe_image};
 pub mod fixtures;

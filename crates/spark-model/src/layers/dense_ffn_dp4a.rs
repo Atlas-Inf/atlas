@@ -23,7 +23,7 @@ impl DenseFfnLayer {
             return Ok(None);
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let quantized = ctx.buffers.ffn_act_a();
         let scales = ctx.buffers.ffn_act_scale();
         if quantized.is_null() || scales.is_null() {
@@ -109,7 +109,7 @@ impl DenseFfnLayer {
             return Ok(false);
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let quantized = ctx.buffers.ffn_act_a();
         let scales = ctx.buffers.ffn_act_scale();
         if quantized.is_null() || scales.is_null() {
@@ -175,7 +175,7 @@ impl DenseFfnLayer {
         static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let split = *SPLIT
             .get_or_init(|| std::env::var("ATLAS_W4A16_DUAL_SPLIT").map_or(true, |v| v != "0"));
-        if cfg!(atlas_hip) && dual_vl2 && split {
+        if cfg!(atlas_scale) && dual_vl2 && split {
             // m 5..=8: gate and up as two launches of the single-matrix batch8 tier instead of the
             // vl2 dual. Its 64 threads per output split the groups across two warps exactly as the
             // dual's two virtual lanes do, with the same accumulate expression and reduce, so each

@@ -47,6 +47,8 @@ pub struct MockGpuBackend {
     host_pinned_allocs: AtomicUsize,
     /// Pending `free` failure injections (see [`Self::fail_next_free`]).
     pending_free_failures: AtomicUsize,
+    /// Pending `memset_async` failure injections (see [`Self::fail_next_memset`]).
+    pending_memset_failures: AtomicUsize,
     alloc_failure_countdown: Mutex<Option<usize>>,
     /// `free` calls on a pointer that is not the base of a live allocation
     /// (see [`Self::invalid_free_count`]).
@@ -59,6 +61,21 @@ pub struct MockGpuBackend {
     live_events: AtomicUsize,
     /// Lendable carveout ([`Self::with_carveout`]); `None` = no carveout.
     carveout: Mutex<Option<super::carveout::CarveoutArena>>,
+    /// `"module::name"` of every `kernel` lookup (see
+    /// [`Self::kernel_requests_snapshot`]): lets a test assert which symbol a
+    /// dispatch resolved.
+    kernel_requests: Mutex<Vec<String>>,
+}
+
+/// The handle `kernel` returns for `module::name`: a deterministic nonzero
+/// hash, so a test can tell WHICH kernel a dispatch resolved from
+/// `MockLaunch::func` (a constant handle cannot).
+pub fn kernel_handle_for(module: &str, func_name: &str) -> KernelHandle {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    module.hash(&mut h);
+    func_name.hash(&mut h);
+    KernelHandle(h.finish() | 1)
 }
 
 #[derive(Debug, Clone)]
@@ -92,12 +109,14 @@ impl MockGpuBackend {
             memsets: AtomicUsize::new(0),
             host_pinned_allocs: AtomicUsize::new(0),
             pending_free_failures: AtomicUsize::new(0),
+            pending_memset_failures: AtomicUsize::new(0),
             alloc_failure_countdown: Mutex::new(None),
             invalid_frees: AtomicUsize::new(0),
             destroyed_graphs: AtomicUsize::new(0),
             live_streams: AtomicUsize::new(0),
             live_events: AtomicUsize::new(0),
             carveout: Mutex::new(None),
+            kernel_requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -110,12 +129,23 @@ impl MockGpuBackend {
         )
     }
 
+    /// `"module::name"` of every `kernel` lookup so far, in order.
+    pub fn kernel_requests_snapshot(&self) -> Vec<String> {
+        self.kernel_requests.lock().clone()
+    }
+
     /// Queue one `free` failure: the next `free` call returns an error and
     /// consumes one queued failure. Lets cleanup-path tests prove a failed
     /// free keeps its resource observable/retryable instead of silently
     /// leaking (queue N to fail N consecutive frees).
     pub fn fail_next_free(&self) {
         self.pending_free_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Queue one `memset_async` failure: the next call returns an error,
+    /// writes nothing and consumes one queued failure.
+    pub fn fail_next_memset(&self) {
+        self.pending_memset_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `destroy_graph` calls so far — the tripwire proving a cleanup error

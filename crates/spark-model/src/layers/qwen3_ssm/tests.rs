@@ -217,7 +217,7 @@ fn native_fp8_gdn_batched_verify_r7_dispatches_w8a16_gemv() {
     // atlas_hip (the twins exist only in strix-hip), so every other build
     // takes the batch8 arm.
     // QKVZ N=12288, out_proj N=2048.
-    let per_block = if cfg!(atlas_hip) && crate::layers::ops::gemv_vl2_enabled() {
+    let per_block = if cfg!(atlas_scale) && crate::layers::ops::gemv_vl2_enabled() {
         16
     } else {
         4

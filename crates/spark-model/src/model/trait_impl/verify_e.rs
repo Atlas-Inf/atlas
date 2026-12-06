@@ -56,9 +56,15 @@ impl TransformerModel {
     /// is armed. Everything outside falls back to the per-seq loop.
     pub(super) fn can_batch_verify_dispatch(&self, ks: &[usize]) -> bool {
         let n = ks.len();
+        // Ling verifies 1..=3 native drafts (uniform or ragged 2..=4 rows/seq).
+        if self.config.model_type == "bailing_moe_v3_vl"
+            && (ks.is_empty() || ks.iter().any(|&k| !(2..=4).contains(&k)))
+        {
+            return false;
+        }
         // One sequence only on the exact lane past its own 4-row verify
         // (`verify_batch_ks_ok`).
-        (1..=crate::layer::VERIFY_WY_TABLE_SEQS).contains(&n)
+        (1..=crate::layer::verify_batch_max_seqs()).contains(&n)
             && self.verify_batch_ks_ok(ks)
             && ks.iter().sum::<usize>() <= super::verify_e2::VERIFY_ROW_CAP
             && (self.comm.is_none() || self.batched_verify_under_comm())
@@ -248,7 +254,10 @@ impl TransformerModel {
         // failed with "decode at pos 34 but 26 tokens ingested". `decode_a`
         // and `decode_a2` already apply this veto; the verify paths never did,
         // because on this model they used to refuse before reaching a graph.
-        let layer_veto = self.layers.iter().any(|l| l.decode_graph_unsupported());
+        let layer_veto = self
+            .layers
+            .iter()
+            .any(|l| l.batched_decode_graph_unsupported());
         // Per-layer DFlash timing must see real launches, not one replayed
         // graph, so it disables capture the same way k4 diag does.
         let time_layers = std::env::var("ATLAS_DFLASH_LAYER_TIMING").ok().as_deref() == Some("1");
@@ -259,13 +268,20 @@ impl TransformerModel {
         // hiddens. Eager forward still collapses the per-seq weight reads —
         // the scaling win — while a proper owner-in-key (or owner-in-entry)
         // replay is follow-up.
+        let dflash_trace =
+            dflash_save_slots.is_some() && super::verify_e2::dflash_capture_trace_enabled();
         let graphs_on = super::verify_e2::verify_graphs_enabled()
             && !k4_diag
             && !layer_veto
             && !time_layers
-            && dflash_save_slots.is_none();
+            && !dflash_trace;
         let graph_key = if graphs_on {
-            self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+            self.verify_batched_graph_key(
+                &*seqs,
+                ks,
+                wy_tables_base.is_null(),
+                dflash_save_slots.as_deref(),
+            )
         } else {
             None
         };
@@ -368,10 +384,13 @@ impl TransformerModel {
         let mut slots = [0i64; super::verify_e2::VERIFY_ROW_CAP];
         let mut seq_lens = [0i32; super::verify_e2::VERIFY_ROW_CAP];
         for (i, seq) in seqs.iter().enumerate() {
+            // Rotary position: `seq_len` except past a Ling image, whose
+            // generated text continues from the image's shifted position.
+            let first_position = self.decode_position(seq);
             for j in 0..ks[i] {
                 let r = off[i] + j;
                 let pos = seq.seq_len + j;
-                positions[r] = pos as u32;
+                positions[r] = first_position + j as u32;
                 let physical_block = seq.physical_block_for(pos / bs).unwrap_or(0);
                 slots[r] = (physical_block as i64) * (bs as i64) + ((pos % bs) as i64);
                 // Per-row causal clamp: row r attends through its own position.
@@ -554,12 +573,14 @@ impl TransformerModel {
             // qwen4_exp piecewise graphs (`model::decode_pieces`): over a
             // parallel communicator the whole-step graph above is off, so the
             // GDN runs (and on an all-inert step the attention layers too)
-            // replay per slot/row vector. DFlash's owner-slot captures stay
-            // eager, as for the whole-step graph.
-            let piece_key = if dflash_save_slots.is_none()
-                && self.decode_pieces_admitted(capture, &kv_cache, &ctx)
-            {
-                self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+            // replay per slot/row/save-slot vector.
+            let piece_key = if self.decode_pieces_admitted(capture, &kv_cache, &ctx) {
+                self.verify_batched_graph_key(
+                    &*seqs,
+                    ks,
+                    wy_tables_base.is_null(),
+                    dflash_save_slots.as_deref(),
+                )
             } else {
                 None
             };
@@ -580,6 +601,8 @@ impl TransformerModel {
                         wide,
                         key,
                         ks,
+                        &off,
+                        dflash_save_slots.as_deref(),
                         &row_owner,
                         seqs,
                         &mut kv_cache,

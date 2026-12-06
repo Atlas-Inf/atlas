@@ -495,26 +495,57 @@ impl MoeLayer {
                         // same signature as the base kernel and a 64-row
                         // blockIdx.y M tile with NO striding, so the n128
                         // launcher passes max_m_tiles, not grid_m_strided.
-                        ops::moe_w4a16_fused_gate_up_n128(
-                            ctx.gpu,
-                            self.moe_fused_gate_up_t,
-                            expert_input,
-                            gp.packed_ptrs,
-                            gp.scale_ptrs,
-                            gp.scale2_vals,
-                            up.packed_ptrs,
-                            up.scale_ptrs,
-                            up.scale2_vals,
-                            expert_gate_out,
-                            expert_up_out,
-                            expert_offsets,
-                            sorted_token_ids,
-                            num_experts,
-                            inter,
-                            h,
-                            max_m_tiles,
-                            stream,
-                        )?;
+                        if self.moe_fused_gate_up_silu_t.0 != 0
+                            && inter.is_multiple_of(64)
+                            && !no_moe_fused_silu()
+                            && self.gate_up_lora_free()
+                        {
+                            // `..._silu_t_f16a`: silu(gate)*up lands in
+                            // `expert_gate_out` — the down arm's A — so the
+                            // `silu_mul` pass below is skipped via silu_done.
+                            ops::moe_w4a16_fused_gate_up_silu_n64(
+                                ctx.gpu,
+                                self.moe_fused_gate_up_silu_t,
+                                expert_input,
+                                gp.packed_ptrs,
+                                gp.scale_ptrs,
+                                gp.scale2_vals,
+                                up.packed_ptrs,
+                                up.scale_ptrs,
+                                up.scale2_vals,
+                                expert_gate_out,
+                                expert_up_out,
+                                expert_offsets,
+                                sorted_token_ids,
+                                num_experts,
+                                inter,
+                                h,
+                                max_m_tiles,
+                                stream,
+                            )?;
+                            silu_done = true;
+                        } else {
+                            ops::moe_w4a16_fused_gate_up_n128(
+                                ctx.gpu,
+                                self.moe_fused_gate_up_t,
+                                expert_input,
+                                gp.packed_ptrs,
+                                gp.scale_ptrs,
+                                gp.scale2_vals,
+                                up.packed_ptrs,
+                                up.scale_ptrs,
+                                up.scale2_vals,
+                                expert_gate_out,
+                                expert_up_out,
+                                expert_offsets,
+                                sorted_token_ids,
+                                num_experts,
+                                inter,
+                                h,
+                                max_m_tiles,
+                                stream,
+                            )?;
+                        }
                     } else {
                         ops::moe_w4a16_fused_gate_up_k64_n128(
                             ctx.gpu,
@@ -633,7 +664,7 @@ impl MoeLayer {
                 && self.nvfp4_fused_silu_quant
                 && self.silu_mul_quant_nvfp4_k.0 != 0
                 && !cutlass_down;
-            debug_assert!(!silu_done || fused_nvfp4_down);
+            debug_assert!(!silu_done || fused_nvfp4_down || self.moe_fused_gate_up_silu_t.0 != 0);
             if silu_done {
                 // Applied in the gate/up epilogue.
             } else if fused_nvfp4_down {
@@ -884,4 +915,11 @@ impl MoeLayer {
 
         Ok(e4m3_scales)
     }
+}
+
+/// `ATLAS_NO_MOE_FUSED_SILU=1` opt-out for the fused gate+up+SiLU prefill
+/// twin — one-variable A/B on DevLab. Read once.
+fn no_moe_fused_silu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_NO_MOE_FUSED_SILU").as_deref() == Ok("1"))
 }

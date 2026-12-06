@@ -10,6 +10,9 @@ use super::*;
 use spark_model::traits::SequenceState;
 use std::time::Instant;
 
+mod accept;
+pub(super) use accept::apply_dflash_accept;
+
 pub(super) fn dspark_batch_verify_disabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| std::env::var("ATLAS_NO_DFLASH_BATCH_VERIFY").is_ok())
@@ -264,9 +267,16 @@ pub(super) fn step_verify_dflash_batched(
         }
         return;
     }
+    // A batch whose narrow steps stopped paying proposes nothing: its next
+    // steps are plain batched decode (`adaptive_spec::plain_hold_step`).
+    crate::scheduler::adaptive_spec::judge_narrow(batch, sched);
     let t_propose = Instant::now();
     let pending: Vec<usize> = (0..n)
-        .filter(|&i| !batch[i].finished && batch[i].pending_drafts.is_empty())
+        .filter(|&i| {
+            !batch[i].finished
+                && batch[i].pending_drafts.is_empty()
+                && !crate::scheduler::adaptive_spec::held(batch[i])
+        })
         .collect();
     let batch_min = model.mtp_propose_batch_min().max(1);
     // The head declares its own batched-propose envelope
@@ -375,7 +385,11 @@ pub(super) fn step_verify_dflash_batched(
     } else {
         // Below the head's batched-propose envelope (lone pending, or the
         // head declares max width 1): every pending sequence still gets its
-        // serial propose this step — not just the first.
+        // serial propose this step — not just the first. A proposer that
+        // shares work between them (`mtp_group_begin`) may hold a propose's
+        // drafts until the group closes.
+        let grouped = pending.len() >= 2 && model.mtp_group_begin(pending.len(), propose_nd);
+        let mut held: Vec<usize> = Vec::new();
         for &i in &pending {
             if let Err(e) = model.save_hidden_for_mtp_from_stash(i, 0) {
                 tracing::error!("save_hidden_for_mtp_from_stash({i}): {e:#}");
@@ -395,6 +409,7 @@ pub(super) fn step_verify_dflash_batched(
                     None,
                 ) {
                     Ok(d) if !d.is_empty() => batch[i].pending_drafts = d,
+                    Ok(_) if grouped => held.push(i),
                     Ok(_) => {
                         let slot = batch[i].seq.slot_idx;
                         let target = &mut batch[i];
@@ -414,103 +429,38 @@ pub(super) fn step_verify_dflash_batched(
                 }
             }
         }
+        if grouped {
+            let drafts = model.mtp_group_finish().and_then(|d| {
+                anyhow::ensure!(
+                    d.len() == held.len(),
+                    "{} draft lists for {} held proposes",
+                    d.len(),
+                    held.len()
+                );
+                Ok(d)
+            });
+            match drafts {
+                Ok(drafts) => {
+                    for (i, d) in held.into_iter().zip(drafts) {
+                        batch[i].pending_drafts = d;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("mtp_group_finish: {e:#}");
+                    for i in held {
+                        let slot = batch[i].seq.slot_idx;
+                        let target = &mut batch[i];
+                        fail_closed_if_lightning(model, target, "group errored", slot);
+                    }
+                }
+            }
+        }
     }
     tracing::info!(
         "DFLASH BATCHED propose n={n} pending={} {:.1}ms",
         pending.len(),
         t_propose.elapsed().as_secs_f64() * 1000.0
     );
-}
-
-/// Shared DSpark accept / emit / UNIFIED_CTX / re-propose. `seq` has already
-/// been advanced by `drafts.len()+1` (same contract as `decode_verify_dflash`).
-pub(super) fn apply_dflash_accept(
-    model: &dyn Model,
-    a: &mut ActiveSeq,
-    sched: &crate::scheduler::sched_ctx::SchedCtx,
-    drafts: &[u32],
-    verified: &[u32],
-    _num_drafts: usize,
-    _dflash_verify_raw_argmax: bool,
-) {
-    let mut num_accepted = 0usize;
-    for i in 0..drafts.len() {
-        if i + 1 >= verified.len() {
-            break;
-        }
-        if drafts[i] == verified[i] {
-            num_accepted += 1;
-        } else {
-            break;
-        }
-    }
-    crate::scheduler::adaptive_spec::record_verify(a, num_accepted, sched);
-
-    let tokens_len = drafts.len() + 1;
-    let pre_verify_len = a.seq.seq_len.saturating_sub(tokens_len);
-    let target_seq_len = pre_verify_len + num_accepted + 1;
-    let to_drop = a.seq.seq_len.saturating_sub(target_seq_len);
-    if to_drop > 0 {
-        a.seq.seq_len = target_seq_len;
-        let pop_n = to_drop.min(a.seq.tokens.len());
-        for _ in 0..pop_n {
-            a.seq.tokens.pop();
-        }
-    }
-
-    if sched.levers.dflash_unified_ctx
-        && let Err(e) = model.commit_ctx(&mut a.seq, num_accepted + 1, pre_verify_len)
-    {
-        tracing::error!("commit_ctx (kgamma batched): {e:#}");
-    }
-
-    // Committed before emission (see `verify_dflash_tail`): an emit that
-    // finishes the sequence returns, and finish caches the committed state.
-    let k_verify = drafts.len() + 1;
-    let total_accepted = num_accepted + 1;
-    if let Err(e) = model.commit_accepted_prefix(&mut a.seq, total_accepted, k_verify) {
-        tracing::error!("commit_accepted_prefix (dflash batched): {e:#}");
-        a.engine_error = Some(format!("{e:#}"));
-        a.finished = true;
-        return;
-    }
-
-    for i in 0..num_accepted {
-        emit_span_row(a, drafts[i], None, sched, i, total_accepted);
-        if a.finished {
-            return;
-        }
-    }
-    let bonus_idx = num_accepted;
-    if bonus_idx < verified.len() {
-        let bonus = verified[bonus_idx];
-        emit_span_row(a, bonus, None, sched, bonus_idx, total_accepted);
-        if a.finished {
-            return;
-        }
-        a.last_token = bonus;
-    }
-
-    crate::metrics::SPEC_DECODE_VERIFY
-        .with_label_values(&[
-            "dflash",
-            if num_accepted == drafts.len() {
-                "accept_all"
-            } else {
-                "accept_partial"
-            },
-        ])
-        .inc();
-
-    let bonus_token_idx = total_accepted.saturating_sub(1);
-    if let Err(e) = model.save_hidden_for_mtp(bonus_token_idx, 0) {
-        tracing::error!("save_hidden_for_mtp (dflash batched): {e:#}");
-    }
-    if let Err(e) = model.trim_proposer_state(&mut a.seq, num_accepted, 0) {
-        tracing::error!("trim_proposer_state (dflash batched): {e:#}");
-    }
-    // Propose is deferred to step_verify_dflash_batched so every seq
-    // uses stash hiddens + eager propose_batch (no shared-graph clobber).
 }
 
 #[cfg(test)]

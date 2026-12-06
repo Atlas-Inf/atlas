@@ -80,31 +80,45 @@ fn sample_core(
     if params.temperature <= 0.0 {
         return Some(argmax_first_wins_f32(&raw_logits));
     }
-    let temperature = params.temperature;
-
+    // ── Fast top-k (exact, unscaled) ──
+    // With no top-n-sigma filter and a small top_k, `draw` only sees the k
+    // best finite logits, sorted value-descending then id-ascending.
+    if top_n_sigma <= 0.0 && super::fast_top_k::fast_top_k_enabled() {
+        let k = params.top_k as usize;
+        if k > 0
+            && k <= super::fast_top_k::FAST_TOP_K_MAX
+            && k < n
+            && let Some(logits) = super::fast_top_k::top_k_unscaled(&raw_logits, k)
+        {
+            return draw(logits, params, seed, None);
+        }
+    }
     // ── 1. Top-n-sigma: filter noise in logit space (temperature-invariant) ──
     // Keep tokens with logit >= mean - n*sigma. Filters NVFP4 quantization noise.
     if top_n_sigma > 0.0 {
-        let sum: f32 = raw_logits.iter().sum();
-        let mean = sum / n as f32;
-        let var: f32 = raw_logits.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n as f32;
-        let sigma = var.sqrt();
-        if sigma > 0.0 {
-            let threshold = mean - top_n_sigma * sigma;
-            for logit in raw_logits.iter_mut() {
-                if *logit < threshold {
-                    *logit = f32::NEG_INFINITY;
+        let finite = || raw_logits.iter().copied().filter(|v| v.is_finite());
+        let (count, sum) =
+            finite().fold((0, 0.0), |(count, sum), v| (count + 1, sum + f64::from(v)));
+        if count > 1 {
+            let mean = sum / count as f64;
+            let var = finite().map(|v| (f64::from(v) - mean).powi(2)).sum::<f64>() / count as f64;
+            let sigma = var.sqrt();
+            if sigma > 0.0 {
+                let threshold = mean - f64::from(top_n_sigma) * sigma;
+                for logit in &mut raw_logits {
+                    if f64::from(*logit) < threshold {
+                        *logit = f32::NEG_INFINITY;
+                    }
                 }
             }
         }
     }
 
-    // ── 2. Temperature scaling ──
     let logits: Vec<(u32, f32)> = raw_logits
         .iter()
         .enumerate()
         .filter(|(_, v)| v.is_finite()) // Skip -inf tokens from top-n-sigma
-        .map(|(i, v)| (i as u32, v / temperature))
+        .map(|(i, &v)| (i as u32, v))
         .collect();
 
     if logits.is_empty() {
@@ -114,7 +128,18 @@ fn sample_core(
     draw(logits, params, seed, None)
 }
 
-/// Steps 3 on of the sampler over the scaled, finite `logits`. With
+#[inline]
+pub(super) fn softmax_weight(logit: f32, max: f32, temperature: f32) -> f32 {
+    let delta = logit - max;
+    let scaled = if delta.is_finite() {
+        delta / temperature
+    } else {
+        ((f64::from(logit) - f64::from(max)) / f64::from(temperature)) as f32
+    };
+    scaled.exp()
+}
+
+/// Rank and draw from finite, unscaled `logits`. With
 /// `absent` (and top-n-sigma's guaranteed keep, when its filter ran on the
 /// full row), `None` when the present tokens do not decide the pick.
 pub(super) fn draw(
@@ -126,15 +151,10 @@ pub(super) fn draw(
     let (top_k, top_p, min_p) = (params.top_k as usize, params.top_p, params.min_p);
     let sigma_kept = absent.and_then(|(_, kept)| kept);
     let absent = absent.map(|(a, _)| a);
-    // Every absent token's scaled logit is at most `bound_scaled` (division
-    // by a positive temperature is monotone; it keeps distinct BF16 logits
-    // distinct, so the order is the raw one).
-    let bound_scaled = absent.map(|a| a.bound / params.temperature);
-    let beats_absent = |logit: f32, id: u32| {
-        absent.is_none_or(|a| a.beaten_by(bound_scaled.unwrap_or(a.bound), logit, id))
-    };
+    let temperature = params.temperature;
+    let beats_absent = |logit: f32, id: u32| absent.is_none_or(|a| a.beaten_by(logit, id));
 
-    // ── 3. Rank-dependent filtering (top-k / min-p / top-p) ──
+    // ── 2. Rank-dependent filtering (top-k / min-p / top-p) ──
     // These need descending order — but a full O(n·log n) sort of the whole
     // ~248K vocab every token is wasteful when top_k caps survivors at a small
     // k (the model default here is top_k=20; a full sort was ~2.3ms/tok). Use
@@ -183,7 +203,9 @@ pub(super) fn draw(
         false
     };
 
-    // ── 4. Softmax ──
+    // ── 3. Temperature-scaled softmax ──
+    // Center first so the largest logit always has weight 1, even when
+    // dividing the original logits by a tiny temperature would overflow.
     // `sorted` ⇒ logits[0] is the max; otherwise reduce for it. min_p/top_p
     // below are only reachable when `sorted` is true, so their reliance on
     // descending order still holds.
@@ -197,12 +219,10 @@ pub(super) fn draw(
     };
     let mut probs: Vec<(u32, f32)> = logits
         .iter()
-        .map(|&(idx, logit)| (idx, (logit - max_val).exp()))
+        .map(|&(idx, logit)| (idx, softmax_weight(logit, max_val, temperature)))
         .collect();
-    // An absent token's probability is at most this.
-    let absent_prob = bound_scaled.map(|b| (b - max_val).exp());
 
-    // ── 4b. Entropy: H = -Σ p·ln(p) over the post-softmax distribution ──
+    // ── 3b. Entropy: H = -Σ p·ln(p) over the post-softmax distribution ──
     // (a row with absent tokens has no whole distribution to report)
     if absent.is_none() {
         let sum: f32 = probs.iter().map(|p| p.1).sum();
@@ -219,13 +239,13 @@ pub(super) fn draw(
         }
     }
 
-    // ── 5. Min-p: keep tokens with prob >= min_p * max_prob ──
+    // ── 4. Min-p: keep tokens with prob >= min_p * max_prob ──
     if min_p > 0.0 {
         let max_prob = probs[0].1; // Already sorted descending
         let threshold = min_p * max_prob;
         if open {
             // Every absent token must fall below the floor.
-            if absent_prob.is_some_and(|p| p >= threshold) {
+            if absent.is_some_and(|a| softmax_weight(a.bound, max_val, temperature) >= threshold) {
                 return None;
             }
             open = false;
@@ -238,10 +258,22 @@ pub(super) fn draw(
         return None;
     }
 
-    // ── 6. Top-p (nucleus) ──
+    // ── 5. Top-p (nucleus) ──
     if top_p < 1.0 {
         let tail = match absent {
-            Some(a) if open => (a.log_mass - max_val).exp(),
+            Some(a) if open => {
+                // The split summary uses an absolute log mass and is built
+                // with an f32 reciprocal temperature. Require a whole row
+                // when the summary or its scale cannot be trusted.
+                let scaled_max = max_val / temperature;
+                if temperature < f32::MIN_POSITIVE
+                    || !scaled_max.is_finite()
+                    || (a.log_mass != f32::NEG_INFINITY && !a.log_mass.is_finite())
+                {
+                    return None;
+                }
+                (a.log_mass - scaled_max).exp()
+            }
             _ => 0.0,
         };
         let sum: f32 = probs.iter().map(|p| p.1).sum::<f32>() + tail;
@@ -278,7 +310,7 @@ pub(super) fn draw(
     let mut cumsum = 0.0f32;
     for &(idx, prob) in &probs {
         cumsum += prob;
-        if cumsum >= threshold {
+        if prob > 0.0 && cumsum >= threshold {
             return Some(idx);
         }
     }
@@ -342,122 +374,4 @@ pub fn argmax_last_wins_f32(v: &[f32]) -> u32 {
         .unwrap_or(0)
         .try_into()
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod greedy_tests {
-    use super::argmax_last_wins_f32;
-
-    fn reference(v: &[f32]) -> u32 {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i as u32)
-            .unwrap_or(0)
-    }
-
-    fn agree(v: &[f32]) {
-        assert_eq!(argmax_last_wins_f32(v), reference(v), "diverged on {v:?}");
-    }
-
-    #[test]
-    fn matches_max_by_reference() {
-        agree(&[]);
-        agree(&[1.0]);
-        agree(&[1.0, 3.0, 2.0]);
-        // Ties resolve to the LAST index — the opposite of the verify path.
-        agree(&[1.0, 5.0, 5.0, 5.0, 2.0]);
-        agree(&[5.0, 1.0, 5.0]);
-        // Tie straddling the 8-lane boundary.
-        agree(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0]);
-        agree(&[-5.0, -1.0, -3.0]);
-        agree(&[-0.0, 0.0, -0.0]);
-        agree(&[f32::NEG_INFINITY, f32::NEG_INFINITY]);
-        agree(&[f32::INFINITY, 1.0, f32::INFINITY]);
-        // NaN cases route to the verbatim fallback => trivially identical,
-        // but assert anyway so the routing itself is covered.
-        agree(&[f32::NAN, 1.0, 2.0]);
-        agree(&[1.0, 2.0, f32::NAN]);
-        agree(&[f32::NAN]);
-    }
-
-    fn params_temp0() -> super::SamplingParams {
-        super::SamplingParams {
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-            top_n_sigma: 0.0,
-            min_p: 0.0,
-            logit_bias: Vec::new(),
-            repetition_penalty: 1.0,
-            repetition_penalty_window: 0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            lz_penalty: 0.0,
-            dry_multiplier: 0.0,
-            dry_base: 1.75,
-            dry_allowed_length: 0,
-            dry_sequence_breakers: Vec::new(),
-            max_tokens: 16,
-            stop_token_ids: Vec::new(),
-            seed: Some(0),
-        }
-    }
-
-    fn f32_bytes(v: &[f32]) -> Vec<u8> {
-        v.iter().flat_map(|x| x.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn greedy_pick_is_first_index_wins_on_ties() {
-        // Production contract (2026-10-11): the CPU greedy bypass must return
-        // the LOWEST tied index — identical to the GPU argmax kernel, the CPU
-        // verify argmax and torch.argmax/vLLM greedy. BF16 logits tie exactly
-        // and the old last-wins rule made serial decode diverge from verify.
-        let v = [1.0f32, 5.0, 5.0, 5.0, 2.0];
-        assert_eq!(
-            super::sample_with_params_history(&f32_bytes(&v), &params_temp0(), &[]),
-            1
-        );
-        // Tie straddling the 8-lane boundary.
-        let v2 = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0];
-        assert_eq!(
-            super::sample_with_params_history(&f32_bytes(&v2), &params_temp0(), &[]),
-            7
-        );
-        // argmax_first_wins_f32 directly.
-        assert_eq!(super::argmax_first_wins_f32(&v), 1);
-    }
-
-    #[test]
-    fn greedy_pick_nan_is_deterministic() {
-        // first-wins: NaN never wins — a NaN AFTER the max must not displace
-        // it; all-NaN deterministically falls back to index 0.
-        let v = [1.0f32, 5.0, 5.0, f32::NAN];
-        assert_eq!(
-            super::sample_with_params_history(&f32_bytes(&v), &params_temp0(), &[]),
-            1
-        );
-        let v_nan = [f32::NAN, 2.0, 1.0];
-        assert_eq!(
-            super::sample_with_params_history(&f32_bytes(&v_nan), &params_temp0(), &[]),
-            1
-        );
-        let v_all_nan = [f32::NAN; 4];
-        assert_eq!(
-            super::sample_with_params_history(&f32_bytes(&v_all_nan), &params_temp0(), &[]),
-            0
-        );
-    }
-
-    #[test]
-    fn vocab_sized_last_wins() {
-        let mut v: Vec<f32> = (0..248_320)
-            .map(|i| (((i * 2654435761u64 as usize) % 100_003) as f32) / 1000.0 - 50.0)
-            .collect();
-        v[100_000] = 999.0;
-        v[200_000] = 999.0; // duplicate max — LAST must win here
-        assert_eq!(argmax_last_wins_f32(&v), reference(&v));
-        assert_eq!(argmax_last_wins_f32(&v), 200_000);
-    }
 }

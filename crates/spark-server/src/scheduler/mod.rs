@@ -25,8 +25,9 @@ mod decode_logits_seq;
 mod decode_logits_step;
 mod decode_step;
 mod dflash_conf_width;
+mod dflash_pair_live;
 mod dflash_width;
-pub(crate) use dflash_width::set_verify_ranks;
+pub(crate) use dflash_width::{set_pair_expert_tp, set_verify_ranks};
 #[cfg(test)]
 mod dspark_fail_closed_tests;
 mod emit_step;
@@ -500,18 +501,26 @@ pub fn run(
         // records one scheduler-tick section. `record` no-ops when the env is
         // unset; the Instant::now() reads are the documented residual cost.
         let t_loop = std::time::Instant::now();
-        let new_reqs = drain_pending_requests(
-            &pending,
-            &active,
-            &prefilling,
-            &*policy,
-            max_batch_size,
-            model.has_shared_prompt_capture(),
-            // Parked sequences (spilled or requeued) are waiting on blocks,
-            // not on new requests — never block on the request condvar while
-            // any exist, or an empty active set would strand them forever.
-            !(swapped.is_empty() && preempted.is_empty()),
-        );
+        // A prefill pass paused between layers (`layer_yield`) holds the
+        // arena until it ends: nothing is admitted meanwhile, as nothing was
+        // while its chunk ran whole. Requests wait in `pending`.
+        let pass_paused = prefilling.iter().any(|p| p.paused.is_some());
+        let new_reqs = if pass_paused {
+            Vec::new()
+        } else {
+            drain_pending_requests(
+                &pending,
+                &active,
+                &prefilling,
+                &*policy,
+                max_batch_size,
+                model.has_shared_prompt_capture(),
+                // Parked sequences (spilled or requeued) are waiting on blocks,
+                // not on new requests — never block on the request condvar while
+                // any exist, or an empty active set would strand them forever.
+                !(swapped.is_empty() && preempted.is_empty()),
+            )
+        };
         // ── Depth-aware admission: queue what cannot fit its decode depth ──
         // (admit-then-preempt was the C=128 thrash; see `admission` docs).
         let new_reqs = admission::gate_admissions(
@@ -633,8 +642,30 @@ pub fn run(
             // One score pass per quiescent tick; the rest stay queued.
             if !pending.0.lock().scores.is_empty() {
                 let budget =
-                    score::ScoreBudget::new(model.score_capacity(), max_batch_size, block_size);
-                let jobs = score::take_tick(&mut pending.0.lock().scores, &budget);
+                    score::ScoreBudget::new(model.score_capacity(), max_batch_size, block_size)
+                        .with_vision_rows(model.vision_row_limits().0);
+                // Wait for pack reads (bounded) while too few are ready. The
+                // queue is taken out of its lock while the model is asked
+                // (reads, host allocations), so handlers never wait on it;
+                // jobs admitted meanwhile go behind it (the backlog bound can
+                // be passed by those few).
+                let give_up = std::time::Instant::now() + score::READ_WAIT;
+                let jobs = loop {
+                    let mut queue = std::mem::take(&mut pending.0.lock().scores);
+                    score::prune(&mut queue);
+                    let (ready, reading) = score::readiness(&*model, &queue);
+                    let reading = reading && std::time::Instant::now() < give_up;
+                    let jobs = score::take_tick(&mut queue, &budget, &ready, reading);
+                    {
+                        let mut p = pending.0.lock();
+                        queue.append(&mut p.scores);
+                        p.scores = queue;
+                    }
+                    match jobs {
+                        Some(jobs) => break jobs,
+                        None => model.score_packs_wait(std::time::Duration::from_millis(20)),
+                    }
+                };
                 score::run_jobs(&*model, jobs, prefill_stream, &budget);
             }
         }
@@ -711,6 +742,7 @@ pub fn run(
         let t_loop = std::time::Instant::now();
         let prefill_queue_was_empty = prefilling.is_empty();
         let in_flight_before = active.len() + prefilling.len();
+        let decoding_before = !active.is_empty();
         ttft_trace::begin_tick();
         start_new_requests(
             &*model,
@@ -762,16 +794,23 @@ pub fn run(
                 .map_or(num_drafts, |max| num_drafts.min(max)),
             dflash_verify_raw_argmax: use_mtp && dflash_verify_raw_argmax,
         };
-        // Under EP a new prompt's first chunk ran inline just above. End
-        // the tick before its second chunk: decoders get their step, and
-        // prompts that arrived during the first chunk are admitted at the
-        // next boundary (two back-to-back 8K chunks held both ~6 s).
-        // (ATLAS_GLM_WARM_CHUNK_RUN: not when that chunk computed nothing.)
-        let head_just_started = (model.is_ep() || phase_continue_prefills::decode_share::enabled())
-            && prefill_queue_was_empty
-            && prefilling
-                .first()
-                .is_some_and(|p| !phase_continue_prefills::follows_first_chunk(p));
+        // A new prompt's first chunk ran inline just above. Under EP, or
+        // while sequences were decoding, end the tick before its second
+        // chunk: decoders get their step, and prompts that arrived during
+        // the first chunk are admitted at the next boundary (two
+        // back-to-back 8K chunks held both ~6 s under EP; on Inkling 2 Mini
+        // a stream beside a 32K-token prompt waited 3.47 s for two 8K
+        // chunks, 2.09 s for one).
+        // (ATLAS_GLM_WARM_CHUNK_RUN: not when that chunk computed nothing.
+        // ATLAS_GLM_PREFILL_YIELD_MS: nor when it queued its first chunk for
+        // the continue phase, which then ran nothing yet.)
+        let head_just_started =
+            (model.is_ep() || decoding_before || phase_continue_prefills::decode_share::enabled())
+                && prefill_queue_was_empty
+                && prefilling.first().is_some_and(|p| {
+                    !phase_continue_prefills::follows_first_chunk(p)
+                        && !phase_continue_prefills::layer_yield::queued(&sched.levers, &*model, p)
+                });
         let did_mixed_step = !head_just_started
             && continue_in_progress_prefills(
                 &*model,
@@ -808,7 +847,8 @@ pub fn run(
             // loop sit AFTER decode, which this `continue` skips — so give
             // requeued victims their resume chance here or an otherwise
             // idle server would strand them.
-            if !preempted.is_empty() {
+            // Not beside a paused prefill pass: a resume prefills, on its arena.
+            if !preempted.is_empty() && !prefilling.iter().any(|p| p.paused.is_some()) {
                 preempt::resume_preempted_seqs(
                     &*model,
                     &mut active,
@@ -906,7 +946,9 @@ pub fn run(
             // place — no parallel accounting, the value below is the one the
             // dispatch chain actually uses.
             let spec_width_ok = active.len() <= mtp_max_seqs()
-                && (!dflash_verify_raw_argmax || dflash_width::spec_width_ok(active.len()));
+                && (!dflash_verify_raw_argmax || dflash_width::spec_width_ok(active.len()))
+                // a batch held to plain decode (`adaptive_spec::judge_narrow`)
+                && !(dflash_verify_raw_argmax && adaptive_spec::plain_hold_step(&mut active));
             // Conservative bound: multi-sequence verify batches and the
             // n-gram lane stop at the QSA inert bound. A sequence speculating
             // ALONE on the MTP lane may go past it when the model serves an
@@ -1316,7 +1358,11 @@ pub fn run(
 
         // ── Swap-in: resume swapped sequences when blocks free up ──
         let t_loop = std::time::Instant::now();
-        if let Some(ref mut spill) = spill_manager {
+        // Not beside a paused prefill pass, which admits nothing either.
+        let pass_paused = prefilling.iter().any(|p| p.paused.is_some());
+        if let Some(ref mut spill) = spill_manager
+            && !pass_paused
+        {
             preempt::discard_disconnected_swapped(&mut swapped, spill);
             let mut resumed_any = true;
             while resumed_any && !swapped.is_empty() && active.len() < max_batch_size {
@@ -1385,13 +1431,15 @@ pub fn run(
             }
         }
         // ── Resume requeued (decode-preempted) sequences when blocks free ──
-        preempt::resume_preempted_seqs(
-            &*model,
-            &mut active,
-            &mut preempted,
-            max_batch_size,
-            block_size,
-        );
+        if !pass_paused {
+            preempt::resume_preempted_seqs(
+                &*model,
+                &mut active,
+                &mut preempted,
+                max_batch_size,
+                block_size,
+            );
+        }
         sched.timing.record(mtp_timing::Phase::LoopSwap, t_loop);
     }
 

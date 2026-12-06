@@ -133,6 +133,21 @@ fn batch_depth_keeps_long_blocks_at_two_and_eight_rows_past_two() {
 }
 
 #[test]
+fn an_operator_table_bounds_two_sequences_too() {
+    use super::batch_depth_with;
+    // No table: two sequences keep the drafter's block.
+    assert_eq!(batch_depth_with(7, 2, [7, 7].into_iter(), None), 7);
+    assert_eq!(batch_depth_with(15, 2, [15, 15].into_iter(), None), 15);
+    // A table's entry for two narrows them: 4 rows each, 8 in the verify.
+    assert_eq!(batch_depth_with(7, 2, [7, 7].into_iter(), Some(3)), 3);
+    assert_eq!(batch_depth_with(15, 2, [15, 15].into_iter(), Some(7)), 7);
+    // Never to nothing (0 means no speculation, decided by `spec_width_ok`).
+    assert_eq!(batch_depth_with(7, 2, [7, 7].into_iter(), Some(0)), 1);
+    // One sequence is the drafter's own depth whatever the table says.
+    assert_eq!(batch_depth_with(7, 1, [7].into_iter(), Some(3)), 7);
+}
+
+#[test]
 fn wide_batches_narrow_then_decode_plain() {
     use super::{WIDE_DEPTHS, depth_for, parse_depths};
     assert_eq!(depth_for(&WIDE_DEPTHS, 8), 7);
@@ -149,4 +164,25 @@ fn wide_batches_narrow_then_decode_plain() {
     assert_eq!(parse_depths(Some("8:7,64:2")), Some(vec![(8, 7), (64, 2)]));
     assert_eq!(depth_for(&[(8, 7), (64, 2)], 99), 2);
     assert_eq!(parse_depths(Some("")), None);
+}
+
+#[test]
+fn a_pair_has_dead_rows_only_with_its_switch_on() {
+    // Off the chain with the switch off: no lane, and owners share a width.
+    assert_eq!(LiveLane::of(false, false), None);
+    assert_eq!(LiveLane::of(false, true), Some(LiveLane::Pair));
+    // This process is a pair (no ranks recorded): without the switch its
+    // owners are never given dead rows.
+    assert!(!on_chain());
+    if !crate::scheduler::dflash_pair_live::enabled() {
+        let (sure, unsure) = ([-0.001; 7], [-2.5; 7]);
+        let owners: [&[f32]; 2] = [&sure, &unsure];
+        assert_eq!(choose_live(owners.iter().copied(), 7), None);
+    }
+}
+
+#[test]
+fn the_chain_keeps_its_own_costs_whatever_the_pairs_switch() {
+    assert_eq!(LiveLane::of(true, false), Some(LiveLane::Chain));
+    assert_eq!(LiveLane::of(true, true), Some(LiveLane::Chain));
 }

@@ -60,7 +60,9 @@ impl Qwen3AttentionLayer {
             stream,
         ) {
             r?;
-        } else if let Some(o_bf16) = self.o_dense_bf16.as_ref() {
+        } else if !self.fp8w_decode_only
+            && let Some(o_bf16) = self.o_dense_bf16.as_ref()
+        {
             ops::dense_gemv(
                 ctx.gpu,
                 self.dense_gemv_k,

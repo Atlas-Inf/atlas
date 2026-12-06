@@ -34,7 +34,7 @@
 use anyhow::{Result, bail};
 use spark_runtime::gpu::DevicePtr;
 
-use super::{MixedBatchResult, MixedForwardResult, PrefillSlice, SequenceState};
+use super::{ChunkStep, MixedBatchResult, MixedForwardResult, PrefillSlice, SequenceState};
 
 /// One beam-search request for a translation model (NLLB). Carries the resolved
 /// per-request parameters the scheduler stamps onto the sequence; the model runs
@@ -97,7 +97,7 @@ pub fn padded_batch_n(n: usize) -> usize {
 pub struct ScoreInput<'a> {
     /// Shared prefix, read once.
     pub prefix: &'a [u32],
-    /// Continuations of `prefix`, each scored at its last row.
+    /// Continuations of `prefix`, each scored at its last row or readouts.
     pub branches: &'a [Vec<u32>],
     /// Per branch, the single option token ids to score.
     pub options: &'a [Vec<u32>],
@@ -106,7 +106,70 @@ pub struct ScoreInput<'a> {
     /// the whole prefix and itself in both directions. GDN layers stay causal.
     /// False: plain causal attention.
     pub prefix_bidir: bool,
+    /// A knowledge pack ([`Model::score_pack`]) this request continues: its
+    /// K/V fill positions `[0, P)` and its SSM state is the entry state, so the
+    /// prefix starts at position P and the pack is never recomputed. Under
+    /// `prefix_bidir` the state block also reads the pack; the pack never reads
+    /// the state. `None`: no pack.
+    pub pack: Option<u64>,
+    /// Images referenced by image-pad runs in `prefix`.
+    pub images: &'a [crate::VisionItem],
+    /// Per branch, offsets back from its last token to score. `None` scores
+    /// only the last token, preserving the original response shape.
+    pub readouts: Option<&'a [Vec<usize>]>,
 }
+
+/// One branch's probability output.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScoreBranchProbs {
+    Last(Vec<f32>),
+    Readouts(Vec<Vec<f32>>),
+}
+
+/// A knowledge pack held by the model ([`Model::score_pack`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScorePackInfo {
+    /// Content address: the pack's tokens and attention mode.
+    pub id: u64,
+    /// The pack's length in tokens (P).
+    pub tokens: usize,
+    /// Whether this call encoded it (false: it was already held).
+    pub built: bool,
+}
+
+/// One pack for [`Model::score_packs`]: its tokens, the images of its image
+/// pads, and its attention mode.
+#[derive(Clone, Copy)]
+pub struct ScorePackSpec<'a> {
+    pub tokens: &'a [u32],
+    pub images: &'a [crate::VisionItem],
+    pub prefix_bidir: bool,
+}
+
+/// A queued job's pack, for [`Model::score_packs_prefetch`]: its spec (the
+/// model derives its address) or an id from an earlier response.
+#[derive(Clone, Copy)]
+pub enum ScorePackKey<'a> {
+    Spec(ScorePackSpec<'a>),
+    Id(u64),
+}
+
+/// [`Model::score_requests`] named a pack the model does not hold (never
+/// built, or evicted): the caller can send its tokens again.
+#[derive(Debug)]
+pub struct UnknownScorePack(pub u64);
+
+impl std::fmt::Display for UnknownScorePack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "score: unknown pack {:016x} (evicted or never built)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnknownScorePack {}
 
 pub trait Model: Send + Sync {
     /// Release the device memory this model owns, in reverse construction
@@ -167,6 +230,13 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Whether a single-GPU head serves [`Self::verify_split_candidates`]
+    /// and [`Self::verify_split_full_rows`] for sampled verify rows
+    /// (`ATLAS_VERIFY_CANDIDATES=1`).
+    fn verify_local_candidates(&self) -> bool {
+        false
+    }
+
     /// Head only, between a verify's forward and its verdict word: every
     /// rank's best logits of verify rows `[0, rows)` at `temperature`, with
     /// the logits of `specials` (the tokens the host pipeline may mask) and
@@ -213,6 +283,35 @@ pub trait Model: Send + Sync {
         is_last_chunk: bool,
         stream: u64,
     ) -> Result<DevicePtr>;
+
+    /// Whether [`Self::prefill_chunk_slice`] can stop a pass between layers.
+    fn prefill_slices(&self) -> bool {
+        false
+    }
+
+    /// [`Self::prefill_chunk`] in slices: with `layers` set, the chunk's
+    /// current pass runs at most that many more layers and the call returns
+    /// [`ChunkStep::Paused`] if any are left. The same call again, with the
+    /// same chunk, continues it. Between the two the caller may run decode
+    /// and verify steps of other sequences and free them, and nothing else:
+    /// no other prefill, and no free of `seq` without
+    /// [`Self::free_sequence`]. Every pass runs the layers, rows and kernels
+    /// of the unsliced chunk in the same order, so the result is the same
+    /// bits. `layers: None` runs to the end of the chunk.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_chunk_slice(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        chunk_start: usize,
+        chunk_len: usize,
+        is_last_chunk: bool,
+        stream: u64,
+        _layers: Option<usize>,
+    ) -> Result<ChunkStep> {
+        self.prefill_chunk(tokens, seq, chunk_start, chunk_len, is_last_chunk, stream)
+            .map(ChunkStep::Done)
+    }
 
     /// Run one decode step: process a single new token.
     ///
@@ -318,10 +417,14 @@ pub trait Model: Send + Sync {
 
     /// Prefill-only scoring: for each request, run `prefix` once and each
     /// branch as its continuation — every request in ONE forward pass — and
-    /// return, per request and branch, the softmax over that branch's single
-    /// option tokens at its last row. Nothing is sampled, decoded or cached.
+    /// return each branch's option probabilities at the last row or readouts.
+    /// Nothing is sampled, decoded or cached.
     /// Default: unsupported.
-    fn score_requests(&self, _reqs: &[ScoreInput<'_>], _stream: u64) -> Result<Vec<Vec<Vec<f32>>>> {
+    fn score_requests(
+        &self,
+        _reqs: &[ScoreInput<'_>],
+        _stream: u64,
+    ) -> Result<Vec<Vec<ScoreBranchProbs>>> {
         anyhow::bail!("this model does not support prefill-only scoring")
     }
 
@@ -331,6 +434,58 @@ pub trait Model: Send + Sync {
     fn score_capacity(&self) -> (usize, usize) {
         (0, 0)
     }
+
+    /// The knowledge pack for `tokens` under `prefix_bidir` (a bidirectional
+    /// block: every pack row reads every pack key), encoded once in a score
+    /// pass of its own and held until evicted: its K/V blocks and its SSM
+    /// state at its end, each holding one SSM slot. Content-addressed: the
+    /// same tokens return the held pack. At most `limit` packs are held; the
+    /// least recently used goes first. `images` are the images of the image
+    /// pads in `tokens` (part of the pack's address); requests on the pack
+    /// carry none of their own. Default: unsupported.
+    fn score_pack(
+        &self,
+        _tokens: &[u32],
+        _images: &[crate::VisionItem],
+        _prefix_bidir: bool,
+        _limit: usize,
+        _stream: u64,
+    ) -> Result<ScorePackInfo> {
+        anyhow::bail!("this model does not support score packs")
+    }
+
+    /// [`Self::score_pack`] for several packs at once, in order: a model may
+    /// build the missing ones in shared passes (one read of the weights).
+    fn score_packs(
+        &self,
+        specs: &[ScorePackSpec<'_>],
+        limit: usize,
+        stream: u64,
+    ) -> Vec<Result<ScorePackInfo>> {
+        specs
+            .iter()
+            .map(|s| self.score_pack(s.tokens, s.images, s.prefix_bidir, limit, stream))
+            .collect()
+    }
+
+    /// Hold pack `id` for a pass: true when it is held, or was restored from
+    /// the model's pack store (`ATLAS_SCORE_STORE_GB`) evicting down to
+    /// `limit`; false when the model has neither. Default: false.
+    fn score_pack_by_id(&self, _id: u64, _limit: usize, _stream: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Start reading `packs` back from the model's slower pack storage ahead
+    /// of their passes, and say which are ready now (held, in device memory,
+    /// or with nothing to read: a pack to build or an unknown id) and whether
+    /// reads are still running. Default: all ready, nothing running.
+    fn score_packs_prefetch(&self, packs: &[ScorePackKey<'_>]) -> (Vec<bool>, bool) {
+        (vec![true; packs.len()], false)
+    }
+
+    /// Wait up to `timeout` for a read [`Self::score_packs_prefetch`] started
+    /// to finish (at once when none is running). Default: returns at once.
+    fn score_packs_wait(&self, _timeout: std::time::Duration) {}
 
     /// Like `prefill_batch_chunk`, but each finishing stream's first-token
     /// logits land in row `row_base + stream_idx` of the shared logits arena
@@ -873,6 +1028,25 @@ pub trait Model: Send + Sync {
         bail!("decode_verify_glm_long_owner_rows: unsupported by this model")
     }
 
+    /// [`Self::decode_verify_glm_long_owner_rows`] with every row picked
+    /// under a grammar mask (`ATLAS_GLM_STRICT_OWNER_BATCH`): `masks` holds
+    /// one full-vocabulary bitmask per verify row, owner-major like `tokens`
+    /// (`tokens.len() * ceil(vocab / 32)` words). A strict structured-output
+    /// owner's rows carry its grammar states; every other owner's rows allow
+    /// everything, which picks the plain argmax. The model validates and
+    /// uploads the masks before it announces the traversal, so a refusal
+    /// leaves every rank untouched. A model that cannot mask its verify
+    /// refuses, so strict output is never unmasked.
+    fn decode_verify_glm_long_owner_rows_masked(
+        &self,
+        _rows: usize,
+        _tokens: &[u32],
+        _seqs: &mut [&mut SequenceState],
+        _masks: &[u32],
+    ) -> Result<Vec<u32>> {
+        bail!("this model cannot grammar-mask an owner-batched verify")
+    }
+
     /// Whether prompt prefills share one capture buffer (one writer), so a
     /// new prompt may not start while another is chunking. Conservatively
     /// true unless the model knows otherwise.
@@ -1016,6 +1190,19 @@ pub trait Model: Send + Sync {
     /// Smallest group that should enter the batched proposer.
     fn mtp_propose_batch_min(&self) -> usize {
         2
+    }
+
+    /// Bracket the next `members` [`Self::run_mtp_propose_multi`] calls of
+    /// `drafts` drafts each (`DraftProposer::group_begin`). `true`: a
+    /// bracketed call may return no drafts; [`Self::mtp_group_finish`] has
+    /// them. Default: no group.
+    fn mtp_group_begin(&self, _members: usize, _drafts: usize) -> bool {
+        false
+    }
+
+    /// The drafts of the bracketed calls that returned none, in call order.
+    fn mtp_group_finish(&self) -> Result<Vec<Vec<u32>>> {
+        Ok(Vec::new())
     }
 
     /// DFlash K=γ graphed verify (γ+1 tokens). Specialization of the K=2/3/4

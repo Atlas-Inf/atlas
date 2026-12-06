@@ -116,7 +116,10 @@ const VENDOR_META = {
   Nemotron: { order: 3, icon: 'nemotron' },
   Mistral: { order: 4, icon: 'mistral' },
   MiniMax: { order: 5, icon: 'minimax' },
-  DeepSeek: { order: 6, icon: 'deepseek' }
+  DeepSeek: { order: 6, icon: 'deepseek' },
+  Ricursive: { order: 7, icon: 'ricursive' },
+  'Thinking Machines': { order: 8, icon: 'thinkingmachines' },
+  inclusionAI: { order: 9, icon: 'inclusionai' }
 };
 
 const FAMILY_DISPLAY = {
@@ -134,7 +137,10 @@ const FAMILY_DISPLAY = {
   'nemotron-3.5-super-vl': 'Nemotron-3.5 Super VL',
   'mistral-small-4': 'Mistral-Small-4',
   'minimax-m2.7': 'MiniMax-M2.7',
-  'deepseek-v4': 'DeepSeek-V4'
+  'deepseek-v4': 'DeepSeek-V4',
+  'ricursive': 'Ripple',
+  'inkling2': 'Inkling 2',
+  'ling': 'Ling'
 };
 
 const VENDOR_OF_FAMILY = {
@@ -152,7 +158,10 @@ const VENDOR_OF_FAMILY = {
   'nemotron-3.5-super-vl': 'Nemotron',
   'mistral-small-4': 'Mistral',
   'minimax-m2.7': 'MiniMax',
-  'deepseek-v4': 'DeepSeek'
+  'deepseek-v4': 'DeepSeek',
+  'ricursive': 'Ricursive',
+  'inkling2': 'Thinking Machines',
+  'ling': 'inclusionAI'
 };
 
 function vendorOf(fam) {

@@ -1116,7 +1116,7 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                         // HIP-gated: the fp8-prefill-copy path can still re-read
                         // the sources on CUDA, so only the UMA-constrained HIP
                         // build frees them early.
-                        if cfg!(atlas_hip) {
+                        if cfg!(atlas_scale) {
                             store.reclaim(gpu, &format!("{la}.in_proj_qkv.weight"))?;
                             store.reclaim(gpu, &format!("{la}.in_proj_z.weight"))?;
                         }

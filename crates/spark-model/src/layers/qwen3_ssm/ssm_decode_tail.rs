@@ -126,7 +126,9 @@ impl Qwen3SsmLayer {
                 value_dim as u32,
                 stream,
             )?;
-        } else if let Some(ref dense_out) = self.out_proj_dense {
+        } else if !self.nvfp4_decode_only
+            && let Some(ref dense_out) = self.out_proj_dense
+        {
             if ctx.levers.gdn_fp8_decode
                 && self.dense_gemv_fp8w_k.0 != 0
                 && let Some(ref fp8w) = self.out_proj_fp8w_rowwise
@@ -147,7 +149,14 @@ impl Qwen3SsmLayer {
                     value_dim as u32,
                     stream,
                 )?;
-            } else {
+            } else if !self.wide_rows.try_bf16_m32(
+                ctx.gpu,
+                normed_out,
+                dense_out,
+                out,
+                (1, h, value_dim as u32, h),
+                stream,
+            )? {
                 ops::dense_gemv(
                     ctx.gpu,
                     self.dense_gemv_k,

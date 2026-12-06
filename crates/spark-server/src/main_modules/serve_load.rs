@@ -31,7 +31,6 @@ use super::serve::{
 use crate::api::InferenceRequest;
 use crate::main_modules::AppState;
 use crate::main_modules::serve_phases;
-use crate::tokenizer::ChatTokenizer;
 use crate::{
     cli, conversation_store, rate_limiter, response_store, scheduler, scheduling_policy,
     session_manager,
@@ -282,8 +281,11 @@ pub(crate) fn load_model(
     // should learn that from the startup log rather than from a user's failed
     // request an hour later.
     let glm_vision = config.vision.as_ref().is_some_and(|v| v.is_glm5_next);
+    let ling_vision = config.vision.as_ref().is_some_and(|v| v.is_bailing_vl);
     let video_max_frames = args.video_max_frames.unwrap_or(if glm_vision {
         spark_model::video_sample::GLM_DEFAULT_MAX_FRAMES
+    } else if ling_vision {
+        spark_model::video_preprocess::ling::DEFAULT_MAX_FRAMES
     } else {
         spark_model::video_preprocess::DEFAULT_MAX_FRAMES
     });
@@ -482,6 +484,9 @@ pub(crate) fn load_model(
     // Explicit --dflash-gamma → MODEL.toml [dflash].gamma → engine default.
     // After this call `args.resolved_dflash_gamma()` is valid on dflash runs.
     serve_phases::apply_model_default_dflash_gamma(&mut args, &ptx_set);
+    // Same precedence for the drafter window: explicit flag (0 = full) →
+    // MODEL.toml [dflash].window_size → the drafter's own sliding_window.
+    serve_phases::apply_model_default_dflash_window(&mut args, &ptx_set);
     // Resolve num_drafts: explicit --num-drafts (any value) → MODEL.toml
     // [behavior].default_num_drafts → engine default. After this call
     // `args.num_drafts` is Some and `args.resolved_num_drafts()` is valid.
@@ -558,6 +563,26 @@ pub(crate) fn load_model(
     // Unconditional: the serde(skip) default is 0.0, and the CLI default (2.0)
     // is the real one. Validated ≥ 1.0 in `validate_serve_args`.
     config.fp8_kv_headroom = args.fp8_kv_headroom;
+
+    // Tokenizer parses are CPU work that read none of what follows: run them
+    // under the weight read. The vocab size is taken before the KV config, the
+    // tokenizer phase at phase 8 if its inputs still hold. Only rank 0 reaches
+    // phase 8; EP workers enter their command loop before it.
+    let tokenizer_vocab = {
+        let dir = model_dir.clone();
+        std::thread::spawn(move || serve_phases::tokenizer_vocab_size(&dir))
+    };
+    let tokenizer_prep = (args.rank == 0)
+        .then(|| {
+            serve_phases::TokenizerPrep::spawn(
+                &model_dir,
+                &args,
+                &config,
+                ptx_set.behavior.jinja_template,
+                ptx_set.behavior.verbatim_prompt,
+            )
+        })
+        .flatten();
 
     // 3. Load model weights
     spark_runtime::progress::phase(5, "weight load");
@@ -647,6 +672,23 @@ pub(crate) fn load_model(
         max_batch_tokens_pre,
     )?;
 
+    // DeepSeek-V4.1's Engram layers hash n-grams over a token map derived
+    // from the tokenizer, so the model is built with it.
+    if config.model_type == "deepseek_v41" && !config.engram_layer_ids.is_empty() {
+        let tk = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json"))
+            .map_err(|e| anyhow::anyhow!("deepseek_v41: load tokenizer for Engram: {e}"))?;
+        let base = tk.get_vocab_size(false) as u32;
+        let vocab = tk
+            .get_added_tokens_decoder()
+            .keys()
+            .map(|&id| id + 1)
+            .fold(base, u32::max);
+        if let Some(engram) = crate::tokenizer::engram_dsv41::resolve(&tk, vocab, &config)? {
+            config.engram_pad_id = engram.geometry.pad_id;
+            config.engram_token_map = Some(std::sync::Arc::new(engram.map));
+        }
+    }
+
     // 5. Build model via factory.
     spark_runtime::progress::phase(6, "kv cache");
     let serve_phases::PrefillBudget {
@@ -700,7 +742,10 @@ pub(crate) fn load_model(
     // listener, the TUI thread, the OOM watchdog), and a concurrent getenv
     // during setenv is UB.
     config.profile = args.profile;
-    serve_phases::cap_vocab_size_to_tokenizer(&model_dir, &mut config);
+    let tokenizer_vocab = tokenizer_vocab
+        .join()
+        .unwrap_or_else(|_| serve_phases::tokenizer_vocab_size(&model_dir));
+    serve_phases::cap_vocab_size_to_tokenizer(tokenizer_vocab, &mut config);
     let serve_phases::KvCacheConfig {
         effective_kv_dtype_str: _,
         kv_dtype,
@@ -776,11 +821,7 @@ pub(crate) fn load_model(
                 drafter_store: s,
                 drafter_config: c.clone(),
                 gamma: Some(args.resolved_dflash_gamma()),
-                window_size: if args.dflash_window_size > 0 {
-                    Some(args.dflash_window_size)
-                } else {
-                    None
-                },
+                window_size: args.dflash_window_size.filter(|&w| w > 0),
                 alt: dflash_alt_state.as_ref().map(|(s, c)| (s, c.clone())),
             });
     // NLLB / M2M-100: resolve the translation language pair to token ids from
@@ -896,11 +937,6 @@ pub(crate) fn load_model(
 
     // 6. Load tokenizer
     spark_runtime::progress::phase(8, "tokenizer");
-    // Thinking support is derived from model capabilities, not hardcoded model names.
-    // Models with SSM layers or Qwen3.5-style architecture support <think> tokens.
-    // The --enable-thinking flag controls OPEN-ENDED vs CLOSED thinking.
-    let caps = config.capabilities();
-    let supports_thinking = caps.supports_thinking;
     // `--reference-mode`: one neutralized copy of `[behavior]`, read below by
     // the watchdogs, the chat levers and AppState alike.
     let behavior = {
@@ -921,24 +957,38 @@ pub(crate) fn load_model(
         }
         b
     };
-    let tokenizer = ChatTokenizer::from_model_dir(
-        &model_dir,
-        eos_tokens[0],
-        supports_thinking,
-        &config.model_type,
-        ptx_set.behavior.jinja_template,
-        Some(std::path::Path::new(".")), // repo root for override templates
-        args.disable_template_overrides || args.reference_mode,
-        ptx_set.behavior.verbatim_prompt,
-    )?;
-
     // (AM1 attractor-mask registration removed 2026-06-03 — see
     // decode_logits_seq.rs / compile_tools.rs; `lean` was an Atlas-only
     // decode artifact, now fixed at the grammar `first_char` rule.)
 
-    // Tokenizer-derived runtime: vocab cap, reasoning parser, think tokens,
-    // im_start hard-stop, tool-call open/close tokens, and the XGrammar
-    // engine.
+    // Chat tokenizer and its runtime: vocab cap, reasoning parser, think
+    // tokens, im_start hard-stop, tool-call open/close tokens, and the
+    // XGrammar engine. Prepared under the weight read when its inputs held.
+    let tokenizer_inputs = serve_phases::TokenizerInputs::new(
+        &args,
+        &config,
+        &eos_tokens,
+        ptx_set.behavior.jinja_template,
+        ptx_set.behavior.verbatim_prompt,
+    );
+    let tokenizer_phase = match tokenizer_prep.and_then(|p| p.take(&tokenizer_inputs)) {
+        Some(phase) => phase,
+        None => serve_phases::run_tokenizer_phase(&model_dir, &tokenizer_inputs, &mut config)?,
+    };
+    config.vocab_size = tokenizer_phase.vocab_size;
+    eos_tokens = tokenizer_phase.eos_tokens;
+    let tokenizer = tokenizer_phase.tokenizer;
+    // DeepSeek-V4.1's Engram tables are hashed over a token map derived from
+    // the tokenizer; one that derives a different map is refused before load.
+    if let Some(engram) =
+        crate::tokenizer::engram_dsv41::resolve(tokenizer.inner(), tokenizer.vocab_size(), &config)?
+    {
+        tracing::info!(
+            "Engram: {} token ids hash as {} compressed ids",
+            engram.map.len(),
+            engram.geometry.compressed_vocab_size,
+        );
+    }
     let serve_phases::TokenizerRuntime {
         vocab_masks,
         limits: tokenizer_limits,
@@ -948,19 +998,36 @@ pub(crate) fn load_model(
         tool_call_start_token,
         tool_call_end_token,
         grammar_engine,
-    } = serve_phases::resolve_tokenizer_runtime(
-        &args,
-        &mut config,
-        &tokenizer,
-        &mut eos_tokens,
-        supports_thinking,
-    );
+    } = tokenizer_phase.runtime;
 
     ensure_glm_tool_boundary(
         &config,
         tokenizer_limits.glm_tool_boundary,
         tool_call_start_token,
     )?;
+    let inkling_markers =
+        crate::inkling_turn::InklingMarkers::resolve(&config.model_type, &tokenizer);
+    if config.model_type == "inkling2_loop" && inkling_markers.is_none() {
+        anyhow::bail!("inkling2_loop tokenizer lacks the Inkling 2 message markers");
+    }
+    // Inkling 2's `<|end_message|>` closes every block of the turn, so the
+    // scheduler tracks its reasoning by block: `<|message_model|>` then
+    // `<|content_thinking|>` opens it, and `<|end_message|>` closes it only
+    // while it is open (`SchedLimits::message_open`). Any other think end
+    // that closes more than reasoning is the chat paths' alone: the
+    // scheduler's think masks and budgets would forbid the closes the answer
+    // needs.
+    let (scheduler_think_end, scheduler_think_start) = match inkling_markers {
+        Some(m) => (Some(m.end), Some(m.thinking)),
+        None => (
+            think_end_token.filter(|_| {
+                reasoning_parser_box
+                    .as_ref()
+                    .is_none_or(|p| p.end_tag_closes_only_reasoning())
+            }),
+            think_start_token,
+        ),
+    };
 
     // 7. Create scheduler channel + spawn scheduler
     spark_runtime::progress::phase(9, "scheduler");
@@ -1034,6 +1101,15 @@ pub(crate) fn load_model(
          ceiling of {} rows (DECODE_META_MAX_ROWS)",
         spark_runtime::buffers::DECODE_META_MAX_ROWS
     );
+    // Each held score knowledge pack keeps one of the SSM pool's
+    // max_batch_size slots, so the scheduler admits that many fewer sequences.
+    anyhow::ensure!(
+        args.score_packs < max_batch_size.max(1),
+        "--score-packs {} needs a larger --max-batch-size (each pack holds one of its {max_batch_size} \
+         SSM slots)",
+        args.score_packs
+    );
+    let scheduler_batch_size = max_batch_size - args.score_packs;
     // `use_speculative` gates the scheduler's `step_mtp` path which already
     // dispatches both MTP and DFlash proposers via the shared `DraftProposer`
     // trait + the `drafts.len() ≥ 4` ladder route to `step_verify_dflash`
@@ -1058,10 +1134,10 @@ pub(crate) fn load_model(
         tracing::info!(
             "DFlash speculative decoding: ENABLED (γ={}, window={}, drafter installed)",
             args.resolved_dflash_gamma(),
-            if args.dflash_window_size == 0 {
-                "full".to_string()
-            } else {
-                args.dflash_window_size.to_string()
+            match args.dflash_window_size {
+                Some(0) => "full".to_string(),
+                Some(w) => w.to_string(),
+                None => "auto".to_string(),
             }
         );
     } else if use_ngram_spec {
@@ -1161,7 +1237,7 @@ pub(crate) fn load_model(
     // toggles this run's flag; the MODEL.toml `[behavior]` value is its
     // starting position.
     let sched_levers = std::sync::Arc::new({
-        let mut l = crate::scheduler::levers::SchedLevers::from_env();
+        let mut l = crate::scheduler::levers::SchedLevers::from_env().with_behavior(&behavior);
         if args.reference_mode {
             l.disable_watchdogs = true;
         }
@@ -1196,6 +1272,7 @@ pub(crate) fn load_model(
     let run_snapshot = sched_snapshot.clone();
     let sched_limits = crate::scheduler::limits::SchedLimits {
         max_seq_len: args.max_seq_len,
+        message_open: inkling_markers.map(|m| m.message),
         ..tokenizer_limits
     };
     // Capture the runtime handle IN async context so the scheduler OS thread
@@ -1231,7 +1308,7 @@ pub(crate) fn load_model(
                 rotation_rx,
                 score_rx,
                 scheduler_eos,
-                max_batch_size,
+                scheduler_batch_size,
                 use_speculative,
                 dflash_verify_raw_argmax,
                 num_drafts,
@@ -1244,8 +1321,8 @@ pub(crate) fn load_model(
                 swap_space_gb,
                 high_speed_swap_cfg,
                 block_size,
-                think_end_token,
-                think_start_token,
+                scheduler_think_end,
+                scheduler_think_start,
                 tool_call_start_token,
                 tool_call_end_token,
                 grammar_engine,
@@ -1403,6 +1480,7 @@ pub(crate) fn load_model(
     let tool_guard = args.tool_guard.policy().map_err(anyhow::Error::msg)?;
     tracing::info!(
         enabled = tool_guard.enabled,
+        stream = tool_guard.stream,
         max_bytes = tool_guard.max_bytes,
         "tool-call guard configured"
     );
@@ -1431,6 +1509,7 @@ pub(crate) fn load_model(
         score_tx: (score_capacity != (0, 0)).then(|| scheduler::score::ScoreQueue {
             tx: score_tx,
             budget: scheduler::score::ScoreBudget::new(score_capacity, max_batch_size, block_size),
+            packs: args.score_packs,
         }),
         chat: crate::api::chat::levers::ChatLevers::resolve(&ptx_set.behavior)
             .with_stream_loop_guards(args.stream_loop_guards),
@@ -1463,6 +1542,7 @@ pub(crate) fn load_model(
         reasoning_parser: reasoning_parser_box,
         think_end_token_id: think_end_token,
         glm_tool_boundary: tokenizer_limits.glm_tool_boundary,
+        inkling_markers,
         think_start_token_id: think_start_token,
         tool_max_tokens: args.tool_max_tokens,
         sampling_presets,
@@ -1489,6 +1569,7 @@ pub(crate) fn load_model(
             b
         },
         disable_thinking: args.disable_thinking,
+        thinking_off_budget: args.thinking_off_budget,
         reference_mode: args.reference_mode,
         default_thinking: default_kwargs.thinking,
         default_reasoning_effort: match default_kwargs.reasoning_effort {

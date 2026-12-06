@@ -89,20 +89,41 @@ pub(crate) fn resolve_model_dir(args: &cli::ServeArgs) -> Result<std::path::Path
     }
 }
 
-pub(crate) fn cap_vocab_size_to_tokenizer(model_dir: &Path, config: &mut ModelConfig) {
-    let tok_path = model_dir.join("tokenizer.json");
-    if tok_path.exists()
-        && let Ok(tok) = tokenizers::Tokenizer::from_file(&tok_path)
+/// The vocabulary size (special tokens included) of `model_dir`'s
+/// `tokenizer.json`, if it has one that parses. A full tokenizer parse
+/// (~0.27 s for Qwen3.8's 248K vocabulary), so the caller runs it off the
+/// critical path and hands the result to [`cap_vocab_size_to_tokenizer`].
+pub(crate) fn tokenizer_vocab_size(model_dir: &Path) -> Option<usize> {
+    let tok_path =
+        crate::tokenizer::ChatTokenizer::resolve_tokenizer_dir(model_dir).join("tokenizer.json");
+    if !tok_path.exists() {
+        return None;
+    }
+    let tok = tokenizers::Tokenizer::from_file(&tok_path).ok()?;
+    Some(tok.get_vocab_size(true))
+}
+
+/// Cap `config.vocab_size` to the tokenizer's (from
+/// [`tokenizer_vocab_size`]) when the tokenizer's is smaller.
+pub(crate) fn cap_vocab_size_to_tokenizer(tok_vocab: Option<usize>, config: &mut ModelConfig) {
+    if let Some(tok_vocab) = tok_vocab {
+        cap_vocab_size(config, tok_vocab);
+    }
+}
+
+pub(super) fn cap_vocab_size(config: &mut ModelConfig, tokenizer_vocab: usize) {
+    // Ling's reference scores all 157184 checkpoint rows, including five
+    // padding IDs beyond the last entry in tokenizer.json.
+    if config.model_type != "bailing_moe_v3_vl"
+        && tokenizer_vocab > 0
+        && tokenizer_vocab < config.vocab_size
     {
-        let tok_vocab = tok.get_vocab_size(true);
-        if tok_vocab > 0 && tok_vocab < config.vocab_size {
-            tracing::info!(
-                "Capping vocab_size from {} to {} (tokenizer)",
-                config.vocab_size,
-                tok_vocab,
-            );
-            config.vocab_size = tok_vocab;
-        }
+        tracing::info!(
+            "Capping vocab_size from {} to {} (tokenizer)",
+            config.vocab_size,
+            tokenizer_vocab,
+        );
+        config.vocab_size = tokenizer_vocab;
     }
 }
 
@@ -208,11 +229,34 @@ pub(crate) fn apply_model_default_dflash_gamma(
     args.dflash_gamma = Some(effective);
 }
 
+/// Resolve `--dflash-window-size` like γ: an explicit flag (0 = full
+/// attention) always wins; an omitted flag inherits MODEL.toml
+/// `[dflash].window_size` when set, else stays `None` so the drafter's own
+/// `config.json` `sliding_window` (or `UNIFORM_CTX_WINDOW`) resolves it in
+/// `dflash_head::layer_attention::resolve_context_window`.
+pub(crate) fn apply_model_default_dflash_window(
+    args: &mut cli::ServeArgs,
+    ptx_set: &atlas_kernels::TargetPtxSet,
+) {
+    if !args.dflash || args.dflash_window_size.is_some() {
+        return;
+    }
+    if let Some(d) = ptx_set.dflash.as_ref()
+        && d.window_size > 0
+    {
+        args.dflash_window_size = Some(d.window_size);
+        tracing::info!("DFlash window={} (source: model_toml)", d.window_size);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use super::{NumDraftsSource, apply_model_default_dflash_gamma, resolve_num_drafts};
+    use super::{
+        NumDraftsSource, apply_model_default_dflash_gamma, apply_model_default_dflash_window,
+        resolve_num_drafts,
+    };
     use crate::cli::{self, ServeArgs};
 
     /// The observed dgx2 bug: `--num-drafts 1` on a model with
@@ -310,5 +354,50 @@ mod tests {
         let mut args = ServeArgs::parse_from(["spark", "org/m"]);
         apply_model_default_dflash_gamma(&mut args, &ptx_set(Some(8)));
         assert_eq!(args.dflash_gamma, None);
+    }
+
+    fn ptx_set_window(gamma: usize, window_size: usize) -> atlas_kernels::TargetPtxSet {
+        let mut set = ptx_set(Some(gamma));
+        set.dflash.as_mut().unwrap().window_size = window_size;
+        set
+    }
+
+    /// An explicit `--dflash-window-size` (including 0 = full attention)
+    /// always wins over MODEL.toml `[dflash].window_size`.
+    #[test]
+    fn dflash_window_cli_beats_model_toml() {
+        for flag in ["3072", "0"] {
+            let mut args = dflash_args(&["--dflash-window-size", flag]);
+            apply_model_default_dflash_window(&mut args, &ptx_set_window(8, 2048));
+            assert_eq!(args.dflash_window_size, Some(flag.parse().unwrap()));
+        }
+    }
+
+    /// The exact bug this fixes: an omitted flag must reach the MODEL.toml
+    /// `[dflash].window_size` instead of being sealed by a clap default.
+    #[test]
+    fn dflash_window_falls_back_to_model_toml() {
+        let mut args = dflash_args(&[]);
+        apply_model_default_dflash_window(&mut args, &ptx_set_window(8, 2048));
+        assert_eq!(args.dflash_window_size, Some(2048));
+    }
+
+    /// No flag and no `[dflash]` (or a 0 = full-attention toml): stays
+    /// `None` so the drafter's own `sliding_window` resolves at build.
+    #[test]
+    fn dflash_window_without_model_toml_stays_none() {
+        for set in [ptx_set(None), ptx_set_window(8, 0)] {
+            let mut args = dflash_args(&[]);
+            apply_model_default_dflash_window(&mut args, &set);
+            assert_eq!(args.dflash_window_size, None);
+        }
+    }
+
+    /// Without `--dflash` the resolver is a no-op.
+    #[test]
+    fn dflash_window_untouched_without_dflash_flag() {
+        let mut args = ServeArgs::parse_from(["spark", "org/m"]);
+        apply_model_default_dflash_window(&mut args, &ptx_set_window(8, 2048));
+        assert_eq!(args.dflash_window_size, None);
     }
 }

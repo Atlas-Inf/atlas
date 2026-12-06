@@ -20,6 +20,13 @@ fn glm_budget_tower(config: &atlas_core::config::ModelConfig) -> bool {
     config.tp_world_size.max(config.ep_world_size) > 1
 }
 
+/// Whether the encoding rank of `config`'s world borrows its tower's scratch
+/// from the model's arena instead of holding it: the budget tower, whose
+/// scratch is sized for a whole video group and idle between encodes.
+pub(crate) fn glm_lends_scratch(config: &atlas_core::config::ModelConfig) -> bool {
+    glm_budget_tower(config)
+}
+
 /// Whether this rank only receives encoded vision rows: a worker of a GLM-5
 /// multi-rank world. Rank 0 encodes every item and broadcasts its rows
 /// (`EP_CMD_VISION_STATE`), so a worker loads no vision weights and allocates
@@ -114,17 +121,24 @@ pub struct VisionEncoder {
     pub deepstack: Vec<MergerLayer>,   // 3 deepstack mergers
     pub deepstack_indexes: Vec<usize>, // [8, 16, 24] (1-indexed, after Nth block)
     pub merger: MergerLayer,           // final merger (after block 27)
+    /// Ling's `disable_merger_proj` path returns the spatially merged ViT
+    /// stream directly.  The ordinary Qwen tower keeps this false and runs
+    /// the LayerNorm + MLP merger below.
+    pub(crate) raw_spatial_merge: bool,
     // kernel handles
     k_gemm: KernelHandle, // vision_gemm_bias: C[M,N] = A[M,K]@B[N,K]^T + bias
     k_gemm_pipelined: KernelHandle, // dense_gemm_bf16_pipelined (tensor-core, ~40×; no bias)
     k_add_bias: KernelHandle, // vision_add_bias: C += bias[n] (fuses bias for the TC path)
     k_norm: KernelHandle, // vision_layer_norm (biased, in-place)
+    k_norm_to: KernelHandle, // vision_layer_norm_to (same bits, src → dst, 256 threads)
     k_add: KernelHandle,  // vision_add_inplace
     k_gelu: KernelHandle, // vision_gelu (in-place)
     k_attn: KernelHandle, // vision_attention_rope (legacy SDPA — ATLAS_VISION_ATTN_LEGACY=1)
     k_rope_deint: KernelHandle, // vit_rope_deinterleave (rope + head-contig Qr/Kr + V transpose)
     k_softmax: KernelHandle, // vit_softmax_rows (parallel row softmax)
     k_scatter_head: KernelHandle, // vit_scatter_head (contig → interleaved O slot)
+    k_flash72: KernelHandle, // vit_flash_attention_d72 (fused all-head attention, head_dim 72)
+    k_gemm_epi: KernelHandle, // dense_gemm_bf16_pipelined_epi (bias [+GELU] [+residual] epilogue)
     k_gemm_f32: KernelHandle, // dense_gemm_bf16_f32out (raw QKᵀ scores, f32 out)
     k_merge: KernelHandle, // vision_spatial_merge (2×2)
     k_f32_bf16: KernelHandle, // vision_f32_to_bf16
@@ -177,6 +191,12 @@ mod glm_oracle_tests;
 #[cfg(all(test, feature = "cuda"))]
 #[path = "vision_encoder/glm_attention_gpu_tests.rs"]
 mod glm_attention_gpu_tests;
+#[cfg(all(test, feature = "cuda"))]
+#[path = "vision_encoder/vit_flash72_gpu_tests.rs"]
+mod vit_flash72_gpu_tests;
+#[cfg(all(test, feature = "cuda"))]
+#[path = "vision_encoder/vit_layer_norm_gpu_tests.rs"]
+mod vit_layer_norm_gpu_tests;
 
 #[cfg(test)]
 mod receive_only_tests {
@@ -185,6 +205,7 @@ mod receive_only_tests {
 
     fn glm_vision() -> VisionConfig {
         VisionConfig {
+            is_bailing_vl: false,
             is_glm5_next: true,
             in_channels: 3,
             depth: 1,
@@ -210,6 +231,7 @@ mod receive_only_tests {
             min_pixels: None,
             video_pixels: None,
             is_qwen3vl_video: false,
+            is_inkling2: false,
             omni: None,
         }
     }

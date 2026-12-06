@@ -29,6 +29,9 @@ mod kv_budget;
 mod kv_carveout;
 mod kv_nvme;
 mod kv_summary;
+mod kv_window;
+
+pub(crate) use kv_nvme::usable_disk_dir;
 
 pub fn build_model(
     mut config: ModelConfig,
@@ -216,6 +219,33 @@ pub fn build_model(
         && let Some(ref sub) = args.drafter_config.dflash_config
     {
         config.dflash_capture_layers = sub.target_layer_ids.clone();
+        // Inkling 2 drafter taps name visit INPUTS (tap t = what enters visit
+        // t; t = visit count = the final-norm output), for the bundled DSpark
+        // and for DFlash2 drafters alike. Atlas captures after a layer, so tap
+        // t is visit t - 1's output; the drafter applies the final norm to the
+        // last tap itself (`dflash_head/inkling.rs`, `dflash_head/inkling_taps.rs`).
+        let inkling_dflash2 =
+            config.model_type == "inkling2_loop" && args.drafter_config.is_dflash2();
+        if args.drafter_config.is_inkling2_dspark() || inkling_dflash2 {
+            anyhow::ensure!(
+                config.model_type == "inkling2_loop"
+                    && sub
+                        .target_layer_ids
+                        .iter()
+                        .all(|&t| (1..=config.num_hidden_layers).contains(&t))
+                    && (!inkling_dflash2
+                        || sub.target_layer_ids.last() == Some(&config.num_hidden_layers)),
+                "Inkling 2 drafter taps {:?} need an Inkling 2 target of {} visits{}",
+                sub.target_layer_ids,
+                config.num_hidden_layers,
+                if inkling_dflash2 {
+                    ", the last the final-norm output"
+                } else {
+                    ""
+                }
+            );
+            config.dflash_capture_layers = sub.target_layer_ids.iter().map(|&t| t - 1).collect();
+        }
         // `--draft-model-alt`: one capture covers both drafters' layers.
         if let Some(alt) = args
             .alt
@@ -274,7 +304,13 @@ pub fn build_model(
     // find the rest is to guess.
     let free_before_layers = gpu.free_memory().unwrap_or(0);
     let mut layers = loader.load_layers(&store, &config, gpu.as_ref(), &attn_layer_dtypes)?;
-    loader.attach_layer_buffers(&mut layers, &config, gpu.as_ref(), max_batch_tokens)?;
+    loader.attach_layer_buffers(
+        &mut layers,
+        &config,
+        gpu.as_ref(),
+        max_batch_tokens,
+        max_batch_size,
+    )?;
     let free_after_layers = gpu.free_memory().unwrap_or(0);
     tracing::info!(
         "Layer construction: {:.2} GB consumed ({:.2} GB free -> {:.2} GB free) \
@@ -344,6 +380,27 @@ pub fn build_model(
     // verification then dropped.
     // Only rank 0 runs the MTP draft (no-EP, all experts local). Skip loading it
     // on the worker ranks — they never call propose(), so it would be dead weight.
+    let mut ling_mtp = if config.model_type == "bailing_moe_v3_vl"
+        && use_speculative
+        && !self_speculative
+        && dflash_args.is_none()
+    {
+        anyhow::ensure!(
+            (1..=3).contains(&num_drafts),
+            "Ling native MTP verifies 1..=3 drafts per step, got {num_drafts}"
+        );
+        Some(crate::layers::ling_mtp::LingMtp::load(
+            &store,
+            &config,
+            gpu.as_ref(),
+            embed,
+            lm_head,
+            max_seq_len,
+            max_batch_size,
+        )?)
+    } else {
+        None
+    };
     let v4_mtp_module =
         if config.model_type == "deepseek_v4" && use_speculative && config.ep_rank == 0 {
             match crate::weight_loader::deepseek_v4::load_v4_mtp_module(
@@ -372,11 +429,15 @@ pub fn build_model(
             None
         };
 
+    // DeepSeek-V4.1's draft head (`ATLAS_DSV41_DRAFT`) is sliced as the
+    // model is, a part on every rank.
+    let dsv41_drafts =
+        config.model_type == "deepseek_v41" && crate::layers::deepseek_v41::draft_seq::requested();
     glm::ensure_expert_tp_drafter(
         &config,
         use_speculative,
         dflash_args.is_none(),
-        native_glm_mtp,
+        native_glm_mtp || dsv41_drafts,
     )?;
     // Qwen3.8-Flash-Next ships an MTP block that is architecturally a full
     // layer (gated attention + QSA indexer + mHC + 512-expert MoE), not the
@@ -420,6 +481,7 @@ pub fn build_model(
         && config.ep_rank == 0
         && dflash_args.is_none()
         && mtp_weights.is_empty()
+        && ling_mtp.is_none()
         && v4_mtp_module.is_none()
         && !q4e_mtp_loaded
         && !native_glm_mtp
@@ -430,7 +492,7 @@ pub fn build_model(
              or use a checkpoint that ships an MTP head (e.g. `mtp.safetensors`)."
         );
     }
-    let vision_encoder = loader.load_vision_encoder(&store, &config, gpu.as_ref())?;
+    let mut vision_encoder = loader.load_vision_encoder(&store, &config, gpu.as_ref())?;
 
     // If the checkpoint's `quantization_config.ignore_modules` lists MTP
     // (e.g. Sehyo/Qwen3.5-35B-A3B-NVFP4 ignores `mtp.*`), the MTP weights
@@ -482,14 +544,24 @@ pub fn build_model(
     // ── Step 3: LM-head quantization (NVFP4 / FP8 / BF16-skip) + the
     // draft-only NVFP4 head for MTP — extracted to lm_head_setup.rs
     // (file-size cap; pure code move).
+    let ling_draft_fp4 =
+        ling_mtp.is_some() && std::env::var("ATLAS_LING_MTP_QUANT_HEAD").as_deref() == Ok("1");
     let (lm_head_nvfp4, lm_head_fp8, mtp_lm_head_nvfp4) = super::lm_head_setup::setup_lm_heads(
         &store,
         &lm_head,
         &config,
         gpu.as_ref(),
         use_speculative,
-        !mtp_weights.is_empty(),
+        !mtp_weights.is_empty() || ling_draft_fp4,
     )?;
+    if ling_draft_fp4 && let Some(head) = &mut ling_mtp {
+        head.set_draft_head(
+            mtp_lm_head_nvfp4
+                .or(lm_head_nvfp4)
+                .context("missing Ling draft-only NVFP4 vocabulary head")?,
+            gpu.as_ref(),
+        )?;
+    }
 
     // Reserve native MTP weights/workspace before measuring free memory. Its
     // private KV is allocated later from the joint target/native pool budget.
@@ -519,6 +591,33 @@ pub fn build_model(
     // same BF16 head via dense_gemv (drafts are re-verified by the target, so the
     // draft head only affects acceptance). DenseWeight is Copy.
     let v4_mtp_lm_head = lm_head;
+    // DeepSeek-V4.1's draft head: every rank holds its part, the first
+    // proposes and the others serve it. Built here, while the store is at
+    // hand, and installed once the model exists.
+    let dsv41_draft = if dsv41_drafts {
+        Some(crate::layers::deepseek_v41::draft::Draft::load(
+            &store,
+            &config,
+            gpu.as_ref(),
+            embed.weight,
+            lm_head.weight,
+        )?)
+    } else {
+        None
+    };
+    // The pick of a step's largest logit (unless `ATLAS_DSV41_HEAD_PICK=0`)
+    // reads the draft head's FP8 copy of this rank's rows of the head, and the
+    // rows: so wherever the draft head is served.
+    let dsv41_head_pick = match &dsv41_draft {
+        Some(draft) if crate::model::head_pick_allowed() => {
+            use crate::layers::deepseek_v41::{head::HeadPick, parts::PARTS};
+            let (held, copy) = draft.head_copy();
+            let (n, hidden) = (config.vocab_size / PARTS, config.hidden_size);
+            let rows = lm_head.weight.offset(held.first * n * hidden * 2);
+            Some(HeadPick::load(gpu.as_ref(), rows, copy, held, n, hidden)?)
+        }
+        _ => None,
+    };
     // ── Step 3b: Post-load MoE prefill transpose (MiniMax EP=2 TTFT fix) ──
     //
     // MiniMax M2.7-NVFP4 EP=2 has ~46 GB free at layer-0 load time but
@@ -549,6 +648,19 @@ pub fn build_model(
         max_batch_size,
         gpu.as_ref(),
     )?;
+    // The arena sized the mHC highway from `config.hc_highway_bf16`; the
+    // kernels read it in the format `hc_elem_bytes` names. A highway smaller
+    // than they read would be written past its end.
+    let highway = max_batch_tokens
+        * config.hc_mult.max(config.hc_count)
+        * config.hidden_size
+        * crate::layers::ops::hc_elem_bytes(&config.model_type);
+    anyhow::ensure!(
+        highway == 0 || buffers.sizes().hc_streams >= highway,
+        "buffer arena holds a {}-byte mHC highway, the model reads {highway} \
+         (ModelConfig::hc_highway_bf16 does not match ATLAS_GLM_HC_BF16)",
+        buffers.sizes().hc_streams
+    );
     // ATLAS_GLM_PREFILL_PIPE2: the second half-chunk's arena, sized with
     // the model's before the KV pool.
     let glm_latent_tokens = (kv_dtype == spark_runtime::kv_cache::KvCacheDtype::Fp8G128
@@ -577,6 +689,30 @@ pub fn build_model(
         lm_head.weight,
         lm_head_fp8.is_none() && lm_head_nvfp4.is_none(),
     )?;
+
+    // The GLM budget tower borrows its scratch from the arena's lendable
+    // span between passes; an arena too small to lend it (a short prefill
+    // chunk) gives it an allocation of its own, before the KV pool is sized.
+    if let Some(ve) = vision_encoder.as_mut()
+        && ve.lent_scratch_bytes() > 0
+    {
+        let need = ve.lent_scratch_bytes();
+        if need <= buffers.lendable_bytes() {
+            ve.attach_lent_scratch(buffers.lend_base(), true)?;
+            tracing::info!(
+                "GLM vision scratch: {:.2} GiB lent by the arena's {:.2} GiB per-pass span",
+                need as f64 / (1u64 << 30) as f64,
+                buffers.lendable_bytes() as f64 / (1u64 << 30) as f64,
+            );
+        } else {
+            ve.attach_lent_scratch(gpu.alloc(need)?, false)?;
+            tracing::info!(
+                "GLM vision scratch: {:.2} GiB of its own (the arena lends {:.2} GiB)",
+                need as f64 / (1u64 << 30) as f64,
+                buffers.lendable_bytes() as f64 / (1u64 << 30) as f64,
+            );
+        }
+    }
 
     // ── Step 5: Size KV cache from actual free memory ──
     // MLA absorbed: cache compressed latent [kv_lora + rope] instead of expanded [nkv * hd]
@@ -608,6 +744,9 @@ pub fn build_model(
         layer_dims: config.kv_layer_dims.clone(),
         cache_blocks_per_seq: hss_cache_blocks_per_seq,
     };
+    // Ling's MLA layers write one latent row per token and read it as both
+    // key and value (`layers::ling_mla`).
+    let ling_latent = config.model_type == "bailing_moe_v3_vl";
     let (sparse_index, tail_slots, glm_cache_plan) = glm::cache_plan(
         &config,
         &kv_config,
@@ -815,7 +954,15 @@ pub fn build_model(
             1, // tp_size for the drafter side: replicated, so always 1
         )?;
         match weights {
-            Some(weights) => {
+            Some(mut weights) => {
+                if let Some(ink) = weights.inkling.as_mut() {
+                    ink.attach_target(&store, config.rms_norm_eps as f32)?;
+                } else if config.model_type == "inkling2_loop" && args.drafter_config.is_dflash2() {
+                    weights.inkling_tap_norm = Some((
+                        store.get("model.llm.norm.weight")?.ptr,
+                        config.rms_norm_eps as f32,
+                    ));
+                }
                 if lightning_dspark_admitted {
                     anyhow::ensure!(
                         weights.markov_w1.is_some() && weights.markov_w2.is_some(),
@@ -921,11 +1068,25 @@ pub fn build_model(
     let derived_reserve = crate::layers::ops::lazy_bf16_reserve(&store);
     // NVMe spill tiers (default off → 0): their staging, the index of a full
     // disk budget and the SSM tier's arena are all committed after this point.
+    let v_aliases_k = glm_cache_plan.is_some() || ling_latent;
     let nvme_geometry = PagedKvCache::nvme_geometry_for(
         &kv_config,
-        glm_cache_plan.is_some(),
+        v_aliases_k,
         sparse_index,
         glm_cache_plan.and_then(|p| p.shard()).map(|s| s.world),
+    );
+    // Inkling 2's sliding-window layers keep only their window (`kv_window`).
+    let mut window_plan = kv_window::plan(
+        &config,
+        &kv_config,
+        kv_window::Exclusions {
+            high_speed_swap: hss_cache_blocks_per_seq.is_some(),
+            disk_tier: kv_nvme::config_from_env()?.is_some(),
+            multi_rank: comm.as_deref().is_some_and(|c| c.world_size() > 1),
+            glm_plan: glm_cache_plan.is_some() || sparse_index.is_some(),
+        },
+        max_batch_size,
+        max_batch_tokens,
     );
     // ATLAS_QWEN4EXP_SNAPSHOT_SLOTS / _AUX_MB: the snapshots' host aux
     // (`ssm_snapshot_budget`), 0 by default.
@@ -1052,9 +1213,17 @@ pub fn build_model(
                     budget.no_room_advice(actual_free),
                 );
             }
-            let n = match joint_glm_plan {
-                Some(plan) => plan.num_blocks_for_budget(kv_budget),
-                None => kv_budget::blocks_with_aux(&kv_config, kv_budget, aux_bytes_per_token)?,
+            let n = match (joint_glm_plan, &mut window_plan) {
+                (Some(plan), _) => plan.num_blocks_for_budget(kv_budget),
+                (None, Some(window)) => {
+                    kv_window::primary_blocks(window, &kv_config, kv_budget, aux_bytes_per_token)?
+                }
+                (None, None) => kv_budget::blocks_with_aux(
+                    &kv_config,
+                    kv_budget,
+                    aux_bytes_per_token,
+                    v_aliases_k,
+                )?,
             };
             let max_kv_tokens = n * kv_block_size;
             let lazy_bf16_term = if derived_reserve > 0 {
@@ -1092,7 +1261,7 @@ pub fn build_model(
     // Under a latent shard it holds this rank's half-size latent pools.
     let kv_shape = kv_carveout::KvShape {
         config: &kv_config,
-        v_aliases_k: glm_cache_plan.is_some(),
+        v_aliases_k,
         index: sparse_index,
         tail_slots,
         latent_shard: glm_cache_plan.and_then(|p| p.shard()),
@@ -1101,7 +1270,8 @@ pub fn build_model(
         auxiliary_block_bytes: native_block_bytes,
     }
     .with_per_token_aux(aux_bytes_per_token)?;
-    let (blocks, kv_placement) = if hss_cache_blocks_per_seq.is_none() {
+    // The carveout planner lays out full-length pools for every layer.
+    let (blocks, kv_placement) = if hss_cache_blocks_per_seq.is_none() && window_plan.is_none() {
         kv_carveout::extend(gpu.as_ref(), kv_shape, num_kv_blocks)
     } else {
         (num_kv_blocks, Default::default())
@@ -1180,13 +1350,20 @@ pub fn build_model(
     // reports as free (Windows gfx1151: a 102 MB KV pool alloc failed with
     // 12 GB "free"), release the balloon and retry: the pre-balloon behavior.
     let mut balloon = balloon;
-    let mut kv_cache = match glm::new_kv_cache(
-        kv_config.clone(),
-        num_kv_blocks,
-        gpu.as_ref(),
-        glm_cache_plan,
-        kv_placement.clone(),
-    ) {
+    let new_kv_cache = |config, placement| match &window_plan {
+        Some(window) => {
+            PagedKvCache::new_windowed(config, num_kv_blocks, window.clone(), gpu.as_ref())
+        }
+        None => glm::new_kv_cache(
+            config,
+            num_kv_blocks,
+            gpu.as_ref(),
+            glm_cache_plan,
+            v_aliases_k,
+            placement,
+        ),
+    };
+    let mut kv_cache = match new_kv_cache(kv_config.clone(), kv_placement.clone()) {
         Ok(kv) => kv,
         Err(e) if balloon.is_some() => {
             tracing::warn!(
@@ -1196,13 +1373,7 @@ pub fn build_model(
             if let Some(ptr) = balloon.take() {
                 gpu.free(ptr)?;
             }
-            glm::new_kv_cache(
-                kv_config,
-                num_kv_blocks,
-                gpu.as_ref(),
-                glm_cache_plan,
-                kv_placement,
-            )?
+            new_kv_cache(kv_config, kv_placement)?
         }
         Err(e) => return Err(e),
     };
@@ -1250,7 +1421,7 @@ pub fn build_model(
     // illegal address in run_mtp_propose_multi; the fp8 and bf16 heads never
     // reach this free, and NUM_DRAFTS=0 never reads the head).
     let drafter_holds_bf16_head =
-        q4e_mtp_loaded || v4_mtp_module.is_some() || glm5_mtp_head.is_some();
+        q4e_mtp_loaded || v4_mtp_module.is_some() || glm5_mtp_head.is_some() || ling_mtp.is_some();
     let lm_head = if !drafter_holds_bf16_head
         && super::lm_head_setup::bf16_lm_head_is_dead(
             lm_head.weight,
@@ -1302,6 +1473,10 @@ pub fn build_model(
         model.set_prefill_pipe(arena)?;
     }
 
+    if let Some(head) = ling_mtp {
+        model.set_dflash_proposer(std::sync::Arc::new(head));
+        tracing::info!("Ling native MTP enabled (one checkpoint MLA + MoE predictor)");
+    }
     if let Some(head) = glm5_mtp_head {
         model.set_dflash_proposer(std::sync::Arc::new(head));
         tracing::info!("GLM-5 native MTP speculative decoding: ENABLED (single full-rank module)");
@@ -1332,6 +1507,19 @@ pub fn build_model(
                 "Failed to build DeepSeek-V4 MTP proposer: {e:#}. Speculative decoding disabled."
             ),
         }
+    }
+
+    if let Some(draft) = dsv41_draft {
+        let draft = std::sync::Arc::new(draft);
+        match model.config_ref().ep_rank {
+            0 => model.set_dflash_proposer(draft),
+            _ => model.set_draft_assist(draft),
+        }
+        tracing::info!("DeepSeek-V4.1 draft head: ENABLED, a part on every rank");
+    }
+    if let Some(pick) = dsv41_head_pick {
+        model.set_head_pick(pick);
+        tracing::info!("DeepSeek-V4.1 head: a greedy step picks its largest logit");
     }
 
     // ── Step 6c: Qwen3.8-Flash-Next MTP proposer (optional) ──
@@ -1415,6 +1603,9 @@ pub fn build_model(
 
     // A worker rank carries the drafter config only; the head proposes.
     if let Some(mut head) = dflash_head {
+        if let Some(twin) = model.lm_head_nvfp4_t_ref() {
+            head.set_lm_head_nvfp4_t(twin, model.gpu_backend());
+        }
         // ATLAS_GLM_DRAFT_TP: on the TP2 pair or the TP4 chain every
         // rank holds the drafter and computes its share of a propose;
         // a worker's copy serves its share and proposes nothing.

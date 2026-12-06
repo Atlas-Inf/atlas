@@ -3,10 +3,15 @@
 //! Per-model-family JSON parsers, split out of `config.rs` for file-size
 //! budget.
 
+mod bailing_moe_v3_vl;
 mod deepseek_v4;
+mod deepseek_v41;
 mod exl3;
 mod gemma4;
 mod glm5_next;
+mod inkling2;
+mod inkling2_vision;
+pub use inkling2_vision::{INKLING2_IMAGE_TOKEN, INKLING2_IMAGE_TOKEN_ID};
 mod laguna;
 mod longcat;
 mod lora;
@@ -18,10 +23,14 @@ mod ricursive;
 mod step3p7;
 mod vision;
 
+pub(crate) use bailing_moe_v3_vl::parse_bailing_moe_v3_vl;
 pub(crate) use deepseek_v4::parse_deepseek_v4;
+pub(crate) use deepseek_v41::parse_deepseek_v41;
 pub use exl3::Exl3QuantConfig;
 pub(crate) use gemma4::parse_gemma4_params;
 pub(crate) use glm5_next::parse_glm5_next;
+pub use inkling2::Inkling2Config;
+pub(crate) use inkling2::parse_inkling2_loop;
 pub(crate) use laguna::parse_laguna;
 pub(crate) use longcat::parse_longcat_ngram;
 pub use lora::{PEFT_SUPPORTED_TARGET_MODULES, PeftAdapterConfig, parse_peft_adapter_config};

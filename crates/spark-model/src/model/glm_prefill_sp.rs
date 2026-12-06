@@ -48,15 +48,15 @@ impl TransformerModel {
 
     /// [`crate::traits::Model::prefill_row_multiple`]: 128 rows a rank of
     /// the chain when its SP prefill is requested, twice it with the two-half
-    /// pipeline (the pair keeps its chunks). Each rank's part is then whole
-    /// 128-row tiles, which the MXFP8 exchanges need (the KDA quantized
-    /// gather, the all-to-all o_proj): the 8200-row arena used to cut an
-    /// 8196-row first chunk (2049 rows a part) that kept both off.
+    /// pipeline (the pair always keeps its chunks).
+    /// Each rank's part is then whole 128-row tiles, which the MXFP8
+    /// exchanges need (the KDA quantized gather, the all-to-all o_proj): the
+    /// 8200-row arena used to cut an 8196-row first chunk (2049 rows a part)
+    /// that kept both off.
     pub(super) fn glm_sp_row_multiple(&self) -> usize {
         let ranks = self.comm.as_ref().map_or(1, |c| c.world_size());
-        if glm_sp::requested() && self.config.model_type == "glm5_next" && ranks > 2 {
-            // The two-half pipeline splits each half over the ranks too.
-            128 * ranks * if self.prefill_pipe.is_some() { 2 } else { 1 }
+        if glm_sp::requested() && self.config.model_type == "glm5_next" {
+            sp_row_multiple(ranks, self.prefill_pipe.is_some())
         } else {
             1
         }
@@ -88,9 +88,29 @@ impl TransformerModel {
             "glm_sp_dflash_capture",
             self.buffers.max_batch_tokens() * h * 2,
         )?;
-        self.dflash_capture_rows_inner(ctx.buffers, 0, sp.rows, sp.local(rows, h), h * 2, stream)?;
+        self.dflash_capture_rows_inner(
+            layer,
+            ctx.buffers,
+            0,
+            sp.rows,
+            sp.local(rows, h),
+            h * 2,
+            stream,
+        )?;
         sp.all_gather(rows, h, ctx, stream)?;
         Ok(Some(glm_sp::capture_from(rows)))
+    }
+}
+
+/// The row multiple of a GLM SP prefill over `ranks` ranks: whole 128-row
+/// tiles a rank on the chain (each half's, under the two-half pipeline
+/// `pipe`); the pair keeps its chunks.
+fn sp_row_multiple(ranks: usize, pipe: bool) -> usize {
+    if ranks > 2 {
+        // The two-half pipeline splits each half over the ranks too.
+        128 * ranks * if pipe { 2 } else { 1 }
+    } else {
+        1
     }
 }
 
@@ -110,8 +130,19 @@ fn dflash_window_stays_local(
 
 #[cfg(test)]
 mod tests {
-    use super::dflash_window_stays_local;
+    use super::{dflash_window_stays_local, sp_row_multiple};
     use atlas_core::config::ModelConfig;
+
+    #[test]
+    fn only_the_chain_cuts_its_chunks_to_the_tile_grid() {
+        // The chain: 128 rows a rank, twice it under the two-half pipeline.
+        assert_eq!(sp_row_multiple(4, false), 512);
+        assert_eq!(sp_row_multiple(4, true), 1024);
+        assert_eq!(sp_row_multiple(1, false), 1);
+        // The pair keeps its chunks, pipelined or not.
+        assert_eq!(sp_row_multiple(2, false), 1);
+        assert_eq!(sp_row_multiple(2, true), 1);
+    }
 
     #[test]
     fn dflash_keeps_sp_while_its_window_fits_rank_zero() {

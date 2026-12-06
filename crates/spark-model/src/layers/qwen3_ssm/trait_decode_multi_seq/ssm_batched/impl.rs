@@ -268,12 +268,10 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             } else {
-                ops::w8a16_gemm(
-                    ctx.gpu,
-                    self.w8a16_gemm_k,
+                self.ssm_fp8_gemm(
+                    ctx,
                     normed_base,
-                    fp8.weight,
-                    fp8.row_scale,
+                    fp8,
                     deinterleaved,
                     n as u32,
                     qkvz_size as u32,
@@ -402,12 +400,10 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             } else {
-                ops::w8a16_gemm(
-                    ctx.gpu,
-                    self.w8a16_gemm_k,
+                self.ssm_fp8_gemm(
+                    ctx,
                     normed_out_base,
-                    fp8.weight,
-                    fp8.row_scale,
+                    fp8,
                     ssm_out_base,
                     n as u32,
                     h as u32,
@@ -415,7 +411,9 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             }
-        } else if let Some(ref out_proj_dense) = self.out_proj_dense {
+        } else if !self.nvfp4_decode_only
+            && let Some(ref out_proj_dense) = self.out_proj_dense
+        {
             // Same cuBLASLt swap as the QKVZ arm (513 -> 194 us at n=2).
             ops::cublas_bf16_proj_dense(
                 normed_out_base,

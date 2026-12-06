@@ -4,6 +4,23 @@
 use super::*;
 
 impl ChatTokenizer {
+    /// Locate the directory carrying `tokenizer.json`: `model_dir` itself when
+    /// present, else `model_dir/tokenizer-compat/` (Qwen4 ships `tiktoken.model`
+    /// at the root and places the HF compatibility tokenizer and Jinja template
+    /// under `tokenizer-compat/`).
+    pub(crate) fn resolve_tokenizer_dir(model_dir: &Path) -> std::path::PathBuf {
+        if model_dir.join("tokenizer.json").exists() {
+            model_dir.to_path_buf()
+        } else {
+            let compat = model_dir.join("tokenizer-compat");
+            if compat.join("tokenizer.json").exists() {
+                compat
+            } else {
+                model_dir.to_path_buf()
+            }
+        }
+    }
+
     pub fn from_model_dir(
         model_dir: &Path,
         eos_token_id: u32,
@@ -20,7 +37,8 @@ impl ChatTokenizer {
         // effort-silent render keeps the template's own effort default.
         verbatim_prompt: bool,
     ) -> Result<Self> {
-        let tokenizer_path = model_dir.join("tokenizer.json");
+        let tok_dir = Self::resolve_tokenizer_dir(model_dir);
+        let tokenizer_path = tok_dir.join("tokenizer.json");
         let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
         tokenizer
@@ -69,11 +87,16 @@ impl ChatTokenizer {
                 repo_root,
             )
         };
+        let config_tmpl = match crate::tokenizer::jinja_helpers::load_config_template(model_dir)? {
+            Some(t) => Some(t),
+            None if tok_dir != model_dir => {
+                crate::tokenizer::jinja_helpers::load_config_template(&tok_dir)?
+            }
+            None => None,
+        };
         let chat_template = if let Some(override_tmpl) = override_tmpl {
             override_tmpl
-        } else if let Some(config_tmpl) =
-            crate::tokenizer::jinja_helpers::load_config_template(model_dir)?
-        {
+        } else if let Some(config_tmpl) = config_tmpl {
             config_tmpl
         } else {
             tracing::warn!("No chat template found — using default ChatML");
@@ -111,11 +134,49 @@ impl ChatTokenizer {
                 },
             )
         };
-        let chat_encoding = if model_type == "deepseek_v4" {
-            tracing::info!("Using checkpoint-native DeepSeek-V4 message encoding");
-            ChatEncoding::DeepseekV4
+        let effort_uses_off = chat_template.contains("'xhigh', 'high', 'low', 'off'");
+        // The checkpoint ships `encoding_qwen4.py`: its segment-aware
+        // anti-injection encoding, not a flat template render. The
+        // `effort_uses_off` template is its byte-identical stand-in, so a
+        // checkpoint that ships only the template still takes this path.
+        let chat_encoding = match model_type {
+            "deepseek_v4" => ChatEncoding::Deepseek(crate::tokenizer::deepseek_v4::Dialect::V4),
+            "deepseek_v41" => ChatEncoding::Deepseek(crate::tokenizer::deepseek_v4::Dialect::V41),
+            "qwen4_exp" if model_dir.join("encoding_qwen4.py").exists() || effort_uses_off => {
+                ChatEncoding::Qwen4
+            }
+            _ => ChatEncoding::Jinja,
+        };
+        if chat_encoding != ChatEncoding::Jinja {
+            tracing::info!(
+                "Using checkpoint-native {} message encoding",
+                match chat_encoding {
+                    ChatEncoding::Qwen4 => "Qwen4 segment-aware",
+                    _ => "DeepSeek",
+                }
+            );
+        }
+
+        // Data segments of the Qwen4 encoding must not recognize special
+        // tokens: the same tokenizer.json minus `added_tokens`.
+        let plain_tokenizer = if chat_encoding == ChatEncoding::Qwen4 {
+            let mut json: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&tokenizer_path)
+                    .map_err(|e| anyhow::anyhow!("Failed to read tokenizer: {e}"))?,
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to parse tokenizer.json: {e}"))?;
+            json["added_tokens"] = serde_json::json!([]);
+            let mut plain = Tokenizer::from_bytes(
+                serde_json::to_vec(&json)
+                    .map_err(|e| anyhow::anyhow!("Failed to reserialize tokenizer.json: {e}"))?,
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to load plain tokenizer: {e}"))?;
+            plain
+                .with_truncation(None)
+                .map_err(|e| anyhow::anyhow!("Failed to disable tokenizer truncation: {e}"))?;
+            Some(plain)
         } else {
-            ChatEncoding::Jinja
+            None
         };
 
         // nemotron_h_omni: `<image>`(18) placeholders expand to
@@ -141,6 +202,7 @@ impl ChatTokenizer {
         tracing::info!("Loaded tokenizer from {}", tokenizer_path.display());
         Ok(Self {
             tokenizer,
+            plain_tokenizer,
             large_encode_gate: crate::tokenizer::large_encode::configured(
                 std::env::var("ATLAS_LARGE_ENCODE_CONCURRENCY")
                     .ok()
@@ -154,14 +216,16 @@ impl ChatTokenizer {
             eos_token_id,
             supports_thinking,
             glm_tool_markup_as_text: matches!(model_type, "glm5_next" | "qwen4_exp"),
-            tool_call_ids_in_template: model_type == "glm5_next"
-                || chat_encoding == ChatEncoding::DeepseekV4,
+            // Inkling 2 names a tool result by matching its tool_call_id.
+            tool_call_ids_in_template: matches!(model_type, "glm5_next" | "inkling2_loop")
+                || chat_encoding != ChatEncoding::Jinja,
             chat_encoding,
             omni_image_tokens,
             chat_template,
             jinja_env,
             openai_jinja_env,
             verbatim_prompt,
+            effort_uses_off,
         })
     }
 }

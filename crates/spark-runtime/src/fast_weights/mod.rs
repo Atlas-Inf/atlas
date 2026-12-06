@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 mod deferred_slice;
 mod direct_io;
 mod header;
+mod pinned_upload;
 mod shard;
 mod shard_readers;
 
@@ -147,6 +148,8 @@ pub struct FastSafetensorsLoader {
     /// packed weights and block scales, which the model loader reads from
     /// disk as this rank's slice (see `should_defer_tensor`).
     pub expert_tp: bool,
+    /// Keep routed Ling experts in the checkpoint for demand paging.
+    pub defer_ling_experts: bool,
     /// Modules whose `.weight` and `.weight_scale` are stored in a format the
     /// kernels do not read (MXFP8, or NVFP4 in a tower that runs BF16). They
     /// are DEFERRED — located, not uploaded — and the model build expands
@@ -187,6 +190,7 @@ impl FastSafetensorsLoader {
             prefetch_shards: false,
             demand_paged_patterns: Vec::new(),
             expert_tp: false,
+            defer_ling_experts: false,
             host_decode_modules: std::collections::HashSet::new(),
         }
     }
@@ -209,6 +213,7 @@ impl FastSafetensorsLoader {
             prefetch_shards: false,
             demand_paged_patterns: Vec::new(),
             expert_tp: false,
+            defer_ling_experts: false,
             host_decode_modules: std::collections::HashSet::new(),
         }
     }
@@ -256,7 +261,7 @@ impl WeightLoader for FastSafetensorsLoader {
                 has_fp8,
             );
             crate::progress::preflight(gib(estimated), gib(free));
-            if peak + oom_reserve_bytes > free {
+            if peak.saturating_add(oom_reserve_bytes) > free {
                 bail!(
                     "OOM pre-flight: peak {:.2} GB + {:.2} GB reserve exceeds {:.2} GB free. \
                      Use a smaller quantization or add more GPUs for EP.",
@@ -275,6 +280,17 @@ impl WeightLoader for FastSafetensorsLoader {
         let initial_free = gpu.free_memory()?;
         let mut offload_logged = false;
         let mut csf = crate::weights::nvfp4_csf::CsfAssembler::new();
+        // Linux only (CUDA and HIP, O_DIRECT): elsewhere, and without
+        // page-locked staging, every tensor takes the copier path.
+        let uploader = cfg!(target_os = "linux")
+            .then(|| pinned_upload::PinnedUploader::new(gpu))
+            .and_then(|r| {
+                r.inspect_err(|e| tracing::warn!("pinned upload unavailable ({e:#}); copier path"))
+                    .ok()
+            })
+            .filter(|up| {
+                !self.try_direct_io || shard_files.first().is_none_or(|p| up.supports_direct_io(p))
+            });
 
         // Index entries grouped by the shard path they name, ONCE, keyed by
         // `model_dir.join(<index string>)` — the very expression
@@ -325,6 +341,7 @@ impl WeightLoader for FastSafetensorsLoader {
                 self.direct_io_tensor_cap,
                 self.prefetch_shards,
                 self.pack_slab,
+                uploader.as_ref(),
                 &mut weights,
                 &mut deferred,
                 &mut offload_logged,
@@ -375,6 +392,7 @@ impl WeightLoader for FastSafetensorsLoader {
                 self.direct_io_tensor_cap,
                 self.prefetch_shards,
                 self.pack_slab,
+                uploader.as_ref(),
                 &mut weights,
                 &mut deferred,
                 &mut extra_offload,

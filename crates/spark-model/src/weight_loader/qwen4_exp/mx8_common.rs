@@ -10,10 +10,73 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use crate::layers::ops::qwen4exp_w8a8::{self, MxPrefill};
-use crate::layers::ops::{Mxfp8Proj, Mxfp8Scratch};
+use crate::layers::ops::{self, Mxfp8Proj, Mxfp8Scratch};
+use crate::weight_map::{dense_auto, free_loader_source};
 
 /// Inputs per E8M0 scale.
 pub(super) const MX8_GROUP: usize = 32;
+
+/// Opt-in load-time BF16 -> MXFP8 conversion (`ATLAS_QWEN4EXP_BF16_TO_MXFP8`):
+/// `1` / `all` converts GDN, full-attention, and shared-expert BF16 weights to
+/// MXFP8 at load (reclaiming the BF16 sources) so `Mx8Gdn` / `Mx8AttnRt` /
+/// `Mxfp8SharedExpert` run SM120 MXFP8 W8A8 prefill and `mxfp8_gemv_tc` decode.
+/// `gdn` converts GDN + shared expert only (leaving full-attention on its
+/// default arm). Unset / `0` leaves BF16 checkpoints untouched (`strict` mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bf16ToMx8 {
+    Off,
+    GdnAndShared,
+    All,
+}
+
+pub(super) fn bf16_to_mx8_mode() -> Bf16ToMx8 {
+    static MODE: std::sync::OnceLock<Bf16ToMx8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("ATLAS_QWEN4EXP_BF16_TO_MXFP8").as_deref() {
+            Ok("1") | Ok("all") | Ok("true") => Bf16ToMx8::All,
+            Ok("gdn") => Bf16ToMx8::GdnAndShared,
+            _ => Bf16ToMx8::Off,
+        },
+    )
+}
+
+pub(super) fn bf16_to_mx8_gdn() -> bool {
+    bf16_to_mx8_mode() != Bf16ToMx8::Off
+}
+
+pub(super) fn bf16_to_mx8_attn() -> bool {
+    bf16_to_mx8_mode() == Bf16ToMx8::All
+}
+
+/// True when `{name}.weight` is BF16 in the store and its input width is a
+/// whole number of 32-element MXFP8 blocks.
+pub(super) fn bf16_present(store: &WeightStore, name: &str) -> bool {
+    store.get(&format!("{name}.weight")).is_ok_and(|t| {
+        t.dtype == WeightDtype::BF16 && t.shape.len() == 2 && t.shape[1].is_multiple_of(MX8_GROUP)
+    })
+}
+
+/// An MXFP8 weight/scale pair loaded either directly from the store (`owned =
+/// false`) or quantized from BF16 into fresh allocations (`owned = true`, with
+/// the BF16 store tensor already reclaimed).
+pub(super) struct MxModule {
+    pub ptrs: [DevicePtr; 2],
+    pub owned: bool,
+}
+
+impl MxModule {
+    /// Release the buffers when the caller has copied/sliced them elsewhere.
+    pub fn release(self, store: &WeightStore, gpu: &dyn GpuBackend, name: &str) -> Result<()> {
+        if self.owned {
+            gpu.free(self.ptrs[0])?;
+            gpu.free(self.ptrs[1])?;
+        } else {
+            store.reclaim(gpu, &format!("{name}.weight"))?;
+            store.reclaim(gpu, &format!("{name}.weight_scale"))?;
+        }
+        Ok(())
+    }
+}
 
 /// The weight and scale buffers of one MXFP8 module, shapes checked.
 pub(super) fn module(
@@ -37,6 +100,53 @@ pub(super) fn module(
         s.shape
     );
     Ok([w.ptr, s.ptr])
+}
+
+/// Load a native MXFP8 module, or quantize a BF16 module into MXFP8 at load
+/// time (reclaiming the BF16 source) when `allow_bf16` is true.
+pub(super) fn module_or_quantize(
+    store: &WeightStore,
+    gpu: &dyn GpuBackend,
+    name: &str,
+    rows: usize,
+    k: usize,
+    allow_bf16: bool,
+) -> Result<MxModule> {
+    let w_name = format!("{name}.weight");
+    let w = store.get(&w_name)?;
+    if w.dtype == WeightDtype::FP8E4M3 && store.contains(&format!("{name}.weight_scale")) {
+        return Ok(MxModule {
+            ptrs: module(store, name, rows, k)?,
+            owned: false,
+        });
+    }
+    ensure!(
+        allow_bf16
+            && w.dtype == WeightDtype::BF16
+            && w.shape == [rows, k]
+            && k.is_multiple_of(MX8_GROUP),
+        "{name}: expected MXFP8 or BF16 [{rows}, {k}], got {:?} {:?} (allow_bf16={allow_bf16})",
+        w.dtype,
+        w.shape
+    );
+    let src = dense_auto(store, &w_name, gpu)?;
+    let data = gpu.alloc(rows * k)?;
+    let scales = ops::undo_on_err(gpu.alloc(rows * (k / MX8_GROUP)), || gpu.free(data))?;
+    let quant_k = gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?;
+    let stream = gpu.default_stream();
+    ops::undo_on_err(
+        ops::mxfp8_quantize(gpu, quant_k, src.weight, data, scales, rows, k, stream)
+            .and_then(|()| gpu.synchronize(stream)),
+        || {
+            let _ = gpu.free(data);
+            gpu.free(scales)
+        },
+    )?;
+    free_loader_source(store, gpu, &w_name, src)?;
+    Ok(MxModule {
+        ptrs: [data, scales],
+        owned: true,
+    })
 }
 
 /// The prefill scratch every MXFP8 layer shares, sized for the largest

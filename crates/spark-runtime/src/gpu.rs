@@ -254,6 +254,14 @@ pub trait GpuBackend: Send + Sync {
     #[track_caller]
     fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle>;
 
+    /// Whether the loaded kernels define `module::func_name`, asked without a
+    /// lookup (no audit row): for a kernel only some targets ship, checked
+    /// before `try_kernel` so a target without it never records a miss its
+    /// boot gate would refuse. Default: false (the optional path is not taken).
+    fn ships_kernel(&self, _module: &str, _func_name: &str) -> bool {
+        false
+    }
+
     /// This backend's memoized kernel handles and scratch allocations.
     ///
     /// Required rather than defaulted: an op that memoizes a `KernelHandle`
@@ -486,6 +494,14 @@ pub trait GpuBackend: Send + Sync {
         Ok(0) // Default: return legacy stream
     }
 
+    /// A stream whose kernels go ahead of the other streams' waiting work
+    /// (the context's greatest stream priority): for short launches that
+    /// must start beside a long one already running, which would otherwise
+    /// queue behind every block it has still to place.
+    fn create_stream_ahead(&self) -> Result<u64> {
+        self.create_stream()
+    }
+
     /// Destroy a stream from [`Self::create_stream`] once its work is done
     /// (stream 0, the legacy stream, is never destroyed).
     fn destroy_stream(&self, _stream: u64) -> Result<()> {
@@ -562,6 +578,25 @@ pub trait GpuBackend: Send + Sync {
     /// Default: unsupported.
     fn host_ptr_to_device(&self, _host: *mut u8) -> Result<DevicePtr> {
         anyhow::bail!("host_ptr_to_device: not supported by this backend")
+    }
+
+    /// Whether this device can service ordinary pageable host pointers from
+    /// device kernels through the host page tables.  This is distinct from
+    /// [`Self::host_ptr_to_device`], which only aliases memory explicitly
+    /// allocated with [`Self::alloc_host_pinned`].
+    fn pageable_memory_access_uses_host_page_tables(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Device-side address for a read-only pageable host range.  The default
+    /// rejects the operation so mmap-backed weights stay on the ordered
+    /// staging path on backends without this CUDA capability.
+    fn pageable_host_ptr_to_device(&self, host: *mut u8) -> Result<DevicePtr> {
+        if self.pageable_memory_access_uses_host_page_tables()? {
+            Ok(DevicePtr(host as usize as u64))
+        } else {
+            anyhow::bail!("pageable host-page-table access is not supported by this backend")
+        }
     }
 
     /// Allocate page-locked (pinned) host memory for efficient async H2D.

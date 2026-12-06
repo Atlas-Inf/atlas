@@ -429,8 +429,13 @@ pub fn moe_expert_gate_up_shared_fp8(
     top_k: u32,
     stream: u64,
 ) -> Result<()> {
+    let grid_y = if sh_gate.weight.0 != 0 {
+        top_k + 1
+    } else {
+        top_k
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 8), top_k + 1, 2])
+        .grid([div_ceil(n, 8), grid_y, 2])
         .block([128, 1, 1])
         .arg_ptr(input)
         .arg_ptr(gate_weight_ptrs)
@@ -652,8 +657,13 @@ pub fn moe_expert_silu_down_shared_fp8(
     top_k: u32,
     stream: u64,
 ) -> Result<()> {
+    let grid_y = if sh_down.weight.0 != 0 {
+        top_k + 1
+    } else {
+        top_k
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 8), top_k + 1, 1])
+        .grid([div_ceil(n, 8), grid_y, 1])
         .block([128, 1, 1])
         .arg_ptr(gate_out)
         .arg_ptr(up_out)

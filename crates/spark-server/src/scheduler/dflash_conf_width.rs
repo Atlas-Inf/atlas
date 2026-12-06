@@ -24,6 +24,12 @@
 //! Verification is exact at any width, so only the rows per step change.
 //! The drafter has already run; the cut rows are simply never launched.
 //!
+//! Where a batch may hold dead rows (the chain, and the pair under
+//! `ATLAS_GLM_PAIR_LIVE_WIDTHS`: `dflash_width::LiveLane`) each owner
+//! verifies its own number of drafts instead, admitted best survival first
+//! while the step's expected tokens per millisecond grow
+//! ([`Policy::choose_live`], [`Policy::choose_live_pair`]).
+//!
 //! The table cannot drift: every cell decays each verify of its kind back
 //! towards its confidence bin's rate over all depths (the first draft is
 //! verified at any confidence, so every bin stays observed), and every
@@ -195,21 +201,29 @@ pub(crate) const DEFAULT_PARAMS: Params = Params {
 /// (3..=8 rows; 5.3 ms of each row is MoE), four owners 109.8 ms + 3.2 ms an
 /// owner-row (16..=32 rows). Two and three owners interpolate; more than four
 /// keep four's per-row cost. A lone owner's 2-row verify takes the slower
-/// path the 2026-09-28 sweep measured (10.3 ms over its 3-row one); a batch
+/// fused path the 2026-09-28 sweep measured (10.3 ms over its 3-row one),
+/// except on the pair under expert TP, where it stays on the row line
+/// (`dflash_width::lone_two_on_row_line`). A batch
 /// past the 32-row verify budget never runs. Only differences between widths
 /// at one owner count decide a width. On the TP4 chain the chain's measured
 /// costs price the rows (`dflash_width::chain_step_ms`).
 pub(super) fn step_ms(owners: usize, rows: usize) -> f32 {
-    use super::dflash_width::{LONE_TWO_ROWS_MS, chain_step_ms, on_chain};
+    use super::dflash_width::{chain_step_ms, lone_two_on_row_line, on_chain};
     if on_chain() {
         return chain_step_ms(owners, rows);
     }
+    pair_step_ms(owners, rows, lone_two_on_row_line())
+}
+
+/// [`step_ms`] off the chain; `row_line` is
+/// `dflash_width::lone_two_on_row_line`.
+fn pair_step_ms(owners: usize, rows: usize, row_line: bool) -> f32 {
     let owners = owners.max(1);
     if owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET {
         return f32::INFINITY;
     }
-    if owners == 1 && rows == 2 {
-        return step_ms(1, 3) + LONE_TWO_ROWS_MS;
+    if owners == 1 && rows == 2 && !row_line {
+        return pair_step_ms(1, 3, row_line) + super::dflash_width::LONE_TWO_ROWS_MS;
     }
     let t = (owners - 1) as f32 / 3.0;
     let base = 44.4 + (109.8 - 44.4) * t;
@@ -298,7 +312,31 @@ impl Policy {
         max: usize,
         params: Params,
     ) -> Option<(usize, Vec<usize>)> {
-        use super::dflash_width::chain_step_ms_live;
+        self.choose_live_at(owners, max, params, super::dflash_width::chain_step_ms_live)
+    }
+
+    /// [`Self::choose_live`] on the pair (`ATLAS_GLM_PAIR_LIVE_WIDTHS`): the
+    /// same rule at the pair's step costs
+    /// (`dflash_pair_live::step_ms_live`).
+    pub(crate) fn choose_live_pair<'a>(
+        &mut self,
+        owners: impl ExactSizeIterator<Item = &'a [f32]> + Clone,
+        max: usize,
+        params: Params,
+    ) -> Option<(usize, Vec<usize>)> {
+        self.choose_live_at(owners, max, params, super::dflash_pair_live::step_ms_live)
+    }
+
+    /// [`Self::choose_live`] with the step cost supplied:
+    /// `step_ms_live(owners, rows, live)` is the step's milliseconds for
+    /// `owners` owners of `rows` rows each, `live` of those rows live.
+    fn choose_live_at<'a>(
+        &mut self,
+        owners: impl ExactSizeIterator<Item = &'a [f32]> + Clone,
+        max: usize,
+        params: Params,
+        step_ms_live: fn(usize, usize, usize) -> f32,
+    ) -> Option<(usize, Vec<usize>)> {
         let max = max.min(MAX_DRAFTS);
         let n = owners.len();
         if self.probe(owners.clone(), max, params)? {
@@ -317,7 +355,7 @@ impl Policy {
         let rate = |counts: &[usize], expected: f32| {
             let width = counts.iter().copied().max().unwrap_or(1);
             let live = counts.iter().sum::<usize>() + n;
-            expected / chain_step_ms_live(n, width + 1, live)
+            expected / step_ms_live(n, width + 1, live)
         };
         let mut best = (rate(&counts, expected), counts.clone());
         for (o, d) in slots {
@@ -382,15 +420,21 @@ pub(crate) fn choose<'a>(
     policy().choose(owners, max, params())
 }
 
-/// [`Policy::choose_live`] on the serving policy; `None` with the rule off.
+/// [`Policy::choose_live`] (or, on the pair, [`Policy::choose_live_pair`])
+/// on the serving policy; `None` with the rule off.
 pub(crate) fn choose_live<'a>(
     owners: impl ExactSizeIterator<Item = &'a [f32]> + Clone,
     max: usize,
+    lane: super::dflash_width::LiveLane,
 ) -> Option<(usize, Vec<usize>)> {
+    use super::dflash_width::LiveLane;
     if !enabled() {
         return None;
     }
-    policy().choose_live(owners, max, params())
+    match lane {
+        LiveLane::Chain => policy().choose_live(owners, max, params()),
+        LiveLane::Pair => policy().choose_live_pair(owners, max, params()),
+    }
 }
 
 /// Feed one owner's verify outcome to the calibration (`conf` is the

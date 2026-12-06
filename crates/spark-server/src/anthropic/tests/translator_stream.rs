@@ -78,6 +78,22 @@ fn text_stream_framing() {
 }
 
 #[test]
+fn final_usage_excludes_cache_reads_from_input_tokens() {
+    let evs = drive(vec![StreamDelta::Finish {
+        reason: FinishReason::Stop,
+        usage: Usage {
+            cached_prompt_tokens: 3,
+            ..usage(10, 1)
+        },
+        token_ids: Vec::new(),
+        guard_stop: None,
+    }]);
+    let delta = evs.iter().find(|e| e.event == "message_delta").unwrap();
+    assert_eq!(delta.data["usage"]["input_tokens"], 7);
+    assert_eq!(delta.data["usage"]["cache_read_input_tokens"], 3);
+}
+
+#[test]
 fn thinking_then_text_framing() {
     let evs = drive(vec![
         StreamDelta::Reasoning {
@@ -153,6 +169,139 @@ fn tool_call_stream_framing() {
     assert_eq!(evs[2].data["delta"]["type"], "input_json_delta");
     assert_eq!(evs[2].data["delta"]["partial_json"], "{\"city\":\"SF\"}");
     assert_eq!(evs[4].data["delta"]["stop_reason"], "tool_use");
+}
+
+#[test]
+fn stream_error_is_not_reported_as_success() {
+    for (code, upstream_type, expected_type, message) in [
+        (500, "server_error", "api_error", "GPU unavailable"),
+        (
+            400,
+            "invalid_request_error",
+            "invalid_request_error",
+            "Image too large",
+        ),
+    ] {
+        let evs = drive(vec![StreamDelta::Error {
+            message: serde_json::json!({
+                "error": {"type": upstream_type, "code": code, "message": message}
+            })
+            .to_string(),
+        }]);
+        assert_eq!(names(&evs), ["error"]);
+        assert_eq!(
+            evs[0].data,
+            serde_json::json!({
+                "type": "error",
+                "error": {"type": expected_type, "message": message}
+            })
+        );
+    }
+}
+
+#[test]
+fn stream_error_interrupts_an_open_block() {
+    let evs = drive(vec![
+        StreamDelta::ToolCallStart {
+            index: 0,
+            id: "call_1".into(),
+            name: "get_weather".into(),
+        },
+        StreamDelta::ToolCallArgs {
+            index: 0,
+            fragment: "{\"city\":".into(),
+            token_ids: Vec::new(),
+        },
+        StreamDelta::Error {
+            message: "GPU unavailable".into(),
+        },
+        StreamDelta::Finish {
+            reason: FinishReason::Stop,
+            usage: usage(3, 1),
+            token_ids: Vec::new(),
+            guard_stop: None,
+        },
+    ]);
+    assert_eq!(
+        names(&evs),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "error"
+        ]
+    );
+    assert_eq!(evs[3].data["error"]["type"], "api_error");
+    assert_eq!(evs[3].data["error"]["message"], "GPU unavailable");
+}
+
+#[tokio::test]
+async fn stream_error_closes_the_sse_body() {
+    use futures::StreamExt;
+
+    let deltas = futures::stream::iter([StreamDelta::Error {
+        message: "GPU unavailable".into(),
+    }])
+    .chain(futures::stream::pending());
+    let response = super::super::handlers_stream::anthropic_sse_from_deltas(
+        Box::pin(deltas),
+        "m".into(),
+        None,
+    );
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        axum::body::to_bytes(response.into_body(), 1024),
+    )
+    .await
+    .expect("error must close the SSE body without waiting for upstream EOF")
+    .unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    let data = body
+        .strip_prefix("event: error\ndata: ")
+        .and_then(|data| data.strip_suffix("\n\n"))
+        .expect("a single error SSE frame");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(data).unwrap(),
+        serde_json::json!({
+            "type": "error",
+            "error": {"type": "api_error", "message": "GPU unavailable"}
+        })
+    );
+}
+
+#[test]
+fn stream_refusal_sets_stop_reason_without_repeating_text() {
+    let refusal = "I cannot help with that request.";
+    let text = format!("{refusal} Here is a safe alternative.");
+    let evs = drive(vec![
+        StreamDelta::Content {
+            text: text.clone(),
+            token_ids: Vec::new(),
+        },
+        StreamDelta::Refusal {
+            text: refusal.into(),
+        },
+        StreamDelta::Finish {
+            reason: FinishReason::Stop,
+            usage: usage(3, 12),
+            token_ids: Vec::new(),
+            guard_stop: None,
+        },
+    ]);
+    assert_eq!(
+        names(&evs),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+    assert_eq!(evs[2].data["delta"]["text"], text);
+    assert_eq!(evs[4].data["delta"]["stop_reason"], "refusal");
+    assert_eq!(evs[4].data["usage"]["output_tokens"], 12);
 }
 
 #[test]

@@ -215,6 +215,16 @@ impl MtpHead {
             }
         };
 
+        let moe_bf16_fused = Self::bf16_fused_moe(
+            gpu,
+            quant,
+            lightning,
+            inter,
+            shared_inter,
+            moe_experts_generic.as_deref(),
+            moe_shared_generic.as_ref(),
+        )?;
+
         // MTP KV cache: 1 attention layer. The FP8 KV path hard-codes
         // k_scale=v_scale=1.0, which on Qwen3.6-A3B (large deep-layer K/V
         // magnitudes) collapsed the single MTP attention layer's output to a
@@ -417,8 +427,14 @@ impl MtpHead {
             bf16_concat_rows_k: crate::layers::try_kernel(gpu, "residual_add", "bf16_concat_rows"),
             batched_embed_k: crate::layers::try_kernel(gpu, "embed_from_argmax", "batched_embed"),
             argmax_k: gpu.kernel("argmax", "argmax_bf16")?,
+            fast_argmax: super::bf16_fused_moe::resolve_fast_argmax(gpu),
             embed_from_argmax_k: gpu.kernel("embed_from_argmax", "embed_from_argmax")?,
-            draft_token_id_dev: gpu.alloc(4)?,
+            // Slot 0: the deferred draft token; slots 1..=4: the propose
+            // graph's per-draft chain ids.
+            draft_token_id_dev: gpu.alloc(4 * 5)?,
+            chain_slot: std::sync::atomic::AtomicU32::new(0),
+            chain_embed_ready: std::sync::atomic::AtomicBool::new(false),
+            propose_graphs: super::propose_graph::ProposeGraphs::new(),
             last_conf_bits: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             dense_gemv_k,
             dense_gemv_fp8w_k,
@@ -429,6 +445,7 @@ impl MtpHead {
             moe_weighted_sum_blend_k,
             lightning,
             shared_inter: shared_inter as u32,
+            moe_bf16_fused,
             relu2_k: crate::layers::try_kernel(gpu, "relu2", "relu_squared_inplace"),
             // Batched BF16 GEMM for drafter prefill; 0-handle when the
             // target's kernel set lacks it (prefill then no-ops).

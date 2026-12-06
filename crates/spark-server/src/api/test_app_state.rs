@@ -50,11 +50,13 @@ pub(crate) fn app_state(tokenizer: crate::tokenizer::ChatTokenizer) -> AppState 
         sampling_presets: Default::default(),
         tool_call_start_token_id: None,
         glm_tool_boundary: None,
+        inkling_markers: None,
         auto_compact_threshold: None,
         request_timeout: 0,
         effective_context: 0,
         behavior: Default::default(),
         disable_thinking: false,
+        thinking_off_budget: None,
         default_thinking: Default::default(),
         default_reasoning_effort: None,
         response_store: crate::response_store::ResponseStore::with_config(

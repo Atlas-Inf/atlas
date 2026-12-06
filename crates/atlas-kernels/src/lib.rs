@@ -64,6 +64,20 @@ pub const TARGET_CLOSURES: &str = match option_env!("ATLAS_TARGET_CLOSURES") {
     None => "{}",
 };
 
+/// The `hardware/model/quant` targets this build resolved, comma-separated;
+/// empty when it compiled nothing. [`TARGET_CLOSURES`] attests each of them.
+pub const TARGETS_RESOLVED: &str = match option_env!("ATLAS_TARGETS_RESOLVED") {
+    Some(keys) => keys,
+    None => "",
+};
+
+/// The `ATLAS_TARGET_MODEL` the build resolved its targets from: `*` (the
+/// default) is every model in the tree, anything else a one-model build.
+pub const TARGET_MODEL_SPEC: &str = match option_env!("ATLAS_TARGET_MODEL_SPEC") {
+    Some(spec) => spec,
+    None => "*",
+};
+
 // ═══════════════════════════════════════════════════════════════════
 // Target-aware PTX grouping
 // ═══════════════════════════════════════════════════════════════════
@@ -406,6 +420,11 @@ pub struct ModelBehavior {
     /// a tool-describing system prompt cannot make the model answer with
     /// literal markup nobody can execute. Default `true`; `--reference-mode` skips it.
     pub ban_tool_call_without_tools: bool,
+    /// Speculation runs inside thinking, as under `ATLAS_MTP_SPEC_THINK`, for
+    /// a model whose reasoning was always speculated (Inkling 2: its blocks
+    /// gave the scheduler no thinking span until budget forcing). Default
+    /// `false`.
+    pub spec_think: bool,
 }
 
 /// The server's thinking ceiling for a `max_thinking_budget`: 0 means none,

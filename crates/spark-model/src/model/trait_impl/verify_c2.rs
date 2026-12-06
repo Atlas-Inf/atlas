@@ -80,11 +80,12 @@ impl TransformerModel {
         let meta_base = self.buffers.scratch().offset(32768);
         let max_blocks = self.max_blocks_per_seq;
 
+        let first_position = self.decode_position(seq);
         let positions = [
-            seq.seq_len as u32,
-            (seq.seq_len + 1) as u32,
-            (seq.seq_len + 2) as u32,
-            (seq.seq_len + 3) as u32,
+            first_position,
+            first_position + 1,
+            first_position + 2,
+            first_position + 3,
         ];
         // SAFETY: `positions` is the 4-element `[u32; _]` literal directly
         // above (one entry per K=4 verify row), size 4 * 4 = 16 — exactly the
@@ -186,7 +187,10 @@ impl TransformerModel {
         // failed with "decode at pos 34 but 26 tokens ingested". `decode_a`
         // and `decode_a2` already apply this veto; the verify paths never did,
         // because on this model they used to refuse before reaching a graph.
-        let layer_veto = self.layers.iter().any(|l| l.decode_graph_unsupported());
+        let layer_veto = self
+            .layers
+            .iter()
+            .any(|l| l.batched_decode_graph_unsupported());
         let use_graphs =
             self.comm.is_none() && !hss_engaged && !lora_eager && !k4_diag && !layer_veto;
         let verify_profile = std::env::var("ATLAS_GLM_VERIFY_PROFILE").ok().as_deref() == Some("1")
@@ -295,7 +299,7 @@ impl TransformerModel {
                 };
 
                 if layer_type == LayerType::FullAttention {
-                    if hss_engaged {
+                    if hss_engaged || self.config.model_type == "bailing_moe_v3_vl" {
                         // HSS path: decode_multi_seq's paged-decode kernel
                         // reads K/V from HBM only, missing the long-context
                         // history on disk. Fall back to decode_batched
@@ -438,14 +442,7 @@ impl TransformerModel {
             for t in 0..k {
                 let logits_t = self.buffers.logits().offset(t * vocab * bf16);
                 let out_t = argmax_out.offset(t * 4);
-                ops::argmax_bf16(
-                    self.gpu.as_ref(),
-                    self.argmax_kernel,
-                    logits_t,
-                    out_t,
-                    vocab as u32,
-                    stream,
-                )?;
+                self.verify_argmax_row(logits_t, out_t, vocab as u32, stream)?;
             }
 
             if k4_diag && let Err(e) = self.gpu.synchronize(stream) {

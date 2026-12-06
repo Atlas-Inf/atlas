@@ -146,6 +146,9 @@ mod glm_sparse_prefill_tc;
 #[cfg(atlas_hip)]
 #[path = "ops/hip_fp8_blas.rs"]
 mod hip_fp8_blas;
+#[cfg(atlas_scale)]
+#[path = "ops/hip_w8a16_small_m.rs"]
+mod hip_w8a16_small_m;
 pub use glm_router_bn4::glm_router_bn4;
 #[path = "ops/hyper_connection.rs"]
 mod hyper_connection;
@@ -160,10 +163,12 @@ mod kda;
 mod kda_commit_tests;
 #[path = "ops/kda_indexed.rs"]
 mod kda_indexed;
+#[path = "ops/ling.rs"]
+mod ling;
 // Raw-GEMM plumbing for the lowrank path, split for the 500-LoC cap.
 #[path = "ops/hyper_connection_lowrank_gemm.rs"]
 mod hyper_connection_lowrank_gemm;
-pub(crate) use hyper_connection_lowrank_gemm::hc_fast;
+pub(crate) use hyper_connection_lowrank_gemm::{fp8_mhc_enabled, hc_fast};
 #[path = "ops/hyper_connection_lowrank_prefill.rs"]
 mod hyper_connection_lowrank_prefill;
 pub(crate) use hyper_connection_lowrank_prefill::HC_PREFILL_SLAB;
@@ -175,6 +180,8 @@ pub(crate) use hyper_connection_lowrank_mma::{hc_mma, hc_stage_fit};
 mod hyper_connection_lowrank_mma_tests;
 #[path = "ops/hyper_connection_lowrank_split.rs"]
 mod hyper_connection_lowrank_split;
+#[path = "ops/hyper_connection_lowrank_vec.rs"]
+mod hyper_connection_lowrank_vec;
 // GPU parity test, so it needs the cuda backend to compile at all. Gated on
 // the feature and not just `test`, so `--features metal` can still build and
 // RUN this crate's ordinary unit tests — which is the only way they get
@@ -279,6 +286,8 @@ pub mod qwen4exp_prefill;
 pub mod qwen4exp_prefill_hc;
 #[path = "ops/qwen4exp_prefill_seam.rs"]
 pub mod qwen4exp_prefill_seam;
+#[path = "ops/qwen4exp_qsa_lean.rs"]
+pub mod qwen4exp_qsa_lean;
 #[path = "ops/qwen4exp_rowinv.rs"]
 pub mod qwen4exp_rowinv;
 #[path = "ops/qwen4exp_w4_rows.rs"]
@@ -294,6 +303,8 @@ mod tree_verify;
 // Shared harness for the oracle-parity tests, split for the 500-LoC cap.
 #[path = "ops/dflash2_selector_build.rs"]
 mod dflash2_selector_build;
+#[path = "ops/fast_argmax.rs"]
+mod fast_argmax;
 #[cfg(test)]
 #[path = "ops/grammar_bitmask_tests.rs"]
 mod grammar_bitmask_tests;
@@ -354,6 +365,7 @@ pub use dp4a::*;
 pub use embeddings::*;
 pub use exl3_coopmk::*;
 pub use exl3_ops::*;
+pub use fast_argmax::*;
 pub use fp8_gemv_batch::*;
 pub use fp8_gemv_rows::*;
 pub use fp8_moe::*;
@@ -391,6 +403,10 @@ pub use kv_cache::*;
 pub use kv_cache_fp8k::*;
 pub use kv_cache_glm::*;
 pub use kv_cache_turbok::*;
+pub(crate) use ling::{
+    dense_gemv_bf16_fp32out, ling_fp8_gate_up_shared, ling_grouped_top8, ling_grouped_top8_rows,
+    ling_silu_down_shared_fp8, ling_silu_mul_bf16, ling_silu_mul_quant_fp8, ling_weighted_sum,
+};
 pub use marlin_nvfp4::*;
 pub use marlin_nvfp4_pack::marlin_pack_nvfp4;
 pub use model_levers::{

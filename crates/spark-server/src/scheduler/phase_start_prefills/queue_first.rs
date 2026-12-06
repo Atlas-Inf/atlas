@@ -41,7 +41,11 @@ use super::FirstChunk;
 /// (co-dispatch, VARLEN, always-mixed fuse, multi-prompt prefill) takes it;
 /// `queue_lever`: `ATLAS_PREFILL_QUEUE_FIRST_CHUNK`; `in_flight`: a prefill is
 /// in `prefilling` ahead of it, admitted this tick or before; `one_chunk`:
-/// the whole prompt fits its first chunk.
+/// the whole prompt fits its first chunk; `yields`: sequences are decoding
+/// and prefill passes yield to them (`ATLAS_GLM_PREFILL_YIELD_MS`), which
+/// only a chunk the continue phase runs can do, so the chunk queues whatever
+/// its length.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn first_chunk(
     defer: bool,
     queue_lever: bool,
@@ -50,10 +54,17 @@ pub(super) fn first_chunk(
     vision: bool,
     beams: bool,
     one_chunk: bool,
+    yields: bool,
 ) -> FirstChunk {
+    // `ATLAS_PREFILL_QUEUE_FIRST_CHUNK=1` queues multi-chunk arrivals behind
+    // any prefill in flight on BOTH multi-rank and single-GPU worlds so a new
+    // prompt's first chunk does not jump ahead of an almost-finished tail (e.g.
+    // 4x18K staggered C4 on 27B TP=1). Layer-yield queuing stays multi-rank.
+    let queue_explicit = queue_lever && in_flight && !one_chunk;
+    let queue_yield = yields && multi_rank;
     if defer {
         FirstChunk::Defer
-    } else if queue_lever && multi_rank && in_flight && !vision && !beams && !one_chunk {
+    } else if (queue_explicit || queue_yield) && !vision && !beams {
         FirstChunk::Queue
     } else {
         FirstChunk::Inline
@@ -68,18 +79,18 @@ mod tests {
     /// than one chunk.
     fn decide(flags: (bool, bool, bool, bool, bool, bool)) -> FirstChunk {
         let (defer, lever, ep, in_flight, vision, beams) = flags;
-        first_chunk(defer, lever, ep, in_flight, vision, beams, false)
+        first_chunk(defer, lever, ep, in_flight, vision, beams, false, false)
     }
 
     #[test]
     fn a_prompt_that_fits_one_chunk_runs_at_admission() {
         assert_eq!(
-            first_chunk(false, true, true, true, false, false, true),
+            first_chunk(false, true, true, true, false, false, true, false),
             FirstChunk::Inline
         );
         // A deferral still takes it.
         assert_eq!(
-            first_chunk(true, true, true, true, false, false, true),
+            first_chunk(true, true, true, true, false, false, true, false),
             FirstChunk::Defer
         );
     }
@@ -127,10 +138,10 @@ mod tests {
     }
 
     #[test]
-    fn one_gpu_image_prompts_and_beams_keep_the_inline_chunk() {
+    fn one_gpu_explicit_queue_queues_while_image_prompts_and_beams_keep_inline() {
         assert_eq!(
             decide((false, true, false, true, false, false)),
-            FirstChunk::Inline
+            FirstChunk::Queue
         );
         assert_eq!(
             decide((false, true, true, true, true, false)),
@@ -139,6 +150,37 @@ mod tests {
         assert_eq!(
             decide((false, true, true, true, false, true)),
             FirstChunk::Inline
+        );
+    }
+
+    /// With passes yielding to decoders a prompt of any length queues, with
+    /// or without the queue lever or a prefill in flight; image prompts,
+    /// beams, one GPU and deferrals are as before.
+    #[test]
+    fn a_prompt_admitted_beside_decoders_queues_when_passes_yield() {
+        for one_chunk in [false, true] {
+            for (lever, in_flight) in [(false, false), (true, true)] {
+                assert_eq!(
+                    first_chunk(false, lever, true, in_flight, false, false, one_chunk, true),
+                    FirstChunk::Queue
+                );
+            }
+        }
+        assert_eq!(
+            first_chunk(false, false, false, false, false, false, false, true),
+            FirstChunk::Inline
+        );
+        assert_eq!(
+            first_chunk(false, false, true, false, true, false, false, true),
+            FirstChunk::Inline
+        );
+        assert_eq!(
+            first_chunk(false, false, true, false, false, true, false, true),
+            FirstChunk::Inline
+        );
+        assert_eq!(
+            first_chunk(true, false, true, false, false, false, false, true),
+            FirstChunk::Defer
         );
     }
 }

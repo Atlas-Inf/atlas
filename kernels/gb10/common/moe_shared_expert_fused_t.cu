@@ -511,6 +511,71 @@ __device__ __forceinline__ void gate_up_shared_t_impl_smem(
     const unsigned int lane = threadIdx.x;
     const unsigned int ns0 = blockIdx.x * blockDim.x;
     const bool valid = (n < N);
+#if defined(__HIP_PLATFORM_AMD__)
+    // gfx1151: transposed tile s_pkT[n][k_half] + A staged in LDS, so each lane
+    // reads 8 k_half bytes per LDS load and decodes each 8-k_half scale once.
+    // Per-output FMA order over k_half is unchanged (kbench: bit-identical, 1.35x).
+    if constexpr (GS_R == 16 && GS_S == 16 && E8M0_R == E8M0_S) {
+        constexpr unsigned int KP = TILE_KH + 4u;
+        __shared__ float t_lut[16];
+        if (lane < 16) t_lut[lane] = E2M1_LUT_T[lane];
+        __shared__ __align__(16) unsigned char s_pkT[2][32 * KP];
+        __shared__ unsigned char s_scT[2][32 * (TILE_KH / 8)];
+        __shared__ float s_a[2][TILE_KH * 2];
+        __syncthreads();
+        const unsigned int r = lane / 2u, off = (lane % 2u) * 16u;
+        auto stage_t = [&](unsigned int tg, unsigned int buf) {
+            const unsigned int r0 = tg * TILE_KH;
+            _Pragma("unroll")
+            for (unsigned int w = 0; w < TILE_KH / 16u; w++) {
+                const unsigned int rr = r + w * 16u;
+                const uint4 v = *(const uint4*)&B_packed[(unsigned long long)(r0 + rr) * N + ns0 + off];
+                const unsigned char* vb = (const unsigned char*)&v;
+                _Pragma("unroll")
+                for (int j = 0; j < 16; j++) s_pkT[buf][(off + j) * KP + rr] = vb[j];
+            }
+            const unsigned int ng = TILE_KH / 8u;
+            if (lane < ng * 2u) {
+                const unsigned int sg = lane / 2u, off2 = (lane % 2u) * 16u;
+                const uint4 v = *(const uint4*)&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + off2];
+                const unsigned char* vb = (const unsigned char*)&v;
+                _Pragma("unroll")
+                for (int j = 0; j < 16; j++) s_scT[buf][(off2 + j) * ng + sg] = vb[j];
+            }
+            _Pragma("unroll")
+            for (unsigned int q = 0; q < (TILE_KH * 2u) / 32u; q++)
+                s_a[buf][lane + 32u * q] = __bfloat162float(A[r0 * 2u + lane + 32u * q]);
+        };
+        float acc = 0.0f;
+        const unsigned int ntg = (K / 2u) / TILE_KH;
+        stage_t(0, 0);
+        for (unsigned int tg = 0; tg < ntg; tg++) {
+            __syncthreads();
+            if (tg + 1u < ntg) stage_t(tg + 1u, (tg + 1u) & 1u);
+            const unsigned int buf = tg & 1u;
+            if (valid) {
+                _Pragma("unroll 2")
+                for (unsigned int g8 = 0; g8 < TILE_KH / 8u; g8++) {
+                    const float sc = mx_block_scale<E8M0_R>(s_scT[buf][lane * (TILE_KH / 8u) + g8], s2);
+                    const uint2 w8 = *(const uint2*)&s_pkT[buf][lane * KP + g8 * 8u];
+                    const unsigned int wd[2] = {w8.x, w8.y};
+                    _Pragma("unroll")
+                    for (unsigned int j = 0; j < 8; j++) {
+                        const unsigned int rr = g8 * 8u + j;
+                        const unsigned char byte = (unsigned char)(wd[j >> 2] >> ((j & 3) * 8));
+                        const float a_lo = s_a[buf][rr * 2], a_hi = s_a[buf][rr * 2 + 1];
+                        acc += a_lo * (t_lut[byte & 0xFu] * sc) + a_hi * (t_lut[(byte >> 4) & 0xFu] * sc);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (!valid) return;
+        if (is_shared) C[n] = __float2bfloat16(acc);
+        else C[(unsigned long long)expert_slot * N + n] = __float2bfloat16(acc);
+        return;
+    }
+#endif
     __shared__ float s_lut[16];
     if (lane < 16) s_lut[lane] = E2M1_LUT_T[lane];
     __shared__ unsigned char s_pk[2][TILE_KH * TILE_STRIDE];
@@ -617,6 +682,65 @@ __device__ __forceinline__ void silu_down_shared_t_impl_smem(
         float uf = __bfloat162float(u_ptr[i]);
         s_act[i] = (gf / (1.0f + __expf(-gf))) * uf;
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    // gfx1151: transposed tile, same as gate_up above (kbench: bit-identical, 1.66x).
+    if constexpr (GS_R == 16 && GS_S == 16 && E8M0_R == E8M0_S) {
+        constexpr unsigned int KP = TILE_KH + 4u;
+        __shared__ float t_lut[16];
+        if (lane < 16) t_lut[lane] = E2M1_LUT_T[lane];
+        __shared__ __align__(16) unsigned char s_pkT[2][32 * KP];
+        __shared__ unsigned char s_scT[2][32 * (TILE_KH / 8)];
+        __syncthreads();
+        const unsigned int r = lane / 2u, off = (lane % 2u) * 16u;
+        auto stage_t = [&](unsigned int tg, unsigned int buf) {
+            const unsigned int r0 = tg * TILE_KH;
+            _Pragma("unroll")
+            for (unsigned int w = 0; w < TILE_KH / 16u; w++) {
+                const unsigned int rr = r + w * 16u;
+                const uint4 v = *(const uint4*)&B_packed[(unsigned long long)(r0 + rr) * N + ns0 + off];
+                const unsigned char* vb = (const unsigned char*)&v;
+                _Pragma("unroll")
+                for (int j = 0; j < 16; j++) s_pkT[buf][(off + j) * KP + rr] = vb[j];
+            }
+            const unsigned int ng = TILE_KH / 8u;
+            if (lane < ng * 2u) {
+                const unsigned int sg = lane / 2u, off2 = (lane % 2u) * 16u;
+                const uint4 v = *(const uint4*)&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + off2];
+                const unsigned char* vb = (const unsigned char*)&v;
+                _Pragma("unroll")
+                for (int j = 0; j < 16; j++) s_scT[buf][(off2 + j) * ng + sg] = vb[j];
+            }
+        };
+        float acc = 0.0f;
+        const unsigned int ntg = (K / 2u) / TILE_KH;
+        stage_t(0, 0);
+        for (unsigned int tg = 0; tg < ntg; tg++) {
+            __syncthreads();
+            if (tg + 1u < ntg) stage_t(tg + 1u, (tg + 1u) & 1u);
+            const unsigned int buf = tg & 1u;
+            if (valid) {
+                _Pragma("unroll 2")
+                for (unsigned int g8 = 0; g8 < TILE_KH / 8u; g8++) {
+                    const float sc = mx_block_scale<E8M0_R>(s_scT[buf][lane * (TILE_KH / 8u) + g8], s2);
+                    const uint2 w8 = *(const uint2*)&s_pkT[buf][lane * KP + g8 * 8u];
+                    const unsigned int wd[2] = {w8.x, w8.y};
+                    _Pragma("unroll")
+                    for (unsigned int j = 0; j < 8; j++) {
+                        const unsigned int k_half = tg * TILE_KH + g8 * 8u + j;
+                        const unsigned char byte = (unsigned char)(wd[j >> 2] >> ((j & 3) * 8));
+                        acc += s_act[k_half * 2] * (t_lut[byte & 0xFu] * sc)
+                             + s_act[k_half * 2 + 1] * (t_lut[(byte >> 4) & 0xFu] * sc);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (!valid) return;
+        if (is_shared) sh_down_out[n] = __float2bfloat16(acc);
+        else C[(unsigned long long)expert_slot * N + n] = __float2bfloat16(acc);
+        return;
+    }
+#endif
     __shared__ float s_lut[16];
     if (lane < 16) s_lut[lane] = E2M1_LUT_T[lane];
     __shared__ unsigned char s_pk[2][TILE_KH * TILE_STRIDE];
@@ -688,6 +812,49 @@ extern "C" __global__ void moe_expert_union_t(
     unsigned int* __restrict__ u_count,
     unsigned int K, unsigned int top_k
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // gfx1151: the serial fill below re-reads u_experts from global memory inside lane 0's
+    // compare loop (~K*top_k x U dependent loads) and cost 97-142 us a call (2.5% of Flash-Next
+    // C8 decode). Same result in parallel: ids in LDS, each slot finds its first occurrence, a
+    // prefix over the first-occurrence flags numbers the unique ids in the serial loop's order,
+    // then a parallel scatter. Byte-identical outputs (kbench: 140 routings, 142 -> 13 us).
+    constexpr unsigned int UNION_MAX = 256u;
+    const unsigned int n = K * top_k;
+    if (n <= UNION_MAX) {
+        const unsigned int lane = threadIdx.x, nt = blockDim.x;
+        __shared__ unsigned int s_id[UNION_MAX], s_fi[UNION_MAX], s_pref[UNION_MAX], s_mask[UNION_MAX];
+        __shared__ unsigned int s_U;
+        for (unsigned int t = lane; t < n; t += nt) s_id[t] = expert_indices[t];
+        __syncthreads();
+        for (unsigned int t = lane; t < n; t += nt) {
+            const unsigned int id = s_id[t];
+            unsigned int f = t;
+            for (unsigned int q = 0; q < t; q++) if (s_id[q] == id) { f = q; break; }
+            s_fi[t] = f;
+        }
+        __syncthreads();
+        if (lane == 0) {
+            unsigned int U = 0;
+            for (unsigned int t = 0; t < n; t++) { s_pref[t] = U; U += (s_fi[t] == t); }
+            s_U = U; *u_count = U;
+        }
+        __syncthreads();
+        for (unsigned int t = lane; t < n; t += nt) if (s_fi[t] == t) {
+            const unsigned int u = s_pref[t];
+            u_experts[u] = s_id[t]; s_mask[u] = 0;
+            for (unsigned int rr = 0; rr < MOE_MAX_K; rr++) u_rowslot[u * MOE_MAX_K + rr] = 0xFF;
+        }
+        __syncthreads();
+        for (unsigned int t = lane; t < n; t += nt) {
+            const unsigned int u = s_pref[s_fi[t]], r = t / top_k;
+            atomicOr(&s_mask[u], 1u << r);
+            u_rowslot[u * MOE_MAX_K + r] = (unsigned char)(t % top_k);
+        }
+        __syncthreads();
+        for (unsigned int u = lane; u < s_U; u += nt) u_rowmask[u] = s_mask[u];
+        return;
+    }
+#endif
     // Serial fill by lane 0: K*top_k <= 80 slots, trivially cheap on GPU.
     if (threadIdx.x == 0) {
         unsigned int U = 0;
@@ -732,6 +899,17 @@ extern "C" __global__ void moe_expert_union_t(
 #define T_ROWS_TAIL_GUARD(col, N) if ((col) >= (N)) continue;
 #else
 #define T_ROWS_TAIL_GUARD(col, N)
+#endif
+
+// Rows-kernel k tile. gfx1151: 32. At 64 the double-buffered tiles + scales + activations
+// take ~43 KB of LDS a 256-thread block, so one block (8 waves) fits per CU, and with
+// ~80 unique experts these kernels are memory-latency bound (in situ ~120 GB/s). 32 halves
+// the LDS: kbench U=80, cold weights, gate_up r8 1744 -> 1308 us, bit-identical (the per-output
+// sum order over k does not depend on the tile size). gb10 keeps TILE_KH.
+#if defined(__HIP_PLATFORM_AMD__)
+#define ROWS_TKH 32u
+#else
+#define ROWS_TKH TILE_KH
 #endif
 
 template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false>
@@ -789,9 +967,9 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     for (unsigned int c = 0; c < COLS; c++) { col[c] = ns0 + lane + c * BS; vc[c] = col[c] < N; any |= vc[c]; }
     __shared__ float s_lut[16];
     if (lane < 16) s_lut[lane] = E2M1_LUT_T[lane];
-    __shared__ unsigned char s_pk[2][TILE_KH * STRIDE];
-    __shared__ unsigned char s_sc[2][(TILE_KH / 8) * STRIDE];
-    __shared__ __nv_bfloat16 s_a[2][ROWS * TILE_KH * 2];
+    __shared__ unsigned char s_pk[2][ROWS_TKH * STRIDE];
+    __shared__ unsigned char s_sc[2][(ROWS_TKH / 8) * STRIDE];
+    __shared__ __nv_bfloat16 s_a[2][ROWS * ROWS_TKH * 2];
     __syncthreads();
 
     unsigned int mask = is_shared ? ((1u << ROWS) - 1u) : u_rowmask[u];
@@ -815,16 +993,16 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     }
 
     auto stage = [&](unsigned int tg, unsigned int buf) {
-        const unsigned int r0 = tg * TILE_KH;
+        const unsigned int r0 = tg * ROWS_TKH;
         _Pragma("unroll")
-        for (unsigned int j = lane; j < TILE_KH * (COLW / 16u); j += BS) {
+        for (unsigned int j = lane; j < ROWS_TKH * (COLW / 16u); j += BS) {
             const unsigned int rr = j / (COLW / 16u);
             const unsigned int cb = (j % (COLW / 16u)) * 16u;
             T_ROWS_TAIL_GUARD(ns0 + cb, N)
             *(uint4*)&s_pk[buf][rr * STRIDE + cb] =
                 *(const uint4*)&B_packed[(unsigned long long)(r0 + rr) * N + ns0 + cb];
         }
-        const unsigned int ng = TILE_KH / 8u;
+        const unsigned int ng = ROWS_TKH / 8u;
         _Pragma("unroll")
         for (unsigned int j = lane; j < ng * (COLW / 16u); j += BS) {
             const unsigned int sg = j / (COLW / 16u);
@@ -834,11 +1012,11 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                 *(const uint4*)&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + cb];
         }
         _Pragma("unroll")
-        for (unsigned int j = lane; j < ROWS * (TILE_KH * 2 / 8u); j += BS) {
-            const unsigned int row = j / (TILE_KH * 2 / 8u);
-            const unsigned int chunk = j % (TILE_KH * 2 / 8u);
-            *(uint4*)&s_a[buf][row * TILE_KH * 2 + chunk * 8] =
-                *(const uint4*)&A[(unsigned long long)row * h + tg * TILE_KH * 2 + chunk * 8];
+        for (unsigned int j = lane; j < ROWS * (ROWS_TKH * 2 / 8u); j += BS) {
+            const unsigned int row = j / (ROWS_TKH * 2 / 8u);
+            const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
+            *(uint4*)&s_a[buf][row * ROWS_TKH * 2 + chunk * 8] =
+                *(const uint4*)&A[(unsigned long long)row * h + tg * ROWS_TKH * 2 + chunk * 8];
         }
     };
 
@@ -847,7 +1025,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     for (unsigned int c = 0; c < COLS; c++)
         _Pragma("unroll")
         for (unsigned int r = 0; r < ROWS; r++) acc[c][r] = 0.0f;
-    const unsigned int ntg = (K / 2u) / TILE_KH;
+    const unsigned int ntg = (K / 2u) / ROWS_TKH;
     stage(0, 0);
     for (unsigned int tg = 0; tg < ntg; tg++) {
         __syncthreads();
@@ -856,11 +1034,11 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
         if (any) {
             if constexpr (VEC) {
                 _Pragma("unroll")
-                for (unsigned int rr4 = 0; rr4 < TILE_KH / 4u; rr4++) {
+                for (unsigned int rr4 = 0; rr4 < ROWS_TKH / 4u; rr4++) {
                     __nv_bfloat16 av[ROWS][8];
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++)
-                        *(uint4*)&av[r][0] = *(const uint4*)&s_a[buf][r * TILE_KH * 2 + rr4 * 8];
+                        *(uint4*)&av[r][0] = *(const uint4*)&s_a[buf][r * ROWS_TKH * 2 + rr4 * 8];
                     _Pragma("unroll")
                     for (unsigned int j = 0; j < 4; j++) {
                         const unsigned int rr = rr4 * 4 + j;
@@ -884,7 +1062,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                 }
             } else {
                 _Pragma("unroll 8")
-                for (unsigned int rr = 0; rr < TILE_KH; rr++) {
+                for (unsigned int rr = 0; rr < ROWS_TKH; rr++) {
                     float w_lo[COLS], w_hi[COLS];
                     _Pragma("unroll")
                     for (unsigned int c = 0; c < COLS; c++) {
@@ -895,8 +1073,8 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                     }
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        const float a_lo = __bfloat162float(s_a[buf][r * TILE_KH * 2 + rr * 2]);
-                        const float a_hi = __bfloat162float(s_a[buf][r * TILE_KH * 2 + rr * 2 + 1]);
+                        const float a_lo = __bfloat162float(s_a[buf][r * ROWS_TKH * 2 + rr * 2]);
+                        const float a_hi = __bfloat162float(s_a[buf][r * ROWS_TKH * 2 + rr * 2 + 1]);
                         _Pragma("unroll")
                         for (unsigned int c = 0; c < COLS; c++)
                             acc[c][r] += a_lo * w_lo[c] + a_hi * w_hi[c];
@@ -970,12 +1148,12 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     for (unsigned int c = 0; c < COLS; c++) { col[c] = ns0 + lane + c * BS; vc[c] = col[c] < N; any |= vc[c]; }
     __shared__ float s_lut[16];
     if (lane < 16) s_lut[lane] = E2M1_LUT_T[lane];
-    __shared__ unsigned char s_pk[2][TILE_KH * STRIDE];
-    __shared__ unsigned char s_sc[2][(TILE_KH / 8) * STRIDE];
+    __shared__ unsigned char s_pk[2][ROWS_TKH * STRIDE];
+    __shared__ unsigned char s_sc[2][(ROWS_TKH / 8) * STRIDE];
     // Activation staged per k-tile as fp32, computed once per element per
     // CTA (the single-row kernel's s_act precompute, tiled) instead of per
     // element per column thread. Same bytes budget as the s_g/s_u pair.
-    __shared__ float s_act[2][ROWS * TILE_KH * 2];
+    __shared__ float s_act[2][ROWS * ROWS_TKH * 2];
     __syncthreads();
 
     unsigned int mask = is_shared ? ((1u << ROWS) - 1u) : u_rowmask[u];
@@ -1013,16 +1191,16 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     }
 
     auto stage = [&](unsigned int tg, unsigned int buf) {
-        const unsigned int r0 = tg * TILE_KH;
+        const unsigned int r0 = tg * ROWS_TKH;
         _Pragma("unroll")
-        for (unsigned int j = lane; j < TILE_KH * (COLW / 16u); j += BS) {
+        for (unsigned int j = lane; j < ROWS_TKH * (COLW / 16u); j += BS) {
             const unsigned int rr = j / (COLW / 16u);
             const unsigned int cb = (j % (COLW / 16u)) * 16u;
             T_ROWS_TAIL_GUARD(ns0 + cb, N)
             *(uint4*)&s_pk[buf][rr * STRIDE + cb] =
                 *(const uint4*)&B_packed[(unsigned long long)(r0 + rr) * N + ns0 + cb];
         }
-        const unsigned int ng = TILE_KH / 8u;
+        const unsigned int ng = ROWS_TKH / 8u;
         _Pragma("unroll")
         for (unsigned int j = lane; j < ng * (COLW / 16u); j += BS) {
             const unsigned int sg = j / (COLW / 16u);
@@ -1032,13 +1210,13 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                 *(const uint4*)&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + cb];
         }
         _Pragma("unroll")
-        for (unsigned int j = lane; j < ROWS * (TILE_KH * 2 / 8u); j += BS) {
-            const unsigned int row = j / (TILE_KH * 2 / 8u);
-            const unsigned int chunk = j % (TILE_KH * 2 / 8u);
+        for (unsigned int j = lane; j < ROWS * (ROWS_TKH * 2 / 8u); j += BS) {
+            const unsigned int row = j / (ROWS_TKH * 2 / 8u);
+            const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
             const __nv_bfloat16* g8 =
-                (const __nv_bfloat16*)&g_base[row][tg * TILE_KH * 2 + chunk * 8];
+                (const __nv_bfloat16*)&g_base[row][tg * ROWS_TKH * 2 + chunk * 8];
             const __nv_bfloat16* u8 =
-                (const __nv_bfloat16*)&u_base[row][tg * TILE_KH * 2 + chunk * 8];
+                (const __nv_bfloat16*)&u_base[row][tg * ROWS_TKH * 2 + chunk * 8];
             float a8[8];
             _Pragma("unroll")
             for (unsigned int i = 0; i < 8; i++) {
@@ -1046,9 +1224,9 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                 const float uf = __bfloat162float(u8[i]);
                 a8[i] = (gf / (1.0f + __expf(-gf))) * uf;
             }
-            *(float4*)&s_act[buf][row * TILE_KH * 2 + chunk * 8] =
+            *(float4*)&s_act[buf][row * ROWS_TKH * 2 + chunk * 8] =
                 make_float4(a8[0], a8[1], a8[2], a8[3]);
-            *(float4*)&s_act[buf][row * TILE_KH * 2 + chunk * 8 + 4] =
+            *(float4*)&s_act[buf][row * ROWS_TKH * 2 + chunk * 8 + 4] =
                 make_float4(a8[4], a8[5], a8[6], a8[7]);
         }
     };
@@ -1058,7 +1236,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     for (unsigned int c = 0; c < COLS; c++)
         _Pragma("unroll")
         for (unsigned int r = 0; r < ROWS; r++) acc[c][r] = 0.0f;
-    const unsigned int ntg = (K / 2u) / TILE_KH;
+    const unsigned int ntg = (K / 2u) / ROWS_TKH;
     stage(0, 0);
     for (unsigned int tg = 0; tg < ntg; tg++) {
         __syncthreads();
@@ -1067,12 +1245,12 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
         if (any) {
             if constexpr (VEC) {
                 _Pragma("unroll")
-                for (unsigned int rr4 = 0; rr4 < TILE_KH / 4u; rr4++) {
+                for (unsigned int rr4 = 0; rr4 < ROWS_TKH / 4u; rr4++) {
                     float a8[ROWS][8];
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        *(float4*)&a8[r][0] = *(const float4*)&s_act[buf][r * TILE_KH * 2 + rr4 * 8];
-                        *(float4*)&a8[r][4] = *(const float4*)&s_act[buf][r * TILE_KH * 2 + rr4 * 8 + 4];
+                        *(float4*)&a8[r][0] = *(const float4*)&s_act[buf][r * ROWS_TKH * 2 + rr4 * 8];
+                        *(float4*)&a8[r][4] = *(const float4*)&s_act[buf][r * ROWS_TKH * 2 + rr4 * 8 + 4];
                     }
                     _Pragma("unroll")
                     for (unsigned int j = 0; j < 4; j++) {
@@ -1097,7 +1275,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                 }
             } else {
                 _Pragma("unroll 8")
-                for (unsigned int rr = 0; rr < TILE_KH; rr++) {
+                for (unsigned int rr = 0; rr < ROWS_TKH; rr++) {
                     float w_lo[COLS], w_hi[COLS];
                     _Pragma("unroll")
                     for (unsigned int c = 0; c < COLS; c++) {
@@ -1108,8 +1286,8 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                     }
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        const float act0 = s_act[buf][r * TILE_KH * 2 + rr * 2];
-                        const float act1 = s_act[buf][r * TILE_KH * 2 + rr * 2 + 1];
+                        const float act0 = s_act[buf][r * ROWS_TKH * 2 + rr * 2];
+                        const float act1 = s_act[buf][r * ROWS_TKH * 2 + rr * 2 + 1];
                         _Pragma("unroll")
                         for (unsigned int c = 0; c < COLS; c++)
                             acc[c][r] += act0 * w_lo[c] + act1 * w_hi[c];

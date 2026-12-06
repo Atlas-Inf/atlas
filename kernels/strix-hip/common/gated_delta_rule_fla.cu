@@ -24,8 +24,22 @@
 // acc[e]→C[2e+(lane>>4)][lane&15].
 typedef __bf16 v16bf __attribute__((ext_vector_type(16)));
 typedef float  v8f   __attribute__((ext_vector_type(8)));
+#if defined(__SCALE__)
+typedef short atlas_v16i16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f atlas_wmma_bf16_w32(v16bf a, v16bf b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(atlas_v16i16, a), __builtin_bit_cast(atlas_v16i16, b), c);
+}
+#else
+#define atlas_wmma_bf16_w32(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32((a), (b), (c))
+#endif
 
 #define K_DIM 128
+// +8 halves (+4 floats) of row padding: 128*2 B rows alias every bank (0 mod
+// 128 B), 136*2 B rows stride banks by 16 B — kills the 16-way conflicts.
+#define K_DIMP (K_DIM + 8)
+#define V_DIMP (V_DIM + 8)
+#define CHUNKP (CHUNK + 4)
 #define V_DIM 128
 #define CHUNK 64
 // Floor for the linear gate before log-space cumsum — see the gb10 source;
@@ -174,13 +188,9 @@ gated_delta_rule_recompute_wu(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                #pragma unroll
-                for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)(float)sk[(tr + (lane & 15)) * K_DIM + kb + i];
-                #pragma unroll
-                for (int k = 0; k < 16; k++)
-                    bfrag[k] = (__bf16)(float)sk[(tc + (lane & 15)) * K_DIM + kb + k];
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                __builtin_memcpy(&a, &sk[(tr + (lane & 15)) * K_DIM + kb], 32);
+                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIM + kb], 32);
+                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++)
@@ -281,11 +291,12 @@ gated_delta_rule_recompute_wu(
     }
 }
 
-// ── KERNEL 2: chunk_delta_h_vfused — gb10's cdh_vtile_core<2,1> verbatim ──
+// ── KERNEL 2: chunk_delta_h_vfused — cdh_vtile_core<2,1>, two-pass in-place ──
 // Scalar register-S spine; the only NVIDIA-ism in the original was the warp
 // butterfly, which HIP supports (__shfl_xor_sync; the build's widen pass turns
 // the mask 64-bit — written here already widened for clarity on wave64).
-// smem: W(16K)+K(16K)+U(16K) bf16 single-buffered + decs[(C+1)] = 49,412 B —
+// smem: W32(8K)+U32(8K) bf16 slabs re-staged per half (reused as the 16K Kp
+// in pass 2) + d_f32[64x128](32K) + decs[(C+1)] = 49,412 B — byte-for-byte
 // the launcher's smem_fused formula — under the 64KB cap.
 extern "C" __global__ void __launch_bounds__(256, 1)
 gated_delta_rule_chunk_delta_h_vfused(
@@ -314,10 +325,15 @@ gated_delta_rule_chunk_delta_h_vfused(
     const unsigned int kh = vh / head_repeat;
 
     extern __shared__ char smem_raw_vt[];
-    __nv_bfloat16* Wp = (__nv_bfloat16*)smem_raw_vt;   // [CHUNK*K_DIM]
-    __nv_bfloat16* Kp = Wp + CHUNK * K_DIM;            // [CHUNK*K_DIM]
-    __nv_bfloat16* Up = Kp + CHUNK * K_DIM;            // [CHUNK*V_DIM]
-    float* decs = (float*)(Up + CHUNK * V_DIM);        // [CHUNK+1], [0]=exp(gc_last)
+    // Two-pass in-place spine (bit-identical FP32, zero-spill): W and U are
+    // staged 32 rows at a time into the first 16 KB, which Pass 2 then
+    // reuses as the full 64-row Kp; d_i lives in the 32 KB FP32 slab; decs
+    // trails at 48 KB. Total = smem_fused byte for byte, and Snew is gone.
+    __nv_bfloat16* Wp = (__nv_bfloat16*)smem_raw_vt;   // [32*K_DIM] slab
+    __nv_bfloat16* Up = Wp + 32 * K_DIM;               // [32*V_DIM] slab
+    __nv_bfloat16* Kp = (__nv_bfloat16*)smem_raw_vt;   // [CHUNK*K_DIM], pass 2
+    float* d_f32 = (float*)(Up + 32 * V_DIM);          // [CHUNK*V_DIM]
+    float* decs = d_f32 + CHUNK * V_DIM;               // [CHUNK+1], [0]=exp(gc_last)
 
     float* H = h_state_is_table
         ? ((float* const*)h_state)[b] + (unsigned long long)vh * K_DIM * V_DIM
@@ -339,33 +355,15 @@ gated_delta_rule_chunk_delta_h_vfused(
         __syncthreads();
         const __nv_bfloat16* Wsrc = W_in + base * CHUNK * K_DIM;
         const __nv_bfloat16* Usrc0 = U_in + base * CHUNK * V_DIM;
+        const unsigned int h0 = ce < 32u ? ce : 32u;   // pass-1a row count
 #ifdef GDN_VEC_STAGE
-        // 16-byte staging (same bytes as the element loops below). W/U are chunk-contiguous; K rows are
-        // contiguous along kx, so a row gathers as K_DIM/8 uint4 when the key row base is 16-byte aligned.
-        const bool kvec = ((((unsigned long long)(key_b + kh * k_dim)) & 15ull) == 0) && (qk_stride % 8 == 0);
-        for (unsigned int e = t; e < CHUNK * K_DIM / 8; e += nthr) ((uint4*)Wp)[e] = ((const uint4*)Wsrc)[e];
-        for (unsigned int e = t; e < CHUNK * V_DIM / 8; e += nthr) ((uint4*)Up)[e] = ((const uint4*)Usrc0)[e];
-        if (kvec) {
-            for (unsigned int e = t; e < CHUNK * K_DIM / 8; e += nthr) {
-                unsigned int i = (e * 8) / K_DIM, kx = (e * 8) % K_DIM;
-                ((uint4*)Kp)[e] = (i < ce)
-                    ? *(const uint4*)&key_b[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + kx]
-                    : make_uint4(0, 0, 0, 0);
-            }
-        } else
+        // 16-byte staging (same bytes as the element loops below). W/U are chunk-contiguous.
+        for (unsigned int e = t; e < h0 * K_DIM / 8; e += nthr) ((uint4*)Wp)[e] = ((const uint4*)Wsrc)[e];
+        for (unsigned int e = t; e < h0 * V_DIM / 8; e += nthr) ((uint4*)Up)[e] = ((const uint4*)Usrc0)[e];
+#else
+        for (unsigned int e = t; e < h0 * K_DIM; e += nthr) Wp[e] = Wsrc[e];
+        for (unsigned int e = t; e < h0 * V_DIM; e += nthr) Up[e] = Usrc0[e];
 #endif
-        {
-#ifndef GDN_VEC_STAGE
-        for (unsigned int e = t; e < CHUNK * K_DIM; e += nthr) Wp[e] = Wsrc[e];
-        for (unsigned int e = t; e < CHUNK * V_DIM; e += nthr) Up[e] = Usrc0[e];
-#endif
-        for (unsigned int e = t; e < CHUNK * K_DIM; e += nthr) {
-            unsigned int i = e / K_DIM, kx = e % K_DIM;
-            Kp[e] = (i < ce)
-                ? key_b[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + kx]
-                : __float2bfloat16(0.0f);
-        }
-        }
 #ifdef GDN_VEC_STAGE
         {   // decay terms across threads: each value is the same expf of the same operands.
             const float dl = gc_in[base * CHUNK + ce - 1];
@@ -389,21 +387,23 @@ gated_delta_rule_chunk_delta_h_vfused(
                     __float2bfloat16(Sold[kk][vt]);
 
         const float edl = decs[0];
-        float Snew[KH][VT];
-        #pragma unroll
-        for (int kk = 0; kk < KH; kk++)
-            #pragma unroll
-            for (int vt = 0; vt < VT; vt++) Snew[kk][vt] = edl * Sold[kk][vt];
 
-        for (unsigned int i = 0; i < ce; i++) {
+        // Pass 1, two 32-row halves: exact FP32 uci (uc_out) and d_i staged
+        // in the FP32 slab. W/U slabs are re-staged between the halves.
+        for (unsigned int i = 0; i < h0; i++) {
             float wsp[VT];
             #pragma unroll
             for (int vt = 0; vt < VT; vt++) wsp[vt] = 0.0f;
             #pragma unroll
-            for (int kk = 0; kk < KH; kk++) {
-                const float w = (float)Wp[i * K_DIM + k0 + kk];
+            for (int kk = 0; kk < KH; kk += 4) {
+                __nv_bfloat16 w4[4];
+                __builtin_memcpy(w4, &Wp[i * K_DIM + k0 + kk], 8);
                 #pragma unroll
-                for (int vt = 0; vt < VT; vt++) wsp[vt] += w * Sold[kk][vt];
+                for (int j = 0; j < 4; j++) {
+                    const float w = (float)w4[j];
+                    #pragma unroll
+                    for (int vt = 0; vt < VT; vt++) wsp[vt] += w * Sold[kk + j][vt];
+                }
             }
             #pragma unroll
             for (int vt = 0; vt < VT; vt++)
@@ -411,24 +411,104 @@ gated_delta_rule_chunk_delta_h_vfused(
                 for (int s = 1; s < SPLIT; s <<= 1)
                     wsp[vt] += __shfl_xor_sync(0xffffffffffffffffULL, wsp[vt], s);
             const float dc = decs[1 + i];
-            float d[VT];
             #pragma unroll
             for (int vt = 0; vt < VT; vt++) {
                 const float uci = (float)Up[i * V_DIM + v0 + vt] - wsp[vt];
-                if (sub == 0) uc_out[base * CHUNK * V_DIM + i * v_dim + v0 + vt] = __float2bfloat16(uci);
-                d[vt] = dc * uci;
-            }
-            #pragma unroll
-            for (int kk = 0; kk < KH; kk++) {
-                const float kv = (float)Kp[i * K_DIM + k0 + kk];
-                #pragma unroll
-                for (int vt = 0; vt < VT; vt++) Snew[kk][vt] += d[vt] * kv;
+                if (sub == 0) {
+                    uc_out[base * CHUNK * V_DIM + i * v_dim + v0 + vt] = __float2bfloat16(uci);
+                    d_f32[i * V_DIM + v0 + vt] = dc * uci;
+                }
             }
         }
+        if (ce > h0) {
+            __syncthreads();
+            const unsigned int rem = ce - 32u;
+#ifdef GDN_VEC_STAGE
+            for (unsigned int e = t; e < rem * K_DIM / 8; e += nthr)
+                ((uint4*)Wp)[e] = ((const uint4*)(Wsrc + 32 * K_DIM))[e];
+            for (unsigned int e = t; e < rem * V_DIM / 8; e += nthr)
+                ((uint4*)Up)[e] = ((const uint4*)(Usrc0 + 32 * V_DIM))[e];
+#else
+            for (unsigned int e = t; e < rem * K_DIM; e += nthr) Wp[e] = Wsrc[32 * K_DIM + e];
+            for (unsigned int e = t; e < rem * V_DIM; e += nthr) Up[e] = Usrc0[32 * V_DIM + e];
+#endif
+            __syncthreads();
+            for (unsigned int i = 32; i < ce; i++) {
+                const unsigned int ir = i - 32;
+                float wsp[VT];
+                #pragma unroll
+                for (int vt = 0; vt < VT; vt++) wsp[vt] = 0.0f;
+                #pragma unroll
+                for (int kk = 0; kk < KH; kk += 4) {
+                    __nv_bfloat16 w4[4];
+                    __builtin_memcpy(w4, &Wp[ir * K_DIM + k0 + kk], 8);
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const float w = (float)w4[j];
+                        #pragma unroll
+                        for (int vt = 0; vt < VT; vt++) wsp[vt] += w * Sold[kk + j][vt];
+                    }
+                }
+                #pragma unroll
+                for (int vt = 0; vt < VT; vt++)
+                    #pragma unroll
+                    for (int s = 1; s < SPLIT; s <<= 1)
+                        wsp[vt] += __shfl_xor_sync(0xffffffffffffffffULL, wsp[vt], s);
+                const float dc = decs[1 + i];
+                #pragma unroll
+                for (int vt = 0; vt < VT; vt++) {
+                    const float uci = (float)Up[ir * V_DIM + v0 + vt] - wsp[vt];
+                    if (sub == 0) {
+                        uc_out[base * CHUNK * V_DIM + i * v_dim + v0 + vt] = __float2bfloat16(uci);
+                        d_f32[i * V_DIM + v0 + vt] = dc * uci;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Sold *= exp(gc_last) in place, then the first 16 KB is free to hold
+        // the full 64-row Kp for pass 2.
         #pragma unroll
         for (int kk = 0; kk < KH; kk++)
             #pragma unroll
-            for (int vt = 0; vt < VT; vt++) Sold[kk][vt] = Snew[kk][vt];
+            for (int vt = 0; vt < VT; vt++) Sold[kk][vt] *= edl;
+#ifdef GDN_VEC_STAGE
+        // K rows are contiguous along kx, so a row gathers as K_DIM/8 uint4
+        // when the key row base is 16-byte aligned.
+        const bool kvec = ((((unsigned long long)(key_b + kh * k_dim)) & 15ull) == 0) && (qk_stride % 8 == 0);
+        if (kvec) {
+            for (unsigned int e = t; e < CHUNK * K_DIM / 8; e += nthr) {
+                unsigned int i = (e * 8) / K_DIM, kx = (e * 8) % K_DIM;
+                ((uint4*)Kp)[e] = (i < ce)
+                    ? *(const uint4*)&key_b[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + kx]
+                    : make_uint4(0, 0, 0, 0);
+            }
+        } else
+#endif
+        {
+        for (unsigned int e = t; e < CHUNK * K_DIM; e += nthr) {
+            unsigned int i = e / K_DIM, kx = e % K_DIM;
+            Kp[e] = (i < ce)
+                ? key_b[(unsigned long long)(cs + i) * qk_stride + kh * k_dim + kx]
+                : __float2bfloat16(0.0f);
+        }
+        }
+        __syncthreads();
+        for (unsigned int i = 0; i < ce; i++) {
+            const float d = d_f32[i * V_DIM + v0];
+            #pragma unroll
+            for (int kk = 0; kk < KH; kk += 4) {
+                __nv_bfloat16 k4[4];
+                __builtin_memcpy(k4, &Kp[i * K_DIM + k0 + kk], 8);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const float kv = (float)k4[j];
+                    #pragma unroll
+                    for (int vt = 0; vt < VT; vt++) Sold[kk + j][vt] += d * kv;
+                }
+            }
+        }
     }
 
     #pragma unroll
@@ -485,9 +565,9 @@ gated_delta_rule_chunk_fwd_o(
 
     extern __shared__ char smem_raw[];
     __nv_bfloat16* sq = (__nv_bfloat16*)smem_raw;          // [CHUNK*K_DIM]
-    __nv_bfloat16* sk = sq + CHUNK * K_DIM;                // [CHUNK*K_DIM]
-    float* kq = (float*)(sk + CHUNK * K_DIM);              // [CHUNK*CHUNK] f32
-    float* gc = kq + CHUNK * CHUNK;                        // [CHUNK]
+    __nv_bfloat16* sk = sq + CHUNK * K_DIMP;                // [CHUNK*K_DIM]
+    float* kq = (float*)(sk + CHUNK * K_DIMP);              // [CHUNK*CHUNK] f32
+    float* gc = kq + CHUNK * CHUNKP;                        // [CHUNK]
     float* egc = gc + CHUNK;                               // [CHUNK]
 
 #ifdef GDN_VEC_STAGE
@@ -497,11 +577,11 @@ gated_delta_rule_chunk_fwd_o(
             unsigned int i = (e * 8) / K_DIM, j = (e * 8) % K_DIM;
             if (i < ce) {
                 unsigned long long off = (unsigned long long)(cs + i) * qk_stride + kh * k_dim + j;
-                ((uint4*)sq)[e] = *(const uint4*)&query[off];
-                ((uint4*)sk)[e] = *(const uint4*)&key[off];
+                *(uint4*)&sq[i * K_DIMP + j] = *(const uint4*)&query[off];
+                *(uint4*)&sk[i * K_DIMP + j] = *(const uint4*)&key[off];
             } else {
-                ((uint4*)sq)[e] = make_uint4(0, 0, 0, 0);
-                ((uint4*)sk)[e] = make_uint4(0, 0, 0, 0);
+                *(uint4*)&sq[i * K_DIMP + j] = make_uint4(0, 0, 0, 0);
+                *(uint4*)&sk[i * K_DIMP + j] = make_uint4(0, 0, 0, 0);
             }
         }
     } else
@@ -510,11 +590,11 @@ gated_delta_rule_chunk_fwd_o(
         unsigned int i = idx / k_dim, j = idx % k_dim;
         if (i < ce) {
             unsigned long long off = (unsigned long long)(cs + i) * qk_stride + kh * k_dim + j;
-            sq[i * K_DIM + j] = query[off];
-            sk[i * K_DIM + j] = key[off];
+            sq[i * K_DIMP + j] = query[off];
+            sk[i * K_DIMP + j] = key[off];
         } else {
-            sq[i * K_DIM + j] = __float2bfloat16(0.0f);
-            sk[i * K_DIM + j] = __float2bfloat16(0.0f);
+            sq[i * K_DIMP + j] = __float2bfloat16(0.0f);
+            sk[i * K_DIMP + j] = __float2bfloat16(0.0f);
         }
     }
     for (unsigned int i = tid; i < ce; i += blockDim.x) {
@@ -535,81 +615,103 @@ gated_delta_rule_chunk_fwd_o(
             #pragma unroll
             for (int kb = 0; kb < K_DIM; kb += 16) {
                 v16bf a, bfrag;
-                #pragma unroll
-                for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)(float)sq[(tr + (lane & 15)) * K_DIM + kb + i];
-                #pragma unroll
-                for (int k = 0; k < 16; k++)
-                    bfrag[k] = (__bf16)(float)sk[(tc + (lane & 15)) * K_DIM + kb + k];
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                __builtin_memcpy(&a, &sq[(tr + (lane & 15)) * K_DIMP + kb], 32);
+                __builtin_memcpy(&bfrag, &sk[(tc + (lane & 15)) * K_DIMP + kb], 32);
+                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++) {
                 const unsigned int r = tr + 2 * e + (lane >> 4);
                 const unsigned int cl = tc + (lane & 15);
-                kq[r * CHUNK + cl] =
+                kq[r * CHUNKP + cl] =
                     (r < ce && cl <= r) ? expf(gc[r] - gc[cl]) * acc[e] : 0.0f;
             }
         }
     }
     __syncthreads();
 
-    // Gram 2: o1[i][v] = <q_i, S_c[:,v]> — sq·S_c on WMMA, bf16 out into the
-    // freed sk region (S_c read straight from global, transposed access,
-    // L2-resident). 32 tiles / 16 waves.
-    __nv_bfloat16* o1 = sk;                               // [CHUNK*V_DIM] bf16
+    // Gram 2: o1[i][v] = <q_i, S_c[:,v]> — sq·S_c on WMMA, kept in FP32
+    // registers (each of the 16 warps owns exactly tiles `warp` and
+    // `warp + 16`). sk is dead after Gram 1: alias it as s_S[64][128] and
+    // stage S_c in two 64-row halves of coalesced uint4 loads so the kb
+    // loop reads LDS instead of strided 2-byte globals.
+    __nv_bfloat16* s_S = sk;                              // [64*V_DIM]
     const __nv_bfloat16* Sb = S_in + base * K_DIM * V_DIM; // S_c[k][v]
+    v8f acc_o1[2] = {v8f{0, 0, 0, 0, 0, 0, 0, 0}, v8f{0, 0, 0, 0, 0, 0, 0, 0}};
     {
         const unsigned int warp = tid / 32, lane = tid % 32;
-        for (unsigned int tile = warp; tile < 32; tile += 16) {
-            const unsigned int tr = (tile / 8) * 16, tc = (tile % 8) * 16;
-            v8f acc = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        const unsigned int tr0 = (warp / 8) * 16;
+        const unsigned int tc = (warp % 8) * 16;
+        const bool fast_S = v_dim == V_DIM && ((((unsigned long long)Sb) & 15ull) == 0);
+        for (unsigned int khalf = 0; khalf < 2; khalf++) {
+            if (fast_S) {
+                const uint4* src = (const uint4*)(Sb + khalf * 64 * V_DIM);
+                for (unsigned int e = tid; e < 64 * V_DIM / 8; e += blockDim.x)
+                    *(uint4*)&s_S[((e * 8) / V_DIM) * V_DIMP + (e * 8) % V_DIM] = src[e];
+            } else {
+                for (unsigned int e = tid; e < 64 * V_DIM; e += blockDim.x)
+                    s_S[(e / V_DIM) * V_DIMP + (e % V_DIM)] = Sb[khalf * 64 * V_DIM + e];
+            }
+            __syncthreads();
             #pragma unroll
-            for (int kb = 0; kb < K_DIM; kb += 16) {
-                v16bf a, bfrag;
-                #pragma unroll
-                for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)(float)sq[(tr + (lane & 15)) * K_DIM + kb + i];
+            for (int kb = 0; kb < 64; kb += 16) {
+                v16bf bfrag;
+                unsigned short braw[16];
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
-                    bfrag[k] = (__bf16)(float)Sb[(kb + k) * V_DIM + tc + (lane & 15)];
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                    braw[k] = __bfloat16_as_ushort(
+                        s_S[(kb + k) * V_DIMP + tc + (lane & 15)]);
+                __builtin_memcpy(&bfrag, braw, 32);
+                v16bf a;
+                __builtin_memcpy(&a, &sq[(tr0 + (lane & 15)) * K_DIMP + khalf * 64 + kb], 32);
+                acc_o1[0] = atlas_wmma_bf16_w32(a, bfrag, acc_o1[0]);
+                __builtin_memcpy(&a, &sq[(tr0 + 32 + (lane & 15)) * K_DIMP + khalf * 64 + kb], 32);
+                acc_o1[1] = atlas_wmma_bf16_w32(a, bfrag, acc_o1[1]);
             }
-            #pragma unroll
-            for (int e = 0; e < 8; e++)
-                o1[(tr + 2 * e + (lane >> 4)) * V_DIM + tc + (lane & 15)] =
-                    __float2bfloat16(acc[e]);
+            __syncthreads();
         }
     }
-    __syncthreads();
 
     // Output: out[i][v] = (egc_i·o1[i][v] + Σ_l kq[i][l]·uc[l][v])·rsqrt(d) —
     // the masked accumulate is a plain GEMM since kq's upper triangle is 0.
-    // A = kq (f32 smem → bf16 at fragment load), B = uc (global). 32 tiles.
+    // A = kq (f32 smem → bf16 at fragment load), B = uc staged into s_S
+    // (sk again, now dead) via coalesced uint4 loads, zero-filling rows
+    // >= ce ONCE — preserving the #158 stale-NaN fix with no branch in the
+    // inner WMMA loop. o1 is the bf16-rounded acc_o1: bit-identical to the
+    // prior smem round-trip.
+    __nv_bfloat16* s_uc = sk;                             // [CHUNK*V_DIM]
     {
         const unsigned int warp = tid / 32, lane = tid % 32;
-        for (unsigned int tile = warp; tile < 32; tile += 16) {
-            const unsigned int tr = (tile / 8) * 16, tc = (tile % 8) * 16;
+        const __nv_bfloat16* uc = uc_in + base * CHUNK * V_DIM;
+        if (v_dim == V_DIM && ((((unsigned long long)uc) & 15ull) == 0)) {
+            for (unsigned int e = tid; e < CHUNK * V_DIM / 8; e += blockDim.x)
+                *(uint4*)&s_uc[((e * 8) / V_DIM) * V_DIMP + (e * 8) % V_DIM] =
+                    ((e * 8) / V_DIM < ce) ? ((const uint4*)uc)[e] : make_uint4(0, 0, 0, 0);
+        } else {
+            for (unsigned int e = tid; e < CHUNK * v_dim; e += blockDim.x) {
+                const unsigned int i = e / v_dim;
+                s_uc[i * V_DIMP + (e % v_dim)] =
+                    (i < ce) ? uc[i * v_dim + (e % v_dim)] : __float2bfloat16(0.0f);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ti = 0; ti < 2; ti++) {
+            const unsigned int tr = (warp / 8) * 16 + 32 * ti;
+            const unsigned int tc = (warp % 8) * 16;
             v8f acc = v8f{0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (int kb = 0; kb < CHUNK; kb += 16) {
                 v16bf a, bfrag;
                 #pragma unroll
                 for (int i = 0; i < 16; i++)
-                    a[i] = (__bf16)kq[(tr + (lane & 15)) * CHUNK + kb + i];
-                // chunk_delta_h_vfused writes uc only for rows < ce, so rows
-                // >= ce of the last partial chunk hold stale scratch from
-                // earlier passes/requests. kq is 0 there, but 0 x Inf/NaN = NaN,
-                // so a non-finite stale bit pattern poisons that output column
-                // for the whole chunk. On gfx1151 this made cold output depend
-                // on earlier requests (#158).
+                    a[i] = (__bf16)kq[(tr + (lane & 15)) * CHUNKP + kb + i];
+                unsigned short braw[16];
                 #pragma unroll
                 for (int k = 0; k < 16; k++)
-                    bfrag[k] = (kb + k < ce)
-                        ? (__bf16)(float)
-                            uc_in[base * CHUNK * V_DIM + (kb + k) * v_dim + tc + (lane & 15)]
-                        : (__bf16)0.0f;
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bfrag, acc);
+                    braw[k] = __bfloat16_as_ushort(s_uc[(kb + k) * V_DIMP + tc + (lane & 15)]);
+                __builtin_memcpy(&bfrag, braw, 32);
+                acc = atlas_wmma_bf16_w32(a, bfrag, acc);
             }
             #pragma unroll
             for (int e = 0; e < 8; e++) {
@@ -618,7 +720,8 @@ gated_delta_rule_chunk_fwd_o(
                 if (r < ce)
                     output[out_base + (unsigned long long)(cs + r) * num_v_heads * v_dim + cl] =
                         __float2bfloat16(
-                            (egc[r] * (float)o1[r * V_DIM + cl] + acc[e]) * inv_sqrt_d);
+                            (egc[r] * (float)__float2bfloat16(acc_o1[ti][e]) + acc[e])
+                            * inv_sqrt_d);
             }
         }
     }

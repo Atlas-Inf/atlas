@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! A four-rank sequence-parallel KDA layer gathers its attention input
-//! already cast and side-projected (the chain always; the pair gathers BF16
-//! rows).
+//! already cast and side-projected (the chain only: the pair keeps its
+//! BF16 gather, since its own 8196-row chunks are not cut to the 128-row
+//! scale-tile grid the gather needs).
 //!
 //! The attention seam all-gathers the BF16 normed rows (8 KiB a row at
 //! hidden 4096). On the W8A8 prefill path every reader of a peer row is
@@ -29,7 +30,10 @@ impl Glm5KdaLayer {
     /// Whether this prefill over `sp` gathers its attention input cast and
     /// side-projected: the seam then gathers no BF16 rows.
     pub(super) fn sp_kda_quant_gather(&self, sp: SpRows, ctx: &ForwardContext) -> bool {
-        sp.ranks > 2
+        sp.quant_gathers()
+            // The pair's KDA layers keep the BF16 gather: its chunks are
+            // not cut to the 128-row tile grid the quantized gather needs.
+            && sp.ranks > 2
             && sp.rows * (sp.ranks - 1) == sp.peer_rows
             && sp.rows.is_multiple_of(ops::MX_LT_TILE_ROWS)
             && !ctx.graph_capture

@@ -125,6 +125,37 @@ impl Qwen3SsmLayer {
             ple.forward_seqs(&mut rows, streams, ctx, stream)?;
         }
 
+        // ATLAS_QWEN4EXP_BATCH_PROF=1: per-stage wall clock at n >= 4 —
+        // 150 calls each at n <= 4 and n > 4 (each mark syncs — not for serving).
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static REM_4: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(150);
+        static REM_8: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(150);
+        let rem = if n <= 4 { &REM_4 } else { &REM_8 };
+        let prof = n >= 4
+            && *PROF
+                .get_or_init(|| std::env::var("ATLAS_QWEN4EXP_BATCH_PROF").as_deref() == Ok("1"))
+            && rem.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
+        let mut t = if prof {
+            ctx.gpu.synchronize(stream).ok();
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        macro_rules! stage {
+            ($name:expr) => {
+                if let Some(t0) = t.as_mut() {
+                    ctx.gpu.synchronize(stream).ok();
+                    tracing::info!(
+                        "hc-batch n={} [{}]: {}us",
+                        n,
+                        $name,
+                        t0.elapsed().as_micros()
+                    );
+                    *t0 = std::time::Instant::now();
+                }
+            };
+        }
+
         // ── GDN sublayer ──
         // hc_pre writes the mixed+normed rows straight into norm_output —
         // both the batched-GEMM core and the per-seq fallback read there.
@@ -144,6 +175,7 @@ impl Qwen3SsmLayer {
             ctx.levers.qwen4exp_hc_rows(),
             stream,
         )?;
+        stage!("hc_pre_attn");
         // Batched-GEMM core (QKVZ/out_proj weights read ONCE for all n rows —
         // the C=N scaling lever on bandwidth-bound LPDDR5X); out rows land in
         // moe_output[0..n). `hidden`/`residual` are unused in hc mode.
@@ -173,6 +205,7 @@ impl Qwen3SsmLayer {
             }
             hidden
         };
+        stage!("gdn");
         // ── MoE sublayer ──
         // hc_pre writes the mixed rows straight into norm_output — the
         // batched expert kernels' input convention. ATLAS_QWEN4EXP_BATCH_SMALL
@@ -231,6 +264,7 @@ impl Qwen3SsmLayer {
                 stream,
             )?;
         }
+        stage!("hc_post_pre");
         // ATLAS_QWEN4EXP_BATCH_FAST: every live row through `forward`'s own
         // kernels with the EP all-reduce batched (`MoeLayer::forward_rows`),
         // where `forward_k2/k3` are a different function of the row and the
@@ -264,6 +298,7 @@ impl Qwen3SsmLayer {
                 hidden
             }
         };
+        stage!("moe");
         if !exact_rows.is_some_and(|(_, posted)| posted) {
             ops::hc_post_site(
                 ctx.gpu,
@@ -279,6 +314,7 @@ impl Qwen3SsmLayer {
                 stream,
             )?;
         }
+        stage!("hc_post_ffn");
         Ok(())
     }
 }

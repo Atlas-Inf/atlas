@@ -20,12 +20,18 @@
 //! the memory, the command runs without the carveout and the reason is
 //! logged. No driver version is required: `rm` checks what the driver gives.
 
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::io::Error;
+#[cfg(unix)]
 use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
+#[cfg(unix)]
 use spark_runtime::gpu::carveout::{FD_ENV, SIZE_ENV};
 
 #[cfg(target_os = "linux")]
@@ -44,6 +50,7 @@ pub struct DisplayCarveoutArgs {
 
 /// Exports the carveout if it can, then execs the command. Returns only on
 /// failure to exec or to drop CAP_SYS_ADMIN.
+#[cfg(unix)]
 pub fn run(args: DisplayCarveoutArgs) -> Result<()> {
     // SAFETY: single-threaded use of the environment just before exec; no
     // other thread reads these variables.
@@ -77,7 +84,14 @@ pub fn run(args: DisplayCarveoutArgs) -> Result<()> {
     bail!("exec {}: {}", args.command[0], Error::last_os_error())
 }
 
+/// The carveout is a GB10 (Linux) object and the launcher execs: unix only.
+#[cfg(not(unix))]
+pub fn run(_args: DisplayCarveoutArgs) -> Result<()> {
+    bail!("display-carveout is a Linux GB10 launcher; run the command directly")
+}
+
 /// Takes the host lock (kept open across exec), then exports.
+#[cfg(unix)]
 fn lend(args: &DisplayCarveoutArgs) -> Result<(i32, u64)> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -112,7 +126,7 @@ fn export() -> Result<(i32, u64)> {
     Ok((e.fd, e.size))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn export() -> Result<(i32, u64)> {
     bail!("the display carveout is a Linux GB10 feature")
 }
@@ -166,12 +180,12 @@ fn drop_sys_admin() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn drop_sys_admin() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

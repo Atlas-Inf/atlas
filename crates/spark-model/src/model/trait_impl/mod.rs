@@ -29,6 +29,7 @@ mod decode_b2;
 mod decode_canonical;
 mod decode_checkpoint;
 mod decode_graph_key;
+mod decode_position;
 mod drafter_anchor;
 pub(super) mod drafter_prefill;
 mod entry;
@@ -76,16 +77,26 @@ impl Model for TransformerModel {
         self.glm_verify_sample_supported()
     }
 
+    fn verify_local_candidates(&self) -> bool {
+        !self.glm_verify_sample_supported() && self.local_verify_candidates_on()
+    }
+
     fn verify_split_candidates(
         &self,
         rows: usize,
         temperature: f32,
         specials: &[u32],
     ) -> Result<Vec<crate::model::SplitRow>> {
+        if !self.glm_verify_sample_supported() && self.local_verify_candidates_on() {
+            return self.local_verify_candidates(rows, temperature, specials);
+        }
         self.glm_verify_candidates(rows, temperature, specials)
     }
 
     fn verify_split_full_rows(&self, rows: usize, out: &mut [u8]) -> Result<()> {
+        if !self.glm_verify_sample_supported() && self.local_verify_candidates_on() {
+            return self.local_verify_full_rows(rows, out);
+        }
         self.glm_verify_full_rows(rows, out)
     }
 
@@ -193,6 +204,31 @@ impl Model for TransformerModel {
         self.gdn_fuse_flush_all()?;
         self.prefill_chunk_entry(tokens, seq, chunk_start, chunk_len, is_last_chunk, stream)
     }
+    fn prefill_slices(&self) -> bool {
+        self.pass_slices()
+    }
+    fn prefill_chunk_slice(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        chunk_start: usize,
+        chunk_len: usize,
+        is_last_chunk: bool,
+        stream: u64,
+        layers: Option<usize>,
+    ) -> Result<crate::traits::ChunkStep> {
+        use crate::traits::ChunkStep;
+        use prefill_b::pass_slice;
+        self.gdn_fuse_flush_all()?;
+        let _budget = pass_slice::begin(layers.filter(|_| self.pass_slices()));
+        match self.prefill_chunk_entry(tokens, seq, chunk_start, chunk_len, is_last_chunk, stream) {
+            Ok(logits) => Ok(ChunkStep::Done(logits)),
+            Err(e) if e.is::<pass_slice::PassPaused>() => Ok(ChunkStep::Paused {
+                ran: layers.unwrap_or(0),
+            }),
+            Err(e) => Err(e),
+        }
+    }
     fn prefill_twophase(
         &self,
         tokens: &[u32],
@@ -297,11 +333,44 @@ impl Model for TransformerModel {
         &self,
         reqs: &[crate::traits::ScoreInput<'_>],
         stream: u64,
-    ) -> Result<Vec<Vec<Vec<f32>>>> {
+    ) -> Result<Vec<Vec<crate::traits::ScoreBranchProbs>>> {
         self.score_requests_impl(reqs, stream)
     }
     fn score_capacity(&self) -> (usize, usize) {
         self.score_capacity_impl()
+    }
+    fn score_pack(
+        &self,
+        tokens: &[u32],
+        images: &[crate::VisionItem],
+        prefix_bidir: bool,
+        limit: usize,
+        stream: u64,
+    ) -> Result<crate::traits::ScorePackInfo> {
+        let spec = crate::traits::ScorePackSpec {
+            tokens,
+            images,
+            prefix_bidir,
+        };
+        let mut out = self.score_packs_impl(&[spec], limit, stream);
+        out.pop().expect("one pack")
+    }
+    fn score_packs(
+        &self,
+        specs: &[crate::traits::ScorePackSpec<'_>],
+        limit: usize,
+        stream: u64,
+    ) -> Vec<Result<crate::traits::ScorePackInfo>> {
+        self.score_packs_impl(specs, limit, stream)
+    }
+    fn score_pack_by_id(&self, id: u64, limit: usize, stream: u64) -> Result<bool> {
+        self.score_pack_by_id_impl(id, limit, stream)
+    }
+    fn score_packs_prefetch(&self, packs: &[crate::traits::ScorePackKey<'_>]) -> (Vec<bool>, bool) {
+        self.score_packs_prefetch_impl(packs)
+    }
+    fn score_packs_wait(&self, timeout: std::time::Duration) {
+        self.store_wait(timeout)
     }
     fn supports_prefill_multi(&self) -> bool {
         self.prefill_multi_supported()
@@ -573,27 +642,43 @@ impl Model for TransformerModel {
             .min()
     }
     fn verify_max_drafts(&self) -> Option<usize> {
-        // ATLAS_QWEN4EXP_MTP_DEPTH replaces the GDN layers' default ceiling
-        // (`model/qwen4exp_mtp_depth.rs`).
-        if let Some(depth) = self.levers.qwen4exp_mtp_depth {
-            return Some(depth);
+        // No DFlash drafter and no lever: the built-in MTP head on
+        // Qwen4-35B-A3B (h=2048) measured its optimum at K=3 on GB10 (K=2 and
+        // K=4 both slower); effective_verify_max_drafts consults the layers'
+        // own ceiling below.
+        if self.levers.qwen4exp_mtp_depth.is_none()
+            && !self.dflash_drafter()
+            && self.config.model_type == "qwen4_exp"
+            && self.config.hidden_size == 2048
+            && self.levers.qwen4exp_exact_verify
+            && self.levers.qwen4exp_batch_fast
+        {
+            return super::exact_verify::max_drafts(&self.levers, false, Some(2));
         }
         let layers = self
             .layers
             .iter()
             .filter_map(|l| l.verify_max_drafts())
             .min();
+        let ceiling = super::qwen4exp_mtp_depth::effective_verify_max_drafts(
+            &self.config.model_type,
+            self.dflash_drafter(),
+            self.levers.qwen4exp_mtp_depth,
+            layers,
+        );
         // ATLAS_EXACT_VERIFY: at most the widest exact verify (`exact_verify.rs`).
-        super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), layers)
+        super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), ceiling)
     }
     fn verify_bit_exact(&self) -> bool {
-        super::exact_verify::verify_bit_exact(&self.levers)
+        super::exact_verify::verify_bit_exact(&self.levers) || self.ling_verify_bit_exact()
     }
     fn batch_verify_bit_exact(&self) -> bool {
         // qwen4_exp's exact batching lane, or qwen3_5's batch lever
-        // (`exact_verify.rs`, "Several sequences").
+        // (`exact_verify.rs`, "Several sequences"), or Ling A16 whose verify
+        // rows run the same row-independent arithmetic as decode.
         self.levers.qwen4exp_exact_verify && self.levers.qwen4exp_batch_fast
             || self.levers.dense_batch_exact
+            || self.ling_verify_bit_exact()
     }
     fn has_proposer(&self) -> bool {
         self.has_proposer_dispatch()
@@ -623,6 +708,10 @@ impl Model for TransformerModel {
     ) -> Result<[u32; 2]> {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
+        if self.verifies_in_one_pass() {
+            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream)?;
+            return Ok([rows[0], rows[1]]);
+        }
         if self.native_glm_mtp_enabled() {
             let allow = self.take_verify_row_masks(2)?;
             let rows = self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow)?;
@@ -643,6 +732,10 @@ impl Model for TransformerModel {
     ) -> Result<[u32; 3]> {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
+        if self.verifies_in_one_pass() {
+            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream)?;
+            return Ok([rows[0], rows[1], rows[2]]);
+        }
         self.decode_verify_graphed_k3_dispatch(tokens, seq, _stream)
     }
     fn decode_verify_graphed_k4(
@@ -653,6 +746,10 @@ impl Model for TransformerModel {
     ) -> Result<[u32; 4]> {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
+        if self.verifies_in_one_pass() {
+            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream)?;
+            return Ok([rows[0], rows[1], rows[2], rows[3]]);
+        }
         self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream)
     }
     fn can_batch_glm_long_verify_rows(&self, owners: usize, rows: usize) -> bool {
@@ -664,7 +761,16 @@ impl Model for TransformerModel {
         tokens: &[u32],
         seqs: &mut [&mut SequenceState],
     ) -> Result<Vec<u32>> {
-        self.decode_verify_glm_long_owners_impl(rows, tokens, seqs)
+        self.decode_verify_glm_long_owners_impl(rows, tokens, seqs, None)
+    }
+    fn decode_verify_glm_long_owner_rows_masked(
+        &self,
+        rows: usize,
+        tokens: &[u32],
+        seqs: &mut [&mut SequenceState],
+        masks: &[u32],
+    ) -> Result<Vec<u32>> {
+        self.decode_verify_glm_long_owners_impl(rows, tokens, seqs, Some(masks))
     }
     fn has_shared_prompt_capture(&self) -> bool {
         self.has_shared_prompt_capture_impl()
@@ -787,6 +893,17 @@ impl Model for TransformerModel {
             None => 2,
         }
     }
+    fn mtp_group_begin(&self, members: usize, drafts: usize) -> bool {
+        self.proposer
+            .as_ref()
+            .is_some_and(|p| p.group_begin(members, drafts))
+    }
+    fn mtp_group_finish(&self) -> Result<Vec<Vec<u32>>> {
+        match &self.proposer {
+            Some(p) => p.group_finish(self.gpu.as_ref(), self.gpu.default_stream()),
+            None => Ok(Vec::new()),
+        }
+    }
     fn dflash_tree_supported(&self) -> bool {
         self.dflash_tree_supported_impl()
     }
@@ -831,6 +948,9 @@ impl Model for TransformerModel {
         };
         let seq_len = seq.seq_len;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
+        if self.verifies_in_one_pass() {
+            return self.decode_verify_dispatch(tokens, seq, _stream);
+        }
         let rows = self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow)?;
         if let Some(serial) = serial {
             self.exact_verify_compare(serial, seq_len)?;
@@ -1257,8 +1377,9 @@ impl Model for TransformerModel {
         self.restore_sequence_state_dispatch(seq, num_blocks, reader)
     }
     fn swap_resumable(&self) -> bool {
-        // The spill image holds no GLM semantic-index pools or tails.
-        self.kv_cache.lock().sparse_index_config().is_none()
+        // The spill image holds no GLM semantic-index pools or tails, nor
+        // window-bounded rows.
+        self.kv_cache.lock().sparse_index_config().is_none() && !self.kv_window.is_active()
     }
     fn num_free_blocks(&self) -> usize {
         self.num_free_blocks_dispatch()
@@ -1394,6 +1515,8 @@ impl TransformerModel {
         stream: u64,
         out: &mut Vec<(u32, Vec<u8>)>,
     ) -> Result<()> {
+        // every prefix snapshot collects here: pin the window it resumes from
+        self.kv_window.queue_pin(seq);
         aux_reuse::collect_aux_reuse_into(out, self.layers.len(), |i, buf| {
             self.layers[i as usize].snapshot_aux_into(
                 seq.layer_states[i as usize].as_ref(),

@@ -29,9 +29,18 @@ extra_nvcc_flags = ["--fmad=false"]
 #       and their `_e8m0` twins), which every model shadow implements. The only
 #       remaining reference is `atlas-spark-bench/benches/moe.rs`, a benchmark —
 #       no production dispatch path resolves it.
+#   norm::{gated_rms_norm_prefill_warp, gated_rms_norm_prefill_warp_sigmoid,
+#          rms_norm_rows_any_block}
+#       Optional twins/marker probed at load (`try_shipped_kernel`): a model's
+#       own rms_norm.cu without them keeps the 1024-thread CTA kernels.
 [shadow_exempt]
 w4a16 = ["w4a16_dequant"]
 moe_w4a16 = ["moe_w4a16_grouped_gemm"]
+norm = [
+    "gated_rms_norm_prefill_warp",
+    "gated_rms_norm_prefill_warp_sigmoid",
+    "rms_norm_rows_any_block",
+]
 
 # File stem → module name overrides.
 # Any .cu file not listed here uses its file stem as the module name.

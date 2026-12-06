@@ -98,10 +98,10 @@ pub struct Qwen3AttentionLayer {
     pub(super) k_weight: Option<QuantWeight>,
     pub(super) v_weight: Option<QuantWeight>,
     pub(super) o_weight: Option<QuantWeight>,
-    /// BF16 dense fallback for the output projection. When `Some`, the
-    /// decode/prefill o_proj GEMV uses this BF16 weight instead of the
-    /// NVFP4 path (`attn.o_proj`). Used by Gemma-4 dense which honors
-    /// Nvidia ModelOpt's official ignore list.
+    pub(super) fp8w_decode_only: bool, // ATLAS_QWEN4EXP_FP8_QSA: `*_weight` FP8 = decode-only
+    /// BF16 dense fallback for the output projection: `Some` routes the
+    /// decode/prefill o_proj GEMV through BF16 instead of NVFP4
+    /// (`attn.o_proj`) — Gemma-4 honoring Nvidia ModelOpt's ignore list.
     pub(super) o_dense_bf16: Option<DenseWeight>,
     /// MXFP8 kernels + prefill scratch for `QuantWeight::Mxfp8` (`mx8.rs`).
     pub(super) mx8_rt: Option<super::mx8::Mx8AttnRt>,

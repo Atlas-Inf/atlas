@@ -2,11 +2,10 @@
 
 //! Dense prefill GEMMs on BF16 tensor cores with register dequant
 //! (`dense_bf16mma_prefill.cu`, lever `ATLAS_DENSE_PREFILL_BF16MMA=1`): the
-//! NVFP4 MLP (gate+up with SiLU·mul in the epilogue, down) on the transposed
-//! `[K/2, N]` prefill tables, and per-tensor FP8 projections on the
-//! checkpoint `[N, K]` rows. Weights dequantize exactly to BF16 and
-//! activations stay BF16, where the default kernels round activations to
-//! E4M3 (W4A16 tile GEMMs) or per-128 FP8 (block-scaled FP8 GEMM).
+//! NVFP4 MLP (gate+up with SiLU·mul, down) on transposed `[K/2, N]` tables,
+//! and per-tensor FP8 projections on the
+//! checkpoint `[N, K]` rows. Weights dequantize exactly to BF16 and activations
+//! stay BF16, where the default kernels round activations to E4M3 or per-128 FP8.
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
@@ -74,6 +73,8 @@ pub struct DenseBf16mma {
     /// W8A8 on the transposed `[K, N]` prefill copy.
     w8a8_t: KernelHandle,
     quant_nvfp4: KernelHandle,
+    /// `dl_quant_nvfp4` into the K-tiled layout the `w4a4ws` twins read.
+    quant_nvfp4_kt: KernelHandle,
     quant_fp8: KernelHandle,
     lowp: LowpMix,
     /// GDN in_proj_ba + gates (`gdn_ba_gates_prefill.cu`).
@@ -101,6 +102,7 @@ impl Default for DenseBf16mma {
             w8a8: KernelHandle(0),
             w8a8_t: KernelHandle(0),
             quant_nvfp4: KernelHandle(0),
+            quant_nvfp4_kt: KernelHandle(0),
             quant_fp8: KernelHandle(0),
             lowp: LowpMix(0),
             ba: KernelHandle(0),
@@ -189,6 +191,7 @@ impl DenseBf16mma {
             w8a8: k("dense_w8a8_fp8"),
             w8a8_t: k("dense_w8a8_fp8t"),
             quant_nvfp4: k("dl_quant_nvfp4"),
+            quant_nvfp4_kt: k("dl_quant_nvfp4_kt"),
             quant_fp8: k("dl_quant_fp8"),
             lowp,
             gate_up: crate::layers::try_kernel(gpu, MODULE, "dense_bf16mma_gate_up_silu"),
@@ -204,9 +207,8 @@ impl DenseBf16mma {
         }
     }
 
-    /// The launch up to the weights: the BF16 `kernel` on `input`, or the
-    /// activations quantized and the low-precision kernel `lp`; its grid for
-    /// `m` rows of `n` features, `features` per CTA, and the chunk count.
+    /// The launch up to the weights: the BF16 `kernel` on `input`, or activations
+    /// quantized for `lp`; its grid and chunk count.
     #[allow(clippy::too_many_arguments)]
     fn head<'a>(
         &self,
@@ -216,6 +218,7 @@ impl DenseBf16mma {
         input: DevicePtr,
         lowp: &LowpArgs,
         [m, n, k, features]: [u32; 4],
+        static_scale: f32,
         stream: u64,
     ) -> Result<(KernelLaunch<'a>, u32)> {
         let (mut threads, mut persistent) = (THREADS, None);
@@ -228,15 +231,20 @@ impl DenseBf16mma {
                 self.slots,
             ),
             Some((nvfp4, kernel, smem)) => {
-                let token_scales = self.quantize(gpu, nvfp4, input, lowp, [m, k], stream)?;
                 // A bit-identical persistent twin where it is faster: one
-                // CTA per SM over 144-row chunks.
-                let (kernel, smem) = match self.lowp_twin(kernel, m) {
+                // CTA per SM over 144-row chunks. The W4A4 twins read their
+                // tokens K-tiled.
+                let (kernel, smem, tiled) = match self.lowp_twin(kernel, m) {
                     Some(twin) => {
                         (threads, persistent) = (twin.threads, Some(twin.fixed));
-                        (twin.kernel, twin.smem)
+                        (twin.kernel, twin.smem, twin.tiled)
                     }
-                    None => (kernel, smem),
+                    None => (kernel, smem, false),
+                };
+                let token_scales = if lowp.reuse_input {
+                    Self::token_scales(nvfp4, lowp, [m, k])
+                } else {
+                    self.quantize(gpu, nvfp4, tiled, input, lowp, [m, k], static_scale, stream)?
                 };
                 let launch = KernelLaunch::new(gpu, kernel)
                     .shared_mem(smem)
@@ -306,6 +314,11 @@ impl DenseBf16mma {
                 (lowp.group << LowpMix::A8, self.w4a8_gate_up, SMEM_W4A8),
             )
         };
+        let static_scale = if matches!(lp, Some((true, _, _))) {
+            scale_for_shared_activation(gpu, &[gate, up])?
+        } else {
+            0.0
+        };
         let (launch, nchunks) = self.head(
             gpu,
             (self.gate_up, SMEM_NVFP4),
@@ -313,6 +326,7 @@ impl DenseBf16mma {
             input,
             &lowp,
             [m, inter, h, GATE_UP_FEATURES],
+            static_scale,
             stream,
         )?;
         let launch = launch
@@ -361,6 +375,14 @@ impl DenseBf16mma {
             return self.mx_down(gpu, input, w, out, [m, n, k], stream);
         }
         let lp = self.nvfp4_lowp(&lowp, k);
+        // Only the MLP groups share no producer/consumer quantization with
+        // attention; attention keeps dynamic scales until q/k/v calibration
+        // agreement is modeled explicitly.
+        let static_scale = if lowp.group == LowpMix::DOWN && matches!(lp, Some((true, _, _))) {
+            scale_for_shared_activation(gpu, &[w])?
+        } else {
+            0.0
+        };
         let (launch, nchunks) = self.head(
             gpu,
             (self.nvfp4, SMEM_NVFP4),
@@ -368,6 +390,7 @@ impl DenseBf16mma {
             input,
             &lowp,
             [m, n, k, FEATURES],
+            static_scale,
             stream,
         )?;
         launch
@@ -385,7 +408,7 @@ impl DenseBf16mma {
 
     /// Whether `fp8` serves `m` rows of this weight: kernel shipped, shapes
     /// tile, and the block-scale grid is constant along K (`k_uniform`, see
-    /// [`fp8_scale_k_uniform`]).
+    /// [`fp8_scale::fp8_scale_k_uniform`]).
     pub fn serves_fp8(&self, w: &Fp8Weight, k_uniform: bool, m: u32, levers: &ModelLevers) -> bool {
         rows_ok(m, levers)
             && self.fp8.0 != 0
@@ -433,6 +456,7 @@ impl DenseBf16mma {
             input,
             &lowp,
             [m, w.n, w.k, FEATURES],
+            0.0,
             stream,
         )?;
         launch
@@ -448,34 +472,16 @@ impl DenseBf16mma {
     }
 }
 
-/// Whether an FP8 weight's FP32 block-scale grid `[N/128, K/128]` is constant
-/// along K (true for per-tensor and per-channel checkpoints), so the kernel
-/// can apply it per output feature in the epilogue. Load time: one D2H copy.
-pub fn fp8_scale_k_uniform(gpu: &dyn GpuBackend, w: &Fp8Weight) -> Result<bool> {
-    if w.scale_format != WeightQuantFormat::Fp8BlockScaled
-        || w.row_scale.is_null()
-        || !w.n.is_multiple_of(FP8_BLOCK)
-        || !w.k.is_multiple_of(FP8_BLOCK)
-    {
-        return Ok(false);
-    }
-    let (nb, kb) = ((w.n / FP8_BLOCK) as usize, (w.k / FP8_BLOCK) as usize);
-    let mut bytes = vec![0u8; nb * kb * 4];
-    gpu.copy_d2h(w.row_scale, &mut bytes)?;
-    let grid: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    Ok(grid
-        .chunks_exact(kb)
-        .all(|row| row.iter().all(|&s| s == row[0])))
-}
+#[path = "dense_bf16mma_fp8_scale.rs"]
+pub(crate) mod fp8_scale;
 
 #[path = "dense_bf16mma_lowp.rs"]
 mod lowp;
+pub use fp8_scale::fp8_scale_k_uniform;
 #[cfg(test)]
 use lowp::WS_FIXED;
 use lowp::WS_TILE_ROWS;
+use lowp::static_scale::scale_for_shared_activation;
 pub use lowp::{LowpArgs, LowpMix};
 
 #[path = "dense_bf16mma_ba.rs"]

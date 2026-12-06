@@ -367,12 +367,10 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             } else {
-                ops::w8a16_gemm(
-                    ctx.gpu,
-                    self.w8a16_gemm_k,
+                self.ssm_fp8_gemm(
+                    ctx,
                     normed,
-                    fp8.weight,
-                    fp8.row_scale,
+                    fp8,
                     proj_dst,
                     k,
                     qkvz_size as u32,
@@ -1021,7 +1019,10 @@ impl Qwen3SsmLayer {
             // launches/step at R=32 across 48 layers.
             ops::gated_rms_norm_prefill(
                 ctx.gpu,
-                self.gated_rms_norm_prefill_k,
+                [
+                    self.gated_rms_norm_prefill_k,
+                    self.gated_rms_norm_prefill_warp_k,
+                ],
                 gdn_out_buf,
                 deinterleaved.offset(z_offset * bf16),
                 &self.ssm.norm,
@@ -1073,6 +1074,7 @@ impl Qwen3SsmLayer {
         )? {
         } else if let Some(ref dense_out) = self.out_proj_dense
             && !self.fp8w_decode_only
+            && !self.nvfp4_decode_only
         {
             if num_tokens <= 8
                 && ctx.levers.gdn_fp8_decode
@@ -1251,12 +1253,10 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             } else {
-                ops::w8a16_gemm(
-                    ctx.gpu,
-                    self.w8a16_gemm_k,
+                self.ssm_fp8_gemm(
+                    ctx,
                     normed_out_buf,
-                    fp8.weight,
-                    fp8.row_scale,
+                    fp8,
                     out_proj_buf,
                     k,
                     h as u32,

@@ -35,6 +35,10 @@
 // Expects the including file to define:
 //   LOAD_KV_TILE(cache, block_table, smem, kv_start, kv_len, kv_head, tid, stride)
 //   KERNEL_NAME, K_CACHE_TYPE, V_CACHE_TYPE, KERNEL_EXTRA_PARAMS, KERNEL_PREAMBLE
+// Optional (Inkling 2, as kernels/gb10/common/prefill_paged_compute.cuh): INKLING2_PREFILL_BIAS
+// adds rel_bias[row][head][query - key] (params rel_bias, rel_extent) to the 32-row body's
+// scores; INKLING2_PREFILL_BIAS_INLINE computes that bias in place from ink_rel [rows, heads, 16]
+// and ink_rel_proj_t [rel_extent, 16] F32; INKLING2_ROW_SINKS reads its sinks per query row.
 //   (optionally PREFILL_BATCHED)
 
 #include <cuda_bf16.h>
@@ -73,6 +77,21 @@ __device__ __forceinline__ void atlas_cp_wait()   {}
 typedef __bf16 v16bf __attribute__((ext_vector_type(16)));
 typedef __fp16 v16h  __attribute__((ext_vector_type(16)));
 typedef float  v8f   __attribute__((ext_vector_type(8)));
+#if defined(__SCALE__)
+typedef short atlas_v16i16 __attribute__((ext_vector_type(16)));
+typedef _Float16 atlas_v16f16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f atlas_wmma_bf16_w32(v16bf a, v16bf b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(atlas_v16i16, a), __builtin_bit_cast(atlas_v16i16, b), c);
+}
+__device__ __forceinline__ v8f atlas_wmma_f16_w32(v16h a, v16h b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+        __builtin_bit_cast(atlas_v16f16, a), __builtin_bit_cast(atlas_v16f16, b), c);
+}
+#else
+#define atlas_wmma_bf16_w32(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32((a), (b), (c))
+#define atlas_wmma_f16_w32(a, b, c)  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))
+#endif
 
 // Softmax exponential. Forward-port of NVIDIA PR #90 (Phase 2b precision
 // fix, 2026-05-24): the prior degree-3 Taylor polynomial advertised
@@ -137,6 +156,13 @@ extern "C" __global__ void KERNEL_NAME(
     const unsigned int batch_size,
     const int* __restrict__ cu_seqlens,
     const int* __restrict__ kv_lens,
+#ifdef PREFILL_STATE_END
+    // Prefix-bidirectional score streams (Atlas `/v1/score`, "prefix_bidir"; gb10 port, #331):
+    // `state_end[b]` >= 0 is stream b's state-block end in KV slot space; a query at slot
+    // p < state_end reads keys k < state_end, any other query reads every key k < kv_len.
+    // -1 (or a NULL array) keeps the stream causal, byte-identical to the build without it.
+    const int* __restrict__ state_end,
+#endif
 #ifdef PREFILL_BATCHED_INDIRECT_ARGS
     const unsigned int* __restrict__ batch_indirect_args,
 #endif
@@ -182,6 +208,11 @@ extern "C" __global__ void KERNEL_NAME(
 #endif
 #else
     const unsigned int q_len_eff = q_len;
+#endif
+#if defined(PREFILL_BATCHED) && defined(PREFILL_STATE_END)
+    const int s_end = (state_end != nullptr) ? state_end[b] : -1;
+#else
+    const int s_end = -1;
 #endif
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid / 32;
@@ -245,8 +276,13 @@ extern "C" __global__ void KERNEL_NAME(
     for (int i = 0; i < PV_N_TILES; i++) acc_o[i] = v8f{0,0,0,0,0,0,0,0};
 
     unsigned int num_kv_blocks = (kv_len + BC - 1) / BC;
-    { unsigned int mx = (q_offset + q_tile_end - 1) / BC;
-      num_kv_blocks = min(num_kv_blocks, mx + 1); }
+    if (s_end < 0) {
+        unsigned int mx = (q_offset + q_tile_end - 1) / BC;
+        num_kv_blocks = min(num_kv_blocks, mx + 1);
+    } else if (q_offset + q_tile_end <= (unsigned int)s_end) {
+        // Every row of this tile is a state row: keys past the state are masked.
+        num_kv_blocks = min(num_kv_blocks, ((unsigned int)s_end + BC - 1) / BC);
+    }
     // Sliding-window lower bound (gb10 port): every KV block strictly below
     // the first in-window key is fully masked — start there instead of
     // scoring and discarding. The mask coordinate is the KV SLOT space
@@ -270,6 +306,16 @@ extern "C" __global__ void KERNEL_NAME(
         smem_ml[r][0] = -1e30f;
         smem_ml[r][1] = 0.0f;
     }
+#ifdef INKLING2_PREFILL_BIAS_INLINE
+    // Inkling 2 (AMD): this row thread's relative-bias coefficients rel[row][q_head][0..16).
+    float ink_relv[16];
+    if (tid < BR) {
+        const unsigned int rr = min(q_start + tid, q_len_eff - 1);
+        const __nv_bfloat16* rp = ink_rel + ((unsigned long long)rr * num_q_heads + q_head) * 16;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) ink_relv[j] = __bfloat162float(rp[j]);
+    }
+#endif
 
     // ---- Q tile load (synchronous, BF16 contiguous) ----
     {
@@ -322,7 +368,7 @@ extern "C" __global__ void KERNEL_NAME(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)(float)smem_K[key_row][k_off + k];
-                    acc_s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_s[nt]);
+                    acc_s[nt] = atlas_wmma_bf16_w32(a, bb, acc_s[nt]);
                 }
             }
 
@@ -355,7 +401,28 @@ extern "C" __global__ void KERNEL_NAME(
                 float s = smem_S[r][c] * inv_sqrt_d;
                 unsigned int kpos = kv_start + c;
                 bool masked = (c >= kv_tile_len) || !row_valid;
-                if (causal_mask_enabled && kpos > qr) masked = true;
+#ifdef INKLING2_PREFILL_BIAS
+                // Inkling 2 (kernels/gb10/inkling-2-mini): additive relative bias
+                // rel_bias[row][q_head][dist] for 0 <= dist = query - key < rel_extent,
+                // after the scale as on gb10 (masked keys are overwritten below).
+                if (row_valid && qr >= kpos && qr - kpos < rel_extent)
+                    s += __bfloat162float(rel_bias[((unsigned long long)(q_start + r) * num_q_heads + q_head) * rel_extent + (qr - kpos)]);
+#endif
+#ifdef INKLING2_PREFILL_BIAS_INLINE
+                // the same bias computed here: BF16(sum_j rel[j] * rel_proj[j][dist]), fp32 in j order
+                if (row_valid && qr >= kpos && qr - kpos < rel_extent) {
+                    const float* pt = ink_rel_proj_t + (unsigned long long)(qr - kpos) * 16;
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 16; j++) acc += ink_relv[j] * pt[j];
+                    s += __bfloat162float(__float2bfloat16(acc));
+                }
+#endif
+                if (s_end >= 0) {
+                    // Prefix-bidirectional: state rows see the state, question rows see all.
+                    const unsigned int lim = (qr < (unsigned int)s_end) ? (unsigned int)s_end : kv_len;
+                    if (kpos >= lim) masked = true;
+                } else if (causal_mask_enabled && kpos > qr) masked = true;
                 if (sliding_window > 0 && kpos <= qr &&
                     (qr - kpos) >= sliding_window) masked = true;
                 if (masked) s = -1e30f;
@@ -427,7 +494,7 @@ extern "C" __global__ void KERNEL_NAME(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_bf16_w32(a, bb, acc_o[nt]);
                 }
 #else
                 v16h a;
@@ -442,7 +509,7 @@ extern "C" __global__ void KERNEL_NAME(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__fp16)(float)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_f16_w32(a, bb, acc_o[nt]);
                 }
 #endif
             }
@@ -458,7 +525,12 @@ extern "C" __global__ void KERNEL_NAME(
     // same C-fragment map the PV loop uses (row = pv_warp_m + 2*e + lane_hi).
     if (sinks != nullptr) {
         if (tid < BR) {
+#ifdef INKLING2_ROW_SINKS
+            // Inkling 2: one sink logit per (query row, head), sinks [q_len, num_q_heads]
+            float sg = __bfloat162float(sinks[(unsigned long long)min(q_start + tid, q_len_eff - 1) * num_q_heads + q_head]);
+#else
             float sg = __bfloat162float(sinks[q_head]);
+#endif
             float m = smem_ml[tid][0], l = smem_ml[tid][1];
             float mn = fmaxf(m, sg);
             float eo = sw_exp(m - mn);
@@ -571,6 +643,13 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
     const unsigned int batch_size,
     const int* __restrict__ cu_seqlens,
     const int* __restrict__ kv_lens,
+#ifdef PREFILL_STATE_END
+    // Prefix-bidirectional score streams (Atlas `/v1/score`, "prefix_bidir"; gb10 port, #331):
+    // `state_end[b]` >= 0 is stream b's state-block end in KV slot space; a query at slot
+    // p < state_end reads keys k < state_end, any other query reads every key k < kv_len.
+    // -1 (or a NULL array) keeps the stream causal, byte-identical to the build without it.
+    const int* __restrict__ state_end,
+#endif
 #ifdef PREFILL_BATCHED_INDIRECT_ARGS
     const unsigned int* __restrict__ batch_indirect_args,
 #endif
@@ -614,6 +693,11 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
 #endif
 #else
     const unsigned int q_len_eff = q_len;
+#endif
+#if defined(PREFILL_BATCHED) && defined(PREFILL_STATE_END)
+    const int s_end = (state_end != nullptr) ? state_end[b] : -1;
+#else
+    const int s_end = -1;
 #endif
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid / 32;
@@ -666,8 +750,13 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
     for (int i = 0; i < PV_N_TILES; i++) acc_o[i] = v8f{0,0,0,0,0,0,0,0};
 
     unsigned int num_kv_blocks = (kv_len + BC - 1) / BC;
-    { unsigned int mx = (q_offset + q_tile_end - 1) / BC;
-      num_kv_blocks = min(num_kv_blocks, mx + 1); }
+    if (s_end < 0) {
+        unsigned int mx = (q_offset + q_tile_end - 1) / BC;
+        num_kv_blocks = min(num_kv_blocks, mx + 1);
+    } else if (q_offset + q_tile_end <= (unsigned int)s_end) {
+        // Every row of this tile is a state row: keys past the state are masked.
+        num_kv_blocks = min(num_kv_blocks, ((unsigned int)s_end + BC - 1) / BC);
+    }
     unsigned int kv_block_lo = 0;
     if (causal_mask_enabled && sliding_window > 0) {
         unsigned int q_abs_lo = q_offset + q_start;
@@ -740,7 +829,7 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)(float)smem_K[key_row][k_off + k];
-                    acc_s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_s[nt]);
+                    acc_s[nt] = atlas_wmma_bf16_w32(a, bb, acc_s[nt]);
                 }
             }
 
@@ -773,7 +862,11 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
                 float s = smem_S[r][c] * inv_sqrt_d;
                 const unsigned int kpos = kv_start + c;
                 bool masked = (c >= kv_tile_len) || !row_valid;
-                if (causal_mask_enabled && kpos > qr) masked = true;
+                if (s_end >= 0) {
+                    // Prefix-bidirectional: state rows see the state, question rows see all.
+                    const unsigned int lim = (qr < (unsigned int)s_end) ? (unsigned int)s_end : kv_len;
+                    if (kpos >= lim) masked = true;
+                } else if (causal_mask_enabled && kpos > qr) masked = true;
                 if (sliding_window > 0 && kpos <= qr &&
                     (qr - kpos) >= sliding_window) masked = true;
                 if (masked) s = -1e30f;
@@ -860,7 +953,7 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_bf16_w32(a, bb, acc_o[nt]);
                 }
 #else
                 v16h a;
@@ -878,7 +971,7 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
 #else
                         bb[k] = (__fp16)(float)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
 #endif
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_f16_w32(a, bb, acc_o[nt]);
                 }
 #endif
             }

@@ -4,11 +4,14 @@
 #   .\serve-amd.ps1                              # Qwen3.8 27B + MTP on :8081 (default)
 #   .\serve-amd.ps1 -Spec dflash2                # Qwen3.8 27B + DFlash2 on :8096
 #   .\serve-amd.ps1 -Model qwen3.8-flash-next    # Flash-Next + MTP on :8095 (needs VGM 32 GB)
+#   .\serve-amd.ps1 -Model qwen4-35b-a3b         # Qwen4-35B-A3B + MTP K=2 on :8097
+#   .\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2   # Qwen4-35B-A3B + DFlash2 γ=8 on :8097
 #   .\serve-amd.ps1 D:\models\Qwen3.8-27B-NVFP4  # a local weights snapshot
 #   $env:ATLAS_PORT=9000; .\serve-amd.ps1
 #
 # (-Model qwen3.8-flash-next -Spec dflash2 is rejected: no DFlash2 drafter
-# exists for Flash-Next.)
+# exists for Flash-Next. -Model qwen4-35b-a3b accepts both -Spec arms and
+# auto-detects from a Qwen4-35B weights path when -Model isn't passed.)
 #
 # Optional positional arg is the LOCAL weights directory (Windows resolves
 # weights by path, not HF cache) -- equivalent to setting ATLAS_MODEL_DIR.
@@ -42,10 +45,11 @@ param(
     # weights by path, not HF cache) -- equivalent to setting ATLAS_MODEL_DIR.
     [Parameter(Position = 0)]
     [string]$ModelDir,
-    # Which model to serve: qwen3.8 (the dense 27B) or qwen3.8-flash-next.
-    [ValidateSet('qwen3.8', 'qwen3.8-flash-next')]
+    # Which model to serve: qwen3.8 (the dense 27B), qwen3.8-flash-next, or
+    # qwen4-35b-a3b (auto-detected from a Qwen4-35B weights dir).
+    [ValidateSet('qwen3.8', 'qwen3.8-flash-next', 'qwen4-35b-a3b')]
     [string]$Model = 'qwen3.8',
-    # Speculation mode: mtp (default) or dflash2 (Qwen3.8 27B only).
+    # Speculation mode: mtp (default) or dflash2 (Qwen3.8 27B / Qwen4-35B).
     [ValidateSet('mtp', 'dflash2')]
     [string]$Spec = 'mtp',
     # Thinking switch: 'off' is the engine kill switch (--disable-thinking,
@@ -64,7 +68,27 @@ if (-not $PSBoundParameters.ContainsKey('Thinking') -and $env:DISABLE_THINKING -
 $env:ATLAS_THINKING = $Thinking
 # serve-amd.sh parity: DFLASH=1 selects the drafter when -Spec wasn't given.
 if ($env:DFLASH -eq '1' -and -not $PSBoundParameters.ContainsKey('Spec')) { $Spec = 'dflash2' }
-if ($Model -eq 'qwen3.8-flash-next' -and $Spec -eq 'dflash2') {
+# A Qwen4-35B weights path implies the 35B recipe when -Model wasn't given.
+if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'Qwen4[-_]35B|qwen4[-_]35b') {
+    $Model = 'qwen4-35b-a3b'
+}
+if ($Model -eq 'qwen4-35b-a3b') {
+    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4" }
+    if (-not (Test-Path $ModelDir -PathType Container)) {
+        throw "no weights at $ModelDir. Fetch with: hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir `"$ModelDir`""
+    }
+    $serve = Join-Path $PSScriptRoot 'scripts\strix-windows\win_serve_qwen4_35b_a3b_nvfp4.ps1'
+    $recipeArgs = @{ Spec = $Spec; ModelDir = $ModelDir }
+    if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
+    if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
+    if ($env:MAX_BATCH) { $recipeArgs.MaxBatch = $env:MAX_BATCH }
+    if ($env:DRAFT_MODEL) { $recipeArgs.DraftDir = $env:DRAFT_MODEL }
+    & $serve @recipeArgs
+    if (-not $?) { exit 1 }
+    exit 0
+} elseif ($Model -eq 'qwen3.8-flash-next' -and $Spec -eq 'dflash2') {
     throw 'no DFlash2 drafter exists for Qwen3.8-Flash-Next: use -Spec mtp'
 }
 if ($Model -eq 'qwen3.8-flash-next') {
@@ -92,6 +116,8 @@ if ($Model -eq 'qwen3.8-flash-next') {
     $recipeArgs = @{ ModelDir = $ModelDir; DraftDir = $DraftDir }
     if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
     if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
     & $serve @recipeArgs
     if (-not $?) { exit 1 }
 } else {

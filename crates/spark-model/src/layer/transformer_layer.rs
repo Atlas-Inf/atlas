@@ -34,6 +34,18 @@ mod default_loops;
 /// entries x 8 B = 192 KB.
 pub const VERIFY_WY_TABLE_SEQS: usize = 32;
 
+/// Maximum sequences admitted in one batched verify chunk.
+/// Defaults to [`VERIFY_WY_TABLE_SEQS`] (32) so existing profiles and tests are
+/// untouched; widens to 64 under `ATLAS_QWEN4EXP_WIDE_FAST=1` so C=48 (96 rows
+/// at 1 draft) executes in ONE target forward instead of splitting 32+16.
+pub fn verify_batch_max_seqs() -> usize {
+    if crate::layers::ops::qwen4exp_w8a8::wide_fast() {
+        64
+    } else {
+        VERIFY_WY_TABLE_SEQS
+    }
+}
+
 /// The decode rows of a [`TransformerLayer::decode_rows_kv_only`] call:
 /// `n` rows of `hidden` / `residual` scratch, row `i` at KV row `seq_lens[i]`.
 /// (Ported from Enntity/atlas 030ec26, AGPL-3.0-only.)
@@ -259,6 +271,35 @@ pub trait TransformerLayer: Send + Sync {
         false
     }
 
+    /// Like [`Self::decode_graph_unsupported`], for the batched decode and
+    /// verify graphs only: a layer whose per-sequence state reaches its
+    /// kernels through a table that only single-sequence decode refreshes
+    /// before replay (Inkling 2's conv states) vetoes those, not the C1 graph.
+    fn batched_decode_graph_unsupported(&self) -> bool {
+        self.decode_graph_unsupported()
+    }
+
+    /// Like [`Self::batched_decode_graph_unsupported`], for the multi-sequence
+    /// decode graphs only (one token per sequence), which call
+    /// [`Self::multi_seq_prestage`] before every capture and replay.
+    fn multi_seq_decode_graph_unsupported(&self) -> bool {
+        self.batched_decode_graph_unsupported()
+    }
+
+    /// Host work before a multi-sequence decode step's graph capture, replay or
+    /// eager run: `states` are the step's sequences, rows past them up to
+    /// `padded_n` are graph padding. A layer whose kernels reach per-sequence
+    /// state through a device table refreshes it here. Default no-op.
+    fn multi_seq_prestage(
+        &self,
+        _states: &mut [&mut dyn LayerState],
+        _padded_n: usize,
+        _gpu: &dyn GpuBackend,
+        _stream: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// True when [`Self::decode_graph_unsupported`] is an indexer whose only
     /// step-dependent work, inside its inert bound, is the ingest a staged
     /// run splits off (`layers/qsa_staged.rs`): the qwen4_exp piecewise
@@ -373,6 +414,13 @@ pub trait TransformerLayer: Send + Sync {
     /// single-sequence limit still reports its inert bound here.
     fn verify_context_limit_multi_seq(&self) -> Option<usize> {
         self.verify_context_limit()
+    }
+
+    /// Whether [`Self::decode_batched`] is this layer's own K-token pass even
+    /// though it is an attention layer: the eager verify then hands it the
+    /// K rows at once instead of decoding them one by one. Default: no.
+    fn decode_batched_is_native(&self) -> bool {
+        false
     }
 
     /// Deepest `num_drafts` this layer can serve in a BATCHED verify, if it
@@ -1068,6 +1116,14 @@ pub trait TransformerLayer: Send + Sync {
     /// - `SsmLayerState` for SSM/recurrent layers
     fn alloc_state(&self, gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>>;
 
+    /// The state of a graph-padding row of a batched step: its kernels may
+    /// write it, nothing reads it back, and it is dropped without
+    /// [`Self::free_state`]. Default: a fresh [`Self::alloc_state`], for
+    /// layers whose states own no device memory.
+    fn padding_state(&self, gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>> {
+        self.alloc_state(gpu)
+    }
+
     /// Release whatever `alloc_state` allocated for ONE finished sequence.
     ///
     /// Default no-op, because most layers keep no per-sequence device memory:
@@ -1096,5 +1152,27 @@ pub trait TransformerLayer: Send + Sync {
     /// than propagated: teardown must not be able to strand a sequence.
     fn free_state(&self, _gpu: &dyn GpuBackend, _state: &mut dyn LayerState) -> Result<()> {
         Ok(())
+    }
+
+    /// Collapse `num_rows` mHC highway rows at `streams` through this layer's
+    /// attention-site pre-mixer into BF16 `[num_rows, hidden_size]` at `y_out`.
+    /// Returns `Ok(true)` when this layer carries low-rank mHC weights and
+    /// populated `y_out`, `Ok(false)` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_attn_pre_readout(
+        &self,
+        _gpu: &dyn GpuBackend,
+        _streams: DevicePtr,
+        _y_out: DevicePtr,
+        _post_out: DevicePtr,
+        _comb_out: DevicePtr,
+        _scratch: DevicePtr,
+        _num_rows: u32,
+        _hidden_size: u32,
+        _norm_eps: f32,
+        _hc_rows: u32,
+        _stream: u64,
+    ) -> Result<bool> {
+        Ok(false)
     }
 }

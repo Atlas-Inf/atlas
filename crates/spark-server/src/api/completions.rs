@@ -107,6 +107,9 @@ pub async fn completions(
             );
         }
     };
+    if let Err(response) = super::completions_exec::validate_logit_bias(req.logit_bias.as_ref()) {
+        return *response;
+    }
     if req.return_token_ids && req.stream {
         return openai_error_response(
             StatusCode::BAD_REQUEST,
@@ -146,6 +149,16 @@ pub async fn completions(
             format!("temperature must be between 0 and 2, got {t}"),
         );
     }
+    if let Some(p) = req.top_p
+        && (p <= 0.0 || p > 1.0)
+    {
+        return openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            "top_p must be between 0 (exclusive) and 1".into(),
+            Some("top_p"),
+            None,
+        );
+    }
     if let Some(pp) = req.presence_penalty
         && !(-2.0..=2.0).contains(&pp)
     {
@@ -176,7 +189,7 @@ pub async fn completions(
     // Convert logit_bias from OpenAI format (string keys) to Vec<(u32, f32)>
     let logit_bias: Vec<(u32, f32)> = req.logit_bias.as_ref().map_or(Vec::new(), |map| {
         map.iter()
-            .filter_map(|(k, &v)| k.parse::<u32>().ok().map(|id| (id, v)))
+            .filter_map(|(k, &v)| k.parse::<u32>().ok().map(|id| (id, v as f32)))
             .collect()
     });
     // OpenAI spec bounds n to 1-128; an unbounded n would drive both an
@@ -352,7 +365,9 @@ pub(super) async fn completions_stream(
         top_logprobs: logprobs_k,
         prompt_logprobs: if echo { logprobs_k } else { None },
         echo,
-        timeout_at: state.request_deadline(req.timeout),
+        timeout_at: state
+            .request_deadline(req.timeout)
+            .map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))?,
         token_tx,
         // /v1/completions has no guard pipeline yet — the flag is
         // created so the scheduler's emit_step type-checks cleanly,
@@ -380,6 +395,7 @@ pub(super) async fn completions_stream(
     let mut content_decoded = String::new();
     let mut detok_prefix_offset: usize = 0;
     let mut detok_read_offset: usize = 0;
+    let mut logprobs_offset = 0;
     let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
         let events: Vec<Result<Event, std::convert::Infallible>> = match event {
             // Echo + logprobs: prompt text and its logprobs, before any
@@ -396,12 +412,35 @@ pub(super) async fn completions_stream(
                     &[],
                     &[],
                 );
-                let chunk = CompletionChunk::echo_chunk(&model, &id, text, Some(lp));
+                logprobs_offset = lp.tokens.iter().map(String::len).sum();
+                let chunk = CompletionChunk::text_chunk(&model, &id, text, Some(lp));
                 vec![Ok(
                     Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
                 )]
             }
-            StreamEvent::Token(tok) | StreamEvent::TokenWithLogprobs(tok, _) => {
+            event @ (StreamEvent::Token(tok) | StreamEvent::TokenWithLogprobs(tok, _)) => {
+                let logprobs = logprobs_k.map(|_| {
+                    let lps = match &event {
+                        StreamEvent::TokenWithLogprobs(_, lp) => std::slice::from_ref(lp),
+                        _ => &[],
+                    };
+                    let decode = |tid| state.tokenizer.decode(&[tid]).unwrap_or_default();
+                    let mut lp = super::completions_logprobs::build_completion_logprobs(
+                        &decode,
+                        false,
+                        &[],
+                        &[],
+                        &[tok],
+                        lps,
+                    );
+                    // Match blocking offsets: cumulative per-token decoded lengths,
+                    // including the prompt when echoing, rather than chunk-local zero.
+                    for offset in &mut lp.text_offset {
+                        *offset += logprobs_offset;
+                    }
+                    logprobs_offset += lp.tokens.iter().map(String::len).sum::<usize>();
+                    lp
+                });
                 all_toks.push(tok);
                 content_decoded.push_str(&state.tokenizer.incremental_decode(
                     &all_toks,
@@ -416,7 +455,7 @@ pub(super) async fn completions_stream(
                     emitted = stable_end;
                     d
                 };
-                let chunk = CompletionChunk::text_chunk(&model, &id, delta);
+                let chunk = CompletionChunk::text_chunk(&model, &id, delta, logprobs);
                 vec![Ok(
                     Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
                 )]
@@ -472,7 +511,9 @@ pub(super) async fn completions_stream(
                 }
             }
             StreamEvent::Error(msg) | StreamEvent::InvalidRequest(msg) => {
-                vec![Ok(Event::default().data(format!(r#"{{"error":"{msg}"}}"#)))]
+                vec![Ok(
+                    Event::default().data(serde_json::json!({ "error": msg }).to_string())
+                )]
             }
         };
         futures::stream::iter(events)
@@ -481,7 +522,7 @@ pub(super) async fn completions_stream(
     // Echo WITHOUT logprobs: the scheduler emits no PromptLogprobs event
     // (nothing to collect), so prepend the prompt text chunk directly.
     let echo_prefix: Option<Event> = echo_only_text.map(|text| {
-        let chunk = CompletionChunk::echo_chunk(&model_name, &chunk_id, text, None);
+        let chunk = CompletionChunk::text_chunk(&model_name, &chunk_id, text, None);
         Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
     });
 

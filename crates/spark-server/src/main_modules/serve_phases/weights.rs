@@ -29,6 +29,11 @@ pub(crate) fn quant_multiplier(config: &ModelConfig) -> Option<f64> {
         Some(1.05)
     } else if config.model_type == "minimax_m2" || config.model_type == "step3p7" {
         Some(1.02)
+    } else if config.model_type == "bailing_moe_v3_vl" {
+        // Ling-3.2-air NVFP4A16 on GB10 (2026-11-25): 72.51 GB on disk, 73.75
+        // GB in use after the last shard (1.02). The generic 1.3 projected a
+        // 94.3 GB peak and refused to load beside 20 GB of other work.
+        Some(1.05)
     } else if config
         .quantization_config
         .as_ref()
@@ -111,10 +116,19 @@ pub(crate) fn load_weight_store(
     let weight_policy =
         spark_model::factory::loader_for_config(config).context("weight-load policy lookup")?;
     let dead_ns = weight_policy.dead_namespaces(config);
-    let slab_pack = weight_policy.slab_pack_weights(config)
-        && config.tp_world_size <= 1
-        && config.ep_world_size <= 1;
+    // The loader is the SSOT for its topology as well: it returns `false`
+    // on the TP/EP shapes whose frees it has not audited.
+    let slab_pack = weight_policy.slab_pack_weights(config);
 
+    let ling = config.model_type == "bailing_moe_v3_vl"
+        && config
+            .quantization_config
+            .as_ref()
+            .is_none_or(|quant| quant.quant_method == "fp8");
+    anyhow::ensure!(
+        !ling || use_fast_load(args),
+        "Ling routed experts require the fast loader for demand paging"
+    );
     let store = if use_fast_load(args) {
         #[cfg(unix)]
         {
@@ -142,6 +156,7 @@ pub(crate) fn load_weight_store(
                     );
                 }
             }
+            loader.defer_ling_experts = ling;
             loader.peak_memory_multiplier = mult;
             loader.expert_tp = config.expert_tp;
             loader.demand_paged_patterns = demand_paged_patterns(config);
@@ -219,6 +234,8 @@ pub(crate) fn load_weight_store(
             .load(model_dir, gpu, oom_reserve_bytes)
             .context("Failed to load model weights")?
     };
+    let mut store = store;
+    super::weight_sidecar::absorb_weight_overlay(args, &mut store, gpu)?;
     tracing::info!("Loaded {} weight tensors", store.len());
     Ok(store)
 }
@@ -287,6 +304,12 @@ fn load_drafter(
                 drafter_dir.display()
             )
         })?;
+    // A drafter inside its target's repo (Inkling 2 Mini's mtp.safetensors).
+    let (drafter_config_json, drafter_dir) =
+        match super::weight_sidecar::embedded_drafter(&drafter_dir, &drafter_config_json)? {
+            Some((json, dir)) => (json, dir),
+            None => (drafter_config_json, drafter_dir),
+        };
     let drafter_config =
         spark_model::weight_loader::dflash_loader::parse_dflash_config(&drafter_config_json)?;
     // Only the head proposes. A worker keeps the drafter's config (its target
@@ -454,55 +477,8 @@ fn skip_mtp(config: &ModelConfig, args: &cli::ServeArgs) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{quant_multiplier, skip_mtp};
-    use atlas_core::config::ModelConfig;
-    use clap::Parser as _;
-
-    /// qwen4_exp's `mtp.*` (5.21 GB) is uploaded only where it drafts: rank 0
-    /// under `--speculative`.
-    #[test]
-    fn qwen4_exp_mtp_is_uploaded_on_the_drafting_rank_only() {
-        let args = |more: &[&str]| {
-            let argv = ["spark", "some/model"].iter().chain(more);
-            crate::cli::ServeArgs::parse_from(argv)
-        };
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        config.model_type = "qwen4_exp".to_string();
-        assert!(skip_mtp(&config, &args(&[])));
-        assert!(!skip_mtp(&config, &args(&["--speculative"])));
-        config.ep_rank = 1;
-        assert!(skip_mtp(&config, &args(&["--speculative"])));
-    }
-
-    /// The dense hybrid uploads `mtp.*` unless DFlash replaces the MTP head.
-    #[test]
-    fn qwen3_5_skips_mtp_under_dflash_only() {
-        let args = |more: &[&str]| {
-            let argv = ["spark", "some/model"].iter().chain(more);
-            crate::cli::ServeArgs::parse_from(argv)
-        };
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        config.model_type = "qwen3_5".to_string();
-        assert!(!skip_mtp(&config, &args(&[])));
-        assert!(!skip_mtp(&config, &args(&["--speculative"])));
-        assert!(skip_mtp(&config, &args(&["--dflash"])));
-    }
-
-    #[test]
-    fn qwen4_exp_uses_measured_load_peak() {
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        config.model_type = "qwen4_exp".to_string();
-        assert_eq!(quant_multiplier(&config), Some(1.2));
-    }
-
-    #[test]
-    fn non_fp8_qwen35_keeps_generic_multiplier() {
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        config.model_type = "qwen3_5".to_string();
-        assert_eq!(quant_multiplier(&config), None);
-    }
-}
+#[path = "weights_tests.rs"]
+mod tests;
 
 // GLM's predictor is a physical appended layer, not the generic `mtp.*` tree.
 // Without speculative decoding the factory never consumes any of its tensors.
@@ -516,26 +492,5 @@ fn unused_glm_mtp_prefix(config: &ModelConfig, speculative: bool) -> Option<Stri
 }
 
 #[cfg(test)]
-mod unused_glm_mtp_tests {
-    use super::*;
-
-    #[test]
-    fn unused_glm_mtp_policy_uses_actual_prefix_and_target_layer_count() {
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        assert!(unused_glm_mtp_prefix(&config, false).is_none());
-        config.model_type = "glm5_next".into();
-        config.weight_prefix = "model.language_model".into();
-        config.num_hidden_layers = 45;
-        assert_eq!(
-            unused_glm_mtp_prefix(&config, false).as_deref(),
-            Some("model.language_model.layers.45.")
-        );
-        assert!(unused_glm_mtp_prefix(&config, true).is_none());
-        config.weight_prefix = "fixture".into();
-        config.num_hidden_layers = 3;
-        assert_eq!(
-            unused_glm_mtp_prefix(&config, false).as_deref(),
-            Some("fixture.layers.3.")
-        );
-    }
-}
+#[path = "weights_glm_mtp_tests.rs"]
+mod unused_glm_mtp_tests;

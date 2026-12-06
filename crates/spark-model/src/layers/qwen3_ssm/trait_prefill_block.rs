@@ -273,20 +273,28 @@ impl Qwen3SsmLayer {
             None
         };
 
+        let use_chunk_tc = segs.len() == 1
+            && self.gdn_chunk_tc_serves(ctx)
+            && !self.midchunk_ckpt_needed(ctx, midcap_idx, num_tokens);
+
         // ── 7. Batched L2 norm on Q,K for all N tokens ──
         // Q,K are the first 2*key_dim elements of each token's conv_out.
         // Stride between tokens in conv_out = conv_dim.
-        ops::l2_norm(
-            ctx.gpu,
-            self.l2_norm_k,
-            conv_out_buf,
-            (nk * 2) as u32,
-            kd as u32,
-            1e-6,
-            k,
-            conv_dim as u32,
-            stream,
-        )?;
+        // `gdn_chunk_tc` L2-normalizes Q and K internally; skip the separate
+        // pass when it serves this prefill (`trait_prefill_phase1.rs`).
+        if !use_chunk_tc {
+            ops::l2_norm(
+                ctx.gpu,
+                self.l2_norm_k,
+                conv_out_buf,
+                (nk * 2) as u32,
+                kd as u32,
+                1e-6,
+                k,
+                conv_dim as u32,
+                stream,
+            )?;
+        }
         // ATLAS_GDN_DUMP hook #2: post-L2 norm on q,k (v unchanged).
         // Same buffer/shape as the conv dump — l2_norm operates in
         // place on the q,k segments of conv_out_buf.
@@ -321,26 +329,39 @@ impl Qwen3SsmLayer {
         // Recurrence kernel dispatch hoisted to trait_prefill_recur.rs to
         // keep this file under the 500 LoC cap; behavior identical.
         // One recurrence a sequence, from its own state.
-        for (row0, rows, state) in segs.iter_mut() {
-            let ssm_state = ssm_state_of(&mut **state)?;
-            let qkv_off = *row0 * conv_dim * bf16;
-            self.prefill_gdn_recurrence_staged(
-                ssm_state,
-                q_ptr.offset(qkv_off),
-                k_ptr.offset(qkv_off),
-                v_ptr.offset(qkv_off),
-                gates_buf.offset(*row0 * gate_stride * fp32),
-                gdn_out_buf.offset(*row0 * value_dim * bf16),
-                *rows as u32,
-                nk,
-                nv,
-                kd,
-                vd,
-                conv_dim,
-                midcap_idx,
+        if use_chunk_tc {
+            let ssm_state = ssm_state_of(&mut *segs[0].2)?;
+            self.run_gdn_chunk_tc_single(
+                ssm_state.h_state,
+                conv_out_buf,
+                gates_buf,
+                gdn_out_buf,
+                num_tokens,
                 ctx,
                 stream,
             )?;
+        } else {
+            for (row0, rows, state) in segs.iter_mut() {
+                let ssm_state = ssm_state_of(&mut **state)?;
+                let qkv_off = *row0 * conv_dim * bf16;
+                self.prefill_gdn_recurrence_staged(
+                    ssm_state,
+                    q_ptr.offset(qkv_off),
+                    k_ptr.offset(qkv_off),
+                    v_ptr.offset(qkv_off),
+                    gates_buf.offset(*row0 * gate_stride * fp32),
+                    gdn_out_buf.offset(*row0 * value_dim * bf16),
+                    *rows as u32,
+                    nk,
+                    nv,
+                    kd,
+                    vd,
+                    conv_dim,
+                    midcap_idx,
+                    ctx,
+                    stream,
+                )?;
+            }
         }
 
         // Bisect tap: the RAW recurrence output, before the gated norm.
@@ -382,37 +403,45 @@ impl Qwen3SsmLayer {
             None
         };
         det.tap("x_core", gdn_out_buf, (0, num_tokens), value_dim * bf16);
-        // ── 9. Gated RMS norm (batched: all tokens × heads in one launch) ──
-        let normed_out_buf = conv_out_buf;
-        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
-        ops::gated_rms_norm_prefill(
-            ctx.gpu,
-            self.gated_rms_norm_prefill_k,
+        // ── 9+10. Fused Gated RMSNorm -> MXFP8 -> out_proj when W8A8 is active ──
+        let out_proj_buf = ctx.buffers.moe_output();
+        if self.prefill_fused_gnorm_out(
+            deinterleaved,
+            key_dim,
+            bf16,
             gdn_out_buf,
-            z_base,
-            &self.ssm.norm,
-            normed_out_buf,
+            out_proj_buf,
             nv as u32,
             vd as u32,
             eps,
-            k,
-            value_dim as u32,
-            qkvz_size as u32,
-            stream,
-        )?;
-        // ATLAS_GDN_DUMP hook #4: post-gated-RMSNorm. Downstream
-        // `prefill_out_proj_dispatch` (line ~411) consumes this buffer
-        // as `[num_tokens, value_dim]`, so the row stride is value_dim
-        // (= nv*vd = 4096 for A3B). normed_out_buf aliases conv_out_buf
-        // (in-place reuse — conv_out is dead by this point).
-        super::debug::maybe_dump_gdn_buf(
-            ctx.gpu,
-            normed_out_buf,
-            (num_tokens - 1) * value_dim * bf16,
+            num_tokens,
             value_dim,
+            qkvz_size as u32,
+            ctx,
+            stream,
+        )? {
+            prof!("out_proj", t0);
+            return Ok(out_proj_buf);
+        }
+
+        // ── 9. Gated RMS norm (batched: all tokens × heads in one launch) ──
+        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
+        let normed_out_buf = conv_out_buf;
+        // normed_out_buf aliases conv_out_buf (in-place reuse — conv_out is
+        // dead by this point).
+        self.prefill_gated_rms_norm(
+            gdn_out_buf,
+            z_base,
+            normed_out_buf,
+            num_tokens,
+            value_dim,
+            nv,
+            vd,
+            eps,
+            k,
+            qkvz_size as u32,
             ssm_layer_idx,
-            "gnorm",
-            &super::debug::DUMP_GNORM,
+            ctx,
             stream,
         )?;
         prof!("gated_rms_norm", t0);
@@ -433,39 +462,19 @@ impl Qwen3SsmLayer {
         );
 
         // ── 10. Output projection GEMM: [N, 4096] × [4096, 2048] → [N, 2048] ──
+        // Dispatch hoisted to trait_prefill_block_tail.rs to keep this file
+        // under the 500 LoC cap; behavior identical.
         let out_proj_buf = ctx.buffers.moe_output();
-        // ATLAS_QWEN4EXP_PREFILL_SP_RS_PIPE: under SP, out_proj by row
-        // ranges, the peer's window first, its reduce-scatter on the wire
-        // while the rest is projected (`layers::qwen4exp_sp_pipe`).
-        if !self.out_proj_reduce_scatter_piped(
-            ctx,
+        self.prefill_block_out_proj(
             normed_out_buf,
             out_proj_buf,
-            [num_tokens, value_dim],
-            stream,
-        )? {
-            self.prefill_out_proj_dispatch(
-                ctx,
-                normed_out_buf,
-                out_proj_buf,
-                k,
-                h,
-                value_dim,
-                stream,
-            )?;
-            // GDN HeadParallel: reduce the row-parallel partial out_proj across TP
-            // ranks (num_tokens × h BF16) before the residual add. No-op at tp=1.
-            self.ssm_tp_all_reduce(out_proj_buf, num_tokens, ctx, stream)?;
-        }
-        // ATLAS_GDN_DUMP hook: SSM out_proj output — drift attribution.
-        super::debug::maybe_dump_gdn_buf(
-            ctx.gpu,
-            out_proj_buf,
-            (num_tokens - 1) * h * bf16,
+            num_tokens,
+            value_dim,
             h,
+            k,
             ssm_layer_idx,
-            "out_proj",
-            &super::debug::DUMP_GDN,
+            bf16,
+            ctx,
             stream,
         )?;
 

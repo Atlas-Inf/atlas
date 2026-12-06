@@ -10,10 +10,10 @@ use anyhow::{Context, Result};
 
 use super::{
     LayerType, ModelConfig, default_conv_kernel, default_partial_rotary, default_rms_eps,
-    default_rope_theta, finalize_config, parse_deepseek_v4, parse_gemma4_params, parse_glm5_next,
-    parse_laguna, parse_longcat_ngram, parse_minimax_m2, parse_mistral_params,
-    parse_quantization_config, parse_qwen4_exp, parse_ricursive, parse_step3p7,
-    parse_vision_config, validate_config,
+    default_rope_theta, finalize_config, parse_bailing_moe_v3_vl, parse_deepseek_v4,
+    parse_deepseek_v41, parse_gemma4_params, parse_glm5_next, parse_inkling2_loop, parse_laguna,
+    parse_longcat_ngram, parse_minimax_m2, parse_mistral_params, parse_quantization_config,
+    parse_qwen4_exp, parse_ricursive, parse_step3p7, parse_vision_config, validate_config,
 };
 
 use super::dispatch_nemotron;
@@ -66,7 +66,9 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
                     "LongcatFlashNgramForCausalLM" => Some("longcat_flash_ngram"),
                     "LongcatFlashForCausalLM" => Some("longcat_flash"),
                     "Qwen4ExpForConditionalGeneration"
-                    | "Qwen3_8FlashNextForConditionalGeneration" => Some("qwen4_exp"),
+                    | "Qwen3_8FlashNextForConditionalGeneration"
+                    | "Qwen4MoeForConditionalGeneration" => Some("qwen4_exp"),
+                    "DeepseekV41ForCausalLM" => Some("deepseek_v41"),
                     _ => None,
                 })
         })
@@ -193,6 +195,8 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         "gemma4" => parse_gemma4_params(&raw),
         "laguna" => parse_laguna(&raw),
         "ricursive" => parse_ricursive(&raw),
+        "inkling2_loop" => parse_inkling2_loop(&raw),
+        "bailing_moe_v3_vl" => parse_bailing_moe_v3_vl(&raw),
         "longcat_flash_ngram" | "longcat_flash" => parse_longcat_ngram(&raw),
         // Nested text_config like qwen3_5_moe, but hyper-connections, the QSA
         // indexer and PLE n-gram injection put it outside that arm.
@@ -203,7 +207,9 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         // (RadixArk -> qwen4_exp, Inferact -> qwen3_8_flash_next). Their
         // `text_config`s are otherwise IDENTICAL field-for-field, so the
         // alias is the whole difference at the config layer.
-        "qwen4_exp" | "qwen3_8_flash_next" => parse_qwen4_exp(&raw),
+        // `qwen4_moe` is the released Qwen4-35B-A3B MoE checkpoint (same
+        // hybrid GDN + QSA + mHC + PLE + MoE architecture at H=2048, 40L).
+        "qwen4_exp" | "qwen3_8_flash_next" | "qwen4_moe" => parse_qwen4_exp(&raw),
         "m2m_100" | "nllb" => {
             let mut config = ModelConfig::qwen3_next_80b_nvfp4();
             config.model_type = "m2m_100".to_string();
@@ -254,6 +260,7 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         "minimax_m2" => parse_minimax_m2(&raw),
         "step3p7" => parse_step3p7(&raw),
         "deepseek_v4" => parse_deepseek_v4(json),
+        "deepseek_v41" => parse_deepseek_v41(&raw),
         "glm5_next" => parse_glm5_next(&raw),
         _ => {
             // Flat config (qwen3_next, etc.)

@@ -36,6 +36,12 @@ impl TransformerModel {
     ) -> Result<DevicePtr> {
         // Full prefill computes on default; its eager consumer must follow it.
         let stream = self.gpu.default_stream();
+        // Window-bounded KV lends one forward's rows at a time (`kv_window`),
+        // so a whole prompt (a preempted request's resume) runs as chunks.
+        if self.kv_window.is_active() && tokens.len() > 1 {
+            let chunk = self.buffers.max_batch_tokens();
+            return self.prefill_by_chunks(tokens, seq, chunk, stream);
+        }
         self.stamp_overlay_route(seq.adapter_slot);
 
         (|| {
@@ -126,9 +132,40 @@ impl TransformerModel {
         Ok(())
     }
 
+    /// Whether a verify of K tokens is one pass of K rows through every
+    /// layer's own batched decode (`decode_batched_is_native`), with no
+    /// per-width graph or per-row staging: the eager verify then serves
+    /// every width.
+    pub(super) fn verifies_in_one_pass(&self) -> bool {
+        self.layers
+            .first()
+            .is_some_and(|l| l.decode_batched_is_native())
+    }
+
     pub(super) fn supports_chunked_mla_impl(&self) -> bool {
-        self.config.model_type == "glm5_next"
-            && self.config.index_kpool > 0
-            && self.config.index_topk > 0
+        // DeepSeek-V4.1 keeps a sequence's window, compressed keys and
+        // Engram history in its layers' own state, which a later chunk reads
+        // as a decode step does.
+        if self.config.model_type == "deepseek_v41" {
+            return true;
+        }
+        // Ling's MLA prompt kernel reads the paged keys and values written
+        // by earlier chunks. Its KDA state also persists across those chunks.
+        self.config.model_type == "bailing_moe_v3_vl"
+            || (self.config.model_type == "glm5_next"
+                && self.config.index_kpool > 0
+                && self.config.index_topk > 0)
+    }
+
+    /// Ling A16's verify rows use the same row-independent arithmetic as serial
+    /// decode (KDA per-row recurrence, absorbed MLA decode, row-independent
+    /// projections and FFN), so MTP speculation is lossless inside `<think>`.
+    pub(super) fn ling_verify_bit_exact(&self) -> bool {
+        self.config.model_type == "bailing_moe_v3_vl"
+            && !self.layers.is_empty()
+            && !self
+                .layers
+                .iter()
+                .any(|l| l.multi_seq_decode_graph_unsupported())
     }
 }

@@ -68,6 +68,12 @@ pub struct Qwen3SsmLayer {
     /// Set by `quantize_dense_gdn_to_fp8` (`ATLAS_QWEN4EXP_FP8_GDN=1`); false
     /// everywhere else, where the dispatch is unchanged.
     fp8w_decode_only: bool,
+    /// NVFP4 `qkvz_nvfp4` / `qkvz_nvfp4_t` / `out_proj_nvfp4_t` serve DECODE
+    /// only: prefill skips those arms and runs the BF16 `ssm.in_proj_qkvz` /
+    /// `out_proj_dense` copies instead (`ATLAS_QWEN4EXP_NVFP4_GDN_DECODE=1`;
+    /// gfx1151 keeps BF16 hipBLASLt prefill + fast 4-bit GEMV decode). False
+    /// everywhere else, where the dispatch is unchanged.
+    pub nvfp4_decode_only: bool,
     /// Prefill of `[qkvz_fp8w, out_proj_fp8w]` on BF16 tensor cores
     /// (`prefill_bf16mma.rs`); set up by `prepare_dense_bf16mma`.
     bf16mma: ops::DenseBf16mma,
@@ -183,6 +189,8 @@ pub struct Qwen3SsmLayer {
     /// Dual-output (bf16 + f32) MoE-input norm for ATLAS_FP32_ROUTING. Zero if absent.
     residual_add_rms_norm_gatef32_k: KernelHandle,
     gated_rms_norm_prefill_k: KernelHandle,
+    /// Its one-warp-a-head twin (same bits for head_dim <= 128); zero if absent.
+    gated_rms_norm_prefill_warp_k: KernelHandle,
     // Kernels — batched verification path (multi-token GEMM)
     w4a16_gemm_k: KernelHandle,
     w4a16_gemm_t_k: KernelHandle, // Transposed B layout [K/2, N] — K_STEP_T=32
@@ -431,6 +439,7 @@ mod ckpt_capture;
 mod debug;
 mod exact_rows;
 mod fla_dispatch;
+mod fp8_route;
 mod gdn_chunk_tc;
 mod gdn_defer;
 pub mod gdn_flags;
@@ -459,6 +468,7 @@ mod prefill_bf16mma;
 mod trait_layer;
 mod trait_prefill;
 mod trait_prefill_block;
+mod trait_prefill_block_tail;
 mod trait_prefill_gdn;
 mod trait_prefill_hc;
 mod trait_prefill_helper;

@@ -204,6 +204,7 @@ impl VisionEncoder {
             deepstack,
             deepstack_indexes,
             merger,
+            raw_spatial_merge: false,
             k_gemm: gpu.kernel("vision_encoder", "vision_gemm_bias")?,
             // Tensor-core pipelined matmul (~40× the scalar vision_gemm_bias on
             // the ViT's large-M GEMMs) + a row-broadcast bias add. Both gated to
@@ -211,6 +212,11 @@ impl VisionEncoder {
             k_gemm_pipelined: crate::layers::try_kernel(gpu, "gemm", "dense_gemm_bf16_pipelined"),
             k_add_bias: crate::layers::try_kernel(gpu, "vision_encoder", "vision_add_bias"),
             k_norm: gpu.kernel("vision_encoder", "vision_layer_norm")?,
+            k_norm_to: crate::layers::try_shipped_kernel(
+                gpu,
+                "vision_encoder",
+                "vision_layer_norm_to",
+            ),
             k_add: gpu.kernel("vision_encoder", "vision_add_inplace")?,
             k_gelu: gpu.kernel("vision_encoder", "vision_gelu")?,
             // Legacy warp-per-query ViT attention — present in EVERY vision
@@ -225,6 +231,8 @@ impl VisionEncoder {
             k_rope_deint: crate::layers::try_kernel(gpu, "vision_encoder", "vit_rope_deinterleave"),
             k_softmax: crate::layers::try_kernel(gpu, "vision_encoder", "vit_softmax_rows"),
             k_scatter_head: crate::layers::try_kernel(gpu, "vision_encoder", "vit_scatter_head"),
+            k_flash72: crate::layers::try_kernel(gpu, "vision_encoder", "vit_flash_attention_d72"),
+            k_gemm_epi: crate::layers::try_kernel(gpu, "gemm", "dense_gemm_bf16_pipelined_epi"),
             // f32-out dense GEMM for raw QKᵀ scores (GEMM-ViT path only). SOFT,
             // paired with the kernels above.
             k_gemm_f32: crate::layers::try_kernel(gpu, "gemm", "dense_gemm_bf16_f32out"),
@@ -276,7 +284,6 @@ impl VisionEncoder {
             rope_inv_freq,
         })
     }
-
     /// Construct the distinct GLM-5.3 visual tower while retaining the
     /// historical `VisionEncoder` wrapper used by model prefill/splicing.
     pub(crate) fn new_glm(
@@ -285,7 +292,44 @@ impl VisionEncoder {
         capacity: GlmCapacity,
         gpu: &dyn GpuBackend,
     ) -> Result<Self> {
-        let glm = GlmVisionEncoder::new(weights, config, capacity, gpu)?;
+        Self::wrap_glm(
+            GlmVisionEncoder::new(weights, config, capacity, gpu)?,
+            config,
+        )
+    }
+
+    /// The GLM tower without scratch of its own ([`GlmVisionEncoder::new_lent`]).
+    pub(crate) fn new_glm_lent(
+        weights: GlmVisionWeights,
+        config: &atlas_core::config::VisionConfig,
+        capacity: GlmCapacity,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Self> {
+        Self::wrap_glm(
+            GlmVisionEncoder::new_lent(weights, config, capacity, gpu)?,
+            config,
+        )
+    }
+
+    /// Bytes the GLM tower borrows per encode (0 for any other tower).
+    pub fn lent_scratch_bytes(&self) -> usize {
+        self.glm.as_ref().map_or(0, |glm| glm.lent_bytes())
+    }
+
+    /// See `GlmVisionEncoder::attach_lent_scratch`.
+    pub fn attach_lent_scratch(&mut self, base: DevicePtr, borrowed: bool) -> Result<()> {
+        match self.glm.as_mut() {
+            Some(glm) => glm.attach_lent_scratch(base, borrowed),
+            None => anyhow::bail!("only the GLM tower takes lent scratch"),
+        }
+    }
+
+    /// Whether each encode borrows the model arena's lendable span.
+    pub fn borrows_arena(&self) -> bool {
+        self.glm.as_ref().is_some_and(|glm| glm.borrows_arena())
+    }
+
+    fn wrap_glm(glm: GlmVisionEncoder, config: &atlas_core::config::VisionConfig) -> Result<Self> {
         let glm_buf_out = glm.buf_out;
         let glm_p_max = glm.p_max;
         Ok(Self {
@@ -304,16 +348,20 @@ impl VisionEncoder {
                 fc2_w: super::super::VitWeight::Bf16(DevicePtr::NULL),
                 fc2_b: DevicePtr::NULL,
             },
+            raw_spatial_merge: false,
             k_gemm: KernelHandle(0),
             k_gemm_pipelined: KernelHandle(0),
             k_add_bias: KernelHandle(0),
             k_norm: KernelHandle(0),
+            k_norm_to: KernelHandle(0),
             k_add: KernelHandle(0),
             k_gelu: KernelHandle(0),
             k_attn: KernelHandle(0),
             k_rope_deint: KernelHandle(0),
             k_softmax: KernelHandle(0),
             k_scatter_head: KernelHandle(0),
+            k_flash72: KernelHandle(0),
+            k_gemm_epi: KernelHandle(0),
             k_gemm_f32: KernelHandle(0),
             k_merge: KernelHandle(0),
             k_f32_bf16: KernelHandle(0),

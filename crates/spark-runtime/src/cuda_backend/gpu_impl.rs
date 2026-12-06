@@ -296,6 +296,12 @@ impl GpuBackend for AtlasCudaBackend {
         }
     }
 
+    fn ships_kernel(&self, module: &str, func_name: &str) -> bool {
+        self.registry()
+            .raw_function_cached(&OnceLock::new(), module, func_name)
+            .is_ok()
+    }
+
     fn copy_h2d_async(&self, src: &[u8], dst: DevicePtr, stream: u64) -> Result<()> {
         h2d_enqueue(src, dst, stream)?;
         // The trait promises the caller may drop `src` right now. From PAGEABLE
@@ -462,6 +468,9 @@ impl GpuBackend for AtlasCudaBackend {
     fn create_stream(&self) -> Result<u64> {
         self.create_stream_cu()
     }
+    fn create_stream_ahead(&self) -> Result<u64> {
+        self.create_stream_ahead_cu()
+    }
     fn destroy_stream(&self, stream: u64) -> Result<()> {
         self.destroy_stream_cu(stream)
     }
@@ -512,6 +521,26 @@ impl GpuBackend for AtlasCudaBackend {
             bail!("cuMemHostGetDevicePointer_v2 failed: status {status}");
         }
         Ok(DevicePtr(dptr))
+    }
+
+    fn pageable_memory_access_uses_host_page_tables(&self) -> Result<bool> {
+        // CUDA's CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
+        // is stable at 100.  Keep the query here, next to the pointer alias,
+        // so every caller gets the backend's actual device capability rather
+        // than assuming that a UMA board implies pageable kernel reads.
+        let mut device = 0;
+        let status = unsafe { super::cuCtxGetDevice(&mut device) };
+        if status != 0 {
+            bail!("cuCtxGetDevice failed while checking pageable access: status {status}");
+        }
+        let mut supported = 0;
+        let status = unsafe { super::cuDeviceGetAttribute(&mut supported, 100, device) };
+        if status != 0 {
+            bail!(
+                "cuDeviceGetAttribute(PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES) failed: status {status}"
+            );
+        }
+        Ok(supported != 0)
     }
 
     fn alloc_host_pinned(&self, bytes: usize) -> Result<*mut u8> {

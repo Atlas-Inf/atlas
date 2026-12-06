@@ -23,6 +23,7 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::weights::WeightStore;
 
 mod deepseek_v4;
+pub mod deepseek_v41;
 
 /// Run all model-agnostic + model-type-specific pre-flight checks.
 ///
@@ -106,15 +107,22 @@ fn check_quant_method(config: &ModelConfig) -> Result<()> {
 }
 
 fn check_embedding_and_head(store: &WeightStore) -> Result<()> {
-    // Three canonical embedding-tensor naming schemes across the
+    // Canonical embedding-tensor naming schemes across the
     // families Atlas supports:
     //   `*.embed_tokens.weight`  — HF standard (Qwen, Gemma, MiniMax)
     //   `*.embeddings.weight`    — Nemotron-H backbone prefix
+    //   `*.word_embeddings.weight` — Ling BailingMoE
     //   `tok_embeddings.weight`  — Mistral consolidated checkpoints
+    //   `*.embed.weight`         — Thinking Machines Inkling (`model.llm.embed`)
     // Scan discovery-based so future families that adopt yet-another
     // spelling only need to appear as a new suffix here — no enumerated
     // prefix list to maintain.
-    const EMBED_SUFFIXES: &[&str] = &[".embed_tokens.weight", ".embeddings.weight"];
+    const EMBED_SUFFIXES: &[&str] = &[
+        ".embed_tokens.weight",
+        ".embeddings.weight",
+        ".word_embeddings.weight",
+        ".embed.weight",
+    ];
     const EMBED_EXACTS: &[&str] = &[
         "tok_embeddings.weight",
         "embed_tokens.weight",
@@ -193,8 +201,12 @@ fn check_layer_count(store: &WeightStore, config: &ModelConfig) -> Result<usize>
     // 2x expansion), so the checkpoint legitimately carries half as many
     // `layers.N` indices as `num_hidden_layers`. Comparing against the engine
     // count would reject every valid LongCat checkpoint.
+    // Inkling 2's loop runs its core layers several times with shared weights:
+    // the engine's layers are visits, the checkpoint keeps the physical layers.
     let expected = if config.model_type.starts_with("longcat_flash") {
         config.num_hidden_layers / 2
+    } else if let Some(ink) = &config.inkling2 {
+        ink.physical_layers
     } else {
         config.num_hidden_layers
     };
@@ -224,7 +236,7 @@ fn check_expert_count(store: &WeightStore, config: &ModelConfig) -> Result<()> {
         return Ok(());
     }
     let mut max_expert: Option<usize> = None;
-    for name in store.names() {
+    for name in store.names().chain(store.deferred_names()) {
         // Patterns seen across supported MoE models:
         //   <prefix>.layers.{L}.block_sparse_moe.experts.{E}.w?.weight
         //   <prefix>.layers.{L}.mlp.experts.{E}.{up|down|gate}_proj.weight
@@ -301,6 +313,7 @@ fn check_mtp_consumability(config: &ModelConfig) -> Result<()> {
         "qwen3_vl_moe",
         "qwen3_coder_next",
         "glm5_next",
+        "bailing_moe_v3_vl",
     ];
     if MTP_SUPPORTED_MODEL_TYPES.contains(&config.model_type.as_str()) {
         return Ok(());

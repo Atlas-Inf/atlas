@@ -33,7 +33,60 @@ ROCM_HOME="${ATLAS_ROCM_HOME:-/opt/rocm}"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 BIN="${ATLAS_BIN:-$TARGET_DIR/release/spark}"
 
+# ── Qwen4-35B-A3B out-of-the-box defaults ────────────────────────────────────
+# Native MTP at K=2 (NUM_DRAFTS=1) beats K=4 on Strix; the fused GDN r2
+# kernels, vectorized mHC, decode graphs and a PLE page cache are the
+# measured gfx1151 profile for this model. GPU_UTIL 0.75 leaves ~18 GB of KV
+# under unified memory alongside the 1 GB PLE cache + DFlash2 drafter, and
+# SSM_CKPT_INTERVAL 2048 (32768-token blocks) keeps the Marconi slot pool
+# from exhausting on 32K-40K prefills while prompt-tail snapshots land.
+# Every value is a :- default, so an explicit env always wins.
+IS_QWEN4_35B=0
+case "$MODEL:${MODEL_NAME:-}" in
+  *Qwen4-35B*|*qwen4-35b*|*Qwen4_35B*|*qwen4_35b*) IS_QWEN4_35B=1 ;;
+esac
+if [ "$IS_QWEN4_35B" = 1 ]; then
+  NUM_DRAFTS="${NUM_DRAFTS:-1}"
+  # Checkpoint ships lm_head.weight in BF16; quantizing it to NVFP4 adds
+  # +0.061 prose NLL (run 47402881193) for only ~0.9 ms/step on DFlash2
+  # (where ATLAS_DFLASH_NVFP4_HEAD=1 still accelerates the drafter head).
+  LM_HEAD="${LM_HEAD:-bf16}"
+  export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
+  export ATLAS_QWEN4EXP_HC_FAST="${ATLAS_QWEN4EXP_HC_FAST:-1}"
+  export ATLAS_QWEN4EXP_DECODE_GRAPH="${ATLAS_QWEN4EXP_DECODE_GRAPH:-1}"
+  export ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE="${ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE:-1}"
+  export ATLAS_QWEN4EXP_DECODE_FUSE="${ATLAS_QWEN4EXP_DECODE_FUSE:-1}"
+  export ATLAS_QWEN4EXP_DECODE_FUSE_MASK="${ATLAS_QWEN4EXP_DECODE_FUSE_MASK:-5}"
+  export ATLAS_GEMV_VL2="${ATLAS_GEMV_VL2:-0}"
+  export ATLAS_PLE_FAULT_POOL="${ATLAS_PLE_FAULT_POOL:-1}"
+  export ATLAS_PLE_CACHE_GB="${ATLAS_PLE_CACHE_GB:-1}"
+  # Lossless mHC prefill (hipBLASLt + WMMA hc_up_mix): bit-identical, -174 ms/chunk.
+  export ATLAS_QWEN4EXP_PREFILL_HC="${ATLAS_QWEN4EXP_PREFILL_HC:-1}"
+  # Below 32 tokens the grouped-gemm MoE loses to the split kernels; the cut
+  # halves short-prompt TTFT (325 -> 149 ms, +5 tok/s C4/C8).
+  export ATLAS_HIP_MOE_GROUPED_MIN_TOKENS="${ATLAS_HIP_MOE_GROUPED_MIN_TOKENS:-32}"
+  # 64 GB Strix Halo hosts (~60 GB GTT): keeping both original and transposed
+  # MoE copies (+16.9 GB) pushes pre-KV commit to ~52.5 GB (> 45 GB at 0.75).
+  # Raising the transpose safety floor triggers the memory-neutral UNIFIED
+  # layout (originals freed -> ~35.6 GB committed, ~24 GB free for KV+DFlash2).
+  if [ -z "${ATLAS_MOE_TRANSPOSE_SAFETY_MB:-}" ] && [ -r /proc/meminfo ]; then
+    _mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "${_mem_kb:-0}" -gt 0 ] && [ "$_mem_kb" -lt 100663296 ]; then
+      export ATLAS_MOE_TRANSPOSE_SAFETY_MB=16384
+    fi
+  fi
+  SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-2048}"
+  MAX_SEQ_LEN="${MAX_SEQ_LEN:-40960}"
+  GPU_UTIL="${GPU_UTIL:-0.75}"
+fi
+
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
+# Small-M FFN GEMMs (M <= 64: DFlash / MTP verify blocks) take the m128 dispatch, which on
+# gfx1151 uses the zero-spill AMD-WMMA m128 kernel (and its bit-identical m32 / m64 `_f16a`
+# twins on strix-hip, #354/#359/#367) instead of the GB10-tuned BF16 w4a16_gemm_t / _k64
+# small-M arm. DevLab runner, 27B DFlash2 C4: 26.1 -> 30.7 tok/s (runs 43649011843 /
+# 43649009330). Explicit ATLAS_FFN_SMALLM=1 restores the small-M arm.
+export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-0}"
 export ATLAS_W4A16_VARIANT=v1     # BF16-MMA NVFP4 GEMM (SCALE device FP8 encode is broken on gfx1151)
 # ATLAS_W4A16_DP4A is ON BY DEFAULT in current source (the int8-DP4A decode
 # GEMV arm is accuracy-validated: 995-row bfcl-subset 83.02/80.41, 511/511
@@ -135,9 +188,16 @@ if [ "$HW" = "strix-hip" ]; then
   export PATH="$ROCM_HOME/bin:$PATH"
   export LD_LIBRARY_PATH="${SHIM:-}:$ROCM_HOME/lib:${LD_LIBRARY_PATH:-}"
 else
-  : "${SCALE_HOME:=$HOME/scale171/scale-1.7.1-Linux}"
-  # SCALE libs FIRST so /opt/rocm cannot shadow the fixed libhsa-runtime64 (the
-  # gfx1151 queue-create fix lives in SCALE 1.7.1's bundled ROCm 7.2.3):
+  if [ -z "${SCALE_HOME:-}" ]; then
+    for cand in $(ls -d "$HOME"/scale*/scale-*-Linux /opt/scale/scale-*-Linux /opt/scale 2>/dev/null | sort -r); do
+      if [ -f "$cand/bin/scaleenv" ] && [ -d "$cand/targets/gfx1151" ]; then
+        SCALE_HOME="$cand"
+        break
+      fi
+    done
+    : "${SCALE_HOME:=$HOME/scale171/scale-1.7.1-Linux}"
+  fi
+  # SCALE libs FIRST so /opt/rocm cannot shadow SCALE's bundled HSA runtime:
   export LD_LIBRARY_PATH="$SCALE_HOME/targets/gfx1151/lib:$SCALE_HOME/lib"
   export PATH="$SCALE_HOME/targets/gfx1151/bin:$PATH"
 fi
@@ -148,7 +208,11 @@ fi
 # the Strix branch forked, so the certified 3.6 submission was produced under
 # exactly the same ones. See ../30-verify/KERNEL_AUDIT.md before quoting any
 # Strix perf number as final.
-ALLOW_FALLBACKS="--dangerously-allow-unresolved-kernel-lookups"
+# Qwen4-35B-A3B resolves every lookup on strix-hip, so it serves under the
+# strict audit: empty ALLOW_FALLBACKS keeps the boot refusing a new
+# unresolved lookup. Every other model keeps the escape hatch above.
+ALLOW_FALLBACKS=(--dangerously-allow-unresolved-kernel-lookups)
+[ "$IS_QWEN4_35B" = 1 ] && ALLOW_FALLBACKS=()
 
 # --model-name only matters when MODEL is a local snapshot path and you want the
 # API to report the canonical repo id (as the benchmark configs expect).
@@ -180,7 +244,22 @@ esac
 DFLASH_ARGS=()
 if [ "${DFLASH:-0}" = "1" ]; then
   SPEC_ARGS=()
-  DFLASH_ARGS=(--dflash --draft-model "${DRAFT_MODEL:-incoai/Qwen3.8-27B-DFlash2}")
+  DFLASH_ARGS=(--dflash)
+  if [ "$IS_QWEN4_35B" = 1 ]; then
+    # MODEL.toml [dflash] auto-resolves the drafter
+    # (RadixArk/Qwen4-35B-A3B-Dflash2), gamma and window_size — pass
+    # --draft-model only for an explicit DRAFT_MODEL override.
+    [ -n "${DRAFT_MODEL:-}" ] && DFLASH_ARGS+=(--draft-model "$DRAFT_MODEL")
+    export ATLAS_DFLASH_SPEC_THINK="${ATLAS_DFLASH_SPEC_THINK:-1}"
+    export ATLAS_DFLASH_CTX_ASYNC_POS="${ATLAS_DFLASH_CTX_ASYNC_POS:-1}"
+    export ATLAS_DFLASH_ASYNC_UPLOADS="${ATLAS_DFLASH_ASYNC_UPLOADS:-1}"
+    export ATLAS_DFLASH_NVFP4_HEAD="${ATLAS_DFLASH_NVFP4_HEAD:-1}"
+    export ATLAS_DFLASH_CTX_NVFP4="${ATLAS_DFLASH_CTX_NVFP4:-1}"
+    export ATLAS_DFLASH_CONV_TWIN="${ATLAS_DFLASH_CONV_TWIN:-nvfp4}"
+    export ATLAS_DFLASH_BATCH_DEPTH="${ATLAS_DFLASH_BATCH_DEPTH:-1:7,2:0}"
+  else
+    DFLASH_ARGS+=(--draft-model "${DRAFT_MODEL:-incoai/Qwen3.8-27B-DFlash2}")
+  fi
   [ -n "${DFLASH_GAMMA:-}" ] && DFLASH_ARGS+=(--dflash-gamma "$DFLASH_GAMMA")
   # Default to the paged Option-B drafter path: the legacy propose
   # re-projects every accumulated ctx slot each step (measured ~1.0 s/step
@@ -226,13 +305,19 @@ if [ "${MAX_BATCH:-1}" -gt 1 ]; then
   # f160 (Flash-Next, AR, x2): C4 34.0 -> 35.9, C8 38.2 -> 40.0 tok/s; solo text identical 8/8.
   export ATLAS_QWEN4EXP_BATCH_SMALL="${ATLAS_QWEN4EXP_BATCH_SMALL:-1}"
 fi
+# 27B above batch 1: the batched GDN recurrence (one launch for all sequences instead of one
+# per sequence per layer). Framework f338 (main, C8, 6 rounds): 59.2 -> 60.3 tok/s agg, every
+# round; runner C8 greedy shas identical (44084609986 vs 44084614601). Neutral on main-324
+# (s212d, C8 ~33); it pays now that the rest of the step is faster.
+SSM_BATCH_ARGS=()
+case "$MODEL" in *27B*|*27b*) [ "${MAX_BATCH:-1}" -gt 1 ] && SSM_BATCH_ARGS=(--ssm-batched-recurrent) ;; esac
 exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-8081}" \
   --max-seq-len "$MAX_SEQ_LEN" \
   --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
   --gpu-memory-utilization "$GPU_UTIL" \
-  --kv-cache-dtype bf16 --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
-  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" \
+  --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
+  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" \
   --ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL" \
-  $ALLOW_FALLBACKS \
+  ${ALLOW_FALLBACKS[@]+"${ALLOW_FALLBACKS[@]}"} \
   "$@"

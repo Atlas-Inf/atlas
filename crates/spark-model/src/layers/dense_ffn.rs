@@ -15,6 +15,20 @@ use crate::weight_map::{
     DenseWeight, Fp8Weight, Fp8WeightTransposed, PackedQ2Weight, QuantizedWeight,
 };
 
+macro_rules! env_present_once {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+
+macro_rules! env_is_one_once {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var($name).ok().as_deref() == Some("1"))
+    }};
+}
+
 #[path = "dense_ffn_dp4a.rs"]
 mod dp4a_decode;
 #[path = "dense_ffn_exact.rs"]
@@ -266,6 +280,12 @@ pub struct DenseFfnLayer {
     act_mul: KernelHandle,
     /// Multi-row passes on W4A4 at the checkpoint's input scales (`enable_w4a4_rows`).
     w4a4_rows: Option<w4a4_rows::W4a4Rows>,
+    /// TP-sharded dense FFN's local intermediate width. `Some(n)`: the
+    /// loader installed gate/up column-parallel and down row-parallel on
+    /// `intermediate_size / tp_world_size`, so every row path runs on `n`
+    /// and each public entry all-reduces its `[rows, hidden]` output.
+    /// `None`: ordinary full-width FFN (untouched).
+    local_inter: Option<u32>,
     /// BF16 dense MLP weights — when `Some`, all forward paths use the
     /// `dense_gemv_bf16` / `dense_gemm_bf16` kernels instead of w4a16
     /// NVFP4. Falls back to the NVFP4 weights when `None`. Set via
@@ -437,80 +457,80 @@ impl DenseFfnLayer {
             w4a16_gemv_batch3: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch3")?,
             w4a16_gemv_batch16: super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_batch16"),
             dp4a_quant_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "quantize_act_int8_g16",
             ),
             dp4a_silu_quant_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "silu_mul_quant_int8_g16",
             ),
             dp4a_gemv_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a",
             ),
             dp4a_quant_batch4_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "quantize_act_int8_g16_batch4_d4",
             ),
             dp4a_gemv_batch4_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_batch4_d4",
             ),
             dp4a_dual_batch4_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_dual_batch4_d4",
             ),
             dp4a_gemv_batch4_dyn_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_batch4_d4_dyn",
             ),
             dp4a_dual_batch4_dyn_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_dual_batch4_d4_dyn",
             ),
             dp4a_gemv_batch8_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_batch8_d4",
             ),
             dp4a_dual_batch8_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_dual_batch8_d4",
             ),
             dp4a_gemv_batch8_dyn_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_batch8_d4_dyn",
             ),
             dp4a_dual_batch8_dyn_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_dual_batch8_d4_dyn",
             ),
 
             dp4a_dual_batch8_dyn_vl2_k: super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_dual_batch8_d4_dyn_vl2",
@@ -569,6 +589,7 @@ impl DenseFfnLayer {
             w4a16_gemm_t_k64_k: super::k64_kernel(gpu).unwrap_or(KernelHandle(0)),
             act_mul,
             w4a4_rows: None,
+            local_inter: None,
             bf16_weights: None,
             prefill_bf16_weights: None,
             dense_gemv_bf16_k,
@@ -637,7 +658,7 @@ impl DenseFfnLayer {
             && self.q4k_quant_act_k.0 != 0
             && self.q4k_quant_w_k.0 != 0
             && self.dequant_nvfp4_bf16_k.0 != 0
-            && std::env::var_os("ATLAS_FFN_MMQ").is_some();
+            && env_present_once!("ATLAS_FFN_MMQ");
         if !q4k_active {
             return Ok(());
         }
@@ -656,7 +677,7 @@ impl DenseFfnLayer {
         self.ensure_q4k_weight(&self.q4k_up, gpu, &self.weights.up_proj, inter, h, stream)?;
         let down_faith2 = self.int8_faith2_k.0 != 0
             && self.requant_a_int8_k.0 != 0
-            && std::env::var_os("ATLAS_FFN_MMQ_DOWN_Q4K").is_none();
+            && !env_present_once!("ATLAS_FFN_MMQ_DOWN_Q4K");
         if down_faith2 {
             self.ensure_int8_weight(
                 &self.int8_down,
@@ -744,7 +765,7 @@ impl DenseFfnLayer {
             matches!(self.activation, FfnActivation::SiLU),
         );
         if !active {
-            if std::env::var_os("ATLAS_NO_FFN_NVFP4_MMQ").is_some()
+            if env_present_once!("ATLAS_NO_FFN_NVFP4_MMQ")
                 && gpu.op_cache().once("log:ffn_no_nvfp4_mmq_deprecated")
             {
                 tracing::warn!("{}", deprecated_no_ffn_nvfp4_mmq_message());
@@ -767,7 +788,7 @@ impl DenseFfnLayer {
             h,
             stream,
         )?;
-        let down_mmq = std::env::var_os("ATLAS_NO_FFN_NVFP4_MMQ_DOWN").is_none();
+        let down_mmq = !env_present_once!("ATLAS_NO_FFN_NVFP4_MMQ_DOWN");
         if down_mmq {
             self.ensure_nvfp4_mmq_weight(
                 &self.fp4mmq_down,
@@ -1012,10 +1033,56 @@ impl DenseFfnLayer {
         self.w4a16_gemv_silu_input_sw = KernelHandle(0);
     }
 
+    /// Mark this FFN TP-sharded on `local_inter` (`intermediate_size` /
+    /// `tp_world_size`): gate/up column-parallel, down row-parallel. Every
+    /// row path below then computes on the local width and each public
+    /// entry all-reduces its `[rows, hidden]` output before returning.
+    /// Only a loader that actually shards the weights may set this.
+    pub fn set_tp_sharded(&mut self, local_inter: usize) {
+        self.local_inter = Some(local_inter as u32);
+    }
+
+    /// The intermediate width this FFN's weights span: the TP-local slice
+    /// when [`Self::set_tp_sharded`] ran, else the config's full size.
+    fn inter(&self, ctx: &ForwardContext) -> u32 {
+        self.local_inter
+            .unwrap_or(ctx.config.intermediate_size as u32)
+    }
+
+    /// Sum the `[rows, hidden]` partial output a TP-sharded FFN leaves in
+    /// `moe_output` (its down projection is row-parallel) across the TP
+    /// ranks. No-op on a full-width layer.
+    fn tp_reduce(&self, rows: usize, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        if self.local_inter.is_none() || ctx.config.tp_world_size <= 1 {
+            return Ok(());
+        }
+        let Some(comm) = ctx.comm else {
+            anyhow::bail!("TP-sharded dense FFN ran without a communicator");
+        };
+        comm.all_reduce_async(
+            ctx.buffers.moe_output().0,
+            rows * ctx.config.hidden_size * 2,
+            stream,
+        )
+    }
+
+    /// Single-token decode, then the TP output all-reduce (a no-op seam
+    /// on a full-width layer). See `forward_inner` for the dispatch.
+    pub fn forward(
+        &self,
+        input: DevicePtr,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let out = self.forward_inner(input, ctx, stream)?;
+        self.tp_reduce(1, ctx, stream)?;
+        Ok(out)
+    }
+
     /// Single-token decode: 2-3 kernel launches depending on activation.
     /// SiLU: dual GEMV + SiLU-fused down GEMV (2 launches).
     /// GELU: dual GEMV + gelu_mul + down GEMV (3 launches, no fused GELU down kernel).
-    pub fn forward(
+    fn forward_inner(
         &self,
         input: DevicePtr,
         ctx: &ForwardContext,
@@ -1025,7 +1092,7 @@ impl DenseFfnLayer {
             return Ok(ctx.buffers.moe_output());
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
 
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
@@ -1473,7 +1540,7 @@ impl DenseFfnLayer {
                 self.activation
             );
         }
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
         let batchm = |w: &PackedQ2Weight, inp: DevicePtr, out: DevicePtr| -> Result<()> {
@@ -1495,9 +1562,15 @@ impl DenseFfnLayer {
         Ok(())
     }
 
+    /// K=2 speculative + the TP output all-reduce (no-op on a full-width layer).
+    pub fn forward_k2(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        self.forward_k2_inner(input, ctx, stream)?;
+        self.tp_reduce(2, ctx, stream)
+    }
+
     /// K=2 speculative: read-once batched GEMV for two tokens.
     /// Native BF16 uses separate gate/up batch2 launches; NVFP4 keeps its fused path.
-    pub fn forward_k2(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+    fn forward_k2_inner(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
         if self.try_glm_canonical_rows(input, 2, ctx, stream)? {
             return Ok(());
         }
@@ -1515,7 +1588,7 @@ impl DenseFfnLayer {
             self.dense_gemv_bf16_batch2_k.0 != 0,
         ) {
             let h = ctx.config.hidden_size as u32;
-            let inter = ctx.config.intermediate_size as u32;
+            let inter = self.inter(ctx);
             let weights = self.bf16_weights.as_ref().unwrap();
             let gate_out = ctx.buffers.expert_gate_out();
             let up_out = ctx.buffers.expert_up_out();
@@ -1565,14 +1638,14 @@ impl DenseFfnLayer {
         }
         if native_small_batch_uses_prefill(self.bf16_weights.is_some(), self.fp8_weights.is_some())
         {
-            return self.forward_prefill(input, 2, ctx, stream);
+            return self.forward_prefill_inner(input, 2, ctx, stream);
         }
         if self.forward_dp4a_batch(input, 2, ctx, stream)? {
             return Ok(());
         }
 
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
 
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
@@ -1614,9 +1687,15 @@ impl DenseFfnLayer {
         Ok(())
     }
 
+    /// K=3 speculative + the TP output all-reduce (no-op on a full-width layer).
+    pub fn forward_k3(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        self.forward_k3_inner(input, ctx, stream)?;
+        self.tp_reduce(3, ctx, stream)
+    }
+
     /// K=3 speculative: batched GEMV for 3 tokens.
     /// 3 launches: dual batch3 (gate+up) + silu_mul + batch3 (down).
-    pub fn forward_k3(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+    fn forward_k3_inner(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
         if self.try_glm_canonical_rows(input, 3, ctx, stream)? {
             return Ok(());
         }
@@ -1630,14 +1709,14 @@ impl DenseFfnLayer {
         }
         if native_small_batch_uses_prefill(self.bf16_weights.is_some(), self.fp8_weights.is_some())
         {
-            return self.forward_prefill(input, 3, ctx, stream);
+            return self.forward_prefill_inner(input, 3, ctx, stream);
         }
         if self.forward_dp4a_batch(input, 3, ctx, stream)? {
             return Ok(());
         }
 
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
 
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
@@ -1713,8 +1792,19 @@ impl DenseFfnLayer {
     /// measures ~290 GB/s on the same shapes (w8a16_gemv_batch4 sibling),
     /// putting this path at the ~31 ms weight-traffic floor. m=5..8 uses
     /// `w4a16_gemv_batch8` (batchm_bench: same weight-streaming bandwidth,
-    /// removing the M>4 tile-GEMM cliff for chain-verify K=5..8).
+    /// removing the M>4 tile-GEMV cliff for chain-verify K=5..8).
     pub fn forward_km(
+        &self,
+        input: DevicePtr,
+        m: u32,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        self.forward_km_inner(input, m, ctx, stream)?;
+        self.tp_reduce(m as usize, ctx, stream)
+    }
+
+    fn forward_km_inner(
         &self,
         input: DevicePtr,
         m: u32,
@@ -1732,7 +1822,7 @@ impl DenseFfnLayer {
             return Ok(());
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let kh = self.batchm_kernel(m);
 
         let gate_out = ctx.buffers.expert_gate_out();
@@ -1908,7 +1998,8 @@ impl DenseFfnLayer {
         stream: u64,
     ) -> Result<()> {
         if !ctx.profile {
-            return self.forward_prefill_inner(input, num_tokens, ctx, stream);
+            self.forward_prefill_inner(input, num_tokens, ctx, stream)?;
+            return self.tp_reduce(num_tokens, ctx, stream);
         }
         let t0 = std::time::Instant::now();
         let r = self.forward_prefill_inner(input, num_tokens, ctx, stream);
@@ -1920,7 +2011,8 @@ impl DenseFfnLayer {
             num_tokens,
             t0.elapsed().as_micros()
         );
-        r
+        r?;
+        self.tp_reduce(num_tokens, ctx, stream)
     }
 
     fn forward_prefill_inner(
@@ -1937,7 +2029,7 @@ impl DenseFfnLayer {
             return Ok(());
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let m = num_tokens as u32;
 
         let gate_out = ctx.buffers.expert_gate_out();
@@ -2168,8 +2260,7 @@ impl DenseFfnLayer {
             // `dense_gemm_bf16_oracle`) and ran ~1000x slow in situ. It is
             // reachable only behind ATLAS_FFN_BF16_PREFILL_TC=1 for diagnosis;
             // the automatic chain is cublas -> pipelined -> scalar.
-            let tc = std::env::var("ATLAS_FFN_BF16_PREFILL_TC").as_deref() == Ok("1")
-                && self.dense_gemm_tc_k.0 != 0;
+            let tc = env_is_one_once!("ATLAS_FFN_BF16_PREFILL_TC") && self.dense_gemm_tc_k.0 != 0;
             let pipelined = !tc && self.dense_gemm_pipelined_k.0 != 0;
             if ctx.stats.once("log:ffn_bf16_prefill_arm") {
                 if tc {
@@ -2305,13 +2396,13 @@ impl DenseFfnLayer {
         // below AFTER v1/v2 selection, from the handle actually launched.
         // Gating on v1's handle while dispatching v2 admitted launches of a
         // kernel this target may not carry.
-        let bf16_tc_env = std::env::var_os("ATLAS_BF16_TC_PREFILL").is_some();
+        let bf16_tc_env = env_present_once!("ATLAS_BF16_TC_PREFILL");
         // FP8 M64 fast-prefill opt-in: route prefill GEMMs through the m16n8k32
         // e4m3 M64 kernel (~1.47x vs v2 BF16, smem-relieved). Lossy (cosine 0.9997)
         // → highest priority when set, so it overrides the BF16/FP8 t_m128 arms.
         // PCND: explicit opt-in, default off = byte-for-byte prior behavior.
         let fp8_m64_prefill =
-            self.w4a16_gemm_t_k.0 != 0 && std::env::var_os("ATLAS_FP8_M64_PREFILL").is_some();
+            self.w4a16_gemm_t_k.0 != 0 && env_present_once!("ATLAS_FP8_M64_PREFILL");
         // int8 W4A8 fast-prefill opt-in (ATLAS_INT8_PREFILL): route prefill GEMMs
         // through the validated requant→`int8_gemm_faith2` pipeline (cosine
         // 0.999978 vs the host full-precision dequant GEMM). HIGHEST priority when
@@ -2322,8 +2413,7 @@ impl DenseFfnLayer {
         // bit-identical) — the _2.5h IoU gate is the final arbiter.
         // PCND: explicit opt-in, default off = byte-for-byte prior behavior; the
         // arm is a no-op (and no buffers are built) unless the kernels are loaded.
-        let int8_prefill =
-            self.int8_faith2_k.0 != 0 && std::env::var_os("ATLAS_INT8_PREFILL").is_some();
+        let int8_prefill = self.int8_faith2_k.0 != 0 && env_present_once!("ATLAS_INT8_PREFILL");
         if int8_prefill {
             // Log-once latch (see `atlas_core::scope`). It holds no model-derived
             // value — the message is rebuilt from the arguments every call — so a
@@ -2344,7 +2434,7 @@ impl DenseFfnLayer {
         // lives in the scaled SiLU-mul). Mutually exclusive with
         // ATLAS_FFN_MMQ (both use the shared ffn_act_q8 scratch); this arm wins.
         let fp4mmq_prefill = fp4mmq_prefill_decision(
-            std::env::var("ATLAS_FFN_NVFP4_MMQ").ok().as_deref(),
+            env_is_one_once!("ATLAS_FFN_NVFP4_MMQ").then_some("1"),
             self.nvfp4_mmq_nc_k.0 != 0
                 && self.nvfp4_quant_act_k.0 != 0
                 && self.nvfp4_repack_k.0 != 0
@@ -2352,7 +2442,7 @@ impl DenseFfnLayer {
             matches!(self.activation, FfnActivation::SiLU),
         );
         if !fp4mmq_prefill
-            && std::env::var_os("ATLAS_NO_FFN_NVFP4_MMQ").is_some()
+            && env_present_once!("ATLAS_NO_FFN_NVFP4_MMQ")
             && ctx.stats.once("log:ffn_no_nvfp4_mmq_deprecated")
         {
             tracing::warn!("{}", deprecated_no_ffn_nvfp4_mmq_message());
@@ -2379,7 +2469,7 @@ impl DenseFfnLayer {
         // projection, so it stays a SEPARATE opt-in gate.
         let fp4mmq_down = fp4mmq_prefill
             && self.nvfp4_scale_k.0 != 0
-            && std::env::var_os("ATLAS_NO_FFN_NVFP4_MMQ_DOWN").is_none();
+            && !env_present_once!("ATLAS_NO_FFN_NVFP4_MMQ_DOWN");
         // HYBRID: route the accuracy-critical down_proj OFF Q4_K onto the near-lossless faith2
         // NVFP4 path (W4A8 requant, cos 0.99998). down=SiLU(gate)*up is heavy-tailed; Q4_K
         // superblock scaling clips it (BFCL `multiple` -4.0%; llama promotes only down→Q6_K for
@@ -2393,8 +2483,8 @@ impl DenseFfnLayer {
             && self.int8_faith2_k.0 != 0
             && self.requant_a_int8_k.0 != 0
             && !fp4mmq_prefill
-            && std::env::var_os("ATLAS_FFN_MMQ").is_some()
-            && std::env::var_os("ATLAS_FFN_MMQ_DOWN_Q4K").is_none();
+            && env_present_once!("ATLAS_FFN_MMQ")
+            && !env_present_once!("ATLAS_FFN_MMQ_DOWN_Q4K");
         // Pre-allocate (or reuse) the activation-requant scratch once per call,
         // sized to the largest projection K (= max(h, inter)) so the per-GEMM
         // arms never trigger a mid-call grow/sync. NULL when the int8 path is off.
@@ -2412,7 +2502,7 @@ impl DenseFfnLayer {
         // the shared scratch. Native FP4 tensor cores (sm_121a). Lossy (cos ~0.99 vs fp32).
         let fp4_prefill = (self.w4a4_gemm_mfast_k.0 != 0 || self.w4a4_gemm_k.0 != 0)
             && self.quantize_nvfp4_k.0 != 0
-            && std::env::var_os("ATLAS_FP4_PREFILL").is_some();
+            && env_present_once!("ATLAS_FP4_PREFILL");
         if fp4_prefill {
             // Log-once latch (see `atlas_core::scope`). It holds no model-derived
             // value — the message is rebuilt from the arguments every call — so a
@@ -2440,7 +2530,7 @@ impl DenseFfnLayer {
             && self.q4k_quant_w_k.0 != 0
             && self.dequant_nvfp4_bf16_k.0 != 0
             && !fp4mmq_prefill
-            && std::env::var_os("ATLAS_FFN_MMQ").is_some();
+            && env_present_once!("ATLAS_FFN_MMQ");
         if q4k_prefill {
             // Log-once latch (see `atlas_core::scope`). It holds no model-derived
             // value — the message is rebuilt from the arguments every call — so a
@@ -2469,7 +2559,7 @@ impl DenseFfnLayer {
         // when v2 is loaded, so v1-vs-v2 prefill TTFT can be compared in one
         // binary. Default unset → prefer v2 (the faster, bit-identical variant).
         let use_v2 = self.w4a16_gemm_t_m128_bf16_v2_k.0 != 0
-            && std::env::var_os("ATLAS_DISABLE_PREFILL_V2").is_none();
+            && !env_present_once!("ATLAS_DISABLE_PREFILL_V2");
         let bf16_kernel = if use_v2 {
             self.w4a16_gemm_t_m128_bf16_v2_k
         } else {
@@ -2581,7 +2671,7 @@ impl DenseFfnLayer {
                         // breaks the MMA→scale dependency chain. Same kernel signature
                         // + grid/block as faith2 — just a different KernelHandle.
                         let int8_kernel = if self.int8_faith5_k.0 != 0
-                            && std::env::var_os("ATLAS_INT8_FAITH5").is_some()
+                            && env_present_once!("ATLAS_INT8_FAITH5")
                         {
                             self.int8_faith5_k
                         } else {
@@ -2679,7 +2769,7 @@ impl DenseFfnLayer {
                     // kernel (~20KB smem -> 3 CTAs/SM on gfx1151 vs 1 for m128).
                     Some(wt)
                         if self.w4a16_gemm_t_m128_k16_k.0 != 0
-                            && std::env::var_os("ATLAS_W4A16_K16").is_some() =>
+                            && env_present_once!("ATLAS_W4A16_K16") =>
                     {
                         ops::w4a16_gemm_n128_m128(
                             ctx.gpu,
@@ -2699,7 +2789,7 @@ impl DenseFfnLayer {
                     Some(wt)
                         if self.w4a16_gemm_t_m128_k.0 != 0
                             && self.w4a16_gemm_t_k.0 != 0
-                            && std::env::var_os("ATLAS_W4A16_M64").is_some() =>
+                            && env_present_once!("ATLAS_W4A16_M64") =>
                     {
                         ops::w4a16_gemm_n128(
                             ctx.gpu,

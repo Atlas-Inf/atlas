@@ -40,6 +40,15 @@ pub(super) const MTP_CATCHUP_RING_ROWS: usize = 512;
 pub(super) const EP_CMD_BUF_BYTES: usize = 256;
 pub(super) const EP_MIN_STRIDE: usize = 64;
 
+/// `ATLAS_FAST_ARGMAX` handles: the 16-CTA `argmax_bf16_sliced` plus its
+/// 1-CTA merge, and the 128 B buffer of the 16 (value, index) partials.
+#[derive(Debug)]
+pub(super) struct FastArgmax {
+    pub(super) sliced: KernelHandle,
+    pub(super) merge: KernelHandle,
+    pub(super) partials: DevicePtr,
+}
+
 pub struct TransformerModel {
     pub(super) config: ModelConfig,
     /// Which GEMM implementation each projection takes, resolved from the
@@ -97,6 +106,10 @@ pub struct TransformerModel {
     pub(super) lm_head_fp8: Option<Fp8DenseWeight>,
     /// Score passes' host copies of BF16 LM-head rows (bounded).
     pub(super) score_head_rows: super::trait_impl::prefill_b::score_head::HeadRows,
+    /// Score passes' held knowledge packs (`score_pack.rs`).
+    pub(super) score_packs: super::trait_impl::prefill_b::score_pack::ScorePacks,
+    /// Compressed copies of built packs (`ATLAS_SCORE_STORE_GB`).
+    pub(super) score_store: super::trait_impl::prefill_b::score_store::ScoreStore,
     pub(super) layers: Vec<Box<dyn TransformerLayer>>,
     pub(super) buffers: BufferArena,
     /// `ATLAS_GLM_PREFILL_PIPE2`: the second half-chunk's arena and stream
@@ -118,6 +131,8 @@ pub struct TransformerModel {
     /// keeps the decode-graph path byte-identical to today.
     pub(super) lora_rotatable: bool,
     pub(super) kv_cache: Mutex<PagedKvCache>,
+    /// The cache's window geometry and queued snapshot pins (`kv_window`).
+    pub(super) kv_window: super::kv_window::KvWindow,
     pub(super) gpu: Box<dyn GpuBackend>,
     /// TQ+ InnerQ calibration driver, when `TURBO_INNERQ` is set. Owned here
     /// rather than parked in a static: it writes `__device__` globals in THIS
@@ -162,6 +177,10 @@ pub struct TransformerModel {
     /// verify tokens. Bit-identical to two `dense_gemv_fp8w` calls; halves the
     /// FP8 weight bandwidth for the lm_head on the MTP verify path.
     pub(super) dense_gemv_fp8w_batch2_kernel: KernelHandle,
+    /// FP8 E4M3 batched GEMV (M<=8 chunks) for the FP8 LM head: one pass over
+    /// the weight serves all M rows. Bit-identical per row to
+    /// `dense_gemv_fp8w` (same K order, same scale position).
+    pub(super) dense_gemv_fp8w_batchm_kernel: KernelHandle,
     /// BF16 dual-GEMV (batch=2) for a BF16 LM head at K=2 verify;
     /// bit-identical to two `dense_gemv_bf16` calls (see `impl_a1.rs`).
     pub(super) dense_gemv_bf16_batch2_kernel: KernelHandle,
@@ -186,6 +205,9 @@ pub struct TransformerModel {
     /// Batched argmax (one block per row). 0 when the kernel set lacks it.
     pub(super) argmax_batch_kernel: KernelHandle,
     pub(super) argmax_logits_kernel: KernelHandle, // FP32 argmax for logits
+    /// The sliced argmax pair, `Some` under `ATLAS_FAST_ARGMAX=1` when the
+    /// target ships it.
+    pub(super) fast_argmax: Option<FastArgmax>,
     pub(super) batched_embed_kernel: KernelHandle,
     pub(super) fill_slots_kernel: KernelHandle,
     /// Cached CUDA graph for single-sequence decode (layer loop + norm + LM head).
@@ -251,6 +273,9 @@ pub struct TransformerModel {
     /// rank's copy of the drafter, which serves its part of a split propose
     /// (`draft_assist`). `None` on the head and when the split is off.
     pub(super) draft_assist: Option<Arc<dyn super::draft_assist::DraftAssist>>,
+    /// `ATLAS_DSV41_HEAD_PICK`: a greedy step's token without its logits
+    /// (`head_pick`). `None` when off or the model has no pick.
+    pub(super) head_pick: Option<super::head_pick::HeadPicks>,
     /// Immutable typed identity for the admitted official Lightning product.
     /// `None` for generic DFlash, MTP, and non-speculative models.
     pub(super) lightning_dspark_identity: LightningDsparkIdentityLatch,
@@ -661,6 +686,9 @@ impl TransformerModel {
 
         attempt("native MTP prefixes", self.clear_native_mtp_prefix());
         self.score_head_rows.clear();
+        // Packs hold KV blocks and SSM slots: return them before the pools go.
+        attempt("score packs", self.score_packs_release());
+        attempt("score store", self.score_store_release());
         attempt("derived weights", self.derived.release(gpu));
         attempt("ssm snapshots", self.ssm_snapshots.release(gpu));
         // The pool is Arc'd because slots are handed out to sequences. A live

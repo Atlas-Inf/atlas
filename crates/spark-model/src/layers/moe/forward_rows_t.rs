@@ -20,6 +20,39 @@
 use super::*;
 
 impl MoeLayer {
+    /// Chunk size for splitting `rem >= 2` rows into `2..=8`-row
+    /// [`Self::forward_rows_t`] launches (never leaving a 1-row tail).
+    pub(super) fn t_rows_chunk_size(rem: usize) -> usize {
+        if rem > 8 && rem - 8 == 1 {
+            5
+        } else {
+            rem.min(8)
+        }
+    }
+
+    /// Whether this layer's transposed `_t` expert tables can back
+    /// [`Self::forward_rows_t`]. On unified layout (`use_t_layout_for_decode`)
+    /// `_t` is single-row decode's own layout. On `strix-hip` hybrid layout
+    /// (no GB10 `qwen4exp_moe_rows` originals-dedup kernels, e.g.
+    /// `Qwen4-35B-A3B` where free memory admits hybrid), the transposed `_t`
+    /// tables are already resident alongside the originals; using them for
+    /// non-exact multi-row decode/verify avoids falling back to the serial
+    /// per-row loop.
+    pub(super) fn t_rows_layout_ready(&self, hip: bool, exact_verify: bool) -> bool {
+        self.use_t_layout_for_decode()
+            || (hip
+                && !exact_verify
+                && self.hybrid_layout
+                && self.gate_ptrs_t.is_some()
+                && self.up_ptrs_t.is_some()
+                && self.down_ptrs_t.is_some()
+                && self.down_t_scratch_packed.is_none()
+                && (self.has_separate_shared_expert()
+                    || (self.shared_gate_t.is_some()
+                        && self.shared_up_t.is_some()
+                        && self.shared_down_t.is_some())))
+    }
+
     /// Whether [`Self::forward_rows_t`] reproduces `forward_row_local`'s
     /// transposed-table decode arm for `rows` rows: the t-layout arm taken,
     /// the plain NVFP4 `_t` kernels (not btile / qwen4exp_fast / e8m0), no
@@ -27,7 +60,11 @@ impl MoeLayer {
     /// kernels resolved, and the bisect bit off.
     pub(super) fn t_rows_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
         (2..=8).contains(&rows)
-            && self.use_t_layout_for_decode()
+            && self.t_rows_layout_ready(
+                cfg!(atlas_hip),
+                ctx.levers.qwen4exp_exact_verify
+                    || crate::model::qwen4exp_batch_fast::check_requested(),
+            )
             && !self.btile_storage.is_published()
             && !self.qwen4exp_fast_t()
             && self.experts_scale_kind == crate::weight_map::WeightQuantFormat::Nvfp4
@@ -45,6 +82,23 @@ impl MoeLayer {
             && self.tid2eid_dev.is_none()
             && self.correction_bias_dev.is_none()
             && self.router_logits_n as usize == ctx.config.num_experts
+    }
+
+    /// Whether `rows >= 2` can be served by one or more `2..=8`-row
+    /// [`Self::forward_rows_t`] chunks (every chunk size eligible).
+    pub(super) fn t_rows_chunks_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
+        if rows < 2 {
+            return false;
+        }
+        let mut rem = rows;
+        while rem > 0 {
+            let chunk = Self::t_rows_chunk_size(rem);
+            if !self.t_rows_eligible(chunk, ctx) {
+                return false;
+            }
+            rem -= chunk;
+        }
+        true
     }
 
     /// `rows` rows of `input` (`[rows, h]` BF16) through the dedup `_t_rows`
@@ -98,7 +152,46 @@ impl MoeLayer {
         // landing adjacent so the union kernel sees `rows * top_k` ids.
         let gate_logits = ctx.buffers.gate_logits();
         let router_n = self.router_logits_n;
-        for r in 0..rows {
+        // NVFP4 gate with the batch tiers resolved: every row's logits in one
+        // launch (`router_input` is the identity here: no router pre-norm).
+        // Strix kbench (512 x 2560): batch2/4/8 rows memcmp-equal to per-row
+        // w4a16_gemv_sw and w4a16_gemv, 8.7 / 17.3 / 34.6 -> 4.6 / 6.6 / 9.7 us.
+        let router_once = match self.gate_nvfp4 {
+            Some(ref nvfp4) if self.w4a16_batchm.has_base() => {
+                self.wide_rows.w4a16_rows(
+                    ctx.gpu,
+                    &self.w4a16_batchm,
+                    input,
+                    nvfp4,
+                    gate_logits,
+                    (rows as u32, router_n, h),
+                    stream,
+                )?;
+                true
+            }
+            // BF16 gate (Qwen4-35B-A3B leaves the router unquantized): one
+            // weight pass for all rows, same per-row arithmetic as dense_gemv.
+            None if self.dense_gemv_batchm.0 != 0
+                && self.weights.router_pre_norm.is_none()
+                && (1..=8).contains(&rows) =>
+            {
+                ops::dense_gemv_batchm(
+                    ctx.gpu,
+                    self.dense_gemv_batchm,
+                    input,
+                    &self.weights.gate,
+                    gate_logits,
+                    rows as u32,
+                    router_n,
+                    h,
+                    router_n,
+                    stream,
+                )?;
+                true
+            }
+            _ => false,
+        };
+        for r in (0..rows).filter(|_| !router_once) {
             let in_r = input.offset(r * h as usize * bf16);
             let router_in = self.router_input(in_r, 1, h, ctx, stream)?;
             if let Some(ref nvfp4) = self.gate_nvfp4 {
@@ -126,6 +219,21 @@ impl MoeLayer {
                     stream,
                 )?;
             }
+        }
+        // ATLAS_QWEN4EXP_BATCH_SMALL: every row's top-k in one launch, each
+        // row the single-row kernel's bytes (as `forward_rows`); else a row each.
+        let k = &self.qwen4exp_moe_rows;
+        let topk_once = ctx.levers.qwen4exp_batch_small
+            && k.topk_rows(
+                ctx.gpu,
+                gate_logits,
+                indices,
+                weights,
+                (num_experts, top_k, rows as u32, router_n),
+                ctx.config.norm_topk_prob,
+                stream,
+            )?;
+        for r in (0..rows).filter(|_| !topk_once) {
             ops::moe_topk_softmax(
                 ctx.gpu,
                 self.moe_topk,
@@ -247,7 +355,25 @@ impl MoeLayer {
         } else {
             DevicePtr::NULL
         };
-        for r in 0..rows {
+        // ATLAS_QWEN4EXP_BATCH_SMALL: the rows' blends in one launch (the EP
+        // zero row shared at stride 0), each row the single-row blend's bytes.
+        let blend_once = ctx.levers.qwen4exp_batch_small
+            && self.qwen4exp_moe_rows.blend_rows(
+                ctx.gpu,
+                output,
+                expert_down_out,
+                weights,
+                if is_ep && !shared_out.is_null() {
+                    (zero_row, 0)
+                } else {
+                    (shared_out, h)
+                },
+                input,
+                self.weights.shared_expert_gate.weight,
+                (h, top_k, rows as u32),
+                stream,
+            )?;
+        for r in (0..rows).filter(|_| !blend_once) {
             let shared_for_blend = if is_ep && !shared_out.is_null() {
                 zero_row
             } else {

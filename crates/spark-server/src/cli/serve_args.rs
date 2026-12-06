@@ -460,6 +460,15 @@ pub struct ServeArgs {
     #[arg(long, visible_alias = "stupify", default_value_t = false)]
     pub disable_thinking: bool,
 
+    /// Serve a request whose thinking resolved off at the template's low
+    /// reasoning effort, capped at this many tokens (and at half the
+    /// request's `max_tokens`). For a model whose chat template opens a
+    /// reasoning block whatever the request says (GLM-5.3): without this
+    /// flag such a request reasons at the template's default effort with no
+    /// limit, as the reference server does.
+    #[arg(long)]
+    pub thinking_off_budget: Option<u32>,
+
     /// Serve exactly what the client asked for: the client's sampling
     /// parameters and nothing else, rendered through the checkpoint's own
     /// chat template. For benchmark runs whose rules lock sampling and
@@ -590,6 +599,14 @@ pub struct ServeArgs {
     #[arg(long)]
     pub draft_model: Option<String>,
 
+    /// HuggingFace id (or local path) of a weight overlay loaded beside the
+    /// checkpoint: every `*.safetensors` tensor in it is added to the model's
+    /// weights under its own name (a name the checkpoint already has is an
+    /// error). Inkling 2's Spark mode reads `Enntity/Inkling-2-Mini-Spark-NVFP4`
+    /// this way, so the checkpoint serves from its own repo.
+    #[arg(long)]
+    pub weight_overlay: Option<String>,
+
     /// A second DFlash drafter for the same target (HF id or local path),
     /// loaded beside `--draft-model`: each request proposes with whichever
     /// of the two its recent rounds measure faster (tokens per round over
@@ -610,11 +627,12 @@ pub struct ServeArgs {
 
     /// DFlash drafter sliding-window size for long context. The drafter
     /// runs full-prefix attention by default; at Atlas's typical 16K
-    /// `--max-seq-len`, drafter attention dominates per-step cost. The
-    /// upstream sglang / vLLM default is 4096. Set to 0 to disable
-    /// (full attention).
-    #[arg(long, default_value_t = 4096)]
-    pub dflash_window_size: usize,
+    /// `--max-seq-len`, drafter attention dominates per-step cost. Precedence
+    /// (highest wins): this flag → MODEL.toml `[dflash].window_size` → the
+    /// drafter `config.json`'s `sliding_window` → `UNIFORM_CTX_WINDOW`
+    /// (4096). Set to 0 to disable (full attention).
+    #[arg(long)]
+    pub dflash_window_size: Option<usize>,
 
     /// Number of draft tokens per speculative step (1=K=2, 2=K=3, 3=K=4 verify).
     /// Higher K verifies more drafts per step. Uses WY-chunkwise GDN kernels.
@@ -700,6 +718,14 @@ pub struct ServeArgs {
     /// Set to 0 to disable (process entire prompt at once).
     #[arg(long, default_value_t = 8192)]
     pub max_prefill_tokens: usize,
+
+    /// Most knowledge packs `/v1/score` holds (`"pack"`): token blocks encoded
+    /// once whose K/V and SSM state later requests read instead of
+    /// recomputing. Each holds its KV blocks and one SSM slot (one sequence
+    /// fewer per score pass); the least recently used is evicted first.
+    /// 0 = packs off.
+    #[arg(long, default_value_t = 0)]
+    pub score_packs: usize,
 
     /// Minimum free GPU memory (in MB) to keep as a safety margin during
     /// model loading. If free memory drops below this threshold after any

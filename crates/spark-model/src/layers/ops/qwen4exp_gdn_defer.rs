@@ -34,7 +34,9 @@ use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
-use super::qwen4exp_decode_fuse::{GDN_D, aligned, gdn_geometry_fits};
+use super::qwen4exp_decode_fuse::{
+    GDN_D, aligned, gdn_geometry_fits_repeat, gdn_grid_x_block, qwen4exp_gdn_repeat,
+};
 use super::qwen4exp_gdn_rows::{GDN_ROWS_MAX, GDN_VERIFY_KMAX};
 
 /// `ATLAS_QWEN4EXP_EXACT_DEFER=1`, read once.
@@ -43,16 +45,40 @@ pub fn exact_defer_requested() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_QWEN4EXP_EXACT_DEFER").as_deref() == Ok("1"))
 }
 
-/// `(verify_defer, commit)` kernel handles, 0 where the target lacks them.
-pub fn defer_kernels(gpu: &dyn GpuBackend) -> (KernelHandle, KernelHandle) {
-    static K: OnceLock<(KernelHandle, KernelHandle)> = OnceLock::new();
-    *K.get_or_init(|| {
-        let k = |name| crate::layers::try_kernel(gpu, "qwen4exp_decode_fuse", name);
+/// `(verify_defer, commit)` kernel handles for `nk`/`nv`, `None` where the
+/// ratio is not one the fused kernels take; each handle 0 where the target
+/// lacks the kernel.
+pub fn defer_kernels_for(
+    gpu: &dyn GpuBackend,
+    nk: u32,
+    nv: u32,
+) -> Option<(KernelHandle, KernelHandle)> {
+    let repeat = qwen4exp_gdn_repeat(nk, nv)?;
+    let (verify, commit) = if repeat == 3 {
         (
-            k("qwen4exp_gdn_verify_defer_rows"),
-            k("qwen4exp_gdn_commit_layers"),
+            "qwen4exp_gdn_verify_defer_rows",
+            "qwen4exp_gdn_commit_layers",
         )
-    })
+    } else {
+        (
+            "qwen4exp_gdn_verify_defer_rows_r2",
+            "qwen4exp_gdn_commit_layers_r2",
+        )
+    };
+    static K3: OnceLock<(KernelHandle, KernelHandle)> = OnceLock::new();
+    static K2: OnceLock<(KernelHandle, KernelHandle)> = OnceLock::new();
+    let slot = if repeat == 3 { &K3 } else { &K2 };
+    Some(*slot.get_or_init(|| {
+        let k = |name| crate::layers::try_kernel(gpu, "qwen4exp_decode_fuse", name);
+        (k(verify), k(commit))
+    }))
+}
+
+/// `(verify_defer, commit)` kernel handles for the repeat-3 geometry, 0
+/// where the target lacks them.
+pub fn defer_kernels(gpu: &dyn GpuBackend) -> (KernelHandle, KernelHandle) {
+    // 3 is the only repeat with a caller that reaches here without nk/nv.
+    defer_kernels_for(gpu, 1, 3).expect("repeat-3 GDN geometry")
 }
 
 /// One sequence of a deferred verify: its H0 and conv windows (read only),
@@ -117,11 +143,14 @@ pub fn gdn_verify_defer_rows(
     eps: f32,
     stream: u64,
 ) -> Result<bool> {
-    let (k, _) = defer_kernels(gpu);
+    let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
+        return Ok(false);
+    };
+    let (k, _) = defer_kernels_for(gpu, nk, nv).expect("repeat implies handles");
     let conv_dim = 2 * nk * kd + nv * vd;
     let fits = k.0 != 0
         && !b.seqs.is_empty()
-        && gdn_geometry_fits(nk, nv, kd, vd, d_conv, 8)
+        && gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, 8, repeat)
         && b.seqs.iter().all(|q| {
             (1..=GDN_VERIFY_KMAX as u32).contains(&q.k)
                 && aligned(&[q.conv], 16)
@@ -134,10 +163,54 @@ pub fn gdn_verify_defer_rows(
     if !fits {
         return Ok(false);
     }
+    if b.seqs.len() > GDN_ROWS_MAX {
+        const GDN_ROWS_WIDE: usize = 48;
+        static K48: OnceLock<KernelHandle> = OnceLock::new();
+        let k48 = *K48.get_or_init(|| {
+            crate::layers::try_shipped_kernel(
+                gpu,
+                "qwen4_gdn_rows48",
+                "qwen4exp_gdn_verify_defer_rows48",
+            )
+        });
+        if k48.0 != 0 {
+            for seqs in b.seqs.chunks(GDN_ROWS_WIDE) {
+                let mut t = [0u64; 6 * GDN_ROWS_WIDE];
+                for (q, w) in seqs.iter().zip(t.chunks_mut(6)) {
+                    w.copy_from_slice(&[
+                        q.h.0,
+                        q.conv.0,
+                        q.stage_qkv.0,
+                        q.stage_gb.0,
+                        u64::from(q.row0) | u64::from(q.k) << 32,
+                        q.fuse_n.0,
+                    ]);
+                }
+                KernelLaunch::new(gpu, k48)
+                    .grid([nv, seqs.len() as u32, 1])
+                    .block([GDN_D, 1, 1])
+                    .arg_words(&t)
+                    .arg_ptr(b.qkvz)
+                    .arg_ptr(b.conv_w)
+                    .arg_ptr(b.gates)
+                    .arg_ptr(b.norm_w)
+                    .arg_ptr(b.out)
+                    .arg_u32(nk)
+                    .arg_u32(nv)
+                    .arg_u32(kd)
+                    .arg_u32(b.qkvz_stride)
+                    .arg_f32(l2_eps)
+                    .arg_f32(eps)
+                    .launch(stream)?;
+            }
+            return Ok(true);
+        }
+    }
+    let (grid_x, block) = gdn_grid_x_block(nv, repeat);
     for seqs in b.seqs.chunks(GDN_ROWS_MAX) {
         KernelLaunch::new(gpu, k)
-            .grid([nv, seqs.len() as u32, 1])
-            .block([GDN_D, 1, 1])
+            .grid([grid_x, seqs.len() as u32, 1])
+            .block([block, 1, 1])
             .arg_words(&defer_table(seqs))
             .arg_ptr(b.qkvz)
             .arg_ptr(b.conv_w)
@@ -194,19 +267,23 @@ pub fn gdn_commit_layers(
     l2_eps: f32,
     stream: u64,
 ) -> Result<()> {
-    let (_, k) = defer_kernels(gpu);
+    let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
+        anyhow::bail!("deferred GDN commit: unsupported GDN ratio nk={nk} nv={nv}");
+    };
+    let (_, k) = defer_kernels_for(gpu, nk, nv).expect("repeat implies handles");
     anyhow::ensure!(
-        k.0 != 0 && gdn_geometry_fits(nk, nv, kd, vd, d_conv, 8),
+        k.0 != 0 && gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, 8, repeat),
         "deferred GDN commit: qwen4exp_gdn_commit_layers unavailable for nk={nk} nv={nv}"
     );
     anyhow::ensure!(
         (1..=GDN_VERIFY_KMAX as u32).contains(&n_tokens),
         "deferred GDN commit: {n_tokens} tokens past the staged window"
     );
+    let (grid_x, block) = gdn_grid_x_block(nv, repeat);
     for chunk in layers.chunks(GDN_COMMIT_LAYERS) {
         KernelLaunch::new(gpu, k)
-            .grid([nv, chunk.len() as u32, 1])
-            .block([GDN_D, 1, 1])
+            .grid([grid_x, chunk.len() as u32, 1])
+            .block([block, 1, 1])
             .arg_words(&commit_table(chunk))
             .arg_u32(n_tokens)
             .arg_u32(nk)

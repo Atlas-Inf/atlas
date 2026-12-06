@@ -79,6 +79,34 @@ impl ChatTokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
+    /// [`Self::encode`] on the added-token-free tokenizer (the Qwen4
+    /// encoding's data segments): special-looking substrings stay ordinary
+    /// BPE tokens. Falls back to `tokenizer` when no plain tokenizer loaded.
+    fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
+        let _permit = self
+            .large_encode_gate
+            .as_ref()
+            .and_then(|gate| gate.acquire(text.len()));
+        let tokenizer = self.plain_tokenizer.as_ref().unwrap_or(&self.tokenizer);
+        let encoding = super::ids_only::encode(tokenizer, text, self.ids_only)
+            .map_err(|e| anyhow::anyhow!("Tokenizer encode error: {e}"))?;
+        Ok(encoding.get_ids().to_vec())
+    }
+
+    /// The Qwen4 segment encoding concatenated: `allow_special` segments
+    /// through the full tokenizer, data segments through the plain one.
+    fn encode_segments(&self, segs: &[super::qwen4::EncodeSegment]) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        for seg in segs {
+            out.extend(if seg.allow_special {
+                self.encode(&seg.text)?
+            } else {
+                self.encode_plain(&seg.text)?
+            });
+        }
+        Ok(out)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer
             .decode(ids, true)
@@ -179,14 +207,26 @@ impl ChatTokenizer {
         reasoning_effort: Option<&str>,
         preserve_thinking: Option<bool>,
     ) -> Result<Vec<u32>> {
-        if self.chat_encoding == ChatEncoding::DeepseekV4 {
+        if let ChatEncoding::Deepseek(dialect) = self.chat_encoding {
             let rendered = super::deepseek_v4::encode_messages(
+                dialect,
                 messages,
                 tools,
                 enable_thinking,
                 reasoning_effort,
             )?;
             return self.encode(&rendered);
+        }
+        if self.chat_encoding == ChatEncoding::Qwen4 {
+            let segs = super::qwen4::encode_segments(
+                messages,
+                tools,
+                enable_thinking,
+                reasoning_effort,
+                preserve_thinking,
+                true, // the Jinja path continues an open assistant turn
+            )?;
+            return self.encode_segments(&segs);
         }
 
         let rendered = super::chat_render::render_chat(
@@ -198,6 +238,7 @@ impl ChatTokenizer {
                 disable_tool_steering,
                 reasoning_effort,
                 template_effort_default: self.verbatim_prompt,
+                effort_uses_off: self.effort_uses_off,
                 preserve_thinking,
                 allow_continue_final: true,
             },
@@ -246,7 +287,18 @@ impl ChatTokenizer {
         reasoning_effort: Option<&str>,
         preserve_thinking: Option<bool>,
     ) -> Result<Vec<u32>> {
-        if self.chat_encoding == ChatEncoding::DeepseekV4 {
+        if self.chat_encoding == ChatEncoding::Qwen4 {
+            let segs = super::qwen4::encode_segments(
+                messages,
+                tools,
+                enable_thinking,
+                reasoning_effort,
+                preserve_thinking,
+                false, // the OpenAI path always adds the generation prompt
+            )?;
+            return self.encode_segments(&segs);
+        }
+        if matches!(self.chat_encoding, ChatEncoding::Deepseek(_)) {
             return self.apply_chat_template_jinja_with_effort(
                 messages,
                 tools,
@@ -269,6 +321,7 @@ impl ChatTokenizer {
                     disable_tool_steering,
                     reasoning_effort,
                     template_effort_default: self.verbatim_prompt,
+                    effort_uses_off: self.effort_uses_off,
                     preserve_thinking,
                     allow_continue_final: false,
                 },
@@ -327,7 +380,7 @@ impl ChatTokenizer {
     }
 
     pub fn uses_deepseek_v4_encoding(&self) -> bool {
-        self.chat_encoding == ChatEncoding::DeepseekV4
+        matches!(self.chat_encoding, ChatEncoding::Deepseek(_))
     }
 
     /// Encode the `<|image_pad|>` placeholder token and return its ID.
@@ -335,9 +388,11 @@ impl ChatTokenizer {
     /// models). Cheap to call repeatedly — the underlying tokenizer caches
     /// single-token encodes.
     pub fn image_pad_token_id(&self) -> Option<u32> {
-        self.encode("<|image_pad|>")
-            .ok()
-            .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None })
+        // Qwen's spelling, or Inkling 2's image token.
+        ["<|image_pad|>", atlas_core::config::INKLING2_IMAGE_TOKEN]
+            .into_iter()
+            .find_map(|t| self.encode(t).ok().filter(|ids| ids.len() == 1))
+            .map(|ids| ids[0])
     }
 
     /// `<|video_pad|>`, the temporal sibling. `None` on a tokenizer without

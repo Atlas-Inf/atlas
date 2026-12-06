@@ -172,12 +172,12 @@ jobs:
             echo "::error::ATLAS_SKIP_BUILD must not be set for this job."
             exit 1
           fi
-          ptx=$(find target -name '*.ptx' | wc -l)
-          echo "compiled $ptx PTX module(s) across $real real target(s)"
-          # 22 gb10 targets produce five figures of PTX; 50 only asserts that
+          ptx=$(find target \( -name '*.ptx' -o -name '*.fatbin' \) | wc -l)
+          echo "compiled $ptx kernel module(s) across $real real target(s)"
+          # 22 gb10 targets produce five figures of kernel blobs; 50 only asserts that
           # target resolution did not collapse to a near-empty set.
           if [ "$ptx" -lt 50 ]; then
-            echo "::error::only $ptx PTX modules — expected thousands; the build resolved too few targets"
+            echo "::error::only $ptx kernel modules — expected thousands; the build resolved too few targets"
             exit 1
           fi
 

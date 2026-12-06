@@ -110,26 +110,25 @@ impl LowpMix {
         (mix, notes)
     }
 
-    /// The lever, read where the layers are built (once per layer); its
-    /// notes are logged once per process.
+    /// The lever, read once per process; its notes are logged once.
     pub fn from_env() -> Self {
-        let Ok(v) = std::env::var(LOWP_VAR) else {
-            return Self(0);
-        };
-        let (mix, notes) = Self::parse_checked(&v);
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
+        static MIX: std::sync::OnceLock<LowpMix> = std::sync::OnceLock::new();
+        *MIX.get_or_init(|| {
+            let Ok(v) = std::env::var(LOWP_VAR) else {
+                return Self(0);
+            };
+            let (mix, notes) = Self::parse_checked(&v);
             for n in &notes {
                 tracing::warn!("{LOWP_VAR}={v:?}: {n}");
             }
-        });
-        mix
+            mix
+        })
     }
 
     /// The lever set while `ATLAS_DENSE_PREFILL_BF16MMA` is off: it does
     /// nothing then, so say so (once per process).
     pub(super) fn warn_without_bf16mma() {
-        if std::env::var(LOWP_VAR).is_ok_and(|v| Self::parse(&v) != Self(0)) {
+        if Self::from_env() != Self(0) {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!("{LOWP_VAR} has no effect without ATLAS_DENSE_PREFILL_BF16MMA=1");
@@ -163,6 +162,9 @@ pub struct LowpArgs {
     pub group: u16,
     pub codes: DevicePtr,
     pub scales: DevicePtr,
+    /// Reuse activations already quantized into `codes`/`scales` on this
+    /// stream. Only call-site-proven producer/consumer chains may set this.
+    pub reuse_input: bool,
 }
 
 /// The MX handoff's K granularity: its scales stage eight 64-K stages at a time.
@@ -207,6 +209,8 @@ pub(super) struct Twin {
     pub smem: u32,
     /// `chunks`' per-CTA cost.
     pub fixed: u32,
+    /// Reads K-tiled tokens (`dl_quant_nvfp4_kt`).
+    pub tiled: bool,
 }
 
 impl DenseBf16mma {
@@ -216,26 +220,31 @@ impl DenseBf16mma {
         let [w8_gate_up, w8_nvfp4] = self.w4a8ws;
         let [z_gate_up, z_nvfp4, zl_gate_up, zl_nvfp4] = self.w4a4ws;
         let long = m >= Z_LONG_ROWS;
-        let (twin, threads, smem, fixed) = match kernel.0 {
+        // The W4A4 twins (dz_body) read K-tiled tokens (`tiled`).
+        let (twin, threads, smem, fixed, tiled) = match kernel.0 {
             k if k == self.w4a8_gate_up.0 && m >= WS_ROWS => {
-                (w8_gate_up, WS_THREADS, SMEM_W4A8_WS, WS_FIXED)
+                (w8_gate_up, WS_THREADS, SMEM_W4A8_WS, WS_FIXED, false)
             }
-            k if k == self.w4a8.0 && m >= WS_ROWS => (w8_nvfp4, WS_THREADS, SMEM_W4A8_WS, WS_FIXED),
+            k if k == self.w4a8.0 && m >= WS_ROWS => {
+                (w8_nvfp4, WS_THREADS, SMEM_W4A8_WS, WS_FIXED, false)
+            }
             k if k == self.w4a4_gate_up.0 && m >= Z_ROWS => match long {
-                true => (z_gate_up, Z_THREADS, SMEM_W4A4_WS, super::CTA_FIXED),
-                false => (zl_gate_up, Z_THREADS, SMEM_W4A4_WSL, super::CTA_FIXED),
+                true => (z_gate_up, Z_THREADS, SMEM_W4A4_WS, super::CTA_FIXED, true),
+                false => (zl_gate_up, Z_THREADS, SMEM_W4A4_WSL, super::CTA_FIXED, true),
             },
             k if k == self.w4a4.0 && m >= Z_ROWS => match long {
-                true => (z_nvfp4, Z_THREADS, SMEM_W4A4_WS, super::CTA_FIXED),
-                false => (zl_nvfp4, Z_THREADS, SMEM_W4A4_WSL, super::CTA_FIXED),
+                true => (z_nvfp4, Z_THREADS, SMEM_W4A4_WS, super::CTA_FIXED, true),
+                false => (zl_nvfp4, Z_THREADS, SMEM_W4A4_WSL, super::CTA_FIXED, true),
             },
             _ => return None,
         };
-        (twin.0 != 0).then_some(Twin {
+        // Without the tiled quantizer the W4A4 twins are not offered.
+        (twin.0 != 0 && (!tiled || self.quant_nvfp4_kt.0 != 0)).then_some(Twin {
             kernel: twin,
             threads,
             smem,
             fixed,
+            tiled,
         })
     }
 
@@ -310,23 +319,36 @@ impl DenseBf16mma {
             && !lowp.scales.is_null()
     }
 
-    /// Quantizes `input[m, k]` per token into the scratch: NVFP4 codes +
-    /// block scales, or E4M3 codes; returns the per-token scale pointer
+    /// Per-token scale pointer for a quantized `[m, k]` activation scratch
     /// (after the block scales, 16-byte aligned).
+    pub(super) fn token_scales(nvfp4: bool, lowp: &LowpArgs, [m, k]: [u32; 2]) -> DevicePtr {
+        let block_scales = if nvfp4 {
+            m as usize * (k as usize / 16)
+        } else {
+            0
+        };
+        lowp.scales.offset(block_scales.next_multiple_of(16))
+    }
+
+    /// Quantizes `input[m, k]` per token into the scratch: NVFP4 codes +
+    /// block scales, or E4M3 codes; returns the per-token scale pointer.
     pub(super) fn quantize(
         &self,
         gpu: &dyn GpuBackend,
         nvfp4: bool,
+        tiled: bool,
         input: DevicePtr,
         lowp: &LowpArgs,
         [m, k]: [u32; 2],
+        static_scale: f32,
         stream: u64,
     ) -> Result<DevicePtr> {
-        let (kernel, block_scales) = match nvfp4 {
-            true => (self.quant_nvfp4, m as usize * (k as usize / 16)),
-            false => (self.quant_fp8, 0),
+        let kernel = match (nvfp4, tiled) {
+            (true, false) => self.quant_nvfp4,
+            (true, true) => self.quant_nvfp4_kt,
+            (false, _) => self.quant_fp8,
         };
-        let token_scales = lowp.scales.offset(block_scales.next_multiple_of(16));
+        let token_scales = Self::token_scales(nvfp4, lowp, [m, k]);
         let launch = KernelLaunch::new(gpu, kernel)
             .grid([m, 1, 1])
             .block([256, 1, 1])
@@ -336,7 +358,15 @@ impl DenseBf16mma {
             true => launch.arg_ptr(lowp.scales),
             false => launch,
         };
-        launch.arg_ptr(token_scales).arg_u32(k).launch(stream)?;
+        let launch = launch.arg_ptr(token_scales).arg_u32(k);
+        let launch = match nvfp4 && tiled {
+            true => launch.arg_u32(m),
+            false => launch,
+        };
+        match nvfp4 {
+            true => launch.arg_f32(static_scale).launch(stream)?,
+            false => launch.launch(stream)?,
+        }
         Ok(token_scales)
     }
 
@@ -372,6 +402,9 @@ impl DenseBf16mma {
         }
     }
 }
+
+#[path = "dense_bf16mma_static_scale.rs"]
+pub(super) mod static_scale;
 
 #[cfg(test)]
 mod tests {

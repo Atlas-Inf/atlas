@@ -85,7 +85,8 @@ impl TransformerModel {
         let max_blocks = self.max_blocks_per_seq;
 
         // Zero-alloc metadata upload: cast stack arrays to byte slices directly.
-        let positions = [seq.seq_len as u32, (seq.seq_len + 1) as u32];
+        let first_position = self.decode_position(seq);
+        let positions = [first_position, first_position + 1];
         // SAFETY: `positions` is the `[u32; 2]` literal on the line above —
         // a fully-initialised local whose size is 2 * 4 = 8, exactly the byte
         // length requested. `u32` is POD (no padding, every bit pattern
@@ -226,7 +227,10 @@ impl TransformerModel {
         // failed with "decode at pos 34 but 26 tokens ingested". `decode_a`
         // and `decode_a2` already apply this veto; the verify paths never did,
         // because on this model they used to refuse before reaching a graph.
-        let layer_veto = self.layers.iter().any(|l| l.decode_graph_unsupported());
+        let layer_veto = self
+            .layers
+            .iter()
+            .any(|l| l.batched_decode_graph_unsupported());
         let use_graphs = self.comm.is_none()
             && !self
                 .suppress_graphs
@@ -336,7 +340,9 @@ impl TransformerModel {
                 let layer_type = self.config.layer_type(layer_idx);
 
                 if layer_type == LayerType::FullAttention {
-                    if hss_engaged {
+                    if hss_engaged || self.config.model_type == "bailing_moe_v3_vl" {
+                        // Ling's two-row hook handles temporal MLA metadata and
+                        // selects the same scalar/batched control as its KDA layers.
                         // HSS path: `decode_multi_seq` calls the production
                         // paged-decode kernel which reads K/V from HBM only
                         // (`meta.block_table`). Under HSS, HBM is capped to

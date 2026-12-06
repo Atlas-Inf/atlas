@@ -38,6 +38,8 @@ impl BlockDiffusionDraftHead {
     ) -> Result<Self> {
         super::selector_platform::validate_requested_features(startup.diagnostics.draft_conf)?;
         let dspine_weights = weights.dspine.take();
+        let inkling_weights = weights.inkling.take();
+        let inkling_tap_norm = weights.inkling_tap_norm.take();
         let dspine_spec = dspine_weights.as_ref().map(|w| w.spec);
         let embed_tokens_shared = weights
             .embed_tokens
@@ -152,9 +154,16 @@ impl BlockDiffusionDraftHead {
             Some(selector) => ops::dflash2_selector_build(selector.top_k)?,
             None => ops::DFLASH2_SELECTOR_BASE,
         };
+        // Inkling 2's tail reports its own confidences (`inkling_tail.rs`).
+        let inkling_conf = startup.diagnostics.draft_conf && inkling_weights.is_some();
         let (selector_kernel, draft_conf) = super::draft_conf::selector_kernel(
             gpu,
-            glm_series && startup.diagnostics.draft_conf && weights.candidate_selector.is_some(),
+            glm_series,
+            (glm_series
+                || target_model_type == "inkling2_loop"
+                || (target_model_type == "qwen4_exp" && !cfg!(atlas_hip)))
+                && startup.diagnostics.draft_conf
+                && weights.candidate_selector.is_some(),
             selector_build,
         );
         if weights.candidate_selector.is_some() && selector_kernel.is_none() {
@@ -163,7 +172,7 @@ impl BlockDiffusionDraftHead {
                 selector_build.module
             );
         }
-        startup.diagnostics.draft_conf = draft_conf;
+        startup.diagnostics.draft_conf = draft_conf || inkling_conf;
         let dense_gemv_tc = dense_gemv_tc_kernels(gpu, glm_series);
         let kernels = DflashKernels {
             // DFlash drafter uses HF's vanilla RMSNorm convention
@@ -183,18 +192,24 @@ impl BlockDiffusionDraftHead {
             dense_gemv_batchm: gpu.kernel("dense_gemv_bf16_batchm", "dense_gemv_bf16_batchm")?,
             dense_gemv_tc16: dense_gemv_tc[0],
             dense_gemv_tc32: dense_gemv_tc[1],
-            small_m_gemv: small_m_gemv(&dense_gemv_tc),
+            small_m_gemv: small_m_gemv(&dense_gemv_tc, weights.config.is_inkling2_dspark()),
             dense_gemm: gpu.kernel("gemm", "dense_gemm_bf16")?,
             w4a16_gemm: super::super::try_kernel(gpu, "w4a16", "w4a16_gemm"),
             dense_gemm_pipelined: gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
             bf16_gemv_m32: crate::layers::try_kernel_gated(
-                ricursive_series,
+                ricursive_series
+                    || (!cfg!(atlas_hip)
+                        && target_model_type == "qwen4_exp"
+                        && weights.config.hidden_size == 2048),
                 gpu,
                 "bf16_gemv_m32",
                 "bf16_gemv_m32",
             ),
             fp8_gemv_m32: crate::layers::try_kernel_gated(
-                ricursive_series,
+                ricursive_series
+                    || (!cfg!(atlas_hip)
+                        && target_model_type == "qwen4_exp"
+                        && weights.config.hidden_size == 2048),
                 gpu,
                 "fp8_gemv_m32",
                 "fp8_gemv_m32",
@@ -211,6 +226,21 @@ impl BlockDiffusionDraftHead {
                     "dflash2_candidate_selector",
                     "dflash2_candidate_selector_batched",
                 )
+            } else {
+                spark_runtime::gpu::KernelHandle(0)
+            },
+            dflash2_candidate_selector_batched_conf: if selector_build.full_family
+                && startup.diagnostics.draft_conf
+                && (glm_series
+                    || target_model_type == "inkling2_loop"
+                    || (target_model_type == "qwen4_exp" && !cfg!(atlas_hip)))
+            {
+                let module = if glm_series {
+                    super::draft_conf::conf_module()
+                } else {
+                    "dflash2_selector_conf"
+                };
+                crate::layers::try_kernel(gpu, module, "dflash2_candidate_selector_batched_conf")
             } else {
                 spark_runtime::gpu::KernelHandle(0)
             },
@@ -323,12 +353,12 @@ impl BlockDiffusionDraftHead {
             w4a16_gemv_batch16: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch16")?,
             w4a16_gemv_batch32: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch32")?,
             mxfp8_quantize: crate::layers::try_kernel_gated(
-                glm_series,
+                glm_series || target_model_type == "qwen4_exp",
                 gpu,
                 "mxfp8_gemv",
                 "mxfp8_quantize_bf16",
             ),
-            mxfp8_gemv: mxfp8_gemv_kernels(gpu, glm_series),
+            mxfp8_gemv: mxfp8_gemv_kernels(gpu, glm_series || target_model_type == "qwen4_exp"),
         };
 
         // DFlash2 conv geometry, from the checkpoint tensors (one for every conv).
@@ -457,6 +487,19 @@ impl BlockDiffusionDraftHead {
                 dspine: dspine_spec
                     .as_ref()
                     .map(|spec| super::dspine::DspineScratch::alloc(gpu, spec, hidden_size, g))
+                    .transpose()?,
+                inkling: inkling_weights
+                    .as_ref()
+                    .map(|_| {
+                        super::inkling::InklingScratch::alloc(
+                            gpu,
+                            hidden_size,
+                            g,
+                            vocab_size,
+                            ctx_window,
+                            kv_dim,
+                        )
+                    })
                     .transpose()?,
             };
             // C1 diagnostic: zero ALL device buffers so any uninitialized
@@ -929,6 +972,8 @@ impl BlockDiffusionDraftHead {
                 None
             },
             dspine: None,
+            inkling: None,
+            inkling_taps: None,
             alt: None,
             live: Default::default(),
             // Phase 2 stage 2: fused KV weight built above by copy_d2d
@@ -1015,6 +1060,27 @@ impl BlockDiffusionDraftHead {
         };
         if let Some(w) = dspine_weights {
             head.dspine = Some(super::dspine::Dspine::build(&head, w, gpu)?);
+        }
+        if let Some((w, eps)) = inkling_tap_norm {
+            head.inkling_taps = Some(super::inkling_taps::InklingTapNorm::build(
+                gpu,
+                w,
+                eps,
+                head.target_layer_ids.len() * head.target_hidden_size,
+            )?);
+        }
+        if let Some(w) = inkling_weights {
+            head.inkling = Some(super::inkling::InklingDspark::build(
+                w,
+                head.lm_head_shared,
+                head.vocab_size,
+                head.hidden_size,
+                head.gamma,
+                head.batch_capacity,
+                head.kernels.dense_gemm,
+                head.startup.diagnostics.draft_conf,
+                gpu,
+            )?);
         }
 
         // Fallback pool prime for build paths that skipped the early

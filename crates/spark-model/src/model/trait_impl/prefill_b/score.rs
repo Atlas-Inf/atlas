@@ -14,6 +14,12 @@
 //! rest, so no partly filled block is ever shared; each branch replays the
 //! prefix tail `[F, L)` itself (< one block of rows).
 //!
+//! A request may continue a knowledge pack (`score_pack.rs`): its positions
+//! start at the pack's length and the streams that read the pack directly take
+//! its blocks and SSM state; the pack's rows are never recomputed.
+//! Image requests encode their prefix images once and share those rows across
+//! the request's head and branches. Optional readouts score selected branch rows.
+//!
 //! Per layer every weight-bound step (norms, projections, MoE) runs ONCE over
 //! all rows. Attention needs no ordering: every row's K/V is written before
 //! the batched varlen attention reads it, and the kernel derives each
@@ -31,7 +37,7 @@ use super::score_plan::{ScorePlan, ScoreRequest};
 use super::score_profile::{Phase, ScoreProfile};
 use super::stage_batched::PerStreamStageInfo;
 use crate::layer::{ForwardContext, GdnPrefillBuffers};
-use crate::traits::{Model, SequenceState};
+use crate::traits::{Model, ScoreBranchProbs, SequenceState};
 
 impl TransformerModel {
     /// See the module docs. Per request, `options[i]` are branch i's single
@@ -41,8 +47,20 @@ impl TransformerModel {
         &self,
         reqs: &[crate::traits::ScoreInput<'_>],
         stream: u64,
-    ) -> Result<Vec<Vec<Vec<f32>>>> {
+    ) -> Result<Vec<Vec<ScoreBranchProbs>>> {
         ensure!(!reqs.is_empty(), "score: no requests");
+        super::score_head::validate_readouts(reqs)?;
+        super::score_vision::validate_score_vision(
+            reqs,
+            self.vision_encoder.as_ref().map(|enc| {
+                let merge = self
+                    .config
+                    .vision
+                    .as_ref()
+                    .map_or(1, |v| v.spatial_merge_size.max(1));
+                (enc.output_rows(), merge)
+            }),
+        )?;
         let v = self.config.vocab_size as u32;
         for r in reqs {
             ensure!(!r.branches.is_empty(), "score: no branches");
@@ -77,12 +95,38 @@ impl TransformerModel {
              layers (MLA, sliding-window, indexer or hyper-connection attention reads causally)"
         );
         let bs = self.kv_cache.lock().block_size();
+        // Held for the whole pass: no pack is evicted while this pass reads it.
+        let mut held = self.score_packs.lock();
+        let (req_pack, ids) = super::score_pack::resolve(&mut held, reqs)?;
+        let packs: Vec<&SequenceState> = ids.iter().map(|id| &held.0[id].seq).collect();
+        let pack_tokens: Vec<&[u32]> = ids.iter().map(|id| &held.0[id].tokens[..]).collect();
+        let pack_vision: Vec<super::score_vision::PackVision<'_>> = ids
+            .iter()
+            .map(|id| (&held.0[id].grids[..], &held.0[id].hashes[..]))
+            .collect();
         let plan_reqs: Vec<ScoreRequest<'_>> = reqs
             .iter()
-            .map(|r| (r.prefix, r.branches, r.prefix_bidir))
+            .zip(&req_pack)
+            .map(|(r, k)| {
+                let pack = k.map(|k| (k, pack_tokens[k]));
+                (r.prefix, r.branches, r.prefix_bidir, pack, r.readouts)
+            })
             .collect();
         let plan = ScorePlan::new(&plan_reqs, bs);
-        let (max_rows, max_streams) = self.score_capacity_impl();
+        // The block-table stride bounds a stream's positions (--max-seq-len).
+        let max_blocks = self.max_blocks_per_seq as usize;
+        if let Some(t) = plan
+            .tokens
+            .iter()
+            .find(|t| t.len().div_ceil(bs) > max_blocks)
+        {
+            anyhow::bail!(
+                "score: {} positions (pack + prefix + branch) exceed {max_blocks} KV blocks \
+                 per sequence (raise --max-seq-len)",
+                t.len()
+            );
+        }
+        let (max_rows, max_streams) = self.score_capacity_held(held.0.len());
         ensure!(
             plan.total_rows() <= max_rows,
             "score: {} rows exceed one pass ({max_rows} rows: the prefill arena and SSM \
@@ -103,19 +147,21 @@ impl TransformerModel {
         let t0 = std::time::Instant::now();
         let mut marks = [0u128; 3];
         let mut seqs: Vec<SequenceState> = Vec::with_capacity(plan.tokens.len());
-        let run = (|| -> Result<Vec<Vec<f32>>> {
+        let run = (|| -> Result<Vec<ScoreBranchProbs>> {
             // Only a stream that starts from the zero state needs one: a
-            // branch with a head gets the head's conv window and state copied
-            // over whole (`score_fork`), and MTP scratch is never read here.
+            // branch with a head enters from the head's conv window and state,
+            // a stream on a pack from the pack's (`score_ssm.rs`), and MTP
+            // scratch is never read here.
             for i in 0..plan.streams() {
                 seqs.push(self.alloc_sequence_reset(false)?);
-                if i < plan.heads || plan.head_of[i].is_none() {
+                if (i < plan.heads || plan.head_of[i].is_none()) && plan.reads_pack(i).is_none() {
                     let slot = seqs[i].slot_idx;
                     self.ssm_pool.zero_slot(slot, self.gpu.as_ref(), stream)?;
                 }
             }
+            self.prepare_score_vision(reqs, &plan, &mut seqs, &pack_vision, stream)?;
             marks[0] = t0.elapsed().as_micros();
-            self.score_forward(&plan, &mut seqs, stream)?;
+            self.score_forward(&plan, &mut seqs, &packs, stream)?;
             if trace {
                 self.gpu.synchronize(stream)?;
             }
@@ -160,11 +206,13 @@ impl TransformerModel {
             .collect())
     }
 
-    /// Allocate blocks, embed, stage metadata and run the layer loop.
-    fn score_forward(
+    /// Allocate blocks, embed, stage metadata and run the layer loop. `packs`:
+    /// the sequences of the knowledge packs `plan.pack_of` indexes.
+    pub(super) fn score_forward(
         &self,
         plan: &ScorePlan,
         seqs: &mut [SequenceState],
+        packs: &[&SequenceState],
         stream: u64,
     ) -> Result<()> {
         let n = seqs.len();
@@ -196,17 +244,19 @@ impl TransformerModel {
                     kv_cache.inc_ref(b);
                     right[0].block_table.push(b);
                 }
+            } else if let Some(p) = plan.reads_pack(i) {
+                // The pack's whole blocks, shared; its partial last block is
+                // copied into this stream's own block below.
+                for &b in &packs[p].block_table[..plan.shared_blocks[i]] {
+                    kv_cache.inc_ref(b);
+                    seqs[i].block_table.push(b);
+                }
             }
             let end = plan.tokens[i].len();
-            super::super::super::block_mgmt::ensure_blocks_through_prefill(
-                &mut seqs[i],
-                (end - 1) / bs,
-                &mut kv_cache,
-                self.prefix_cache.as_ref(),
-                self.gpu.as_ref(),
-                stream,
-                self.levers.kv_poison,
-            )?;
+            self.ensure_prefill_blocks(&mut seqs[i], (end - 1) / bs, &mut kv_cache, stream)?;
+        }
+        if !packs.is_empty() {
+            self.score_pack_tail_copies(plan, seqs, packs, &kv_cache, stream)?;
         }
         // prefix_bidir heads read the state's partial tail block from their
         // first branch (it holds the same tail K/V as every branch).
@@ -297,9 +347,13 @@ impl TransformerModel {
             stream,
         )?;
         drop(infos);
+        meta.gqa_tiles = true;
         cursor += meta.staged_bytes;
         if plan.any_bidir() {
             cursor = self.score_stage_bidir(plan, &mut meta, cursor, stream)?;
+        }
+        if plan.pack_of.iter().any(Option::is_some) {
+            cursor = self.score_stage_packs(plan, &mut meta, cursor, stream)?;
         }
         let ptrs_off = (cursor + 63) & !63;
         // h_state_ptrs[n] then the branches' rebased cu_seqlens[n+1].
@@ -310,7 +364,7 @@ impl TransformerModel {
         );
         let branch_cu = self.score_stage_branch_cu(plan, &meta, branch_cu_off, stream)?;
         let tabs_off = (branch_cu_off + (n + 1) * 4 + 63) & !63;
-        let ssm_tabs = self.score_stage_ssm_tables(plan, seqs, tabs_off, stream)?;
+        let ssm_tabs = self.score_stage_ssm_tables(plan, seqs, packs, tabs_off, stream)?;
 
         let gdn = GdnPrefillBuffers {
             qkv: self.gdn_buf_qkv,
@@ -374,6 +428,7 @@ impl TransformerModel {
                     hidden,
                     residual,
                     &mut refs,
+                    packs,
                     plan,
                     &meta,
                     &gdn,
@@ -400,80 +455,5 @@ impl TransformerModel {
         }
         prof.report(plan.total_rows(), n);
         Ok(())
-    }
-}
-
-impl TransformerModel {
-    /// `prefix_bidir`: upload each stream's state end and the heads' widened
-    /// KV extents (a head with a partial tail reads up to S, not F). Returns
-    /// the scratch cursor past the staged array.
-    fn score_stage_bidir(
-        &self,
-        plan: &ScorePlan,
-        meta: &mut crate::layer::BatchedAttnMetadata,
-        cursor: usize,
-        stream: u64,
-    ) -> Result<usize> {
-        let n = plan.streams();
-        let off = (cursor + 63) & !63;
-        ensure!(
-            off + n * 4 <= self.buffers.scratch_bytes(),
-            "score: state-end staging exceeds scratch ({n} streams)"
-        );
-        let as_bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let dst = self.buffers.scratch().offset(off);
-        self.gpu
-            .copy_h2d_async_retained(&as_bytes(&plan.state_end), dst, stream)?;
-        meta.state_end = dst;
-        let mut changed = false;
-        for i in 0..n {
-            let want = plan.kv_len[i] as i32;
-            if meta.kv_lens_host[i] != want {
-                meta.kv_lens_host[i] = want;
-                changed = true;
-            }
-        }
-        if changed {
-            let bytes = as_bytes(&meta.kv_lens_host);
-            self.gpu
-                .copy_h2d_async_retained(&bytes, meta.kv_lens, stream)?;
-        }
-        Ok(off + ((n * 4 + 63) & !63))
-    }
-}
-
-impl TransformerModel {
-    /// Score passes run on one rank and read BF16 logits.
-    fn score_supported(&self) -> bool {
-        !self.multi_rank_protocol_active() && self.comm.is_none() && !self.use_fp32_logits
-    }
-
-    /// See [`crate::traits::Model::score_capacity`].
-    pub(in crate::model) fn score_capacity_impl(&self) -> (usize, usize) {
-        if !self.score_supported() {
-            return (0, 0);
-        }
-        let mut rows = self.buffers.max_batch_tokens();
-        if self.ssm_pool.num_ssm_layers > 0 {
-            rows = rows.min(self.gdn_buf_max_len);
-        }
-        let streams = if self.ssm_pool.num_ssm_layers > 0 {
-            self.ssm_pool.max_slots
-        } else {
-            usize::MAX
-        };
-        // The metadata scratch (`score_forward`): per row, MoE top-k staging
-        // (8 B per expert), this path's own per-stream metadata (24 B), the
-        // staged positions (x3 with MRoPE) and slots (20 B); per stream, the
-        // alignment pads and pointer, cu_seqlens, kv_lens, state-end and
-        // h-state-pointer entries (256 B, generously); 64 KiB to spare.
-        // Plus, per SSM layer, its pointer-table entries (`score_ssm.rs`).
-        const PER_STREAM: usize = 256;
-        let tables = super::score_ssm::TABLES * 8 * self.ssm_pool.num_ssm_layers;
-        let per_stream = PER_STREAM + tables;
-        let per_row = self.config.num_experts_per_tok.max(1) * 8 + 24 + 20;
-        let fixed = 64 * 1024 + per_stream * streams.min(4096);
-        let scratch_rows = self.buffers.scratch_bytes().saturating_sub(fixed) / per_row;
-        (rows.min(scratch_rows), streams)
     }
 }

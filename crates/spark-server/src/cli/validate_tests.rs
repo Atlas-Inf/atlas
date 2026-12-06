@@ -216,6 +216,22 @@ fn ep_size_cannot_exceed_world_size() {
 }
 
 #[test]
+fn thinking_off_budget_needs_a_token_and_no_reference_mode() {
+    for ok in [
+        &["--thinking-off-budget", "256"][..],
+        &["--reference-mode"][..],
+    ] {
+        assert!(validate_serve_args(&parse(ok)).is_ok());
+    }
+    for bad in [
+        &["--thinking-off-budget", "0"][..],
+        &["--reference-mode", "--thinking-off-budget", "256"][..],
+    ] {
+        assert!(validate_serve_args(&parse(bad)).is_err());
+    }
+}
+
+#[test]
 fn disable_thinking_conflicts_with_budget() {
     assert!(
         validate_serve_args(&parse(&[
@@ -392,4 +408,38 @@ fn a_non_rung_batch_width_above_32_is_refused() {
             "--max-batch-size {ok} must stay valid"
         );
     }
+}
+
+#[test]
+fn duplicate_stageable_lora_names_are_rejected_before_model_load() {
+    let err = validate_serve_args(&parse(&[
+        "--lora-stageable",
+        "cold=peer-a=/tmp/cold",
+        "--lora-stageable",
+        "cold=peer-b=/tmp/cold-b",
+    ]))
+    .unwrap_err();
+    assert!(err.contains("--lora-stageable"), "{err}");
+    assert!(err.contains("'cold'"), "{err}");
+
+    let err = validate_serve_args(&parse(&[
+        "--lora-stageable-disk",
+        "cold=/tmp/cold",
+        "--lora-stageable-disk",
+        "cold=/tmp/cold-b",
+    ]))
+    .unwrap_err();
+    assert!(err.contains("--lora-stageable-disk"), "{err}");
+    assert!(err.contains("'cold'"), "{err}");
+
+    assert!(
+        validate_serve_args(&parse(&[
+            "--lora-stageable",
+            "peer=peer-id=/tmp/peer",
+            "--lora-stageable-disk",
+            "disk=/tmp/disk",
+        ]))
+        .is_ok(),
+        "distinct peer and disk stageable names stay valid"
+    );
 }

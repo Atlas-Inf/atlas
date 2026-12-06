@@ -95,7 +95,7 @@ impl From<ChatCompletionRequest> for ir::ChatRequest {
         // don't parse as token ids are dropped (historical behavior).
         let logit_bias: Vec<(u32, f32)> = req.logit_bias.as_ref().map_or(Vec::new(), |map| {
             map.iter()
-                .filter_map(|(k, &v)| k.parse::<u32>().ok().map(|id| (id, v)))
+                .filter_map(|(k, &v)| k.parse::<u32>().ok().map(|id| (id, v as f32)))
                 .collect()
         });
         let response_format = match req.response_format {
@@ -149,6 +149,7 @@ impl From<ChatCompletionRequest> for ir::ChatRequest {
             seed: req.seed,
             timeout_secs: req.timeout,
             return_token_ids: req.return_token_ids,
+            stream_tool_arguments: req.stream_tool_arguments,
             client_session: crate::session_key::from_openai_body(
                 req.prompt_cache_key.as_deref(),
                 req.metadata.as_ref(),

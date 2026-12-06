@@ -19,6 +19,7 @@ impl FfnComponent {
     ) -> Result<DevicePtr> {
         match self {
             Self::Moe(m) => m.forward_k4(input, ctx, stream),
+            Self::LingMoe(_) => anyhow::bail!("Ling native FFN does not support K=4 verify yet"),
             Self::Dense(d) if d.can_forward_km(4) => {
                 d.forward_km(input, 4, ctx, stream)?;
                 Ok(ctx.buffers.moe_output())
@@ -41,6 +42,7 @@ impl FfnComponent {
     ) -> Result<DevicePtr> {
         match self {
             Self::Moe(m) => m.forward_k5(input, ctx, stream),
+            Self::LingMoe(_) => anyhow::bail!("Ling native FFN does not support K=5 verify yet"),
             Self::Dense(d) if d.can_forward_km(5) => {
                 d.forward_km(input, 5, ctx, stream)?;
                 Ok(ctx.buffers.moe_output())
@@ -152,6 +154,9 @@ impl FfnComponent {
                 d.forward_prefill(sp.local(normed, h), sp.rows, ctx, stream)?;
                 Ok(ctx.buffers.moe_output())
             }
+            Self::LingMoe(_) => {
+                anyhow::bail!("Ling native FFN does not support sequence-parallel prefill yet")
+            }
             Self::None => anyhow::bail!("SP prefill FFN on a layer without an FFN"),
         }
     }
@@ -170,6 +175,22 @@ impl FfnComponent {
         match self {
             Self::Moe(m) => m.route_local_rows(normed, sp, ctx, stream),
             _ => Ok(()),
+        }
+    }
+
+    /// Arm the FFN-site mHC collapse to also emit the MXFP8 activation image
+    /// for a W8A8 native-MXFP8 shared expert (`moe::shared_mxfp8`).
+    pub fn w8a8_producer(
+        &self,
+        ctx: &ForwardContext,
+        x: DevicePtr,
+        total: usize,
+        row0: usize,
+        rows: usize,
+    ) -> Result<Option<crate::layers::ops::qwen4exp_w8a8::Producer>> {
+        match self {
+            Self::Moe(m) => m.w8a8_producer(ctx, x, total, row0, rows),
+            _ => Ok(None),
         }
     }
 }

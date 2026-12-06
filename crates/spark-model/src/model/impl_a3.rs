@@ -165,7 +165,19 @@ impl TransformerModel {
         // aliasing: all streams' first token collapsed to one). Verify/decode
         // callers pass `self.buffers.logits()` (base) — unchanged behaviour.
         let logits = logits_dst;
-        if let Some(ref fp8) = self.lm_head_fp8 {
+        if self.inkling_head_passes(hidden, logits, num_tokens as usize, stream)? {
+            // Inkling 2's verify rows past 8: passes of the batch GEMV tiers.
+        } else if let Some(ref fp8) = self.lm_head_fp8 {
+            if self.qwen4exp_wide_rows.try_fp8_m32(
+                self.gpu.as_ref(),
+                hidden,
+                fp8,
+                logits,
+                (num_tokens, v, h),
+                stream,
+            )? {
+                return Ok(logits);
+            }
             // FP8 E4M3 LM head. The dual-GEMV (batch=2) reads the FP8 weight
             // once for both K=2 verify tokens — bit-identical to two M=1 GEMVs
             // but halves the full-vocab weight bandwidth. Falls back to the
@@ -182,6 +194,25 @@ impl TransformerModel {
                     h,
                     stream,
                 )?;
+            } else if num_tokens > 2 && self.dense_gemv_fp8w_batchm_kernel.0 != 0 {
+                // M<=8 passes, bit-identical per row to `dense_gemv_fp8w`.
+                let mut row = 0usize;
+                while row < num_tokens as usize {
+                    let rows = (num_tokens as usize - row).min(8);
+                    ops::dense_gemv_fp8w_batchm(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_fp8w_batchm_kernel,
+                        hidden.offset(row * h as usize * bf16),
+                        fp8,
+                        logits.offset(row * v as usize * bf16),
+                        rows as u32,
+                        v,
+                        h,
+                        v,
+                        stream,
+                    )?;
+                    row += rows;
+                }
             } else {
                 for i in 0..num_tokens as usize {
                     ops::dense_gemv_fp8w(
@@ -196,6 +227,16 @@ impl TransformerModel {
                     )?;
                 }
             }
+        } else if self.lm_head_nvfp4.is_none()
+            && self.qwen4exp_wide_rows.try_bf16_m32(
+                self.gpu.as_ref(),
+                hidden,
+                &self.lm_head_weight,
+                logits,
+                (num_tokens, v, h, v),
+                stream,
+            )?
+        {
         } else if self.levers.exact_verify && num_tokens > 2 && self.lm_head_nvfp4.is_none() {
             // Exact verify (qwen4_exp, qwen3_5): serial decode's
             // `dense_gemv_bf16` per row (one `_batchm` pass), not the scalar
@@ -339,6 +380,21 @@ impl TransformerModel {
                 h,
                 stream,
             )?;
+        } else if self.batched_head_gemv(num_tokens as usize) {
+            // Inkling 2's BF16 head over a DSpark verify block (8 rows): one
+            // weight pass instead of the tile GEMM (11.5 ms a step, GB10 nsys).
+            ops::dense_gemv_batchm(
+                self.gpu.as_ref(),
+                self.dense_gemv_batchm_kernel,
+                hidden,
+                &self.lm_head_weight,
+                logits,
+                num_tokens,
+                v,
+                h,
+                v,
+                stream,
+            )?;
         } else if self.config.model_type == "ricursive" {
             // BF16 head over the verify rows: cuBLASLt streams the 1 GB weight
             // ~6x faster than the scalar `dense_gemm` tile kernel.
@@ -386,6 +442,18 @@ impl TransformerModel {
             (self.buffers.logits(), false)
         };
         if let Some(ref fp8) = self.lm_head_fp8 {
+            if !fp32
+                && self.qwen4exp_wide_rows.try_fp8_m32(
+                    self.gpu.as_ref(),
+                    hidden,
+                    fp8,
+                    logits,
+                    (1, v, h),
+                    stream,
+                )?
+            {
+                return Ok(logits);
+            }
             // FP8 E4M3 LM head (`--lm-head-dtype fp8`). `w8a16_gemv` has no
             // FP32-output variant — it writes to whichever buffer is passed.
             // `use_fp32_logits` is false in production, so `logits` is the
@@ -435,7 +503,14 @@ impl TransformerModel {
                 h,
                 stream,
             )?;
-        } else {
+        } else if !self.qwen4exp_wide_rows.try_bf16_m32(
+            self.gpu.as_ref(),
+            hidden,
+            &self.lm_head_weight,
+            logits,
+            (1, v, h, v),
+            stream,
+        )? {
             ops::dense_gemv(
                 self.gpu.as_ref(),
                 self.dense_gemv_kernel,

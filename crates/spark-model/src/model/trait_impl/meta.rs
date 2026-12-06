@@ -403,6 +403,7 @@ impl TransformerModel {
             prefix_lookup_skip: false,
             pc_branch_at: None,
             pc_plant_at: None,
+            paused_pass: None,
             finish_leaf: Default::default(),
             kv_valid_tokens: 0,
             last_decode_ckpt_block: 0,
@@ -411,6 +412,7 @@ impl TransformerModel {
             prompt_logprobs: Vec::new(),
             disk_block_ids: Vec::new(),
             disk_last_offloaded_per_layer: vec![0; num_attn_layers],
+            window_held: 0..0,
         })
     }
 
@@ -419,6 +421,8 @@ impl TransformerModel {
         logits_ptr: DevicePtr,
         dst: &mut [u8],
     ) -> Result<()> {
+        // A row a step picked from without computing is computed first.
+        self.head_whole_for_read(logits_ptr)?;
         self.gpu.copy_d2h(logits_ptr, dst)
     }
 
@@ -435,6 +439,10 @@ impl TransformerModel {
         logits_ptr: DevicePtr,
         _stream: u64,
     ) -> Result<u32> {
+        // A row a step picked from without computing says its argmax.
+        if let Some(picked) = self.head_picked(logits_ptr, 1)? {
+            return Ok(picked[0]);
+        }
         // Use backend's default stream (same as decode) to avoid implicit
         // sync overhead from legacy default stream (handle 0).
         let stream = self.gpu.default_stream();

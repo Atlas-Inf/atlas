@@ -395,9 +395,8 @@ impl MtpHead {
                 kv_cache.cache_stride() as u64,
                 stream,
             )?;
-            ops::paged_decode_attn_bf16(
+            self.draft_attn_bf16(
                 gpu,
-                self.paged_decode_k,
                 q_row,
                 kv_cache.k_pool_ptr(self.attn_layer_idx),
                 kv_cache.v_pool_ptr(self.attn_layer_idx),

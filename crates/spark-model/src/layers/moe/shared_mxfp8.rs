@@ -230,6 +230,7 @@ impl Mxfp8SharedExpert {
     /// input's MXFP8 image, then SiLU * up's, so it must fit `[rows,
     /// hidden]`; `gu` takes the `[rows, 2 * inter]` BF16 gate/up), else
     /// [`Self::decode`] (into `act`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill(
         &self,
@@ -245,6 +246,23 @@ impl Mxfp8SharedExpert {
             return self.decode(gpu, input, rows, act, out, stream);
         };
         ops::mx_quant_rows(gpu, self.k.quant, input, mx, 0..rows, self.hidden, stream)?;
+        self.prefill_from_act(gpu, gate_up, down, rows, mx, gu, out, stream)
+    }
+
+    /// W8A8 prefill using an already-quantized MXFP8 activation image `mx`
+    /// (e.g. produced by `hc_up_mix_bf16_nt_mx` via `ops::qwen4exp_w8a8::activation`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_from_act(
+        &self,
+        gpu: &dyn GpuBackend,
+        gate_up: MxW8a8,
+        down: MxW8a8,
+        rows: usize,
+        mx: MxAct,
+        gu: DevicePtr,
+        out: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
         gate_up.gemm(mx, gu, rows, stream)?;
         // The gate/up GEMM has read the input's image (stream order).
         let (m, i) = (rows as u32, self.inter as u32);
@@ -362,9 +380,13 @@ impl MoeLayer {
             );
             return self.join_mxfp8_shared(ctx, stream);
         }
-        if exact || mx.w8a8.is_none() {
+        let wide_w8a8 = ops::qwen4exp_w8a8::wide_fast() && rows > ops::MXFP8_PROJ_MAX_GEMV_ROWS;
+        if (exact && !wide_w8a8) || mx.w8a8.is_none() {
             return mx.decode(ctx.gpu, input, rows, act, down_out, stream);
         }
+        let Some((gate_up, down)) = mx.w8a8 else {
+            return mx.decode(ctx.gpu, input, rows, act, down_out, stream);
+        };
         let sizes = ctx.buffers.sizes();
         ensure!(
             sizes.ssm_deinterleaved >= rows * mx.inter * 2
@@ -372,9 +394,44 @@ impl MoeLayer {
                 && sizes.attn_output >= rows * mx.hidden * 2,
             "MXFP8 shared expert: {rows} prefill rows overrun its scratch"
         );
-        let scratch = ops::mx_act_scratch(ctx.buffers, rows, mx.hidden)?;
-        let bufs = [ctx.buffers.ssm_deinterleaved(), ctx.buffers.ssm_qkvz()];
-        mx.prefill(ctx.gpu, input, rows, scratch, bufs, down_out, stream)
+        let mx_act = ops::qwen4exp_w8a8::activation(
+            ctx.gpu,
+            mx.k.quant,
+            ctx.buffers,
+            input,
+            rows,
+            mx.hidden,
+            stream,
+        )?;
+        mx.prefill_from_act(
+            ctx.gpu,
+            gate_up,
+            down,
+            rows,
+            mx_act,
+            ctx.buffers.ssm_qkvz(),
+            down_out,
+            stream,
+        )
+    }
+
+    /// Arm the FFN-site mHC collapse to emit the MXFP8 activation image for
+    /// this layer's W8A8 native-MXFP8 shared expert (`ops::qwen4exp_w8a8::Producer`).
+    pub(crate) fn w8a8_producer(
+        &self,
+        ctx: &ForwardContext,
+        x: DevicePtr,
+        total: usize,
+        row0: usize,
+        rows: usize,
+    ) -> Result<Option<ops::qwen4exp_w8a8::Producer>> {
+        if self
+            .native_mxfp8_shared()
+            .is_none_or(|mx| mx.w8a8.is_none())
+        {
+            return Ok(None);
+        }
+        ops::qwen4exp_w8a8::Producer::arm(ctx.buffers, x, total, row0, rows, ctx.config.hidden_size)
     }
 }
 

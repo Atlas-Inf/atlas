@@ -165,8 +165,11 @@ impl GpuBackend for MockGpuBackend {
     }
 
     #[track_caller]
-    fn kernel(&self, _module: &str, _func_name: &str) -> Result<KernelHandle> {
-        Ok(KernelHandle(0xDEAD))
+    fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+        self.kernel_requests
+            .lock()
+            .push(format!("{module}::{func_name}"));
+        Ok(crate::gpu::mock::kernel_handle_for(module, func_name))
     }
 
     fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
@@ -178,6 +181,13 @@ impl GpuBackend for MockGpuBackend {
     }
 
     fn memset_async(&self, ptr: DevicePtr, value: u8, bytes: usize, _stream: u64) -> Result<()> {
+        if self
+            .pending_memset_failures
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("mock memset failed (injected): ptr {ptr}");
+        }
         self.memsets.fetch_add(1, Ordering::Relaxed);
         self.memset(ptr, value, bytes)
     }

@@ -259,6 +259,10 @@ impl WeightStore {
         self.deferred.get(name)
     }
 
+    pub fn deferred_names(&self) -> impl Iterator<Item = &str> {
+        self.deferred.keys().map(String::as_str)
+    }
+
     /// Every deferred tensor, name-sorted (NUMERIC on a trailing index, so
     /// `embedders.10` sorts after `embedders.2` — a lexicographic sort here
     /// silently mis-maps the n-gram tables, which cost a real debugging
@@ -278,6 +282,18 @@ impl WeightStore {
             reclaimed: std::sync::Mutex::new(std::collections::HashSet::new()),
             deferred: HashMap::new(),
         }
+    }
+
+    /// Move every tensor of `other` into this store (a weight overlay loaded
+    /// beside the checkpoint). A name both stores hold is an error: an
+    /// overlay adds tensors under its own names, it never shadows one.
+    pub fn absorb(&mut self, other: WeightStore) -> Result<()> {
+        if let Some(dup) = other.weights.keys().find(|n| self.weights.contains_key(*n)) {
+            anyhow::bail!("weight overlay tensor {dup} is already in the checkpoint");
+        }
+        self.weights.extend(other.weights);
+        self.deferred.extend(other.deferred);
+        Ok(())
     }
 
     /// Get a weight tensor by name. Fails fast if not found.
@@ -504,6 +520,7 @@ impl SafetensorsLoader {
 /// `10` first and silently mis-maps every table after the ninth.
 pub mod adapter;
 mod gguf;
+pub mod ling_paging;
 mod loader;
 pub mod mlx_int8;
 pub use gguf::{GgufLoader, config_from_gguf_dir, find_gguf};
