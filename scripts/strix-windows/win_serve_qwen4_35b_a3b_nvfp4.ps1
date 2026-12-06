@@ -111,6 +111,14 @@ if (-not $env:ATLAS_QWEN4EXP_DECODE_GRAPH) { $env:ATLAS_QWEN4EXP_DECODE_GRAPH = 
 if (-not $env:ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE) { $env:ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE = '1' }
 if (-not $env:ATLAS_QWEN4EXP_DECODE_FUSE) { $env:ATLAS_QWEN4EXP_DECODE_FUSE = '1' }
 if (-not $env:ATLAS_QWEN4EXP_DECODE_FUSE_MASK) { $env:ATLAS_QWEN4EXP_DECODE_FUSE_MASK = '5' }
+if (-not $env:ATLAS_QWEN4EXP_PREFILL_HC) { $env:ATLAS_QWEN4EXP_PREFILL_HC = '1' }
+if (-not $env:ATLAS_HIP_MOE_GROUPED_MIN_TOKENS) { $env:ATLAS_HIP_MOE_GROUPED_MIN_TOKENS = '32' }
+if (-not $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB) {
+    try {
+        $ramGb = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+        if ($ramGb -gt 0 -and $ramGb -lt 96) { $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB = '16384' }
+    } catch {}
+}
 if (-not $env:ATLAS_GEMV_VL2) { $env:ATLAS_GEMV_VL2 = '0' }
 if (-not $env:ATLAS_PLE_FAULT_POOL) { $env:ATLAS_PLE_FAULT_POOL = '1' }
 if (-not $env:ATLAS_PLE_CACHE_GB) { $env:ATLAS_PLE_CACHE_GB = '1' }

@@ -65,7 +65,18 @@ if [ "$IS_QWEN4_35B" = 1 ]; then
   # Below 32 tokens the grouped-gemm MoE loses to the split kernels; the cut
   # halves short-prompt TTFT (325 -> 149 ms, +5 tok/s C4/C8).
   export ATLAS_HIP_MOE_GROUPED_MIN_TOKENS="${ATLAS_HIP_MOE_GROUPED_MIN_TOKENS:-32}"
+  # 64 GB Strix Halo hosts (~60 GB GTT): keeping both original and transposed
+  # MoE copies (+16.9 GB) pushes pre-KV commit to ~52.5 GB (> 45 GB at 0.75).
+  # Raising the transpose safety floor triggers the memory-neutral UNIFIED
+  # layout (originals freed -> ~35.6 GB committed, ~24 GB free for KV+DFlash2).
+  if [ -z "${ATLAS_MOE_TRANSPOSE_SAFETY_MB:-}" ] && [ -r /proc/meminfo ]; then
+    _mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "${_mem_kb:-0}" -gt 0 ] && [ "$_mem_kb" -lt 100663296 ]; then
+      export ATLAS_MOE_TRANSPOSE_SAFETY_MB=16384
+    fi
+  fi
   SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-2048}"
+  MAX_SEQ_LEN="${MAX_SEQ_LEN:-40960}"
   GPU_UTIL="${GPU_UTIL:-0.75}"
 fi
 
