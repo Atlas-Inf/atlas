@@ -31,7 +31,7 @@ recipe wins.** This guide is the *why*; the recipe is the exact *what*.
 | CPU arch | aarch64 |
 | **Min driver** | **580** (CUDA 13.0). The engine embeds PTX and re-JITs to your SM at launch — no `nvcc` at runtime, but the driver floor is hard. |
 | Multi-node | 2× DGX Spark over RoCEv2 (`enp1s0f0np0`) for EP=2 |
-| Image | `azeezish/atlas-gb10:latest` — one **multi-model** binary; the right kernel set is auto-selected at startup from the model's `config.json` |
+| Image | `ghcr.io/atlas-inf/atlas-gb10:latest` — one **multi-model** binary; the right kernel set is auto-selected at startup from the model's `config.json` |
 
 **Prerequisites**, in order:
 1. NVIDIA driver ≥ 580 — verify: `nvidia-smi` shows CUDA 13.0+. (There is no
@@ -50,38 +50,52 @@ recipe wins.** This guide is the *why*; the recipe is the exact *what*.
 
 ## 2. Model × quant compatibility matrix
 
-Every model below runs on the **same** `azeezish/atlas-gb10:latest` image. "Quant"
+Every model below runs on the **same** `ghcr.io/atlas-inf/atlas-gb10:latest` image. "Quant"
 is the **weight** format of the HuggingFace checkpoint you point `serve` at; the
 nvfp4 kernel bundle carries native FP8 and BF16 paths too, so an FP8 checkpoint
 serves correctly on the same image (runtime gate:
 `nvfp4↔nvfp4 · nvfp4→fp8 · nvfp4→bf16`).
 
-`tok/s` is a single-stream p50 approximation (ISL≈128, conc=1) from the recipe
-catalogue — a feel, not a benchmark. "Ctx" is a **practical** single-Spark ceiling
-at conc=1; it trades against batch size and KV dtype (see §4).
+`tok/s` is a single-stream approximation from the verified recipe/benchmark logs —
+each recipe in `sparkrun-recipes` carries its full fingerprint. "Ctx" is a
+**practical** single-Spark ceiling at conc=1; it trades against batch size and
+KV dtype (see §4).
 
 ### Single-node (fits one GB10)
 
 | Model | HuggingFace id | Params (total/active) | Weight quant | Architecture | ~tok/s | Practical ctx | Notes |
 |-------|----------------|----------------------|--------------|--------------|--------|---------------|-------|
-| **Qwen3.6-35B-A3B** ⭐ | `Qwen/Qwen3.6-35B-A3B-FP8` | 35B / 3B | FP8 | hybrid SSM (GDN) + attn + MoE | ~157 (nvfp4) | **64K** | **Daily-driver / agentic coding.** MTP K=2, DFlash drafter `z-lab/…-DFlash`, live tool-call streaming |
-| **Qwen3.6-27B** | `Qwen/Qwen3.6-27B-FP8` | 27B dense | FP8 | hybrid attn + GDN + dense FFN | ~15 | 24K | Dense reasoning; MTP off; DFlash `z-lab/Qwen3.6-27B-DFlash` |
-| **Qwen3.6-27B** (NVFP4) | `nvidia/Qwen3.6-27B-NVFP4` | 27B dense | NVFP4 (mixed) | hybrid attn + GDN + dense FFN | ~14 | 24K | Dense; MTP off; ModelOpt mixed FP8-attn/NVFP4-MLP, requants at load. Avoid `unsloth/Qwen3.6-27B-NVFP4` on current HF main (2026-07-10 re-upload broke the layout, see #327; old pin `890bdef7` still works) |
-| **Qwen3.5-35B-A3B** | `Sehyo/Qwen3.5-35B-A3B-NVFP4` | 35B / 3B | NVFP4 | hybrid GDN + attn + MoE | ~131 | 24K | MTP K=2. (⚠️ HF-id drift — see below) |
+| **Qwen4-35B-A3B (NVFP4)** ⭐ | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | NVFP4 | GDN + QSA sparse attn + mHC + 256-expert MoE + PLE | ~112–133 (DFlash2) | **64K+** (1M native) | **Current flagship.** DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`), MTP, 3.7K tok/s 8K prefill, 175 tok/s C4, vision |
+| **Qwen4-35B-A3B (Official FP8)** ⭐ | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8 | Native FP8 MoE + SM120 W8A8 prefill, GDN + QSA + mHC + PLE | Native FP8 | **64K+** (1M native) | Official FP8 checkpoint served natively on `atlas-gb10:latest` |
+| **Qwen4-35B Dense** | `Qwen/Qwen4-35B` *(day-0 target)* | 35B dense | NVFP4 / FP8 | GDN + QSA + H=5120 mHC + PLE + dense SwiGLU | Day-0 target | **64K+** | Dense `qwen4_exp` target baked into the multi-model image |
+| **Qwen3.6-35B-A3B (NVFP4)** | `nvidia/Qwen3.6-35B-A3B-NVFP4` | 35B / 3B | NVFP4 | hybrid GDN + attn + MoE | **138.8** MTP / **121.8** DFlash2 | **64K** | **#1 AA-AgentPerf-Local** (`KL=0.000000`). Recipes: `@atlas/qwen3.6-35b-a3b-nvfp4` (`-dflash2`) |
+| **Qwen3.8-27B** | `nvidia/Qwen3.8-27B-NVFP4` | 27B dense | NVFP4 (mixed) | hybrid GDN + attn, dense FFN | **38.8** DFlash2 / **23.6** MTP | **64K–262K** | Exact BF16 KV (`KL=0.000000`). Recipes: `@atlas/qwen3.8-27b-nvfp4-dflash2-exact`, `-qad`, `-nvfp4` |
+| **Qwen3.8-Flash-Next** | `nvidia/Qwen3.8-Flash-Next-NVFP4` / `-FP4-Local` | ~180B MoE | NVFP4 / FP4-Local | GDN + QSA + mHC + PLE | 1× NVMe (~90 GB) / **83.6** TP2 | **64K** | Streams 47.7 GB PLE off NVMe on 1× GB10 (`MOE_NODUP` saves 63.3 GiB); `+39–61%` prefill with `ATLAS_GDN_CHUNK_TC=1` |
+| **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | NVFP4 overlay / strict | Looped MoE (3× core), vision, DFlash2 | **61** prose / **83** code (120 C8) | **64K** | Recipes: `@atlas/inkling-2-mini-spark` / `-strict` |
+| **Nemotron-3.5-Super-VL** | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` | 120B / 12B | NVFP4 (mixed) | Mamba-2 + LatentMoE + C-RADIO vision, LiLiCorr γ8 | ~28 | **64K** | Fits one GB10; recipe `@atlas/nemotron-3.5-super-vl-120b-a12b-nvfp4-dflash2` |
+| **Nemotron-3.5-Lightning** | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` | 30B / 3B | NVFP4 (mixed) | Mamba-2 + attn + MoE + DSpark drafter | — | **64K** | Recipe `@atlas/nemotron-3.5-lightning-30b-a3b-nvfp4-dspark` |
+| **Ling-3.2-Air** | `inclusionAI/Ling-3.2-Air-FP8` | MoE | FP8 | Native FP8 strict, vision | — | **32K** | Recipe `@atlas/ling-3.2-air` |
+| **HY4-Flash** | `HYV4Flash` | MoE | NVFP4 / FP8 | Compressed DSA MLA + SWA + Engram + DFly | Bring-up | — | Native `hy4-flash` GB10 target |
+| **Ricursive Ripple-65B** | `ricursiveAI/Ripple-65B-Preview-NVFP4` | 65B dense | NVFP4 | Sliding + full attn, DFlash2 drafter | — | **32K** | Recipe `@atlas/ricursive-ripple-65b-nvfp4-dflash2` |
+| **Qwen3.6-35B-A3B (FP8)** | `Qwen/Qwen3.6-35B-A3B-FP8` | 35B / 3B | FP8 | hybrid SSM (GDN) + attn + MoE | ~100+ | **64K** | MTP K=2, live tool-call streaming |
+| **Qwen3.6-27B** | `Qwen/Qwen3.6-27B-FP8` / `nvidia/Qwen3.6-27B-NVFP4` | 27B dense | FP8 / NVFP4 | hybrid attn + GDN + dense FFN | ~14–15 | 24K | Dense reasoning; MTP off. Avoid broken `unsloth/Qwen3.6-27B-NVFP4` HF main (#327) |
+| **Qwen3.5-35B-A3B** | `Sehyo/Qwen3.5-35B-A3B-NVFP4` | 35B / 3B | NVFP4 | hybrid GDN + attn + MoE | ~131 | 24K | MTP K=2. Recipe `@atlas/qwen3.5-35b-a3b-nvfp4` |
 | **Qwen3.5-27B** | `Kbenkhaled/Qwen3.5-27B-NVFP4` | 27B dense | NVFP4 | hybrid attn + SSM, dense FFN | ~14 | 24K | Dense; MTP off |
 | **Qwen3-Next-80B-A3B** | `nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4` | 80B / 3B | NVFP4 | hybrid SSM + MoE (512 experts) | ~74–104 | 8K | MTP; NVIDIA reference checkpoint |
-| **Qwen3-Coder-Next** | `Qwen/Qwen3-Coder-Next-FP8` | 80B / 3B | FP8 | hybrid GDN + attn + MoE (same as Qwen3-Next) | ~58 | 16K | **Coding-specialized.** `--kv-cache-dtype bf16` (FP8 KV incompatible), `--ssm-cache-slots 0`, `--oom-guard-mb 1024`, `qwen3_coder` parser. Agentic quality degrades after ~5–8 tool turns (model limitation) |
+| **Qwen3-Coder-Next** | `Qwen/Qwen3-Coder-Next-FP8` | 80B / 3B | FP8 | hybrid GDN + attn + MoE (same as Qwen3-Next) | ~58 | 16K | **Coding-specialized.** `--kv-cache-dtype bf16` (FP8 KV incompatible), `--ssm-cache-slots 0`, `--oom-guard-mb 1024`, `qwen3_coder` parser |
 | **Qwen3-VL-30B-A3B** | `ig1/Qwen3-VL-30B-A3B-Instruct-NVFP4` | 30B / 3B | NVFP4 | **vision** + full-attn MoE | ~97 | 32K | Image input; no thinking mode; MTP off |
 | **Nemotron-3-Nano-30B-A3B** | `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4` | 30B / 3.5B | NVFP4 (mixed) | mamba2 + MoE + attn | ~88 | 16K | ModelOpt mixed-precision (nvfp4 + few FP8) |
 | **Nemotron-3-Super-120B-A12B** | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` | 120B / 12B | NVFP4 (mixed) | mamba2 + latent-MoE + attn | ~24 | 64K | LatentMoE; loop-watchdog on. Fits one GB10 |
-| **Mistral-Small-4-119B** | `mistralai/Mistral-Small-4-119B-2603-NVFP4` | 119B / 6.5B | NVFP4 | MLA + MoE | ~33 | 8K | **`--kv-cache-dtype bf16` required** (FP8/NVFP4 KV breaks the MLA latent); tool parser is a known gap; registry-only |
-| **Gemma-4-31B** | `nvidia/Gemma-4-31B-IT-NVFP4` | 31B dense | NVFP4 | dense, sliding+full attn | ~9 | 16K | Vision; `gemma4` tool parser; registry-only (no per-model image) |
+| **Mistral-Small-4-119B** | `mistralai/Mistral-Small-4-119B-2603-NVFP4` | 119B / 6.5B | NVFP4 | MLA + MoE | ~33 | 8K | **`--kv-cache-dtype bf16` required** (FP8/NVFP4 KV breaks the MLA latent); registry-only |
+| **Gemma-4-31B** | `nvidia/Gemma-4-31B-IT-NVFP4` | 31B dense | NVFP4 | dense, sliding+full attn | ~9 | 16K | Vision; `gemma4` tool parser; registry-only |
 | **Gemma-4-26B-A4B** | `bg-digitalservices/Gemma-4-26B-A4B-it-NVFP4A16` | 26B / 4B | **NVFP4A16** | MoE GeGLU | ~67 | 16K | 4-bit weights / 16-bit activations; registry-only |
 
-### Large models (single-node tight, or scale out to EP=2 / EP=4)
+### Large models (single-node tight, or scale out to EP=2 / TP=2 / 4-node ring)
 
 | Model | HuggingFace id | Params (total/active) | Quant | Topology | ~tok/s | Notes |
 |-------|----------------|----------------------|-------|----------|--------|-------|
+| **Qwen3.8-Flash-Next (TP2)** | `nvidia/Qwen3.8-Flash-Next-FP4-Local` / `-NVFP4` | ~180B MoE | FP4-Local / NVFP4 | **TP=EP=2** (2 nodes) | **83.6** | PLE resident across 2× GB10; recipes `@atlas/qwen3.8-flash-next-*-tp2` |
+| **DeepSeek-V4 / V4.1-Flash** | `nvidia/DeepSeek-V4-Flash-NVFP4` | MoE | NVFP4 | **EP=2** (2 nodes) / **4-node ring** (V4.1) | — | Recipe `@atlas/deepseek-v4-flash-nvfp4-ep2`; V4.1 adds Engram + 4-rank switchless ring |
 | **Qwen3.5-122B-A10B** | `Sehyo/Qwen3.5-122B-A10B-NVFP4` | 122B / 10B | NVFP4 | single (tight) **or** EP=2 | ~33 single / ~51 EP=2 | 256 experts; MTP K=2. Single-node needs the tight-KV recipe (§4) |
 | **GLM-5.3-Flash** | `nvidia/GLM-5.3-Flash-NVFP4` | 320B / 18B | NVFP4 | **TP2/EP2, 2 nodes** | — | [Native build and rank commands](../docker/gb10/glm-5.3-flash/nvfp4/README.md); FP8 g128 KV, 32K/session and 32K shared initial cap, optional DFlash2 |
 | **MiniMax-M2.7** | `lukealonso/MiniMax-M2.7-NVFP4` | 229B / ~10B | NVFP4 | **EP=2** (2 nodes, TP=1) | — | 256-expert sigmoid MoE; BF16 KV bring-up, no MTP; registry-only |
@@ -89,7 +103,7 @@ at conc=1; it trades against batch size and KV dtype (see §4).
 
 **"registry-only"** = the kernels are in the multi-model image and it serves fine,
 but there's no turnkey per-model `docker/gb10/<m>/` Dockerfile — run it against
-`azeezish/atlas-gb10:latest` with the recipe flags.
+`ghcr.io/atlas-inf/atlas-gb10:latest` with the recipe flags.
 
 **⚠️ SSOT drifts to be aware of** (registry `MODEL.toml` vs the deployable recipe
 id; tracked for reconciliation — the recipe id is what to pull):
@@ -118,12 +132,12 @@ launch with the recipe's `max_model_len`; trade context against batch/KV via §4
 
 | Your goal | Start with | Why |
 |-----------|-----------|-----|
-| **Agentic coding, tool use, daily driver** | `Qwen3.6-35B-A3B-FP8` | 64K ctx, MTP K=2, live tool-call streaming, `qwen3_coder` parser — the tuned flagship |
-| **Max single-stream throughput** | `Qwen3.6-35B-A3B` (nvfp4, ~157) or `Qwen3.5-35B-A3B-NVFP4` (~131) | NVFP4 weights hit GB10's native FP4 MMA; MTP amplifies |
-| **Vision / image input** | `Qwen3-VL-30B-A3B-Instruct-NVFP4` | The vision model; ~97 tok/s |
-| **Biggest quality you can host** | `Qwen3.5-122B-A10B-NVFP4` on **EP=2** (2 Sparks) | 122B/10B across two nodes, ~51 tok/s |
-| **Long context on one box** | `Qwen3.6-35B-A3B-FP8` @ 64K, add NVMe swap for more | FP8 KV + `--kv-high-precision-layers auto` fits 64K; swap extends it (§4) |
-| **Smallest / dense reasoning** | `Qwen3.5-27B-NVFP4` or `Qwen3.6-27B-FP8` | Dense hybrids; ~14–15 tok/s, low VRAM |
+| **Newest flagship (Qwen4, 1M native ctx)** | `RadixArk/Qwen4-35B-A3B-NVFP4` (+ DFlash2) or `Qwen/Qwen4-35B-A3B-FP8` | 112–133 tok/s DFlash2, 3.7K tok/s 8K prefill, native FP8 MoE loader on `atlas-gb10:latest` |
+| **Max single-stream agentic throughput (#1 AA-AgentPerf)** | `@atlas/qwen3.6-35b-a3b-nvfp4` (`138.8` MTP) or `-dflash2` (`121.8`) | Verified #1 AA-AgentPerf-Local (`KL=0.000000`), 64K ctx, live tool calling |
+| **Dense flagship reasoning & long-context replay** | `@atlas/qwen3.8-27b-nvfp4-dflash2-exact` (`38.8`) or `-qad` | Exact BF16 KV (`KL=0.000000`), sub-400 ms 128K prefix-cache replay |
+| **Biggest single-box MoE (~180B)** | `@atlas/qwen3.8-flash-next-nvfp4` (or `-fp4-local-tp2` on 2 Sparks) | Streams PLE off NVMe (~90 GB VRAM) or **83.6 tok/s** across 2× GB10 |
+| **Looped MoE + vision** | `@atlas/inkling-2-mini-spark` | 61 prose / 83 code tok/s (120 C8), DFlash2 + vision |
+| **Multi-node frontier scale** | `Qwen3.8-Flash-Next` TP2 · `DeepSeek-V4/V4.1` EP2/4-ring · `GLM-5.3-Flash` TP2/EP2 | 180B–397B models across 2–4 Sparks |
 
 Then copy that model's recipe from [`QUICKSTART.md`](../QUICKSTART.md) or run
 `sparkrun run @atlas/<recipe-stem>`. Deviate from the flagship only with a reason —
@@ -196,7 +210,7 @@ The gotchas that cost people an evening, in one place:
    path:
    ```bash
    hf download Sehyo/Qwen3.5-35B-A3B-NVFP4 --local-dir /models/qwen3.5-35b
-   docker run ... -v /models/qwen3.5-35b:/model azeezish/atlas-gb10:latest \
+   docker run ... -v /models/qwen3.5-35b:/model ghcr.io/atlas-inf/atlas-gb10:latest \
      serve --model-from-path /model --speculative --num-drafts 1
    ```
 2. **High-speed swap silently does nothing / permission errors.** `io_uring`
