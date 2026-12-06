@@ -173,7 +173,9 @@ impl BlockDiffusionDraftHead {
                     stream,
                 )
             }
-            SmallMArm::Pipelined if use_drafter_cublas(self.drafter_cublas, m) => {
+            SmallMArm::Pipelined
+                if use_drafter_cublas(self.drafter_cublas, m) || (cfg!(atlas_hip) && m >= 16) =>
+            {
                 spark_runtime::cublaslt::bf16_gemm_act_weight_t(
                     src.0, w.weight.0, dst.0, m, n, k, stream,
                 )
@@ -207,6 +209,11 @@ impl BlockDiffusionDraftHead {
         stream: u64,
     ) -> Result<()> {
         ensure_bf16_present(w, m, n, k)?;
+        if cfg!(atlas_hip) && m >= 16 {
+            return spark_runtime::cublaslt::bf16_gemm_act_weight_t(
+                src.0, w.weight.0, dst.0, m, n, k, stream,
+            );
+        }
         ops::dense_gemm_bf16_pipelined(
             gpu,
             self.kernels.dense_gemm_pipelined,

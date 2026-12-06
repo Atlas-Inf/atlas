@@ -8,7 +8,7 @@ use atlas_core::{
 };
 use spark_runtime::{
     gpu::{DevicePtr, GpuBackend, KernelHandle},
-    weights::{WeightDtype, WeightStore},
+    weights::{DeferredTensor, WeightDtype, WeightStore},
 };
 
 mod batch;
@@ -402,17 +402,36 @@ fn table_slice(
             "Hy4 Engram deferred table contract: {name}"
         );
         let ptr = mem.alloc(bytes)?;
-        #[cfg(unix)]
-        for offset in (0..bytes).step_by(64 * 1024 * 1024) {
-            let len = (bytes - offset).min(64 * 1024 * 1024);
-            spark_runtime::fast_weights::with_deferred_bytes(d, start + offset, len, |b| {
-                mem.gpu.copy_h2d(b, ptr.offset(offset))
-            })?;
-        }
-        #[cfg(not(unix))]
-        anyhow::bail!("Hy4 Engram deferred loading requires Unix");
-        Ok(ptr)
+        deferred_upload(mem, d, ptr, start, bytes)
     } else {
         Ok(tensor(store, name, shape, dtype)?.offset(start))
     }
+}
+
+#[cfg(unix)]
+fn deferred_upload(
+    mem: &mut Owned<'_>,
+    d: &DeferredTensor,
+    ptr: DevicePtr,
+    start: usize,
+    bytes: usize,
+) -> Result<DevicePtr> {
+    for offset in (0..bytes).step_by(64 * 1024 * 1024) {
+        let len = (bytes - offset).min(64 * 1024 * 1024);
+        spark_runtime::fast_weights::with_deferred_bytes(d, start + offset, len, |b| {
+            mem.gpu.copy_h2d(b, ptr.offset(offset))
+        })?;
+    }
+    Ok(ptr)
+}
+
+#[cfg(not(unix))]
+fn deferred_upload(
+    _mem: &mut Owned<'_>,
+    _d: &DeferredTensor,
+    _ptr: DevicePtr,
+    _start: usize,
+    _bytes: usize,
+) -> Result<DevicePtr> {
+    anyhow::bail!("Hy4 Engram deferred loading requires Unix")
 }

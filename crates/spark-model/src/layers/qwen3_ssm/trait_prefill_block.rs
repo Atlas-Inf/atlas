@@ -276,6 +276,21 @@ impl Qwen3SsmLayer {
         let use_chunk_tc = segs.len() == 1
             && self.gdn_chunk_tc_serves(ctx)
             && !self.midchunk_ckpt_needed(ctx, midcap_idx, num_tokens);
+        let reg_bufs = [conv_out_buf, deinterleaved, gates_buf, gdn_out_buf];
+        if !use_chunk_tc
+            && !det.active()
+            && let Some(out) = self.try_prefill_gdn_regfused_hip(
+                segs,
+                reg_bufs,
+                num_tokens,
+                midcap_idx,
+                ssm_layer_idx,
+                ctx,
+                stream,
+            )?
+        {
+            return Ok(out);
+        }
 
         // ── 7. Batched L2 norm on Q,K for all N tokens ──
         // Q,K are the first 2*key_dim elements of each token's conv_out.

@@ -134,47 +134,96 @@ fn load_site(
         .map(|d| d.weight)
         .with_context(|| format!("qwen4_exp mHC: {prefix}.hc_norm.weight"))?;
     let down_w = g("input_mix_weight_down")?;
-    // ATLAS_QWEN4EXP_FP8_MHC: per-row FP8 twins for the gfx1151 vectorized
-    // decode arms (`hc_pre_{down,finish}_vec{,8}_fp8`, half the weight
-    // bytes). The BF16 originals stay — prefill and every non-fp8 fallback
-    // are untouched.
+    let inject_w = if with_inject {
+        g("block_inject_weight")?
+    } else {
+        DevicePtr::NULL
+    };
+    // ATLAS_QWEN4EXP_FP8_MHC: on strix-hip Qwen4-35B-A3B (hc_dim=8192,
+    // rank=256), pack norm-folded Q8 (int8) tiled weights for `hc_q8_decode`
+    // (half the bytes, 512 B coalesced loads, no `normed` staging pass).
+    // Elsewhere keep the legacy per-row FP8 E4M3 quantizer.
     let (down_fp8_w, down_fp8_scale, up_fp8_w, up_fp8_scale) =
         if crate::layers::ops::fp8_mhc_enabled() {
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                tracing::info!(
-                    "ATLAS_QWEN4EXP_FP8_MHC=1: quantized mHC down/up weights to per-row FP8 E4M3 for decode"
-                )
-            });
-            let kernel = tr
-                .gpu
-                .kernel("gemv_fp8w", "quantize_bf16_to_fp8")
-                .context("qwen4_exp mHC: quantize_bf16_to_fp8 kernel")?;
             let stream = tr.gpu.default_stream();
             let n = tr.cols; // [rank, hc*H] rows
             let k = tr.rows; // hc_mult * hidden columns
-            let quantize = |src: DevicePtr| -> Result<(DevicePtr, DevicePtr)> {
-                let w8 = tr
-                    .gpu
-                    .alloc(n as usize * k as usize)
-                    .context("qwen4_exp mHC: fp8 weight buffer")?;
-                let sc = tr
-                    .gpu
-                    .alloc(n as usize * 4)
-                    .context("qwen4_exp mHC: fp8 row-scale buffer")?;
-                crate::layers::ops::quantize_bf16_to_fp8(
-                    tr.gpu, kernel, src, w8, sc, n, k, stream,
-                )?;
-                Ok((w8, sc))
+            let k_q8_down = if cfg!(atlas_hip) && k == 8192 && n == 256 {
+                crate::layers::try_shipped_kernel(tr.gpu, "hc_q8_decode", "hc_q8_pack_down")
+            } else {
+                KernelHandle(0)
             };
-            let (dw, ds) = quantize(down_w).with_context(|| {
-                format!("qwen4_exp mHC: quantizing {prefix}.input_mix_weight_down")
-            })?;
-            let (uw, us) = quantize(up_w).with_context(|| {
-                format!("qwen4_exp mHC: quantizing {prefix}.input_mix_weight_up")
-            })?;
-            tr.gpu.synchronize(stream)?;
-            (dw, ds, uw, us)
+            let k_q8_up = if k_q8_down.0 != 0 {
+                crate::layers::try_shipped_kernel(tr.gpu, "hc_q8_decode", "hc_q8_pack_up")
+            } else {
+                KernelHandle(0)
+            };
+            if k_q8_down.0 != 0 && k_q8_up.0 != 0 {
+                static LOGGED_Q8: std::sync::Once = std::sync::Once::new();
+                LOGGED_Q8.call_once(|| {
+                    tracing::info!(
+                        "ATLAS_QWEN4EXP_FP8_MHC=1: packed norm-folded INT8 Q8 mHC weights (hc_q8_decode)"
+                    )
+                });
+                let m_rows: u32 = if with_inject { 260 } else { 256 };
+                let m_pad: u32 = m_rows.div_ceil(16) * 16;
+                let fn_q8 = tr.gpu.alloc(m_pad as usize * 8192)?;
+                let fn_sc = tr.gpu.alloc(m_pad as usize * 128 * 2)?;
+                KernelLaunch::new(tr.gpu, k_q8_down)
+                    .grid([m_pad, 128, 1])
+                    .block([64, 1, 1])
+                    .arg_ptr(down_w)
+                    .arg_ptr(inject_w)
+                    .arg_ptr(norm_w)
+                    .arg_ptr(fn_q8)
+                    .arg_ptr(fn_sc)
+                    .arg_u32(m_rows)
+                    .launch(stream)?;
+                let up_q8 = tr.gpu.alloc(8192 * 256)?;
+                let up_sc = tr.gpu.alloc(8192 * 8 * 2)?;
+                KernelLaunch::new(tr.gpu, k_q8_up)
+                    .grid([8192, 8, 1])
+                    .block([32, 1, 1])
+                    .arg_ptr(up_w)
+                    .arg_ptr(up_q8)
+                    .arg_ptr(up_sc)
+                    .launch(stream)?;
+                tr.gpu.synchronize(stream)?;
+                (fn_q8, fn_sc, up_q8, up_sc)
+            } else {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::info!(
+                        "ATLAS_QWEN4EXP_FP8_MHC=1: quantized mHC down/up weights to per-row FP8 E4M3 for decode"
+                    )
+                });
+                let kernel = tr
+                    .gpu
+                    .kernel("gemv_fp8w", "quantize_bf16_to_fp8")
+                    .context("qwen4_exp mHC: quantize_bf16_to_fp8 kernel")?;
+                let quantize = |src: DevicePtr| -> Result<(DevicePtr, DevicePtr)> {
+                    let w8 = tr
+                        .gpu
+                        .alloc(n as usize * k as usize)
+                        .context("qwen4_exp mHC: fp8 weight buffer")?;
+                    let sc = tr
+                        .gpu
+                        .alloc(n as usize * 4)
+                        .context("qwen4_exp mHC: fp8 row-scale buffer")?;
+                    crate::layers::ops::quantize_bf16_to_fp8(
+                        tr.gpu, kernel, src, w8, sc, n, k, stream,
+                    )?;
+                    Ok((w8, sc))
+                };
+                let (dw, ds) = quantize(down_w).with_context(|| {
+                    format!("qwen4_exp mHC: quantizing {prefix}.input_mix_weight_down")
+                })?;
+                let (uw, us) = quantize(up_w).with_context(|| {
+                    format!("qwen4_exp mHC: quantizing {prefix}.input_mix_weight_up")
+                })?;
+                tr.gpu.synchronize(stream)?;
+                (dw, ds, uw, us)
+            }
         } else {
             (
                 DevicePtr::NULL,
@@ -187,11 +236,7 @@ fn load_site(
         norm_w,
         down_w,
         up_w,
-        inject_w: if with_inject {
-            g("block_inject_weight")?
-        } else {
-            DevicePtr::NULL
-        },
+        inject_w,
         down_fp8_w,
         down_fp8_scale,
         up_fp8_w,

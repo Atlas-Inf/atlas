@@ -115,10 +115,16 @@ impl QsaIndexer {
         // `ATLAS_QSA_SCORE_TC=1`: the same scores on tensor cores. See
         // TTFT_GAP.md 34 -- the BF16-Q half was priced with a probe BEFORE
         // this kernel was written, and measured BETTER than F32 Q.
-        let score_tc = matches!(
-            std::env::var("ATLAS_QSA_SCORE_TC").as_deref(),
-            Ok("1") | Ok("true")
-        ) && self.k_score_rows_tc_k.0 != 0
+        let score_tc_req = if cfg!(atlas_hip) {
+            std::env::var("ATLAS_QSA_SCORE_TC").ok().as_deref() != Some("0")
+        } else {
+            matches!(
+                std::env::var("ATLAS_QSA_SCORE_TC").as_deref(),
+                Ok("1") | Ok("true")
+            )
+        };
+        let score_tc = score_tc_req
+            && self.k_score_rows_tc_k.0 != 0
             && ops::qsa_score_rows_tc_ok(self.n_heads, self.hd);
         if score_tc {
             ops::qsa_score_rows_tc(

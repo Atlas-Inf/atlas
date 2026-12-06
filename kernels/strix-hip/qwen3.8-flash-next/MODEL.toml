@@ -408,9 +408,6 @@ gated_delta_rule_chunk_delta_h_ksplit = "Pre-vfused state spine; vfused resolves
 gated_delta_rule_chunk_delta_h_tc_vblock = "Tensor-core vblock twin; unselected."
 gated_delta_rule_chunk_delta_h_tma = "TMA-descriptor variant (sm90+); not applicable to gfx1151."
 
-[expected_absent.gated_delta_rule_regresident]
-gated_delta_rule_prefill_regresident = "Register-resident prefill spine alternate; persistent/chunk paths resolve."
-
 [expected_absent.gated_delta_rule_wy2_resident]
 gated_delta_rule_wy2_resident = "gb10-only register-resident wy2 twin; init comment: 'non-gb10 targets simply resolve 0 and keep the base wy2' (resolved)."
 
@@ -497,9 +494,6 @@ tq_plus_innerq_apply_k = "K-side twin; same."
 # Post-merge additions: qsa_score_tc / qsa_attn_tc{,2,3} and moe_persist_marker
 # are gb10 tensor-core / persistent-MoE arms with no strix-hip build; every
 # probe is a lazy try_kernel with a resolved fallback arm.
-[expected_absent.qsa_score_tc]
-qsa_score_rows_tc = "Tensor-core QSA row-score arm (qsa.rs:218); handle!=0 gate — resolved qsa_score_rows arm serves."
-
 [expected_absent.qsa_attn_tc]
 qsa_prefill_attn_tc = "Tensor-core QSA prefill-attn arm (qsa.rs:225); handle!=0 gate — resolved qsa_prefill_attn arm serves."
 

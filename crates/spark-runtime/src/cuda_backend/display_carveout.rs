@@ -127,7 +127,10 @@ fn map() -> Result<CarveoutArena> {
         "import",
     )?;
     // The import holds its own reference; the fd is no longer needed.
-    unsafe { libc::close(fd) };
+    #[cfg(unix)]
+    unsafe {
+        libc::close(fd)
+    };
     let mut va = 0u64;
     check(
         unsafe { cuMemAddressReserve(&mut va, size, 2 << 20, 0, 0) },

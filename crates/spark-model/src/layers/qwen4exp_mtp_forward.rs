@@ -265,24 +265,47 @@ impl Qwen4ExpMtpHead {
             if state.bans_draft_after(position) {
                 self.ban_draft_rows(ctx.gpu, logits, [0], stream)?;
             }
-            ops::argmax_bf16(
-                ctx.gpu,
-                self.argmax_k,
-                logits,
-                self.argmax_out,
-                rows,
-                stream,
-            )?;
-            let mut buf = [0u8; 4];
-            ctx.gpu.copy_d2h(self.argmax_out, &mut buf)?;
-            let conf = if want_conf {
-                let mut row = vec![0u8; rows as usize * 2];
-                ctx.gpu.copy_d2h(logits, &mut row)?;
-                Some(crate::layers::qwen4exp_draft_head::top1_prob_bf16(&row))
+            if want_conf && self.argmax_batch_lp_k.0 != 0 {
+                // Compute (argmax_id, log_prob) on GPU in one pass instead of
+                // copying the full draft-vocab logit row D2H for CPU exp().
+                let lp_dev = self.batch_slab;
+                ops::argmax_bf16_batch_lp(
+                    ctx.gpu,
+                    self.argmax_batch_lp_k,
+                    logits,
+                    self.argmax_out,
+                    lp_dev,
+                    rows,
+                    1,
+                    rows,
+                    stream,
+                )?;
+                let mut id_buf = [0u8; 4];
+                let mut lp_buf = [0u8; 4];
+                ctx.gpu.copy_d2h(self.argmax_out, &mut id_buf)?;
+                ctx.gpu.copy_d2h(lp_dev, &mut lp_buf)?;
+                let p = f32::from_le_bytes(lp_buf).exp();
+                (self.draft.token(u32::from_le_bytes(id_buf)), Some(p))
             } else {
-                None
-            };
-            (self.draft.token(u32::from_le_bytes(buf)), conf)
+                ops::argmax_bf16(
+                    ctx.gpu,
+                    self.argmax_k,
+                    logits,
+                    self.argmax_out,
+                    rows,
+                    stream,
+                )?;
+                let mut buf = [0u8; 4];
+                ctx.gpu.copy_d2h(self.argmax_out, &mut buf)?;
+                let conf = if want_conf {
+                    let mut row = vec![0u8; rows as usize * 2];
+                    ctx.gpu.copy_d2h(logits, &mut row)?;
+                    Some(crate::layers::qwen4exp_draft_head::top1_prob_bf16(&row))
+                } else {
+                    None
+                };
+                (self.draft.token(u32::from_le_bytes(buf)), conf)
+            }
         };
 
         state.seq_len += 1;
