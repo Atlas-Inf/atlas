@@ -47,11 +47,24 @@ case "$MODEL:${MODEL_NAME:-}" in
 esac
 if [ "$IS_QWEN4_35B" = 1 ]; then
   NUM_DRAFTS="${NUM_DRAFTS:-1}"
-  # Checkpoint ships lm_head.weight in BF16; quantizing it to NVFP4 adds
-  # +0.061 prose NLL (run 47402881193) for only ~0.9 ms/step on DFlash2
-  # (where ATLAS_DFLASH_NVFP4_HEAD=1 still accelerates the drafter head).
-  LM_HEAD="${LM_HEAD:-bf16}"
-  export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
+  # Optional SPEED=1 preset: FP8 lm_head + NVFP4 GDN decode (BF16 QSA kept for
+  # full prefill) — BFCL ST-995 85.03 / 83.13 (run 47634113928), 70.5 code /
+  # 66.2 think-on MTP / 92.0 think-on DFlash2 / 2,183 tok/s prefill.
+  if [ "${SPEED:-0}" = 1 ]; then
+    LM_HEAD="${LM_HEAD:-fp8}"
+    export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-0}"
+    export ATLAS_QWEN4EXP_BF16_GDN="${ATLAS_QWEN4EXP_BF16_GDN:-0}"
+    export ATLAS_QWEN4EXP_NVFP4_GDN_DECODE="${ATLAS_QWEN4EXP_NVFP4_GDN_DECODE:-1}"
+  else
+    # Default ultra-quality recipe: BF16 lm_head + FP8 GDN + INT8 Q8 mHC decode
+    # (BFCL ST-995 85.53 / 84.56 [run 47634131978], KL 0.00195 [run 47631400726]).
+    LM_HEAD="${LM_HEAD:-bf16}"
+    export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
+  fi
+  export ATLAS_QWEN4EXP_FP8_MHC="${ATLAS_QWEN4EXP_FP8_MHC:-1}"
+  export ATLAS_QWEN4EXP_BATCH_FAST="${ATLAS_QWEN4EXP_BATCH_FAST:-1}"
+  export ATLAS_MTP_SPEC_THINK="${ATLAS_MTP_SPEC_THINK:-1}"
+  export ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4="${ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4:-1}"
   export ATLAS_QWEN4EXP_HC_FAST="${ATLAS_QWEN4EXP_HC_FAST:-1}"
   export ATLAS_QWEN4EXP_DECODE_GRAPH="${ATLAS_QWEN4EXP_DECODE_GRAPH:-1}"
   export ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE="${ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE:-1}"
