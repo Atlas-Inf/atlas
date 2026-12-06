@@ -287,7 +287,7 @@ impl MoeLayer {
         if !hidden.is_multiple_of(256)
             || hidden / 8 > 1024
             || topk_ids.is_null()
-            || !self.q38_routed_serves(hidden, inter, ctx)
+            || (!cfg!(atlas_hip) && !self.q38_routed_serves(hidden, inter, ctx))
         {
             return Ok(false);
         }
