@@ -604,4 +604,6 @@ fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
 }
 
 #[cfg(test)]
+mod sample_impl_tests;
+#[cfg(test)]
 mod tests;
