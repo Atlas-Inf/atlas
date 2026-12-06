@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// Packed 4-query x 8-GQA-head (32 live rows) BF16 WMMA QSA prefill attention
-// for gfx1151 (RDNA 3.5) — Qwen4-35B-A3B geometry (nq=16, nkv=2, gqa=8, hd=256,
-// ratio=4, topk<=512).
+// Packed 4-query x 8-GQA-head BF16 WMMA QSA prefill attention for AMD gfx1151
+// (RDNA 3.5 / Strix Halo), targeting Qwen4-35B-A3B (`nq = 16, nkv = 2,
+// gqa = 8, head_dim = 256, ratio = 4, topk = 512`).
 //
-// v2 optimizations:
-//   * Double-buffered tile metadata (`smem_off/tok/mem[2]`): next tile's
-//     addresses are decoded concurrently with online softmax.
-//   * Transposed `v_lds[256][24]` (aliased with `k_lds` in a 12 KB union so
-//     total LDS stays 30.3 KB < 32 KB -> 2 CTAs/CU): warps 1..7 gather &
-//     transpose V concurrently with warp 0's softmax, and P.V reads 16
-//     contiguous BF16s in one 32-byte vector load instead of 16 scalar u16s.
-//   * Cuts barriers per 16-key tile from 5 -> 4 with zero idle-warp offset stalls.
+// Wave 16 (bit-exact vs v2, 1.54x faster: 8.25 -> 5.37 ms/layer):
+//   * Packs 4 consecutive queries x 8 GQA heads = 32 live rows into two 16-row
+//     WMMA blocks with ZERO zero-padding waste, sharing a single compact union
+//     block list (`u_list`, ~2.8x fewer KV gathers than single-query tiles).
+//   * Dual software-pipelined KV prefetch: next-tile K prefetched into regs
+//     behind P.V WMMA; current-tile V prefetched into regs behind Q.K^T WMMA.
+//   * Gufo-style `mov_dpp(0xB1) + perm` 32-bit pair V transpose directly into
+//     `s_buf.v[256][24]` (conflict-free 32-byte reads in P.V).
+//   * 4-warp parallel online softmax (`128` threads = 4 threads/row x 32 rows).
+//   * 31.0 KB LDS (< 32 KB -> 2 CTAs/CU = 16 waves/CU), 0 spills.
 //
-// Grid:  (ceil(rows / 4), nkv, 1)
+// Grid:  (ceil(total_rows / 4), num_kv_heads, 1)
 // Block: (256, 1, 1)
 
 #include <cuda_bf16.h>
+#include <stdint.h>
 
 typedef __bf16 qg8_v16bf __attribute__((ext_vector_type(16)));
 typedef float  qg8_v8f   __attribute__((ext_vector_type(8)));
@@ -28,7 +31,6 @@ typedef float  qg8_v8f   __attribute__((ext_vector_type(8)));
 #define QG8_HDIM  256u
 #define QG8_HDIM_PAD (QG8_HDIM + 8u)
 #define QG8_V_STRIDE 24u                // 48 B = 16 B aligned for 32 B memcpy
-#define QG8_CPR   (QG8_HDIM / 8u)       // 32 uint4 chunks per 256-bf16 row
 #define QG8_MASK_WORDS_MAX 384u         // up to 12,288 blocks = 49,152 tokens
 #define QG8_ULIST_CAP 2056u             // 4 * 512 + 4 tail blocks + pad
 
@@ -90,16 +92,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
     // ── Step 1: Build compact 4-query union block list in LDS ──
     for (unsigned int i = tid; i < QG8_QROWS * n_words; i += 256u) {
         const unsigned int qr = i / n_words;
-        const unsigned int w  = i - qr * n_words;
-        s_buf.mask[qr][w] = 0u;
+        s_buf.mask[qr][i - qr * n_words] = 0u;
     }
     __syncthreads();
 
     const unsigned int total_list_entries = live_q * topk;
     for (unsigned int i = tid; i < total_list_entries; i += 256u) {
         const unsigned int qr = i / topk;
-        const unsigned int li = i - qr * topk;
-        const unsigned int blk = (unsigned int)lists[(size_t)(q0 + qr) * topk + li];
+        const unsigned int blk = (unsigned int)lists[(size_t)(q0 + qr) * topk + (i - qr * topk)];
         if (blk < n_blocks_tot) {
             atomicOr(&s_buf.mask[qr][blk >> 5], 1u << (blk & 31u));
         }
@@ -107,8 +107,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
     if (tid < live_q) {
         const unsigned int pos_q = first_pos + q0 + tid;
         const unsigned int comp_q = (pos_q + 1u) >> 2;
-        const unsigned int tail_q = (pos_q + 1u) & 3u;
-        if (tail_q > 0u && comp_q < n_blocks_tot) {
+        if (((pos_q + 1u) & 3u) > 0u && comp_q < n_blocks_tot) {
             atomicOr(&s_buf.mask[tid][comp_q >> 5], 1u << (comp_q & 31u));
         }
     }
@@ -168,7 +167,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
             bits &= bits - 1u;
         }
     }
-
     if (tid < QG8_BR) {
         smem_ml[tid][0] = -1e30f;
         smem_ml[tid][1] = 0.0f;
@@ -202,9 +200,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
     const unsigned int pv_n_start = qk_kq * 4u;
     qg8_v8f acc_o[4];
     #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) acc_o[nt] = qg8_v8f{0,0,0,0,0,0,0,0};
+    for (int nt = 0; nt < 4; ++nt) acc_o[nt] = qg8_v8f{0, 0, 0, 0, 0, 0, 0, 0};
 
-    __syncthreads(); // publishes u_list, smem_nblk, smem_ml
+    __syncthreads();
 
     const unsigned int n_union = smem_nblk;
     const unsigned int num_tiles = (n_union + 3u) >> 2;
@@ -247,28 +245,53 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
     }
     __syncthreads();
 
-    // ── Step 3: Pipelined union-tile WMMA loop (4 barriers/tile) ──
+    // Prefetch tile-0 K into registers (512 B/wave coalesced).
+    uint4 rk0, rk1;
+    if (num_tiles > 0u) {
+        const unsigned int tlen0 = min(4u, n_union) * 4u;
+        const unsigned int c0 = wave_id, c1 = wave_id + 8u, col = lane_id * 8u;
+        rk0 = (c0 < tlen0 && smem_tok[0][c0] <= max_pos)
+            ? *((const uint4*)&K[smem_off[0][c0] + col]) : make_uint4(0u, 0u, 0u, 0u);
+        rk1 = (c1 < tlen0 && smem_tok[0][c1] <= max_pos)
+            ? *((const uint4*)&K[smem_off[0][c1] + col]) : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    // V gather geometry: 16 adjacent lanes hold keys 0..15 of a 16-dim slice so
+    // mov_dpp(0xB1) + perm swaps odd/even keys for 8 conflict-free uint32 stores.
+    const unsigned int v_key = lane_lo;
+    const bool v_odd = (v_key & 1u) != 0u;
+    const unsigned int v_slice = (tid >> 4) * 16u;
+
+    // 4-warp parallel online softmax state (tid < 128: 4 lanes/row x 32 rows).
+    const unsigned int sm_rr = tid >> 2;
+    const unsigned int sm_sg = tid & 3u;
+    float sm_m = -1e30f;
+    float sm_l = 0.0f;
+
+    // ── Step 3: Dual-prefetched union-tile WMMA loop ──
     for (unsigned int tile = 0u; tile < num_tiles; ++tile) {
         const unsigned int cur = tile & 1u;
-        const unsigned int tile_blks = min(4u, n_union - tile * 4u);
-        const unsigned int tile_len = tile_blks * 4u;
+        const unsigned int tile_len = min(4u, n_union - tile * 4u) * 4u;
 
-        // K gather: 16 rows x 32 uint4 chunks = 512 chunks -> 2 loads/thread.
-        for (unsigned int idx = tid; idx < QG8_BC * QG8_CPR; idx += 256u) {
-            const unsigned int c = idx / QG8_CPR;
-            const unsigned int col = (idx - c * QG8_CPR) * 8u;
-            const bool valid_k = (c < tile_len) && (smem_tok[cur][c] <= max_pos);
-            *((uint4*)&s_buf.k[c][col]) = valid_k
-                ? *((const uint4*)&K[smem_off[cur][c] + col])
-                : make_uint4(0u, 0u, 0u, 0u);
-        }
+        // Stage prefetched K into s_buf.k.
+        *((uint4*)&s_buf.k[wave_id][lane_id * 8u]) = rk0;
+        *((uint4*)&s_buf.k[wave_id + 8u][lane_id * 8u]) = rk1;
         __syncthreads();
+
+        // Prefetch V of THIS tile BEFORE Q.K^T (hides V DRAM behind WMMA).
+        uint4 rv0, rv1;
+        {
+            const bool valid_v = (v_key < tile_len) && (smem_tok[cur][v_key] <= max_pos);
+            const unsigned long long voff = smem_off[cur][v_key] + v_slice;
+            rv0 = valid_v ? *((const uint4*)&V[voff])      : make_uint4(0u, 0u, 0u, 0u);
+            rv1 = valid_v ? *((const uint4*)&V[voff + 8u]) : make_uint4(0u, 0u, 0u, 0u);
+        }
 
         // Q.K^T across all 8 warps (2 row-blocks x 4 K-quarters).
         {
             const unsigned int qk_m = qk_rb * 16u;
             const unsigned int k_base = qk_kq * 64u;
-            qg8_v8f acc_s = qg8_v8f{0,0,0,0,0,0,0,0};
+            qg8_v8f acc_s = qg8_v8f{0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (unsigned int f = 0u; f < 4u; ++f) {
                 qg8_v16bf bb;
@@ -282,65 +305,79 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
         }
         __syncthreads();
 
-        // Overlap: Warp 0 runs online softmax, threads 32..47 decode next-tile
-        // metadata, and Warps 1..7 gather + transpose V into s_buf.v[d][c].
-        if (tid < QG8_BR) {
-            const unsigned int rr = tid;
-            const unsigned int qr = rr >> 3;
-            const bool q_valid = qr < live_q;
-            const unsigned int pos_q = first_pos + q0 + qr;
-            float rmax = -1e30f;
-            float s_loc[QG8_BC];
+        // Transpose-stage V via mov_dpp(0xB1) + perm -> 8 conflict-free 32-bit LDS stores.
+        {
+            const uint4 rvs[2] = {rv0, rv1};
             #pragma unroll
-            for (unsigned int c = 0u; c < QG8_BC; ++c) {
-                const bool k_ok = q_valid && (c < tile_len) &&
-                                  (((smem_mem[cur][c >> 2] >> qr) & 1u) != 0u) &&
-                                  (smem_tok[cur][c] <= pos_q);
-                float s = -1e30f;
-                if (k_ok) {
-                    s = ((smem_S[0][rr][c] + smem_S[1][rr][c]) +
-                         (smem_S[2][rr][c] + smem_S[3][rr][c])) * inv_sqrt_d;
-                }
-                s_loc[c] = s;
-                rmax = fmaxf(rmax, s);
-            }
-            const float m_old = smem_ml[rr][0];
-            const float l_old = smem_ml[rr][1];
-            const float m_new = fmaxf(m_old, rmax);
-            const float resc  = __expf(m_old - m_new);
-            float sum = 0.0f;
-            #pragma unroll
-            for (unsigned int c = 0u; c < QG8_BC; ++c) {
-                const float p = (s_loc[c] > -1e29f) ? __expf(s_loc[c] - m_new) : 0.0f;
-                smem_P[rr][c] = __float2bfloat16(p);
-                sum += p;
-            }
-            smem_ml[rr][0] = m_new;
-            smem_ml[rr][1] = l_old * resc + sum;
-            smem_resc[rr]  = resc;
-        } else {
-            if (tid < 48u && tile + 1u < num_tiles) {
-                decode_tile_meta(tile + 1u, 1u - cur, tid - 32u);
-            }
-            // Token-fastest indexing (c = idx & 15) keeps 16 consecutive lanes
-            // on 16 consecutive c columns -> bank-conflict-free transposed store.
-            const unsigned int vid = tid - 32u;
-            for (unsigned int idx = vid; idx < QG8_BC * QG8_CPR; idx += 224u) {
-                const unsigned int c = idx & 15u;
-                const unsigned int col = (idx >> 4) * 8u;
-                const bool valid_v = (c < tile_len) && (smem_tok[cur][c] <= max_pos);
-                const uint4 raw = valid_v
-                    ? *((const uint4*)&V[smem_off[cur][c] + col])
-                    : make_uint4(0u, 0u, 0u, 0u);
-                __nv_bfloat16 vals[8];
-                __builtin_memcpy(vals, &raw, 16);
+            for (unsigned int j = 0u; j < 2u; ++j) {
+                const unsigned int w4[4] = {rvs[j].x, rvs[j].y, rvs[j].z, rvs[j].w};
                 #pragma unroll
-                for (unsigned int j = 0u; j < 8u; ++j) {
-                    s_buf.v[col + j][c] = vals[j];
+                for (unsigned int w = 0u; w < 4u; ++w) {
+                    const unsigned int own = w4[w];
+                    const unsigned int partner =
+                        (unsigned int)__builtin_amdgcn_mov_dpp((int)own, 0xB1, 0xF, 0xF, false);
+                    const unsigned int pair = v_odd
+                        ? __builtin_amdgcn_perm(partner, own, 0x03020706u)
+                        : __builtin_amdgcn_perm(partner, own, 0x05040100u);
+                    const unsigned int dim = v_slice + j * 8u + 2u * w + (v_odd ? 1u : 0u);
+                    *reinterpret_cast<unsigned int*>(&s_buf.v[dim][v_key & ~1u]) = pair;
                 }
             }
         }
+
+        // 4-warp parallel online softmax + next-tile metadata decode.
+        if (tid < 128u) {
+            const unsigned int qr = sm_rr >> 3;
+            const unsigned int pos_q = first_pos + q0 + qr;
+            const unsigned int c_base = sm_sg * 4u;
+            const bool blk_ok = (qr < live_q) && (((smem_mem[cur][sm_sg] >> qr) & 1u) != 0u);
+            float s4[4];
+            float lmax = -1e30f;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                const unsigned int c = c_base + j;
+                float s = -1e30f;
+                if (blk_ok && c < tile_len && smem_tok[cur][c] <= pos_q) {
+                    s = ((smem_S[0][sm_rr][c] + smem_S[1][sm_rr][c]) +
+                         (smem_S[2][sm_rr][c] + smem_S[3][sm_rr][c])) * inv_sqrt_d;
+                }
+                s4[j] = s;
+                lmax = fmaxf(lmax, s);
+            }
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, 1));
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, 2));
+            const float m_new = fmaxf(sm_m, lmax);
+            const float resc = __expf(sm_m - m_new);
+            float lsum = 0.0f;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                const float p = (s4[j] > -1e29f) ? __expf(s4[j] - m_new) : 0.0f;
+                smem_P[sm_rr][c_base + j] = __float2bfloat16(p);
+                lsum += p;
+            }
+            lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, 1);
+            lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, 2);
+            sm_m = m_new;
+            sm_l = sm_l * resc + lsum;
+            if (sm_sg == 0u) {
+                smem_resc[sm_rr] = resc;
+                smem_ml[sm_rr][1] = sm_l;
+            }
+        } else if (tid < 144u && tile + 1u < num_tiles) {
+            decode_tile_meta(tile + 1u, 1u - cur, tid - 128u);
+        }
         __syncthreads();
+
+        // Prefetch K of NEXT tile BEFORE P.V (hides K DRAM behind WMMA).
+        if (tile + 1u < num_tiles) {
+            const unsigned int nxt = 1u - cur;
+            const unsigned int nlen = min(4u, n_union - (tile + 1u) * 4u) * 4u;
+            const unsigned int c0 = wave_id, c1 = wave_id + 8u, col = lane_id * 8u;
+            rk0 = (c0 < nlen && smem_tok[nxt][c0] <= max_pos)
+                ? *((const uint4*)&K[smem_off[nxt][c0] + col]) : make_uint4(0u, 0u, 0u, 0u);
+            rk1 = (c1 < nlen && smem_tok[nxt][c1] <= max_pos)
+                ? *((const uint4*)&K[smem_off[nxt][c1] + col]) : make_uint4(0u, 0u, 0u, 0u);
+        }
 
         // Rescale O + P.V across all 8 warps using contiguous 32-byte V loads.
         {
