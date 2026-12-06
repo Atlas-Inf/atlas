@@ -1522,3 +1522,375 @@ void moe_w4a16_fused_gate_up_silu_t_f16a(
                up_scale2_vals[e], C_gate, sorted_token_ids, m_start, M_expert,
                cta_m_local, blockIdx.x * MOEFS_N_TILE, N, K);
 }
+
+// ── Wave 15: Bit-exact compact GPU worklist + Vec-LDS 4x M-tile reuse (gfx1151) ──
+// Eliminates all 40 per-chunk host `exact_tiles` syncs and ~75% dead CTAs,
+// stages raw packed FP4 in transposed LDS (`ds_read_b64`, 0 bank conflicts)
+// and reuses each warp's dequanted v16h weight fragment across all 4 M-tiles.
+
+__device__ __forceinline__ v16h moef_deq16_u2(uint2 raw8, _Float16 sc) {
+    v16h out;
+    const v2h sc2 = {sc, sc};
+    const unsigned int words[2] = {raw8.x, raw8.y};
+    #pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const unsigned int hl = e2m1x4_f16hi(words[w] & 0x0F0F0F0Fu);
+        const unsigned int hh = e2m1x4_f16hi((words[w] >> 4) & 0x0F0F0F0Fu);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int sel = 0x0Cu | ((unsigned)j << 8) | (0x0Cu << 16) | ((4u + j) << 24);
+            const unsigned int wb = __builtin_amdgcn_perm(hh, hl, sel);
+            v2h p; __builtin_memcpy(&p, &wb, 4);
+            p = p * sc2;
+            out[w * 8 + j * 2 + 0] = p.x;
+            out[w * 8 + j * 2 + 1] = p.y;
+        }
+    }
+    return out;
+}
+
+__device__ __forceinline__ void moef_transpose4x4_u8(
+    unsigned int r0, unsigned int r1, unsigned int r2, unsigned int r3,
+    unsigned int& c0, unsigned int& c1, unsigned int& c2, unsigned int& c3)
+{
+    const unsigned int t0 = __builtin_amdgcn_perm(r1, r0, 0x05010400u);
+    const unsigned int t1 = __builtin_amdgcn_perm(r1, r0, 0x07030602u);
+    const unsigned int t2 = __builtin_amdgcn_perm(r3, r2, 0x05010400u);
+    const unsigned int t3 = __builtin_amdgcn_perm(r3, r2, 0x07030602u);
+    c0 = __builtin_amdgcn_perm(t2, t0, 0x05040100u);
+    c1 = __builtin_amdgcn_perm(t2, t0, 0x07060302u);
+    c2 = __builtin_amdgcn_perm(t3, t1, 0x05040100u);
+    c3 = __builtin_amdgcn_perm(t3, t1, 0x07060302u);
+}
+
+// 1-block GPU worklist builder: wl_out[i] = expert | (m_tile << 16), wl_count[0] = total.
+// Grid: (1, 1, 1), Block: (256, 1, 1). Supports up to 1024 experts cleanly.
+extern "C" __global__ __launch_bounds__(256)
+void moe_build_m64_worklist(
+    const int* __restrict__ expert_offsets,
+    unsigned int* __restrict__ wl_out,
+    unsigned int* __restrict__ wl_count,
+    unsigned int num_experts)
+{
+    __shared__ unsigned int s_cnt[1024];
+    const unsigned int tid = threadIdx.x;
+    for (unsigned int e = tid; e < num_experts; e += 256u) {
+        const int rows = expert_offsets[e + 1u] - expert_offsets[e];
+        s_cnt[e] = (rows > 0) ? (unsigned int)((rows + 63) / 64) : 0u;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        unsigned int acc = 0u;
+        for (unsigned int e = 0u; e < num_experts; ++e) {
+            const unsigned int c = s_cnt[e];
+            s_cnt[e] = acc;
+            acc += c;
+        }
+        wl_count[0] = acc;
+    }
+    __syncthreads();
+    for (unsigned int e = tid; e < num_experts; e += 256u) {
+        const int rows = expert_offsets[e + 1u] - expert_offsets[e];
+        if (rows <= 0) continue;
+        const unsigned int nt = (unsigned int)((rows + 63) / 64);
+        const unsigned int base = s_cnt[e];
+        for (unsigned int t = 0u; t < nt; ++t) {
+            wl_out[base + t] = e | (t << 16);
+        }
+    }
+}
+
+// Fused gate+up+SiLU (N_TILE=128, 256t, 20.4 KB LDS, 4x M-tile reuse, compact worklist).
+// Grid: (ceil(N/128), max_wl, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void moe_w4a16_fused_gate_up_silu_t_f16a_wl(
+    const __nv_bfloat16* __restrict__ A_bf,
+    const unsigned long long* __restrict__ gp,
+    const unsigned long long* __restrict__ gs,
+    const float* __restrict__ gs2_arr,
+    const unsigned long long* __restrict__ up,
+    const unsigned long long* __restrict__ us,
+    const float* __restrict__ us2_arr,
+    __nv_bfloat16* __restrict__ C_gate,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const unsigned int* __restrict__ wl,
+    const unsigned int* __restrict__ wl_count,
+    unsigned int N, unsigned int K)
+{
+    const unsigned int item = blockIdx.y;
+    if (item >= wl_count[0]) return;
+    const unsigned int packed = wl[item];
+    const unsigned int e = packed & 0xFFFFu;
+    const int cta_m_local = (int)(packed >> 16) * 64;
+    const int m_start = expert_offsets[e], M_expert = expert_offsets[e + 1u] - m_start;
+    const unsigned char* Bg = (const unsigned char*)gp[e];
+    const unsigned char* Bu = (const unsigned char*)up[e];
+    if (!Bg || !Bu) return;
+    const unsigned char* Sg = (const unsigned char*)gs[e];
+    const unsigned char* Su = (const unsigned char*)us[e];
+    const float gs2 = gs2_arr[e], us2 = us2_arr[e];
+    const unsigned short* A = (const unsigned short*)A_bf;
+    const unsigned int cta_m = m_start + cta_m_local;
+    const unsigned int cta_n = blockIdx.x * 128u;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp_id = tid >> 5;
+    const unsigned int lane_id = tid & 31u;
+    const unsigned int sub = lane_id & 15u;
+    const unsigned int half = lane_id >> 4;
+    const unsigned int lcol = warp_id * 16u + sub;
+    const unsigned int ncol = cta_n + lcol;
+
+    __shared__ __align__(16) _Float16 smem_A[64][72];
+    __shared__ __align__(16) unsigned int sBg[128][10];
+    __shared__ __align__(16) unsigned int sBu[128][10];
+    __shared__ __align__(16) unsigned char sSg[4][128];
+    __shared__ __align__(16) unsigned char sSu[4][128];
+    __shared__ int smem_tok[64];
+
+    if (tid < 64u) {
+        smem_tok[tid] = (sorted_token_ids && (cta_m_local + (int)tid) < M_expert)
+            ? sorted_token_ids[cta_m + tid] : (int)(cta_m + tid);
+    }
+    __syncthreads();
+
+    const int n_mtiles = min(4, (M_expert - cta_m_local + 15) / 16);
+    v8f acc_g[4], acc_u[4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        acc_g[m] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        acc_u[m] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    const unsigned int a_r0 = tid >> 3, a_c = (tid & 7u) << 3;
+    const unsigned int a_row0 = (unsigned int)smem_tok[a_r0];
+    const unsigned int a_row1 = (unsigned int)smem_tok[a_r0 + 32u];
+    const bool a_ok0 = (cta_m_local + (int)a_r0) < M_expert;
+    const bool a_ok1 = (cta_m_local + (int)a_r0 + 32) < M_expert;
+
+    const unsigned int b_kp4 = tid >> 5;
+    const unsigned int b_n4 = (tid & 31u) << 2;
+    const bool load_sc = (tid < 32u);
+    const unsigned int sc_g = tid >> 3, sc_ns = (tid & 7u) << 4;
+
+    uint4 ra0, ra1, rsg = uint4{0, 0, 0, 0}, rsu = uint4{0, 0, 0, 0};
+    unsigned int rg[4], ru[4];
+    auto load_k = [&](unsigned int kb) {
+        const unsigned int gc = kb + a_c;
+        ra0 = (a_ok0 && gc + 7u < K) ? *(const uint4*)&A[(size_t)a_row0 * K + gc] : uint4{0, 0, 0, 0};
+        ra1 = (a_ok1 && gc + 7u < K) ? *(const uint4*)&A[(size_t)a_row1 * K + gc] : uint4{0, 0, 0, 0};
+        const unsigned int gn = cta_n + b_n4;
+        const unsigned int kp0 = (kb >> 1) + b_kp4 * 4u;
+        const bool ok_n = (gn + 3u < N);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const bool ok = ok_n && ((kp0 + r) * 2u + 1u <= K);
+            rg[r] = ok ? *(const unsigned int*)&Bg[(size_t)(kp0 + r) * N + gn] : 0u;
+            ru[r] = ok ? *(const unsigned int*)&Bu[(size_t)(kp0 + r) * N + gn] : 0u;
+        }
+        if (load_sc) {
+            const unsigned int sg = (kb >> 4) + sc_g, sns = cta_n + sc_ns;
+            rsg = (sns + 15u < N && (sg << 4) < K) ? *(const uint4*)&Sg[(size_t)sg * N + sns] : uint4{0, 0, 0, 0};
+            rsu = (sns + 15u < N && (sg << 4) < K) ? *(const uint4*)&Su[(size_t)sg * N + sns] : uint4{0, 0, 0, 0};
+        }
+    };
+    auto store_k = [&]() {
+        *(uint4*)&smem_A[a_r0][a_c]       = bf16x8_to_f16x8(ra0);
+        *(uint4*)&smem_A[a_r0 + 32u][a_c] = bf16x8_to_f16x8(ra1);
+        unsigned int cg0, cg1, cg2, cg3, cu0, cu1, cu2, cu3;
+        moef_transpose4x4_u8(rg[0], rg[1], rg[2], rg[3], cg0, cg1, cg2, cg3);
+        moef_transpose4x4_u8(ru[0], ru[1], ru[2], ru[3], cu0, cu1, cu2, cu3);
+        sBg[b_n4 + 0][b_kp4] = cg0; sBg[b_n4 + 1][b_kp4] = cg1;
+        sBg[b_n4 + 2][b_kp4] = cg2; sBg[b_n4 + 3][b_kp4] = cg3;
+        sBu[b_n4 + 0][b_kp4] = cu0; sBu[b_n4 + 1][b_kp4] = cu1;
+        sBu[b_n4 + 2][b_kp4] = cu2; sBu[b_n4 + 3][b_kp4] = cu3;
+        if (load_sc) {
+            *(uint4*)&sSg[sc_g][sc_ns] = rsg;
+            *(uint4*)&sSu[sc_g][sc_ns] = rsu;
+        }
+    };
+    auto compute = [&]() {
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const v16h bg = moef_deq16_u2(
+                *reinterpret_cast<const uint2*>(&sBg[lcol][h * 2]),
+                e4m3x2_f16((unsigned int)sSg[h][lcol]).x);
+            const v16h bu = moef_deq16_u2(
+                *reinterpret_cast<const uint2*>(&sBu[lcol][h * 2]),
+                e4m3x2_f16((unsigned int)sSu[h][lcol]).x);
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < n_mtiles) {
+                    v16h a;
+                    __builtin_memcpy(&a, &smem_A[m * 16u + sub][h * 16], 32);
+                    acc_g[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bg, acc_g[m]);
+                    acc_u[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bu, acc_u[m]);
+                }
+            }
+        }
+    };
+
+    load_k(0u);
+    store_k();
+    __syncthreads();
+    for (unsigned int kb = 64u; kb < K; kb += 64u) {
+        load_k(kb);
+        compute();
+        __syncthreads();
+        store_k();
+        __syncthreads();
+    }
+    compute();
+
+    if (ncol < N) {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m >= n_mtiles) break;
+            #pragma unroll
+            for (int ei = 0; ei < 8; ++ei) {
+                const unsigned int rl = (unsigned int)m * 16u + 2u * ei + half;
+                if ((int)(rl + cta_m_local) < M_expert) {
+                    const float g = __bfloat162float(__float2bfloat16(acc_g[m][ei] * gs2));
+                    const float u = __bfloat162float(__float2bfloat16(acc_u[m][ei] * us2));
+                    C_gate[(size_t)(cta_m + rl) * N + ncol] =
+                        __float2bfloat16((g / (1.0f + __expf(-g))) * u);
+                }
+            }
+        }
+    }
+}
+
+// Grouped down GEMM (N_TILE=256, 256t, double-buffered 1 barrier/step, 4x M-tile reuse, compact worklist).
+// Grid: (ceil(N/256), max_wl, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void moe_w4a16_grouped_gemm_ptrtable_t_f16a_wl(
+    const __nv_bfloat16* __restrict__ A_bf,
+    const unsigned long long* __restrict__ dp,
+    const unsigned long long* __restrict__ ds,
+    const float* __restrict__ ds2_arr,
+    __nv_bfloat16* __restrict__ C,
+    const int* __restrict__ expert_offsets,
+    const unsigned int* __restrict__ wl,
+    const unsigned int* __restrict__ wl_count,
+    unsigned int N, unsigned int K)
+{
+    const unsigned int item = blockIdx.y;
+    if (item >= wl_count[0]) return;
+    const unsigned int packed = wl[item];
+    const unsigned int e = packed & 0xFFFFu;
+    const int cta_m_local = (int)(packed >> 16) * 64;
+    const int m_start = expert_offsets[e], M_expert = expert_offsets[e + 1u] - m_start;
+    const unsigned char* B = (const unsigned char*)dp[e];
+    if (!B) return;
+    const unsigned char* S = (const unsigned char*)ds[e];
+    const float ds2 = ds2_arr[e];
+    const unsigned short* A = (const unsigned short*)A_bf;
+    const unsigned int cta_m = m_start + cta_m_local;
+    const unsigned int cta_n = blockIdx.x * 256u;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp_id = tid >> 5;
+    const unsigned int lane_id = tid & 31u;
+    const unsigned int sub = lane_id & 15u;
+    const unsigned int half = lane_id >> 4;
+    const unsigned int lcol0 = warp_id * 32u + sub, lcol1 = lcol0 + 16u;
+    const unsigned int ncol0 = cta_n + lcol0, ncol1 = cta_n + lcol1;
+
+    __shared__ __align__(16) _Float16 smem_A[2][64][72];
+    __shared__ __align__(16) unsigned int sB[2][256][10];
+    __shared__ __align__(16) unsigned char sS[2][4][256];
+
+    const int n_mtiles = min(4, (M_expert - cta_m_local + 15) / 16);
+    v8f acc0[4], acc1[4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        acc0[m] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        acc1[m] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    const unsigned int a_r0 = tid >> 3, a_c = (tid & 7u) << 3;
+    const bool a_ok0 = (cta_m_local + (int)a_r0) < M_expert;
+    const bool a_ok1 = (cta_m_local + (int)a_r0 + 32) < M_expert;
+    const unsigned int b_kp4 = tid >> 5, b_n4 = (tid & 31u) << 2;
+    const bool load_sc = (tid < 64u);
+    const unsigned int sc_g = tid >> 4, sc_ns = (tid & 15u) << 4;
+
+    uint4 ra0, ra1, rs = uint4{0, 0, 0, 0};
+    unsigned int rb0[4], rb1[4];
+    auto load_k = [&](unsigned int kb) {
+        const unsigned int gc = kb + a_c;
+        ra0 = (a_ok0 && gc + 7u < K) ? *(const uint4*)&A[(size_t)(cta_m + a_r0) * K + gc] : uint4{0, 0, 0, 0};
+        ra1 = (a_ok1 && gc + 7u < K) ? *(const uint4*)&A[(size_t)(cta_m + a_r0 + 32u) * K + gc] : uint4{0, 0, 0, 0};
+        const unsigned int gn0 = cta_n + b_n4, gn1 = gn0 + 128u;
+        const unsigned int kp0 = (kb >> 1) + b_kp4 * 4u;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const bool okk = ((kp0 + r) * 2u + 1u <= K);
+            rb0[r] = (okk && gn0 + 3u < N) ? *(const unsigned int*)&B[(size_t)(kp0 + r) * N + gn0] : 0u;
+            rb1[r] = (okk && gn1 + 3u < N) ? *(const unsigned int*)&B[(size_t)(kp0 + r) * N + gn1] : 0u;
+        }
+        if (load_sc) {
+            const unsigned int sg = (kb >> 4) + sc_g, sns = cta_n + sc_ns;
+            rs = (sns + 15u < N && (sg << 4) < K) ? *(const uint4*)&S[(size_t)sg * N + sns] : uint4{0, 0, 0, 0};
+        }
+    };
+    auto store_k = [&](unsigned int buf) {
+        *(uint4*)&smem_A[buf][a_r0][a_c]       = bf16x8_to_f16x8(ra0);
+        *(uint4*)&smem_A[buf][a_r0 + 32u][a_c] = bf16x8_to_f16x8(ra1);
+        unsigned int c0, c1, c2, c3;
+        moef_transpose4x4_u8(rb0[0], rb0[1], rb0[2], rb0[3], c0, c1, c2, c3);
+        sB[buf][b_n4 + 0][b_kp4] = c0; sB[buf][b_n4 + 1][b_kp4] = c1;
+        sB[buf][b_n4 + 2][b_kp4] = c2; sB[buf][b_n4 + 3][b_kp4] = c3;
+        moef_transpose4x4_u8(rb1[0], rb1[1], rb1[2], rb1[3], c0, c1, c2, c3);
+        sB[buf][b_n4 + 128][b_kp4] = c0; sB[buf][b_n4 + 129][b_kp4] = c1;
+        sB[buf][b_n4 + 130][b_kp4] = c2; sB[buf][b_n4 + 131][b_kp4] = c3;
+        if (load_sc) *(uint4*)&sS[buf][sc_g][sc_ns] = rs;
+    };
+    auto compute = [&](unsigned int buf) {
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const v16h b0 = moef_deq16_u2(
+                *reinterpret_cast<const uint2*>(&sB[buf][lcol0][h * 2]),
+                e4m3x2_f16((unsigned int)sS[buf][h][lcol0]).x);
+            const v16h b1 = moef_deq16_u2(
+                *reinterpret_cast<const uint2*>(&sB[buf][lcol1][h * 2]),
+                e4m3x2_f16((unsigned int)sS[buf][h][lcol1]).x);
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < n_mtiles) {
+                    v16h a;
+                    __builtin_memcpy(&a, &smem_A[buf][m * 16u + sub][h * 16], 32);
+                    acc0[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc0[m]);
+                    acc1[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc1[m]);
+                }
+            }
+        }
+    };
+
+    load_k(0u);
+    store_k(0u);
+    __syncthreads();
+    unsigned int buf = 0u;
+    for (unsigned int kb = 64u; kb < K; kb += 64u) {
+        load_k(kb);
+        compute(buf);
+        buf ^= 1u;
+        store_k(buf);
+        __syncthreads();
+    }
+    compute(buf);
+
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        if (m >= n_mtiles) break;
+        #pragma unroll
+        for (int ei = 0; ei < 8; ++ei) {
+            const unsigned int rl = (unsigned int)m * 16u + 2u * ei + half;
+            if ((int)(rl + cta_m_local) < M_expert) {
+                if (ncol0 < N) C[(size_t)(cta_m + rl) * N + ncol0] = __float2bfloat16(acc0[m][ei] * ds2);
+                if (ncol1 < N) C[(size_t)(cta_m + rl) * N + ncol1] = __float2bfloat16(acc1[m][ei] * ds2);
+            }
+        }
+    }
+}
