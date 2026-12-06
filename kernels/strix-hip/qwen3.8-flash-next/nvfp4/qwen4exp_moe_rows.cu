@@ -29,18 +29,14 @@ __device__ __constant__ float QR_E2M1_LUT[16] = {
 };
 
 __device__ __forceinline__ float qr_dec_e4m3(unsigned char b) {
-    unsigned int sign = (b >> 7) & 1u;
-    unsigned int exp  = (b >> 3) & 0xFu;
-    unsigned int man  = b & 0x7u;
-    float val;
-    if (exp == 0u) {
-        val = ldexpf((float)man, -9);
-    } else if (exp == 15u && man == 7u) {
-        val = 0.0f;
-    } else {
-        val = ldexpf((float)(8u + man), (int)exp - 10);
-    }
-    return sign ? -val : val;
+    const unsigned int s = (b >> 7) & 1u;
+    const unsigned int e = (b >> 3) & 0xFu;
+    const unsigned int m = b & 0x7u;
+    float v;
+    if (e == 0u)                  v = (float)m * 0.001953125f;
+    else if (e == 15u && m == 7u) v = 0.0f;
+    else                          v = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    return s ? -v : v;
 }
 
 // One block (any width). order[rank] = q | count << 16 over the entries
@@ -177,10 +173,8 @@ extern "C" __global__ void qwen4exp_moe_rows_gate_up(
             float w1l = s_lut[bv1 & 0xF] * sc1, w1h = s_lut[bv1 >> 4] * sc1;
             unsigned char bv2 = (unsigned char)(packed8_2 >> (b * 8));
             float w2l = s_lut[bv2 & 0xF] * sc2, w2h = s_lut[bv2 >> 4] * sc2;
-            __nv_bfloat16 al, ah;
-            *(unsigned short*)&al = (unsigned short)(a_raw[b] & 0xFFFF);
-            *(unsigned short*)&ah = (unsigned short)(a_raw[b] >> 16);
-            float afl = __bfloat162float(al), afh = __bfloat162float(ah);
+            const float afl = __uint_as_float(a_raw[b] << 16);
+            const float afh = __uint_as_float(a_raw[b] & 0xFFFF0000u);
             acc1 += afl * w1l + afh * w1h;
             acc2 += afl * w2l + afh * w2h;
         }

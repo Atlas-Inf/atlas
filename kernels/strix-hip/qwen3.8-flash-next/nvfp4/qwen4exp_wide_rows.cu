@@ -15,18 +15,14 @@ __device__ __constant__ float QW_E2M1_LUT[16] = {
 };
 
 __device__ __forceinline__ float qw_dec_e4m3(unsigned char b) {
-    unsigned int sign = (b >> 7) & 1u;
-    unsigned int exp  = (b >> 3) & 0xFu;
-    unsigned int man  = b & 0x7u;
-    float val;
-    if (exp == 0u) {
-        val = ldexpf((float)man, -9);
-    } else if (exp == 15u && man == 7u) {
-        val = 0.0f;
-    } else {
-        val = ldexpf((float)(8u + man), (int)exp - 10);
-    }
-    return sign ? -val : val;
+    const unsigned int s = (b >> 7) & 1u;
+    const unsigned int e = (b >> 3) & 0xFu;
+    const unsigned int m = b & 0x7u;
+    float v;
+    if (e == 0u)                  v = (float)m * 0.001953125f;
+    else if (e == 15u && m == 7u) v = 0.0f;
+    else                          v = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    return s ? -v : v;
 }
 
 struct QwArgs {
