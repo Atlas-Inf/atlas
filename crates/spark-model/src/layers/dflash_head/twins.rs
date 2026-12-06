@@ -98,6 +98,11 @@ pub struct DflashTwins {
     /// `ATLAS_DFLASH_NVFP4_TC=1`: layer projections take the NVFP4 twins on
     /// the tensor-core tiers at any row count (main: only up to 4 rows).
     pub nvfp4_tc: bool,
+    /// gfx1151 default (`ATLAS_DFLASH_NVFP4_T=0` turns it off): the layer
+    /// projections' NVFP4 twins transposed in place to the `[K/2, N]` layout and
+    /// run on the main model's WMMA `w4a16_gemm_t_m128_f16a` (its 32-row twin at
+    /// M <= 32) instead of `w4a16_gemv_batch16`. The kernel handle, or `None`.
+    pub nvfp4_t: Option<spark_runtime::gpu::KernelHandle>,
     /// NVFP4 twin of the shared BF16 lm_head (`ATLAS_DFLASH_NVFP4_HEAD=1`),
     /// half the MXFP8 bytes, on the tensor-core tiers in 32-row pieces.
     /// Unlike a target NVFP4 head it is the drafter's own copy.
@@ -165,6 +170,10 @@ impl BlockDiffusionDraftHead {
                  (ATLAS_NO_DFLASH_DRAFTER_NVFP4, drafter FP8, or missing quantizer)"
             );
         }
+        // Default on gfx1151; ATLAS_DFLASH_NVFP4_T=0 keeps the native GEMV.
+        if cfg!(atlas_hip) && std::env::var("ATLAS_DFLASH_NVFP4_T").as_deref() != Ok("0") {
+            self.install_nvfp4_t(gpu)?;
+        }
         self.install_head_twin(gpu)?;
         if env_on("ATLAS_DFLASH_CTX_NVFP4") {
             self.install_ctx_twins(gpu)?;
@@ -175,8 +184,9 @@ impl BlockDiffusionDraftHead {
         self.twins.ctx_async_positions = env_on("ATLAS_DFLASH_CTX_ASYNC_POS");
         self.twins.async_uploads = env_on("ATLAS_DFLASH_ASYNC_UPLOADS");
         tracing::info!(
-            "DFlash twins: NVFP4 tensor-core layers {}, MXFP8 layers {}, head NVFP4 {} / MXFP8 {}, context NVFP4 {}, conv {:?} x {}, async context positions {}, async uploads {}",
+            "DFlash twins: NVFP4 tensor-core layers {}, NVFP4 transposed WMMA layers {}, MXFP8 layers {}, head NVFP4 {} / MXFP8 {}, context NVFP4 {}, conv {:?} x {}, async context positions {}, async uploads {}",
             self.twins.nvfp4_tc,
+            self.twins.nvfp4_t.is_some(),
             self.layers.iter().filter(|l| l.mx.is_some()).count(),
             self.twins.lm_head_q4.is_some(),
             self.twins.lm_head_mx.is_some(),

@@ -36,6 +36,7 @@ mod fast_greedy;
 mod finish_guard_tests;
 mod first_token_thinking;
 mod helpers;
+mod hy4_width;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_cache_tests;
@@ -327,10 +328,20 @@ pub fn run(
     let mut ngram_proposer = if use_ngram_speculative {
         // Chains cap at the model's verify width (mHC highway has MoE arms
         // for K=2/3 only → flash-next verifies K=3 max) and at K=4 hard.
-        let chain_cap = num_drafts
-            .min(model.verify_max_drafts().unwrap_or(3))
-            .min(3);
-        Some(NgramProposer::new(4).with_chain_and_cache(chain_cap, ngram_cache_path))
+        let chain_cap = num_drafts.min(model.verify_max_drafts().unwrap_or(3)).min(
+            if model.eager_prompt_lookup() {
+                usize::MAX
+            } else {
+                3
+            },
+        );
+        Some(if model.eager_prompt_lookup() {
+            NgramProposer::new(4)
+                .with_chain_and_cache(chain_cap, None)
+                .prompt_lookup_only()
+        } else {
+            NgramProposer::new(4).with_chain_and_cache(chain_cap, ngram_cache_path)
+        })
     } else {
         None
     };
@@ -1031,12 +1042,10 @@ pub fn run(
                 );
             }
             if use_ngram_speculative
-                && active.len() == 1
-                && spec_step::admission::ngram(
-                    &active[0],
-                    spec_slots_covered,
-                    verify_ctx_limit_batched,
-                )
+                && (active.len() == 1 || model.eager_prompt_lookup())
+                && active.iter().all(|a| {
+                    spec_step::admission::ngram(a, spec_slots_covered, verify_ctx_limit_batched)
+                })
             {
                 // N-gram speculative: CPU proposer + CUDA-graphed K=2 verify.
                 if let Some(ref mut proposer) = ngram_proposer {
@@ -1056,7 +1065,7 @@ pub fn run(
                     // histogram steers `adaptive_rung`'s MTP dispatch width,
                     // and mixing n-gram verifies into it would steer one
                     // lane's regime from the other's statistics.
-                    let seq_len_before = active[0].seq.seq_len;
+                    let lens_before: Vec<usize> = active.iter().map(|a| a.seq.seq_len).collect();
                     step_ngram(
                         &*model,
                         &mut active,
@@ -1065,8 +1074,10 @@ pub fn run(
                         adaptive_sampling,
                         &verify_ctx,
                     );
-                    let emitted = active[0].seq.seq_len.saturating_sub(seq_len_before);
-                    active[0].mtp_acct.record_verify_emitted(emitted);
+                    for (a, before) in active.iter_mut().zip(lens_before) {
+                        a.mtp_acct
+                            .record_verify_emitted(a.seq.seq_len.saturating_sub(before));
+                    }
                 }
             } else if use_self_speculative
                 && active.len() == 1
@@ -1303,7 +1314,7 @@ pub fn run(
                 }
             } else {
                 // Batch decode (no MTP). Clear stale drafts when transitioning out of MTP mode.
-                if use_mtp {
+                if use_mtp || use_self_speculative || use_ngram_speculative {
                     for a in active.iter_mut() {
                         a.pending_drafts.clear();
                         a.pending_draft_conf.clear();

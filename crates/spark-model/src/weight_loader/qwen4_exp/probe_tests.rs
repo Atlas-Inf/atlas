@@ -165,3 +165,70 @@ fn missing_expert_still_refuses() {
     assert_eq!(r.expert_tensors, 1);
     assert!(r.ensure_loadable().is_err());
 }
+
+/// A dense config (`num_experts = 0`): the same two mixers, but the MLP is
+/// the dense `mlp.gate/up/down_proj` triple instead of routed experts.
+fn dense_config() -> ModelConfig {
+    let mut c = config();
+    c.num_experts = 0;
+    c.num_experts_per_tok = 0;
+    c
+}
+
+fn dense_layer_names(c: &ModelConfig, i: usize) -> Vec<String> {
+    let lp = c.layer_prefix(i);
+    [
+        n(format!("{lp}.mlp.gate_proj.weight")),
+        n(format!("{lp}.mlp.up_proj.weight")),
+        n(format!("{lp}.mlp.down_proj.weight")),
+    ]
+    .to_vec()
+}
+
+#[test]
+fn dense_ffn_layout_is_accepted() {
+    let c = dense_config();
+    let l0 = c.layer_prefix(0);
+    let l1 = c.layer_prefix(1);
+    let mut names = vec![
+        n(format!("{l0}.linear_attn.in_proj_qkv.weight")),
+        n(format!("{l1}.self_attn.q_proj.weight")),
+        n(format!("{l1}.self_attn.indexer.index_qk_proj.weight")),
+        n(format!("{l0}.attn_hyper_connection.hc_norm.weight")),
+        n(format!("{l1}.attn_hyper_connection.hc_norm.weight")),
+        n(format!("{l0}.mlp_hyper_connection.hc_norm.weight")),
+        n(format!("{l1}.mlp_hyper_connection.hc_norm.weight")),
+        n("model.language_model.embed_tokens.weight".into()),
+        n("lm_head.weight".into()),
+    ];
+    names.extend(dense_layer_names(&c, 0));
+    names.extend(dense_layer_names(&c, 1));
+    let r = audit_namespace(&store(&names, &[]), &c);
+    assert_eq!(r.dense_tensors, 2);
+    assert_eq!(r.expert_tensors, 0);
+    assert!(r.ensure_loadable().is_ok());
+}
+
+#[test]
+fn dense_missing_ffn_names_the_layer() {
+    let c = dense_config();
+    let l0 = c.layer_prefix(0);
+    let l1 = c.layer_prefix(1);
+    let mut names = vec![
+        n(format!("{l0}.linear_attn.in_proj_qkv.weight")),
+        n(format!("{l1}.self_attn.q_proj.weight")),
+        n(format!("{l1}.self_attn.indexer.index_qk_proj.weight")),
+        n(format!("{l0}.attn_hyper_connection.hc_norm.weight")),
+        n(format!("{l1}.attn_hyper_connection.hc_norm.weight")),
+        n(format!("{l0}.mlp_hyper_connection.hc_norm.weight")),
+        n(format!("{l1}.mlp_hyper_connection.hc_norm.weight")),
+        n("model.language_model.embed_tokens.weight".into()),
+        n("lm_head.weight".into()),
+    ];
+    names.extend(dense_layer_names(&c, 0));
+    // Layer 1 lacks its dense FFN entirely.
+    let r = audit_namespace(&store(&names, &[]), &c);
+    assert_eq!(r.dense_tensors, 1);
+    let err = r.ensure_loadable().unwrap_err().to_string();
+    assert!(err.contains("layer 1"), "unexpected error: {err}");
+}

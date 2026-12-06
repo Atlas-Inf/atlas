@@ -357,7 +357,13 @@ pub fn load_qwen4exp_mtp_module(
     let stream = gpu.default_stream();
     let free_before = gpu.free_memory().unwrap_or(0) as u64;
 
-    let ffn = build_mtp_moe(store, config, gpu, precision)?;
+    // Dense backbone (Qwen4-35B): no experts anywhere, so the drafter's MLP
+    // is a plain SwiGLU at `intermediate_size`, same dispatch as the main layers.
+    let ffn = if config.num_experts == 0 {
+        super::ffn::build_dense(store, MTP_LAYER_PREFIX, config, gpu, variant)?
+    } else {
+        build_mtp_moe(store, config, gpu, precision)?
+    };
 
     // Norm placeholders, exactly as the main layers get them: this model keeps
     // its normalization inside the hyper-connection blocks, so there is no

@@ -212,6 +212,18 @@ impl DraftSurvival {
     }
 
     /// Expected tokens emitted by a verify of `width` drafts (bonus included).
+    /// Expected tokens without exploration optimism: the posterior mean only.
+    pub(crate) fn expected_posterior(&self, width: usize) -> f32 {
+        let p = params();
+        let (mut survive, mut total) = (1.0, 1.0);
+        for j in 0..width.min(MAX_DRAFTS) {
+            let mean = (self.accepted[j] + p.prior_h * p.prior_w) / (self.verified[j] + p.prior_w);
+            survive *= mean.min(1.0);
+            total += survive;
+        }
+        total
+    }
+
     pub(crate) fn expected(&self, width: usize) -> f32 {
         let (mut survive, mut total) = (1.0, 1.0);
         for j in 0..width.min(MAX_DRAFTS) {

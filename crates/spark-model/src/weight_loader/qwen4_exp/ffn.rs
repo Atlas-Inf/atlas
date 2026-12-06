@@ -28,14 +28,52 @@ use spark_runtime::gpu::GpuBackend;
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use crate::layers::ops::{Mxfp8Proj, Mxfp8ProjKernels, Mxfp8Scratch};
-use crate::layers::{FfnComponent, MoeLayer};
+use crate::layers::{DenseFfnLayer, FfnComponent, MoeLayer};
 use crate::weight_map::{
     Fp8ExpertWeight, Fp8Weight, Mxfp8Weight, Nvfp4Variant, WeightQuantFormat, dense_auto,
-    load_moe_qwen35, load_moe_qwen35_fp8_experts, quantize_to_nvfp4,
+    load_dense_ffn, load_moe_qwen35, load_moe_qwen35_fp8_experts, quantize_to_nvfp4,
 };
 use spark_runtime::gpu::DevicePtr;
 
 use super::mx8_common;
+
+/// FFN dispatcher for the layer loop: Qwen3.8-Flash-Next ships `num_experts`
+/// in config, so `num_experts == 0` is the dense backbone (Qwen4-35B, H=5120) —
+/// a plain SwiGLU via the shared dense-FFN loader at `intermediate_size`.
+/// Everything else in the layer (HC, GDN, QSA, PLE) is config-shaped already.
+pub(super) fn build_ffn(
+    store: &WeightStore,
+    lp: &str,
+    config: &ModelConfig,
+    gpu: &dyn GpuBackend,
+    variant: Nvfp4Variant,
+    mx8_scratch: &mut Option<Mxfp8Scratch>,
+) -> Result<FfnComponent> {
+    if config.num_experts == 0 {
+        return build_dense(store, lp, config, gpu, variant);
+    }
+    build_moe(store, lp, config, gpu, variant, mx8_scratch)
+}
+
+pub(super) fn build_dense(
+    store: &WeightStore,
+    lp: &str,
+    config: &ModelConfig,
+    gpu: &dyn GpuBackend,
+    variant: Nvfp4Variant,
+) -> Result<FfnComponent> {
+    let absmax_k = gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?;
+    let quantize_k = gpu.kernel("quantize_nvfp4", super::mode::weight_quantizer()?)?;
+    let stream = gpu.default_stream();
+    let weights = load_dense_ffn(
+        store, lp, gpu, variant, absmax_k, quantize_k, stream, config,
+    )
+    .with_context(|| format!("qwen4_exp: dense MLP block at {lp}"))?;
+    Ok(FfnComponent::Dense(
+        DenseFfnLayer::new(weights, gpu, &config.model_type)
+            .with_context(|| format!("qwen4_exp: dense MLP layer at {lp}"))?,
+    ))
+}
 
 /// `true` when the shared expert sits in the store as checkpoint-native MXFP8
 /// (FP4-Local) or as BF16 with opt-in `ATLAS_QWEN4EXP_BF16_TO_MXFP8` enabled.

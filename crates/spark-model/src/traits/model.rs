@@ -859,6 +859,34 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Request-local prompt lookup using native `decode_verify`, not graph-K verifies.
+    fn eager_prompt_lookup(&self) -> bool {
+        false
+    }
+
+    /// Optional native eager drafter. Checkpoint target state before alias writes.
+    fn eager_draft(
+        &self,
+        _bonus: u32,
+        _count: usize,
+        _seq: &mut SequenceState,
+        _stream: u64,
+    ) -> Result<Option<Vec<u32>>> {
+        Ok(None)
+    }
+
+    /// Optional batched multi-lane eager drafter. Chains are returned in the
+    /// same order as `seqs`; `None` means unsupported.
+    fn eager_draft_multi(
+        &self,
+        _bonuses: &[u32],
+        _count: usize,
+        _seqs: &mut [&mut SequenceState],
+        _stream: u64,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        Ok(None)
+    }
+
     /// True when every row of a single-sequence verify (K = 2..=num_drafts+1,
     /// within `verify_max_drafts`) is bitwise the serial decode step at its
     /// position, so a T=0 speculative run commits exactly the tokens and

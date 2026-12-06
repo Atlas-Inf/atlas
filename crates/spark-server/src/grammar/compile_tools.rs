@@ -9,6 +9,7 @@ use xgrammar::CompiledGrammar;
 use crate::tool_parser::ToolDefinition;
 
 use super::engine::{GrammarEngine, GrammarError};
+use super::poolside_tags::{POOLSIDE_V1_TAGS, PoolsideTags};
 use super::schema::{enforce_min_length_on_required_strings, sanitize_schema_for_grammar};
 
 /// Escape a single char for use inside an EBNF char class `[^ … ]`.
@@ -710,8 +711,25 @@ impl GrammarEngine {
         use_triggers: bool,
         value_close: &str,
     ) -> Result<CompiledGrammar, GrammarError> {
+        self.compile_poolside_family_tool_grammar(
+            tools,
+            use_triggers,
+            &POOLSIDE_V1_TAGS,
+            value_close,
+        )
+    }
+
+    /// [`Self::compile_poolside_v1_tool_grammar`] over the tag names of any
+    /// Poolside-layout format (Hy4 namespaces them and adds an envelope).
+    pub fn compile_poolside_family_tool_grammar(
+        &mut self,
+        tools: &[ToolDefinition],
+        use_triggers: bool,
+        tags: &PoolsideTags,
+        value_close: &str,
+    ) -> Result<CompiledGrammar, GrammarError> {
         if !use_triggers {
-            match self.compile_poolside_v1_grammar(tools, false, value_close, true) {
+            match self.compile_poolside_v1_grammar(tools, false, tags, value_close, true) {
                 Err(GrammarError::NoTools) => return Err(GrammarError::NoTools),
                 Err(error) => tracing::warn!(
                     "Poolside closed argument values did not compile ({error}); \
@@ -720,13 +738,14 @@ impl GrammarEngine {
                 compiled => return compiled,
             }
         }
-        self.compile_poolside_v1_grammar(tools, use_triggers, value_close, false)
+        self.compile_poolside_v1_grammar(tools, use_triggers, tags, value_close, false)
     }
 
     fn compile_poolside_v1_grammar(
         &mut self,
         tools: &[ToolDefinition],
         use_triggers: bool,
+        tags: &PoolsideTags,
         value_close: &str,
         closed_values: bool,
     ) -> Result<CompiledGrammar, GrammarError> {
@@ -735,9 +754,19 @@ impl GrammarEngine {
         }
 
         let separator = self.poolside_tag_separator;
-        let key_value_boundary =
-            serde_json::Value::from(format!("</arg_key>{separator}<arg_value>"));
-        let next_key = serde_json::Value::from(format!("{separator}<arg_key>"));
+        let key_to_value = tags.key_to_value(separator);
+        // EBNF string literals take JSON escapes: a `\n` tag separator must
+        // reach the lexer escaped, not as a raw line break inside the rule.
+        let key_to_value_lit =
+            serde_json::to_string(&key_to_value).unwrap_or_else(|_| "\"\"".into());
+        let next_key_lit = serde_json::to_string(&format!("{separator}<{}>", tags.key))
+            .unwrap_or_else(|_| "\"\"".into());
+        let (call_open, call_close) = if use_triggers {
+            (format!("<{}>", tags.call), format!("</{}>", tags.call))
+        } else {
+            tags.forced_frame()
+        };
+        let key = tags.key;
         let mut tag_entries = Vec::with_capacity(tools.len());
         for tool in tools {
             let name = &tool.function.name;
@@ -780,13 +809,13 @@ impl GrammarEngine {
                     super::poolside_values::closed_pair_rules(
                         &schema,
                         names,
+                        &key_to_value,
                         value_close,
-                        &key_value_boundary,
                     )
                 })
                 .unwrap_or_else(|| {
                     format!(
-                        "pair_body ::= paramname {key_value_boundary} value \"{value_close}\"\n\
+                        "pair_body ::= paramname {key_to_value_lit} value \"{value_close}\"\n\
                          {paramname_rule}"
                     )
                 });
@@ -795,8 +824,8 @@ impl GrammarEngine {
             } else {
                 let body_ebnf = format!(
                     "root ::= first_pair pair*\n\
-                     first_pair ::= \"arg_key>\" pair_body\n\
-                     pair ::= {next_key} pair_body\n\
+                     first_pair ::= \"{key}>\" pair_body\n\
+                     pair ::= {next_key_lit} pair_body\n\
                      {pair_rules}\n\
                      value ::= value_part*\n\
                      value_part ::= {value_ladder}"
@@ -808,14 +837,12 @@ impl GrammarEngine {
             // The first `<` is consumed here; the grammar's first pair starts
             // at `arg_key>`, while the zero-argument end consumes `tool_call>`.
             let (begin, end) = if has_no_parameters {
-                (
-                    format!("<tool_call>{name}{separator}</"),
-                    "tool_call>".to_string(),
-                )
+                let end = call_close.strip_prefix("</").unwrap_or(&call_close);
+                (format!("{call_open}{name}{separator}</"), end.to_string())
             } else {
                 (
-                    format!("<tool_call>{name}{separator}<"),
-                    format!("{separator}</tool_call>"),
+                    format!("{call_open}{name}{separator}<"),
+                    format!("{separator}{call_close}"),
                 )
             };
             tag_entries.push(serde_json::json!({
@@ -830,10 +857,21 @@ impl GrammarEngine {
             return Err(GrammarError::NoTools);
         }
 
-        // In automatic mode, wait until the registered tool name follows
-        // the opener. This keeps a quoted/code literal `<tool_call>` in free
-        // text while still engaging the grammar before the first argument.
-        let triggers = if use_triggers {
+        // In automatic mode, Poolside v1 waits until the registered tool name
+        // follows `<tool_call>` so a quoted/code literal `<tool_call>` can stay
+        // in free text. Formats with dedicated atomic call/key tokens (HY4's
+        // `<tool_call:opensource>` and `<arg_key:opensource>`) instead trigger
+        // on the shared `<{call}>` opener: a per-tool trigger ending in `<`
+        // (`<tool_call:opensource>{name}<`) keeps xgrammar inside `TagDispatch`
+        // across the opening `<` of `<arg_key:opensource>`, which splits the
+        // atomic `<arg_key:opensource>` token across the dispatch-to-tag
+        // boundary and causes xgrammar to reject token 120040 (`<arg_key:opensource>`).
+        // Keeping `begin` as `<{call}>{name}<` (or `</` for parameterless tools)
+        // under the shared `<{call}>` trigger lets xgrammar dispatch on the
+        // opener, constrain the tool name immediately, and inline `<` +
+        // `arg_key:opensource>` inside the tag rule so the atomic token is
+        // admitted.
+        let triggers = if use_triggers && !tags.atomic_call_marker {
             let mut seen = HashMap::<String, bool>::new();
             tag_entries
                 .iter()
@@ -842,7 +880,7 @@ impl GrammarEngine {
                 .filter(|trigger| seen.insert(trigger.clone(), true).is_none())
                 .collect::<Vec<_>>()
         } else {
-            vec!["<tool_call>".to_string()]
+            vec![call_open]
         };
 
         self.compile_structural_tag_raw(&triggers, &tag_entries, !use_triggers, !use_triggers)

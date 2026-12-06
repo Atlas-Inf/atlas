@@ -959,6 +959,7 @@ pub(crate) mod layer_attention;
 mod markov_slots;
 use markov_slots::{MARKOV_BAN_DEPTH_OFFSET, MARKOV_PREV_BYTES};
 mod head_twins;
+mod nvfp4_t;
 mod twins;
 pub use twins::{ConvTwinKind, DflashTwins, LayerMxfp8};
 

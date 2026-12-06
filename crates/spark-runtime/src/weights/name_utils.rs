@@ -54,6 +54,9 @@ pub(crate) fn keeps_raw_f16(name: &str) -> bool {
 ///   - Qwen's `ngram_embedding.weight_scale` (one BF16 scalar)
 ///   - Qwen's `ngram_heads_offsets` / `ngram_heads_vocab_sizes` (I64, 16 each)
 pub fn is_ngram_table(name: &str) -> bool {
+    if name.contains(".engram_layer.multi_head_embedding.embedding.") {
+        return name.ends_with(".weight") || name.ends_with(".weight_scale_inv");
+    }
     if name.contains("ngram_embeddings.embedders.") || name.contains("ngram_embedding.shard_") {
         return name.ends_with(".weight")
             || (name.contains("ngram_embedding.shard_") && name.ends_with(".weight_scale"))
@@ -223,5 +226,15 @@ mod from_str_tests {
             let want = bf16::from_f32(f16::from_f32(*v).to_f32());
             assert_eq!(got, want, "value {v}");
         }
+    }
+
+    #[test]
+    fn hy4_engram_tables_and_row_scales_are_deferred() {
+        let base = "model.layers.1.engram_layer.multi_head_embedding.embedding";
+        assert!(crate::weights::is_ngram_table(&format!("{base}.weight")));
+        assert!(crate::weights::is_ngram_table(&format!(
+            "{base}.weight_scale_inv"
+        )));
+        assert!(!crate::weights::is_ngram_table(&format!("{base}.bias")));
     }
 }

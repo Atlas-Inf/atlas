@@ -205,6 +205,10 @@ pub(crate) fn load_weight_store(
         }
     } else {
         anyhow::ensure!(
+            config.model_type != "hy_v4_flash",
+            "Hy4 requires fast loading to read only TP-local Engram table rows"
+        );
+        anyhow::ensure!(
             !config.expert_tp,
             "ATLAS_GLM_EXPERT_TP=1 needs the fast weight loader (ATLAS_FAST_LOAD)"
         );
