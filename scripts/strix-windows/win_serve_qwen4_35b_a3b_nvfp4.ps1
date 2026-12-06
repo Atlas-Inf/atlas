@@ -116,7 +116,7 @@ if (-not $env:ATLAS_HIP_MOE_GROUPED_MIN_TOKENS) { $env:ATLAS_HIP_MOE_GROUPED_MIN
 if (-not $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB) {
     try {
         $ramGb = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
-        if ($ramGb -gt 0 -and $ramGb -lt 96) { $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB = '16384' }
+        if ($ramGb -gt 0 -and $ramGb -lt 96) { $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB = '20480' }
     } catch {}
 }
 if (-not $env:ATLAS_GEMV_VL2) { $env:ATLAS_GEMV_VL2 = '0' }

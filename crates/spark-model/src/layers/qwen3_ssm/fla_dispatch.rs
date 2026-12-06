@@ -109,4 +109,153 @@ impl Qwen3SsmLayer {
         )?;
         Ok(true)
     }
+
+    /// Single-launch register-resident fused GDN prefill (`l2_norm` + GDN +
+    /// `gated_rms_norm`) followed by `out_proj` on native HIP (`gfx1151`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_prefill_gdn_regfused_hip(
+        &self,
+        segs: &mut [(usize, usize, &mut dyn LayerState)],
+        bufs: [DevicePtr; 4], // [conv_out, deinterleaved, gates, gdn_out]
+        num_tokens: usize,
+        midcap_idx: Option<usize>,
+        ssm_layer_idx: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<Option<DevicePtr>> {
+        let [conv_out_buf, deinterleaved, gates_buf, gdn_out_buf] = bufs;
+        let (nk, kd) = (ctx.config.linear_num_key_heads, ctx.config.linear_key_head_dim);
+        let (nv, vd) = (ctx.config.linear_num_value_heads, ctx.config.linear_value_head_dim);
+        let conv_dim = nk * kd * 2 + nv * vd;
+        let qkvz_size = ctx.config.ssm_qkvz_size();
+        let gate_stride = nv * 2;
+        let eps = ctx.config.rms_norm_eps as f32;
+        if !cfg!(atlas_hip)
+            || kd != 128
+            || vd != 128
+            || nk == 0
+            || !nv.is_multiple_of(nk)
+            || std::env::var("ATLAS_GDN_FLA_GFX").ok().as_deref() == Some("0")
+        {
+            return Ok(None);
+        }
+        let k_fused = crate::layers::try_shipped_kernel(
+            ctx.gpu,
+            "gated_delta_rule_regresident",
+            "gated_delta_rule_prefill_regfused",
+        );
+        if k_fused.0 == 0 {
+            return Ok(None);
+        }
+        let sigmoid_gate = match ctx.config.output_gate_type.as_str() {
+            "sigmoid" => 1u32,
+            "silu" | "swish" => 0u32,
+            _ => return Ok(None),
+        };
+        if ctx.stats.once("log:gdn_regfused_hip") {
+            tracing::info!(
+                "GDN prefill: fused register-resident path ACTIVE (strix-hip: l2_norm + reg-GDN + gated_rms_norm)"
+            );
+        }
+
+        let bf16 = 2usize;
+        let fp32 = 4usize;
+        let key_dim = nk * kd;
+        let value_dim = nv * vd;
+        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
+        let launch_span = |h_state: DevicePtr, start: usize, len: u32| -> Result<()> {
+            if len == 0 {
+                return Ok(());
+            }
+            spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k_fused)
+                .grid([nv as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(h_state)
+                .arg_ptr(conv_out_buf.offset(start * conv_dim * bf16))
+                .arg_ptr(z_base.offset(start * qkvz_size * bf16))
+                .arg_ptr(gates_buf.offset(start * gate_stride * fp32))
+                .arg_ptr(self.ssm.norm.weight)
+                .arg_ptr(gdn_out_buf.offset(start * value_dim * bf16))
+                .arg_u32(len)
+                .arg_u32(nk as u32)
+                .arg_u32(nv as u32)
+                .arg_u32(conv_dim as u32)
+                .arg_u32(qkvz_size as u32)
+                .arg_u32(gate_stride as u32)
+                .arg_f32(1e-6)
+                .arg_f32(eps)
+                .arg_u32(sigmoid_gate)
+                .launch(stream)
+        };
+
+        let mut prof_t = if ctx.profile {
+            ctx.gpu.synchronize(stream)?;
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        if segs.len() == 1
+            && let (Some(cap), Some(idx)) = (ctx.midchunk_capture.as_ref(), midcap_idx)
+            && cap.cap_local > 0
+            && cap.cap_local < num_tokens
+        {
+            let ssm_state = super::trait_prefill_multi::ssm_state_of(&mut *segs[0].2)?;
+            let mut start = 0usize;
+            if let Some(ce) = cap.cap_local_early {
+                launch_span(ssm_state.h_state, 0, ce as u32)?;
+                ctx.gpu.copy_d2d_async(
+                    ssm_state.h_state,
+                    cap.h_dsts_early[idx],
+                    cap.h_bytes,
+                    stream,
+                )?;
+                start = ce;
+            }
+            launch_span(ssm_state.h_state, start, (cap.cap_local - start) as u32)?;
+            ctx.gpu
+                .copy_d2d_async(ssm_state.h_state, cap.h_dsts[idx], cap.h_bytes, stream)?;
+            launch_span(
+                ssm_state.h_state,
+                cap.cap_local,
+                (num_tokens - cap.cap_local) as u32,
+            )?;
+        } else {
+            for (row0, rows, state) in segs.iter_mut() {
+                let ssm_state = super::trait_prefill_multi::ssm_state_of(&mut **state)?;
+                launch_span(ssm_state.h_state, *row0, *rows as u32)?;
+            }
+        }
+        if let Some(t0) = prof_t.take() {
+            ctx.gpu.synchronize(stream)?;
+            tracing::info!(
+                "  SSM prefill [gdn_regfused] N={}: {}us",
+                num_tokens,
+                t0.elapsed().as_micros()
+            );
+            prof_t = Some(std::time::Instant::now());
+        }
+
+        let out_proj_buf = ctx.buffers.moe_output();
+        self.prefill_block_out_proj(
+            gdn_out_buf,
+            out_proj_buf,
+            num_tokens,
+            value_dim,
+            ctx.config.hidden_size,
+            num_tokens as u32,
+            ssm_layer_idx,
+            bf16,
+            ctx,
+            stream,
+        )?;
+        if let Some(t0) = prof_t {
+            ctx.gpu.synchronize(stream)?;
+            tracing::info!(
+                "  SSM prefill [out_proj] N={}: {}us",
+                num_tokens,
+                t0.elapsed().as_micros()
+            );
+        }
+        Ok(Some(out_proj_buf))
+    }
 }

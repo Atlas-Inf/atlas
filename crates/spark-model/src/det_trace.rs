@@ -374,6 +374,12 @@ pub fn on_stream(gpu: &dyn GpuBackend, stream: u64) -> Taps<'_> {
 }
 
 impl Taps<'_> {
+    /// Whether det-trace is live (`ATLAS_GLM_DET_TRACE`), so a dispatch can
+    /// keep the instrumented path under a trace.
+    pub fn active(&self) -> bool {
+        on()
+    }
+
     /// Hash `rows.1` rows of `row_bytes` bytes at `ptr` (chunk rows from
     /// `rows.0`) as `stage` of the current chunk and layer. Does nothing
     /// outside a traced chunk, so the verify and decode callers of shared

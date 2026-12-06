@@ -72,7 +72,7 @@ if [ "$IS_QWEN4_35B" = 1 ]; then
   if [ -z "${ATLAS_MOE_TRANSPOSE_SAFETY_MB:-}" ] && [ -r /proc/meminfo ]; then
     _mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
     if [ "${_mem_kb:-0}" -gt 0 ] && [ "$_mem_kb" -lt 100663296 ]; then
-      export ATLAS_MOE_TRANSPOSE_SAFETY_MB=16384
+      export ATLAS_MOE_TRANSPOSE_SAFETY_MB=20480
     fi
   fi
   SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-2048}"
