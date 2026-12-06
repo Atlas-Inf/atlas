@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::SamplingParams;
 use super::sample_impl::{
-    argmax_first_wins_f32, argmax_last_wins_f32, sample_with_params_history,
-    sample_with_params_seeded,
+    argmax_last_wins_f32, sample_with_params_history, sample_with_params_seeded,
 };
+use super::{SamplingParams, argmax_first_wins_f32};
 
 #[test]
 fn top_n_sigma_with_masked_logits_full_row() {
