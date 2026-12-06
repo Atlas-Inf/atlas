@@ -165,10 +165,12 @@ pub(super) fn hc_pre_split(
     // and to fill the part after grid.x shrinks by HC_TT. At or below HC_TT the
     // tile degenerates to one token per block while still paying
     // hc_dim/HC_CH rounds of barriers, which is the decode regression measured
-    // above -- so the single-pass kernel keeps those shapes. Strix once cut over
-    // at T=5 (42932386097); after #373 single-pass wins at every decode width
-    // (43868021041, bit-identical: T=5 59.6 vs 163.2 us, T=8 76.3 vs 183.7).
-    if num_tokens > HC_TT {
+    // above -- so the single-pass kernel keeps those shapes (after #373 it wins
+    // at every decode width on Strix: 43868021041). Unless hc_dim > 12K puts
+    // the staged row over the 48 KB block limit, in which case the tiled kernel
+    // (bitwise identical, 16 KB tiles) is the only arm that can run.
+    let hc_smem = hc_dim as usize * 4;
+    if num_tokens > HC_TT || hc_smem > HC_SMEM_MAX {
         let smem = HC_TT as usize * HC_CH * 4;
         anyhow::ensure!(
             smem <= HC_SMEM_MAX,
@@ -193,7 +195,6 @@ pub(super) fn hc_pre_split(
             .arg_u32(num_tokens)
             .launch(stream)?;
     } else {
-        let hc_smem = hc_dim as usize * 4;
         anyhow::ensure!(
             hc_smem <= HC_SMEM_MAX,
             "hc_pre_down: normed row is {} B of shared, over the {} B limit (hc_dim={}).",

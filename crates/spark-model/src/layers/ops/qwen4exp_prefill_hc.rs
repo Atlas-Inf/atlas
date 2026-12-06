@@ -146,8 +146,8 @@ const HC_FAST_MIN_T: u32 = 1024;
 
 /// The fast arm for this call, when requested and the shape fits the
 /// kernels: at least [`HC_FAST_MIN_T`] tokens, four streams, `hidden` a
-/// multiple of 32 and at most 4096 (the seam keeps four columns per thread of
-/// a 1024-thread block), `rank` a multiple of 32.
+/// multiple of 32 and at most 5120 (the seam keeps five columns per thread of
+/// a 1024-thread block, `QHC_PS_DPT = 5`), `rank` a multiple of 32.
 pub(super) fn prefill_arm(
     gpu: &dyn GpuBackend,
     w: &HcLowRank,
@@ -162,7 +162,7 @@ pub(super) fn prefill_arm(
         || num_tokens < HC_FAST_MIN_T
         || hc_mult != 4
         || !hidden.is_multiple_of(HUM_BD)
-        || hidden > 4096
+        || hidden > 5120
         || w.rank == 0
         || !w.rank.is_multiple_of(HUM_BK)
     {
