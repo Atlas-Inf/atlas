@@ -40,6 +40,7 @@ Atlas is an open source, pure Rust local AI inference engine built to run unifor
 - **Uniform Across NVIDIA and AMD**: One pure Rust engine and shared kernel codebase across DGX Spark and Strix Halo. Published in [MLPerf Inference v6.1](https://mlcommons.org/2026/09/chairs-mlperf-inference-v6-1/) at **20.10 tok/s** on DGX Spark and **19.63 tok/s** on AMD Strix Halo across 1,007 agentic turns (97.7% cross-silicon parity).
 - **Zero Dependencies**: Kernels ship precompiled inside the binary. No Python, no PyTorch, no Conda, no `nvcc`, and no 10-minute `torch.compile` warmup.
 - **One Command to Serve**: Launch any verified recipe with `sparkrun run @atlas/<recipe>` or run the one-line quickstart script.
+- **Qwen4-35B-A3B on AMD Strix Halo (Linux & Windows 11)**: Native HIP `gfx1151` serving of unmodified `RadixArk/Qwen4-35B-A3B-NVFP4` with **88.0 tok/s** thinking-on decode (DFlash2 γ=8, 2.13× `llama.cpp`), **1,871 / 1,738 tok/s** cold prefill (7.4K / 29.4K, up to 1.88× `llama.cpp`), **+10.9% E2E** on 168-turn `AA-AgentPerf-Local`, and **85.33 / 83.89** BFCL ST-995.
 - **Qwen3.8 Flagships**: Qwen3.8-27B at **23.59 tok/s** single-stream with MTP on one GB10, and Qwen3.8-Flash-Next (~180B MoE) streaming off NVMe inside ~90 GB VRAM or at **83.6 tok/s** across 2× GB10.
 - **Inkling 2 Mini on Both Vendors**: Thinking Machines' looped MoE runs at **61 prose / 83 code tok/s** (120 tok/s at C8) on one GB10 with DFlash2, and **43 tok/s** single-stream (89 tok/s at C8) natively on AMD Strix Halo.
 - **Nemotron 3.5 + Speculative Drafters**: Hybrid Mamba-2 SSM + MoE with DSpark on Lightning 30B and LiLiCorr on Super-VL 120B across GB10 and Strix Halo.
@@ -75,6 +76,7 @@ Decode tok/s on one GB10 unless the row says otherwise. Rows were measured at di
 
 | Model | HuggingFace ID | Params / active | Architecture | Recipe | tok/s |
 |---|---|---|---:|---|---:|
+| **Qwen4-35B-A3B flagship** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | GDN + QSA sparse attn + mHC + 256-expert MoE + PLE, MTP / DFlash2 | `./serve-amd.sh` / `.\serve-amd.ps1 -Model qwen4-35b-a3b` | **88.0** think-on (DFlash2), **1,871** prefill (Strix Halo) |
 | **Qwen3.8-27B flagship** | `nvidia/Qwen3.8-27B-NVFP4` | 27B dense | GDN + attention hybrid, MTP | `@atlas/qwen3.8-27b-nvfp4` | 23.59 |
 | **Qwen3.8-Flash-Next (FP4-Local)** | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | ~180B MoE | GDN + attention + MoE, PLE resident | `@atlas/qwen3.8-flash-next-fp4-local-tp2` | 83.6 (2× GB10) |
 | **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | Looped MoE (3× core), vision, DFlash2 | `@atlas/inkling-2-mini-spark` (or `-strict`) | 61 prose / 83 code; 43 on Strix Halo |
@@ -142,9 +144,9 @@ sparkrun run @atlas/nemotron-3.5-lightning-30b-a3b-nvfp4-dspark --hosts localhos
 
 ### 2. AMD Strix Halo (gfx1151) on Linux and Windows
 
-Strix Halo is a unified-memory APU, so the validated path is the native binary built against ROCm with no container. Both legs merged into main via [PR #8](https://github.com/Atlas-Inf/atlas/pull/8) (Linux), [PR #9](https://github.com/Atlas-Inf/atlas/pull/9) (Windows), and [PR #403](https://github.com/Atlas-Inf/atlas/pull/403) (Inkling 2 Mini).
+Strix Halo is a unified-memory APU, so the validated path is the native HIP binary built against ROCm with no container. Works out of the box on **128 GB** and **64 GB** Strix Halo systems (on `<96 GiB` hosts, the launchers automatically switch MoE weights to the memory-neutral `UNIFIED` layout so Qwen4-35B-A3B fits cleanly inside 60 GB GTT with ~24 GB free for KV cache and DFlash2). Qwen4-35B-A3B landed via [PR #458](https://github.com/Atlas-Inf/atlas/pull/458), [PR #459](https://github.com/Atlas-Inf/atlas/pull/459), [PR #484](https://github.com/Atlas-Inf/atlas/pull/484), and [PR #488](https://github.com/Atlas-Inf/atlas/pull/488).
 
-**Linux** (Ubuntu 24.04, verified on ROCm 7.13 and 10)
+**Linux** (Ubuntu 24.04, verified on ROCm 7.13 and 10, 64 GB and 128 GB Strix Halo)
 
 ```bash
 git clone https://github.com/Atlas-Inf/atlas.git
@@ -156,21 +158,27 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 sudo apt install rocm-hip-dev
 
-./build-amd.sh                              # strix-hip backend, all targets, needs ROCm + cargo
-./serve-amd.sh                              # nvidia/Qwen3.8-27B-NVFP4, validated config
-./serve-amd.sh unsloth/Qwen3.8-27B-NVFP4    # or the preservation checkpoint
+./build-amd.sh                                       # strix-hip backend, all targets, needs ROCm + cargo
 
-# Inkling 2 Mini on Strix Halo (43 tok/s single-stream, 89 tok/s at C8, ST-995 79.3)
-MODE=spark scripts/serve-inkling2-strix-linux.sh
+# Qwen4-35B-A3B (unmodified NVFP4 checkpoint, 40K ctx default, strict kernel audit)
+./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # Native MTP K=2 (default — best for AA-AgentPerf & general use)
+DFLASH=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4 # DFlash2 γ=8 (auto-resolves RadixArk/Qwen4-35B-A3B-Dflash2)
+
+# Other Strix Halo models (same binary):
+# ./serve-amd.sh                                     # nvidia/Qwen3.8-27B-NVFP4
+# MODE=spark scripts/serve-inkling2-strix-linux.sh   # Inkling 2 Mini (43 tok/s C1, 89 tok/s C8, ST-995 79.3)
 ```
 
-`./build-amd.sh` preflights hipcc, the HIP headers, and cargo and reports what is missing instead of failing 120 kernel compiles in (a hipcc with no dev headers dies with `'hip/hip_runtime.h' file not found`). If ROCm lives outside `/opt/rocm`, point `ATLAS_HIPCC` and `ATLAS_ROCM_HOME` at it.
+`./build-amd.sh` preflights `hipcc`, the HIP headers, and `cargo` and reports what is missing instead of failing 120 kernel compiles in. If ROCm lives outside `/opt/rocm`, point `ATLAS_HIPCC` and `ATLAS_ROCM_HOME` at it. `serve-amd.sh` defaults to port `8081` (override with `PORT=8097`), `MAX_SEQ_LEN=40960`, `LM_HEAD=bf16`, and `THINKING=off|on` (`NUM_DRAFTS=0` disables speculation).
 
-Defaults are the validated config: K=4 MTP speculative, the W4A8 DP4A decode arm, BF16 KV. `NUM_DRAFTS=0` disables speculation, `LM_HEAD=bf16` switches for the unsloth checkpoint's per-row-FP8 lm_head, and `ATLAS_W4A16_DP4A=0` opts out of DP4A. The `ATLAS_FP8_DEQUANT_*` and `ATLAS_GDN_BF16_WEIGHTS` exports are baked in and required for unsloth.
+Measured on AMD DevLab Strix Halo (`gfx1151`, ROCm Linux, same-box head-to-head against `llama.cpp` `UD-Q4_K_XL` GGUF, unmodified NVFP4 checkpoint, zero env overrides):
+- **Thinking-on reasoning (512 tok)**: **88.0 tok/s** with DFlash2 γ=8 vs 41.3 tok/s `llama.cpp` (**2.13×**), **55.6 tok/s** code (61.7 peak) ([DevLab H2H run `47542811625`](https://github.com/Atlas-Inf/atlas/actions/runs/47542811625))
+- **Cold prefill**: **1,871 tok/s** at 7.4K (`3.95 s`, **1.71×** `llama.cpp`) and **1,738 tok/s** at 29.4K (`16.93 s`, **1.88×** `llama.cpp`, 14.8 s faster) ([run `47542811625`](https://github.com/Atlas-Inf/atlas/actions/runs/47542811625))
+- **AA-AgentPerf-Local (168 multi-turn agentic turns)**: **31.22 E2E / 38.31 output tok/s** (`989.7 s` wall vs `1,097.2 s`, **+10.9% E2E**, **1.57×** lower P95 TTFT `3.09 s` vs `4.83 s`, 93.2% Marconi SSM cache hit rate, 0 failed turns) ([DevLab run `47584855156`](https://github.com/Atlas-Inf/atlas/actions/runs/47584855156))
+- **Accuracy & fidelity**: Golden BFCL ST-995 (`n=995`, temp 0, seed 42, 0 errors): **85.33 overall / 83.89 normalized** with DFlash2 ([run `47542820161`](https://github.com/Atlas-Inf/atlas/actions/runs/47542820161)) and **85.23 / 82.81** with MTP ([run `47542817202`](https://github.com/Atlas-Inf/atlas/actions/runs/47542817202)); exact KL gate `mean_KL=0.0046` ([run `47542814391`](https://github.com/Atlas-Inf/atlas/actions/runs/47542814391)); 21K 3-needle recall `3/3` in `13.00 s`.
+- **64 GB Strix Halo (60 GB GTT)**: verified end-to-end with zero overrides (`UNIFIED` MoE layout at `36.6 GB` Atlas-own, 40K ctx OOTB, **1,487 tok/s** 7.4K cold prefill, tool calls passing).
 
-Measured on a Ryzen AI Max+ 395 with Radeon 8060S under ROCm 7.13 at ~60 GB GTT: **28.3 to 28.6 tok/s** K=4 decode on Qwen3.8-27B, 13.3 to 13.6 tok/s at 30k context, and **83.02 / 80.41** on the 995-row bfcl-subset golden draw, matching the NVIDIA shipped reference (83.22 / 79.02). Inkling 2 Mini hits **43 tok/s** single-stream and **89 tok/s** at 8 concurrent (`MODE=strict` serves stock weights). Details in [`BENCH.toml`](kernels/strix-hip/qwen3.8-27b/BENCH.toml) and [`amd-strix-halo-scale.md`](docs/porting/amd-strix-halo-scale.md).
-
-**Windows** (native HIP on Windows 11, no WSL, no container. `spark.exe` is MSVC-built and reaches the GPU through a CUDA to HIP shim over ROCm 10 / TheRock)
+**Windows** (native HIP on Windows 11, no WSL, no container. `spark.exe` is MSVC-built and reaches the GPU through a CUDA-to-HIP shim over ROCm 10 / TheRock)
 
 ```powershell
 git clone https://github.com/Atlas-Inf/atlas.git
@@ -178,32 +186,39 @@ cd atlas
 
 # Prerequisites: Rust via rustup (rust-toolchain.toml pins the version;
 # do not use the Store/other distro rust), MSVC Desktop C++, and the
-# ROCm SDK with HIP_PATH set
+# ROCm SDK (TheRock 10.0.0) with HIP_PATH set
 winget install Rustlang.Rustup   # or https://rustup.rs
 
-hf download nvidia/Qwen3.8-27B-NVFP4 `
-  --local-dir "$env:USERPROFILE\models\nvidia-Qwen3.8-27B-NVFP4"
+# Download Qwen4-35B-A3B NVFP4 (and optionally its DFlash2 drafter)
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 `
+  --local-dir "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4"
+# Optional, for -Spec dflash2:
+# hf download RadixArk/Qwen4-35B-A3B-Dflash2 `
+#   --local-dir "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-Dflash2"
 
 # Build from PowerShell, not Git Bash (bash puts coreutils link.exe ahead
 # of MSVC's). Needs MSVC Desktop C++, the ROCm SDK (HIP_PATH), and cargo.
 .\build-amd.ps1
 
-# Serve the fingerprinted fp8d recipe (native FP8 GDN, K=4 MTP, BF16 KV and lm_head).
+# Serve Qwen4-35B-A3B on :8097 (strict kernel audit, 0 unresolved lookups).
 # Preflight hard-fails on non-gfx1151 GPUs.
-.\serve-amd.ps1                              # Qwen3.8 27B + MTP (default)
-# .\serve-amd.ps1 -Spec dflash2              # 27B + DFlash2 (also needs incoai/Qwen3.8-27B-DFlash2)
-# .\serve-amd.ps1 -Model qwen3.8-flash-next  # Flash-Next + MTP (needs VGM 32 GB)
+.\serve-amd.ps1 -Model qwen4-35b-a3b                  # Qwen4-35B-A3B + MTP K=2
+.\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2    # Qwen4-35B-A3B + DFlash2 γ=8
+
+# Other Strix Halo models (same binary):
+# .\serve-amd.ps1                                     # Qwen3.8-27B + MTP
+# .\serve-amd.ps1 -Model qwen3.8-flash-next           # Flash-Next + MTP (needs VGM 32 GB)
 ```
 
-`.\build-amd.ps1` compiles every strix-hip target once; `serve-amd.ps1` picks the model and speculation mode (`-Model qwen3.8-flash-next -Spec dflash2` is rejected since no Flash-Next drafter exists). Add `-Thinking off|on` to pin `--disable-thinking` or make thinking the server default (issue #146; Linux twin: `THINKING=off|on` on `serve-amd.sh`).
+`.\build-amd.ps1` compiles every `strix-hip` target once; `serve-amd.ps1` selects the model and speculation mode (`-Model qwen4-35b-a3b` supports both `-Spec mtp` and `-Spec dflash2`, defaults to port `8097` and 40K context, and auto-enables the memory-neutral `UNIFIED` MoE layout on `<96 GiB` machines). Add `-Thinking off|on` to pin `--disable-thinking` or make thinking the server default (`THINKING=off|on` on Linux).
 
-Prebuilt instead? Unzip `spark-windows-x86_64-amd-hip` keeping every DLL beside `spark.exe`, set `$env:ATLAS_BIN` to it, and run `.\serve-amd.ps1`. That skips the toolchain check and the build; the prebuilt zip is built with every target too (`.github/release-matrix.json` row `windows-x86_64-amd-hip` has `target_model: "*"`), so the same `-Model`/`-Spec` options apply. The script runs a detached smoke probe (`first_run_smoke.log`), and the 64K-context record config is [`win_serve_qwen38_nvfp4.ps1`](scripts/strix-windows/win_serve_qwen38_nvfp4.ps1).
+Prebuilt instead? Unzip `spark-windows-x86_64-amd-hip` keeping every DLL beside `spark.exe`, set `$env:ATLAS_BIN` to it, and run `.\serve-amd.ps1 -Model qwen4-35b-a3b`. The recipe lives in [`win_serve_qwen4_35b_a3b_nvfp4.ps1`](scripts/strix-windows/win_serve_qwen4_35b_a3b_nvfp4.ps1).
 
-Measured on a Framework Desktop (Ryzen AI Max+ 395, Radeon 8060S, Windows 11, ROCm 10.0.0 TheRock, Adrenalin 32.0.31041.1004): **83.32 / 78.70** on the bfcl-subset golden draw with zero faults in 3.6 hours, and **17.25 tok/s** decode with MTP engaged at p1 0.834. Provenance in [`BENCH.toml`](kernels/strix-hip/qwen3.8-27b/BENCH.toml) and [`STRIX_WINDOWS_HIP.md`](docs/porting/STRIX_WINDOWS_HIP.md).
+Measured natively on Windows 11 (Ryzen AI Max+ 395, Radeon 8060S, ROCm 10.0.0 TheRock, Adrenalin 32.0.31041.1004, fresh clone of `main`, zero env overrides): **1,859 tok/s** 7K cold prefill (`3.80 s`), **69.3 tok/s** code decode, **62.1 tok/s** thinking-on decode (`-Spec dflash2`), tool calling verified, and **0** unresolved kernel lookups across 126 compiled HIP modules. Qwen3.8-27B Windows provenance lives in [`BENCH.toml`](kernels/strix-hip/qwen3.8-27b/BENCH.toml) and [`STRIX_WINDOWS_HIP.md`](docs/porting/STRIX_WINDOWS_HIP.md).
 
 ### Hitting the Endpoint
 
-Atlas speaks OpenAI, Anthropic, and Responses APIs on the same port. `curl`, the OpenAI SDK, Open WebUI, opencode, Cline, and Claude Code all work when pointed at the served port. `sparkrun` recipes default to 8888 and the AMD scripts default to 8081.
+Atlas speaks OpenAI, Anthropic, and Responses APIs on the same port. `curl`, the OpenAI SDK, Open WebUI, opencode, Cline, and Claude Code all work when pointed at the served port. `sparkrun` recipes default to 8888, Linux `./serve-amd.sh` defaults to 8081, and Windows `.\serve-amd.ps1 -Model qwen4-35b-a3b` defaults to 8097.
 
 ```bash
 curl http://localhost:8888/v1/chat/completions \
