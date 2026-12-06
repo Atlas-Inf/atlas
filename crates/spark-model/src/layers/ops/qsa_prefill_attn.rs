@@ -129,26 +129,23 @@ pub fn qsa_prefill_attn_tc3(
 /// Score-tile dimensions of [`qsa_score_rows_tc`]; must match `QSC_BM` /
 /// `QSC_BN` in `qsa_score_tc.cu`.
 pub const QSC_BM: u32 = 16;
-pub const QSC_BN: u32 = 32;
+pub const QSC_BN: u32 = if cfg!(atlas_hip) { 64 } else { 32 };
 
 fn qsa_score_rows_tc_smem(n_heads: u32, hd: u32) -> u32 {
     let ldq = hd + 8;
-    (n_heads * QSC_BM * ldq + QSC_BN * ldq) * 2 + n_heads * QSC_BM * QSC_BN * 4
+    if cfg!(atlas_hip) {
+        (QSC_BN + QSC_BM) * ldq * 2
+    } else {
+        (n_heads * QSC_BM * ldq + QSC_BN * ldq) * 2 + n_heads * QSC_BM * QSC_BN * 4
+    }
 }
 
-/// Whether the tensor-core scorer can serve this geometry.
-///
-/// One warp per indexer head, so exactly 4 heads (the block is 128 threads),
-/// and `hd` a multiple of the 16-wide MMA k-step.
+/// Whether the tensor-core scorer can serve this geometry (4 heads, hd%16==0).
 pub fn qsa_score_rows_tc_ok(n_heads: u32, hd: u32) -> bool {
     n_heads == 4 && hd.is_multiple_of(16) && qsa_score_rows_tc_smem(n_heads, hd) <= 96 * 1024
 }
 
-/// Stage 1 on TENSOR CORES. Same scores as [`qsa_score_rows_exact`](super::qsa_score_rows_exact) up to the
-/// MMA's contraction order and a BF16 Q; `block_keys` is already BF16.
-///
-/// NOT bit-identical, so it is gated behind `ATLAS_QSA_SCORE_TC` and needs
-/// `scripts/ppl.py`. TTFT_GAP.md 34 prices the BF16 Q half on its own.
+/// Stage 1 on tensor cores (`qsa_score_rows_tc`).
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_score_rows_tc(
     gpu: &dyn GpuBackend,
