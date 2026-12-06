@@ -63,7 +63,8 @@ impl MoeLayer {
             && self.t_rows_layout_ready(
                 cfg!(atlas_hip),
                 ctx.levers.qwen4exp_exact_verify
-                    || crate::model::qwen4exp_batch_fast::check_requested(),
+                    || (!cfg!(atlas_hip)
+                        && crate::model::qwen4exp_batch_fast::check_requested()),
             )
             && !self.btile_storage.is_published()
             && !self.qwen4exp_fast_t()
