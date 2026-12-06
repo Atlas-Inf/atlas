@@ -24,6 +24,7 @@ const METADATA: &[&str] = &[
     "config.json",
     "params.json",
     "generation_config.json",
+    "hf_quant_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "tokenizer.model",
@@ -31,8 +32,24 @@ const METADATA: &[&str] = &[
     "vocab.json",
     "merges.txt",
     "chat_template.jinja",
+    // Qwen4's checkpoint-native tokenizer/reference encoding. Atlas does not
+    // execute the Python; keeping it with the checkpoint preserves the exact
+    // protocol contract the compatibility tokenizer is measured against.
+    "tiktoken.model",
+    "encoding_qwen4.py",
+    "tokenization_qwen4.py",
+    "qwen4_detector.py",
     "preprocessor_config.json",
     "processor_config.json",
+];
+
+/// Subdirectory tokenizer metadata: Qwen4 ships `tiktoken.model` at the root
+/// and places the HuggingFace compatibility tokenizer + Jinja template under
+/// `tokenizer-compat/`.
+const COMPAT_METADATA: &[&str] = &[
+    "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/tokenizer_config.json",
+    "tokenizer-compat/chat_template.jinja",
 ];
 
 /// Weight formats Atlas cannot load, and directories that duplicate the model.
@@ -83,9 +100,11 @@ pub fn wanted(name: &str) -> bool {
     if !is_contained(name) || is_excluded(name) {
         return false;
     }
-    // Only top-level metadata: a `subfolder/config.json` belongs to a
-    // component the loader resolves separately, if at all.
-    is_weight(name) || (!name.contains('/') && METADATA.contains(&name))
+    // Only top-level metadata (plus Qwen4's `tokenizer-compat/`): any other
+    // `subfolder/config.json` belongs to a component resolved separately.
+    is_weight(name)
+        || (!name.contains('/') && METADATA.contains(&name))
+        || COMPAT_METADATA.contains(&name)
 }
 
 /// The files to fetch, in the order to fetch them.

@@ -43,7 +43,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::hyper_connection_dispatch::HcVariant;
-use super::hyper_connection_lowrank::{HC_DECODE_MAX_T, hc_gemm_disabled, hc_post_lowrank};
+use super::hyper_connection_lowrank::{hc_decode_max_t, hc_gemm_disabled, hc_post_lowrank};
 use super::hyper_connection_lowrank_prefill::{
     HC_PREFILL_SLAB, HcPrefillCall, HcSlabIo, hc_inject, hc_low, hc_pre_gemm, hc_slab_default,
     hc_slab_tail, hc_stage,
@@ -87,7 +87,10 @@ const UP_MIX_VERIFIED_LT: [usize; 2] = [130000, 130101];
 fn up_mix_exact() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
-        if !spark_runtime::cublaslt::available() {
+        // On HIP the fused kernel is the WMMA `hc_up_mix_bf16_nt` port — it
+        // is the path under test (KL + needles + BFCL gate), not a cuBLASLt
+        // comparison.
+        if cfg!(atlas_hip) || !spark_runtime::cublaslt::available() {
             return true;
         }
         let v = spark_runtime::cublaslt::version();
@@ -109,6 +112,7 @@ fn up_mix_exact() -> bool {
 /// with it, or when the build lacks it.
 pub(super) struct HcFastKernels {
     post_stage: KernelHandle,
+    post_stage_inject: KernelHandle,
     up_mix: Option<KernelHandle>,
     up_mix_mx: Option<KernelHandle>,
 }
@@ -165,19 +169,38 @@ pub(super) fn prefill_arm(
         return None;
     }
     let up_mix = crate::layers::try_kernel(gpu, "hyper_connection", "hc_up_mix_bf16_nt");
-    let up_mix_mx = crate::layers::try_kernel(gpu, "hyper_connection", "hc_up_mix_bf16_nt_mx");
-    let exact = up_mix_exact();
+    // The fused up+mix has a WMMA port on HIP; only the MXFP8 twin is still
+    // CUDA-only, so ITS lookup stays gated — no unresolved rows in the
+    // strict boot audit.
+    let up_mix_mx = crate::layers::try_kernel_gated(
+        !cfg!(atlas_hip),
+        gpu,
+        "hyper_connection",
+        "hc_up_mix_bf16_nt_mx",
+    );
+    let post_stage_inject = if std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_FUSE_INJ").as_deref()
+        == Ok("0")
+    {
+        KernelHandle(0)
+    } else {
+        crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", "hc_post_stage_inject_bf16")
+    };
+    // `up_mix_exact` is a cuBLASLt version check for the fused kernel; on
+    // HIP the WMMA port was verified separately (and hipBLASLt isn't the
+    // gated runtime), so the env check has nothing to gate there.
+    let exact = cfg!(atlas_hip) || up_mix.0 == 0 || up_mix_exact();
     let k = HcFastKernels {
         post_stage: crate::layers::try_kernel(gpu, "hyper_connection", "hc_post_stage_bf16"),
-        up_mix: exact.then_some(up_mix),
+        post_stage_inject,
+        up_mix: (exact && up_mix.0 != 0).then_some(up_mix),
         up_mix_mx: (exact && up_mix_mx.0 != 0).then_some(up_mix_mx),
     };
-    if k.post_stage.0 == 0 || up_mix.0 == 0 {
+    if k.post_stage.0 == 0 {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             tracing::warn!(
                 "ATLAS_QWEN4EXP_PREFILL_HC: this build's hyper_connection module has no \
-                 hc_post_stage_bf16 / hc_up_mix_bf16_nt; the default collapse serves"
+                 hc_post_stage_bf16; the default collapse serves"
             )
         });
         return None;
@@ -209,7 +232,7 @@ pub fn hc_post_pre_seam(
     };
     let hc_mult = hc.hc_mult as u32;
     if HcVariant::of(hc) != HcVariant::LowRank
-        || num_tokens <= HC_DECODE_MAX_T
+        || num_tokens <= hc_decode_max_t()
         || scratch.is_null()
         || hc_gemm_disabled()
         || w.inject_w.is_null()
@@ -255,8 +278,30 @@ pub(super) fn hc_slab_fast(
 fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -> Result<()> {
     let gpu = c.gpu;
     let ts = io.ts;
-    // 1. normed (and, folded, the previous sublayer's post into the highway).
+    let fused_inject = io.fold.is_some()
+        && c.inject
+        && k.up_mix.is_some()
+        && k.post_stage_inject.0 != 0
+        && c.hidden == 2048
+        && c.hc_mult == 4
+        && !c.w.inject_w.is_null();
+    // 1. normed (and, folded, the previous sublayer's post into the highway,
+    //    plus fused inject_w dot product into io.inj when available).
     match io.fold {
+        Some(f) if fused_inject => KernelLaunch::new(gpu, k.post_stage_inject)
+            .grid([ts, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(f.block_out)
+            .arg_ptr(io.streams)
+            .arg_ptr(f.inj)
+            .arg_ptr(c.w.norm_w)
+            .arg_ptr(c.w.inject_w)
+            .arg_ptr(c.normed)
+            .arg_ptr(io.inj)
+            .arg_u32(c.hidden)
+            .arg_u32(c.hc_mult)
+            .arg_f32(c.eps)
+            .launch(stream)?,
         Some(f) => KernelLaunch::new(gpu, k.post_stage)
             .grid([ts, 1, 1])
             .block([1024, 1, 1])
@@ -276,12 +321,14 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
     let Some(up_mix) = k.up_mix else {
         return hc_slab_tail(c, io, stream);
     };
-    hc_inject(
-        c,
-        gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
-        ts,
-        stream,
-    )?;
+    if !fused_inject {
+        hc_inject(
+            c,
+            gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
+            ts,
+            stream,
+        )?;
+    }
     // 3. y = mean_s sigmoid(low x up_w) * normed, inj, in one kernel; under
     // ATLAS_QWEN4EXP_PREFILL_W8A8 also y's MXFP8 image (`hc_up_mix_bf16_nt_mx`,
     // the same launch with three more arguments).
@@ -292,7 +339,11 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         .arg_ptr(c.low)
         .arg_ptr(c.up_wt)
         .arg_ptr(c.normed)
-        .arg_ptr(if c.inject { c.inj_pre } else { DevicePtr::NULL })
+        .arg_ptr(if c.inject && !fused_inject {
+            c.inj_pre
+        } else {
+            DevicePtr::NULL
+        })
         .arg_ptr(io.y)
         .arg_ptr(io.inj);
     let launch = match mx {

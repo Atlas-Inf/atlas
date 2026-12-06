@@ -35,6 +35,15 @@
 
 typedef __bf16 v16bf __attribute__((ext_vector_type(16)));
 typedef float  v8f   __attribute__((ext_vector_type(8)));
+#if defined(__SCALE__)
+typedef short atlas_v16i16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f atlas_wmma_bf16_w32(v16bf a, v16bf b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(atlas_v16i16, a), __builtin_bit_cast(atlas_v16i16, b), c);
+}
+#else
+#define atlas_wmma_bf16_w32(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32((a), (b), (c))
+#endif
 
 #define BR 32
 #define BC 32
@@ -213,7 +222,7 @@ extern "C" __global__ void inferspark_prefill(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         b[k] = (__bf16)(float)smem_K[key_row][k_off + k];
-                    acc_s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_s[nt]);
+                    acc_s[nt] = atlas_wmma_bf16_w32(a, b, acc_s[nt]);
                 }
             }
 
@@ -315,7 +324,7 @@ extern "C" __global__ void inferspark_prefill(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         b[k] = (__bf16)(float)smem_V[k_off + k][d_col];
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_bf16_w32(a, b, acc_o[nt]);
                 }
             }
         }
@@ -510,7 +519,7 @@ extern "C" __global__ void inferspark_prefill_64(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         b[k] = (__bf16)(float)smem_K[key_row][k_off + k];
-                    acc_s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_s[nt]);
+                    acc_s[nt] = atlas_wmma_bf16_w32(a, b, acc_s[nt]);
                 }
             }
 
@@ -598,7 +607,7 @@ extern "C" __global__ void inferspark_prefill_64(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         b[k] = (__bf16)(float)smem_V[k_off + k][d_col];
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_bf16_w32(a, b, acc_o[nt]);
                 }
             }
         }

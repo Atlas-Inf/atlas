@@ -124,7 +124,7 @@ fn active(last_use_ms: u64, now_ms: u64, idle_ms: u64) -> bool {
 }
 
 fn run(file: File, blocks: u64, period: Duration, idle: Duration, sh: &Shared) {
-    use std::os::unix::fs::FileExt;
+    use crate::pread::FileExt;
     let mut bounce = AlignedBlock::new();
     // xorshift64: scatter the reads so no device-side cache can absorb them
     // without touching the controller's power state machine.

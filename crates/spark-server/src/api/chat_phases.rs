@@ -15,7 +15,7 @@ use crate::ir::ChatRequest;
 use super::compact::{openai_error_response, openai_error_response_with_param};
 
 /// Validate the input contract on the IR envelope: messages length,
-/// max_tokens > 0, temperature/top_p ranges, tool_choice mode/required
+/// max_tokens > 0, sampling ranges, tool_choice mode/name
 /// compatibility. Returns `Err(Response)` for fail-fast 400 paths so
 /// the caller can `?` directly into a Response.
 #[allow(clippy::result_large_err)]
@@ -56,6 +56,41 @@ pub(super) fn validate_input(req: &ChatRequest) -> Result<(), Response> {
             None,
         ));
     }
+    if let Some(p) = req.sampling.min_p
+        && !(0.0..=1.0).contains(&p)
+    {
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            "min_p must be between 0 and 1".into(),
+            Some("min_p"),
+            None,
+        ));
+    }
+    if let Some(value) = req.sampling.repetition_penalty
+        && !(value.is_finite() && value > 0.0)
+    {
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            format!("repetition_penalty must be a finite positive number, got {value}"),
+            Some("repetition_penalty"),
+            None,
+        ));
+    }
+    for (param, value) in [
+        ("presence_penalty", req.sampling.presence_penalty),
+        ("frequency_penalty", req.sampling.frequency_penalty),
+    ] {
+        if let Some(value) = value
+            && !(-2.0..=2.0).contains(&value)
+        {
+            return Err(openai_error_response_with_param(
+                StatusCode::BAD_REQUEST,
+                format!("{param} must be between -2 and 2, got {value}"),
+                Some(param),
+                None,
+            ));
+        }
+    }
     if req.max_tokens == 0 {
         return Err(openai_error_response_with_param(
             StatusCode::BAD_REQUEST,
@@ -92,5 +127,150 @@ pub(super) fn validate_input(req: &ChatRequest) -> Result<(), Response> {
             ));
         }
     }
+    if let Some(crate::tool_parser::ToolChoice::Specific { function }) = &req.tool_choice
+        && !req
+            .tools
+            .iter()
+            .any(|tool| tool.function.name == function.name)
+    {
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "tool_choice function '{}' is not among the declared tools",
+                function.name
+            ),
+            Some("tool_choice"),
+            None,
+        ));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn repetition_penalty_rejects_non_positive() {
+        for (value, valid) in [(-0.1, false), (0.0, false), (0.1, true), (1.0, true)] {
+            let wire: crate::openai::ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "hello"}],
+                "repetition_penalty": value,
+            }))
+            .unwrap();
+            let result = validate_input(&wire.into());
+            if valid {
+                assert!(
+                    result.is_ok(),
+                    "repetition_penalty={value} should be accepted"
+                );
+            } else {
+                let response = result
+                    .err()
+                    .unwrap_or_else(|| panic!("repetition_penalty={value} should be rejected"));
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(error["error"]["param"], "repetition_penalty");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sampling_penalty_ranges() {
+        for param in ["presence_penalty", "frequency_penalty"] {
+            for (value, valid) in [(-2.1, false), (-2.0, true), (2.0, true), (2.1, false)] {
+                let wire: crate::openai::ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    (param): value,
+                }))
+                .unwrap();
+                let result = validate_input(&wire.into());
+                if valid {
+                    assert!(result.is_ok(), "{param}={value} should be accepted");
+                } else {
+                    let response = result
+                        .err()
+                        .unwrap_or_else(|| panic!("{param}={value} should be rejected"));
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(error["error"]["param"], param);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sampling_min_p_range() {
+        for (value, valid) in [(0.0, true), (1.0, true), (1.5, false), (-0.1, false)] {
+            let wire: crate::openai::ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "hello"}],
+                "min_p": value,
+            }))
+            .unwrap();
+            let result = validate_input(&wire.into());
+            if valid {
+                assert!(result.is_ok(), "min_p={value} should be accepted");
+            } else {
+                let response = result
+                    .err()
+                    .unwrap_or_else(|| panic!("min_p={value} should be rejected"));
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(error["error"]["param"], "min_p");
+            }
+        }
+    }
+
+    fn named_tool_request(tools: Option<serde_json::Value>) -> ChatRequest {
+        let mut body = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+        });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        let wire: crate::openai::ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        wire.into()
+    }
+
+    #[tokio::test]
+    async fn named_tool_choice_rejects_undeclared_function() {
+        for tools in [
+            None,
+            Some(json!([])),
+            Some(json!([{"type": "function", "function": {"name": "other"}}])),
+        ] {
+            let req = named_tool_request(tools);
+            let response = validate_input(&req).expect_err("undeclared tool must be rejected");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["param"], "tool_choice");
+        }
+    }
+
+    #[test]
+    fn named_tool_choice_accepts_declared_function() {
+        let req = named_tool_request(Some(json!([
+            {"type": "function", "function": {"name": "other"}},
+            {"type": "function", "function": {"name": "lookup"}}
+        ])));
+        assert!(validate_input(&req).is_ok());
+    }
 }

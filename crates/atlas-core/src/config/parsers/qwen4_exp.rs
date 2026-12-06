@@ -363,12 +363,12 @@ fn parse_ngram_ple(text: &Value, config: &mut ModelConfig) -> Result<()> {
             .and_then(Value::as_u64)
             .unwrap_or(NGRAM_VOCAB_ALIGN);
         config.make_ngram_vocab_size_divisible_by = align;
+        // `align` pads the summed per-head prime table (`Qwen4ExpNgram::padded_rows`)
+        // up to a multiple of `align`; `ngram_vocab_size_base` itself need not
+        // divide evenly (e.g. Qwen4-35B-A3B uses base 10_000_000 with align 512).
         ensure!(
-            align > 0 && config.ngram_vocab_size_base.is_multiple_of(align),
-            "qwen4_exp ngram_vocab_size_base {} is not a multiple of \
-             make_ngram_vocab_size_divisible_by {}",
-            config.ngram_vocab_size_base,
-            align,
+            align > 0,
+            "qwen4_exp make_ngram_vocab_size_divisible_by must be non-zero"
         );
     }
     Ok(())

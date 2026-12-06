@@ -174,40 +174,10 @@ impl TransformerModel {
             moe_lora_route: self.decode_moe_route(), // route-aware: base(Skip) decodes; adapter refuses
         };
 
-        // GLM DFlash lane: a verify block is an ordinary causal prefill chunk
-        // of k rows continuing at seq_len, so full-attention (MLA) layers take
-        // the multi-row prefill path (batched projections, row-tiled index
-        // selection and sparse attention) instead of one decode chain per row.
-        // Rejected rows' K/V and per-token index entries are rewritten by the
-        // next block, which re-finalizes the pools it touches. KDA layers keep
-        // the verify path that snapshots per-row recurrent state.
-        let glm_prefill_ctx = (self.config.model_type == "glm5_next"
-            && self.canonical_glm_target_enabled()
-            && (self.native_glm_mtp
-                || crate::speculative::glm_repair_policy::dflash_prefill_verify())
-            && !hss_engaged
-            && !use_graphs
-            // ATLAS_GLM_CANONICAL_VERIFY: one row too, so a lone row runs the
-            // same MLA pipeline (MXFP8 projections, indexer, canonical sparse
-            // attention, grouped FFN) as a row of a wider block.
-            && (k >= 2 || crate::layers::canonical_verify::enabled()))
-        .then(|| ForwardContext {
-            attn_metadata: Some(AttnMetadataDev {
-                positions: metadata.positions,
-                positions_h: metadata.positions,
-                positions_w: metadata.positions,
-                slot: metadata.slot,
-                // Chunk-total length: the last row's causal extent.
-                seq_len: metadata.seq_len.offset((k - 1) * 4),
-                block_table: metadata.block_table,
-                max_blocks_per_seq: metadata.max_blocks_per_seq,
-                num_seqs: 1,
-                seq_slot: metadata.seq_slot,
-                moe_row_adapter: spark_runtime::gpu::DevicePtr::NULL,
-            }),
-            midchunk_capture: None,
-            ..ctx
-        });
+        // GLM DFlash lane: full-attention (MLA) layers take the multi-row
+        // prefill path on a K-row verify block (`verify_d_pieces.rs`).
+        let glm_prefill_ctx =
+            self.kgamma_glm_prefill_ctx(k, hss_engaged, use_graphs, metadata, &ctx);
 
         // ── Phase 2: CUDA graph capture / replay ──
 
@@ -264,26 +234,6 @@ impl TransformerModel {
             let mut t_attn = 0u128;
             let mut t_moe = 0u128;
             let mut t_lin = 0u128;
-            // ATLAS_GLM_VERIFY_GRAPH: KDA runs replay piecewise graphs; the
-            // sparse-MLA layers and the head stay eager (host seq_len/ban).
-            let pieces = pieces::admitted(
-                crate::model::verify_pieces::requested(),
-                &self.config.model_type,
-                self.config.tp_world_size,
-                use_graphs
-                    || self.comm.is_none()
-                    || self.lora.is_some()
-                    || self
-                        .suppress_graphs
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                    || hss_engaged
-                    || force_eager
-                    || layer_veto
-                    || verify_profile
-                    || super::verify_layer_trace::enabled()
-                    || pieces::diagnostics_sync(),
-            );
-
             // ATLAS_GLM_DET_TRACE: this block is the chunk at its first row
             // (eager only: a tap synchronizes the stream).
             let rank = self.comm.as_ref().map_or(0, |c| c.rank());
@@ -295,11 +245,35 @@ impl TransformerModel {
             if det_on {
                 tracing::warn!("DETV r={rank} c={} k={k} tokens={tokens:?}", seq.seq_len);
             }
+            let piece_mode = self.kgamma_pieces_mode(
+                use_graphs,
+                hss_engaged,
+                force_eager,
+                layer_veto,
+                verify_profile,
+                det_on,
+                time_layers,
+                tree.is_some(),
+                seq,
+                k,
+                &kv_cache,
+                &ctx,
+            );
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 if det_on {
                     crate::det_trace::set_layer(layer_idx);
                 }
-                if pieces && self.kgamma_kda_run(layer_idx, k, seq, &mut kv_cache, &ctx, stream)? {
+                if self.kgamma_piece_step(
+                    piece_mode,
+                    layer_idx,
+                    k,
+                    seq,
+                    &mut kv_cache,
+                    &seq_lens_vec,
+                    &block_tables_vec,
+                    &ctx,
+                    stream,
+                )? {
                     continue;
                 }
                 let layer_type = self.config.layer_type(layer_idx);
@@ -414,6 +388,9 @@ impl TransformerModel {
                 }
             }
 
+            if matches!(piece_mode, pieces::KgammaPieces::Qwen4 { wide: true }) {
+                self.qsa_commit_staged_seq(seq, k, stream)?;
+            }
             if verify_profile {
                 tracing::info!(
                     "GLM Kgamma layer profile K={k}: kda={:.2}ms({}L) mla={:.2}ms({}L)",
@@ -465,14 +442,7 @@ impl TransformerModel {
                 for t in 0..k {
                     let logits_t = self.buffers.logits().offset(t * vocab * bf16);
                     let out_t = argmax_out.offset(t * 4);
-                    ops::argmax_bf16(
-                        self.gpu.as_ref(),
-                        self.argmax_kernel,
-                        logits_t,
-                        out_t,
-                        vocab as u32,
-                        stream,
-                    )?;
+                    self.verify_argmax_row(logits_t, out_t, vocab as u32, stream)?;
                 }
             }
 

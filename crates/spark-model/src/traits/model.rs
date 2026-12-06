@@ -230,6 +230,13 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Whether a single-GPU head serves [`Self::verify_split_candidates`]
+    /// and [`Self::verify_split_full_rows`] for sampled verify rows
+    /// (`ATLAS_VERIFY_CANDIDATES=1`).
+    fn verify_local_candidates(&self) -> bool {
+        false
+    }
+
     /// Head only, between a verify's forward and its verdict word: every
     /// rank's best logits of verify rows `[0, rows)` at `temperature`, with
     /// the logits of `specials` (the tokens the host pipeline may mask) and

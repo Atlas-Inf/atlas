@@ -51,3 +51,18 @@ pub(super) fn set_moe_down_transpose_scratch_inner(
         moe.set_down_transpose_scratch(scratch_packed, scratch_scale, packed_ptrs_t, scale_ptrs_t);
     }
 }
+
+pub(super) fn transpose_moe_for_prefill_unified_inner(
+    layer: &mut Qwen3AttentionLayer,
+    gpu: &dyn GpuBackend,
+    config: &atlas_core::config::ModelConfig,
+) -> Result<Vec<DevicePtr>> {
+    let mut freed = Vec::new();
+    if let FfnComponent::Moe(moe) = &mut layer.ffn {
+        freed.extend(moe.transpose_for_prefill_unified(gpu, config)?);
+    }
+    if let Some(FfnComponent::Moe(moe)) = layer.moe_ffn.as_mut() {
+        freed.extend(moe.transpose_for_prefill_unified(gpu, config)?);
+    }
+    Ok(freed)
+}

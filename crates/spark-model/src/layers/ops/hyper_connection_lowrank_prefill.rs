@@ -22,6 +22,20 @@ use crate::layers::qwen3_attention::HcLowRank;
 /// `m.min(2048)`).
 pub(crate) const HC_PREFILL_SLAB: u32 = 2048;
 
+/// Optional `ATLAS_QWEN4EXP_PREFILL_HC_SLAB` (128..=2048, multiple of 128):
+/// smaller slabs (e.g. 512 or 256) keep `normed` resident in GB10's 24 MB L2
+/// across `post_stage`, `hc_low`, and `hc_up_mix`. Unset keeps `2048`.
+fn active_prefill_slab() -> u32 {
+    static SLAB: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SLAB.get_or_init(|| {
+        std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_SLAB")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| (128..=HC_PREFILL_SLAB).contains(&n) && n.is_multiple_of(128))
+            .unwrap_or(HC_PREFILL_SLAB)
+    })
+}
+
 /// Everything a slab needs that does not change across the slabs of a call.
 pub(super) struct HcPrefillCall<'a> {
     pub gpu: &'a dyn GpuBackend,
@@ -102,7 +116,8 @@ pub(super) fn hc_pre_gemm(
     // L = min(T, 2048). sizes.rs sizes the region with m.min(2048) and
     // T <= m always, so L-based offsets fit even when the arena was sized for
     // fewer than 2048 tokens; `up_wt` is L-independent and sits last.
-    let lay = num_tokens.min(HC_PREFILL_SLAB) as usize;
+    let slab = active_prefill_slab();
+    let lay = num_tokens.min(slab) as usize;
     // Aligned placement (odd slabs used to put `up_wt` 8 bytes off a 16-byte
     // boundary and fault the GEMM); sizes.rs reserves from the same layout.
     let l = spark_runtime::buffers::hc_pre_scratch_layout(lay, hc_dim, w.rank, hc_mult as usize);
@@ -161,7 +176,7 @@ pub(super) fn hc_pre_gemm(
 
     let mut t0 = 0u32;
     while t0 < num_tokens {
-        let ts = HC_PREFILL_SLAB.min(num_tokens - t0);
+        let ts = slab.min(num_tokens - t0);
         let io = HcSlabIo {
             streams: streams.offset(t0 as usize * hc_dim * 4),
             y: y_out.offset(t0 as usize * hidden_size as usize * 2),

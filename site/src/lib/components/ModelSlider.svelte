@@ -38,7 +38,8 @@
     deepseek: 'M12 2 4 12l8 10 8-10-8-10zm0 3.6L17.2 12 12 18.4 6.8 12 12 5.6z',
     ricursive:
       'M12 2a10 10 0 100 20 10 10 0 000-20zm0 2a8 8 0 110 16 8 8 0 010-16zm0 3a5 5 0 100 10 5 5 0 000-10zm0 2a3 3 0 110 6 3 3 0 010-6z',
-    thinkingmachines: 'M4 4h16v3h-6.5v13h-3V7H4V4z'
+    thinkingmachines: 'M4 4h16v3h-6.5v13h-3V7H4V4z',
+    inclusionai: 'M6 3h3v15h9v3H6V3z'
   };
 
   // selected vendor + per-vendor selected subfamily (Svelte 5 runes)

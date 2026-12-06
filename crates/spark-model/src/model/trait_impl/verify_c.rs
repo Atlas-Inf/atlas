@@ -368,14 +368,7 @@ impl TransformerModel {
             for t in 0..k {
                 let logits_t = self.buffers.logits().offset(t * vocab * bf16);
                 let out_t = argmax_out.offset(t * 4);
-                ops::argmax_bf16(
-                    self.gpu.as_ref(),
-                    self.argmax_kernel,
-                    logits_t,
-                    out_t,
-                    vocab as u32,
-                    stream,
-                )?;
+                self.verify_argmax_row(logits_t, out_t, vocab as u32, stream)?;
             }
 
             if use_graphs {

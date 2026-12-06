@@ -114,7 +114,9 @@ pub(crate) enum PieceStep {
     Decode,
     Batch,
     Verify,
+    VerifyDflash,
     VerifyBatch,
+    VerifyBatchDflash,
 }
 
 /// `(step, wide, SSM pool slot per row owner, rows, first layer of the run)`.

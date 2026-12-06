@@ -38,6 +38,9 @@ impl Qwen3AttentionLayer {
         let kv_bytes = (nkv * hd) as usize * bf16;
         let k_scratch = fwd.buffers.attn_output();
         let v_scratch = k_scratch.offset(n * kv_bytes);
+        let _w8a8_qkv_reuse = (n > ops::MXFP8_PROJ_MAX_GEMV_ROWS
+            && ops::qwen4exp_w8a8::wide_fast())
+        .then(ops::qwen4exp_w8a8::begin_quant_reuse);
         for (w, out) in [
             (self.q_weight.as_ref(), q_scratch),
             (self.k_weight.as_ref(), k_scratch),
@@ -46,6 +49,7 @@ impl Qwen3AttentionLayer {
             self.try_mx8(fwd, w, normed, out, n, true, stream)
                 .unwrap_or_else(|| anyhow::bail!("MXFP8 q_proj with a non-MXFP8 k/v_proj"))?;
         }
+        drop(_w8a8_qkv_reuse);
         if self.gated && !self.q_lora_active() {
             ops::deinterleave_qg(
                 fwd.gpu,

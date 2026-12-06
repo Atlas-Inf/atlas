@@ -156,6 +156,23 @@ impl Qwen3AttentionLayer {
             crate::layers::try_kernel(gpu, "q4k_mmq", "atlas_q8_1_quantize_ds4_bf16");
     }
 
+    /// `ATLAS_QWEN4EXP_FP8_QSA=1`: install the 128x128 block-scaled FP8
+    /// decode copies of q/k/v/o (`QuantWeight::Fp8`) and mark them
+    /// decode-only so prefill keeps the resident BF16 GEMMs.
+    pub fn set_fp8_qsa_decode_weights(
+        &mut self,
+        q: Fp8Weight,
+        k: Fp8Weight,
+        v: Fp8Weight,
+        o: Fp8Weight,
+    ) {
+        self.q_weight = Some(QuantWeight::Fp8(q));
+        self.k_weight = Some(QuantWeight::Fp8(k));
+        self.v_weight = Some(QuantWeight::Fp8(v));
+        self.o_weight = Some(QuantWeight::Fp8(o));
+        self.fp8w_decode_only = true;
+    }
+
     /// Transient-dequant prefill GEMM for a keep-packed Q2_0 projection: dequant
     /// the 2-bit weight `[n, k]` into the caller-provided PERSISTENT BF16
     /// `scratch` (the arena `q2_dequant_scratch`, sized to the largest packed

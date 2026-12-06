@@ -27,7 +27,7 @@ use crate::layers::try_kernel_gated;
 /// every target that reaches this resolver ships `w4a16::w4a16_gemm`.
 #[track_caller]
 pub fn w4a16_gemm_kernel(gpu: &dyn GpuBackend) -> Result<KernelHandle> {
-    let h = try_kernel_gated(cfg!(atlas_hip), gpu, "w4a16", "w4a16_gemm_s64");
+    let h = try_kernel_gated(cfg!(atlas_scale), gpu, "w4a16", "w4a16_gemm_s64");
     if h.0 != 0 {
         return Ok(h);
     }

@@ -153,13 +153,13 @@ impl BlockDiffusionDraftHead {
             .iter()
             .flat_map(|token| token.to_le_bytes())
             .collect();
-        ctx.gpu.copy_h2d(&query_bytes, self.batch_query_ids_dev)?;
-        ctx.gpu.copy_h2d(&position_bytes, self.batch_position_ids)?;
-        ctx.gpu
-            .copy_h2d(&last_token_bytes, self.batch_markov_prev)?;
+        let gpu = ctx.gpu;
+        gpu.copy_h2d_async_retained(&query_bytes, self.batch_query_ids_dev, stream)?;
+        gpu.copy_h2d_async_retained(&position_bytes, self.batch_position_ids, stream)?;
+        gpu.copy_h2d_async_retained(&last_token_bytes, self.batch_markov_prev, stream)?;
         // min_tokens: leading draft depths the selector walk may not end on.
         let ban_depth_bytes: Vec<u8> = ban_depths.iter().flat_map(|d| d.to_le_bytes()).collect();
-        ctx.gpu.copy_h2d(&ban_depth_bytes, self.batch_ban_depth())?;
+        gpu.copy_h2d_async_retained(&ban_depth_bytes, self.batch_ban_depth(), stream)?;
         let ptr_bytes: Vec<u8> = block_table_ptrs
             .iter()
             .flat_map(|pointer| pointer.to_le_bytes())
@@ -198,17 +198,16 @@ impl BlockDiffusionDraftHead {
             attention_args.extend_from_slice(&q_offset.to_le_bytes());
             attention_args.extend_from_slice(&q_rope_pos.to_le_bytes());
         }
-        ctx.gpu.copy_h2d(&ptr_bytes, self.batch_block_table_ptrs)?;
-        ctx.gpu.copy_h2d(&cu_bytes, self.batch_cu_seqlens)?;
-        ctx.gpu.copy_h2d(&kv_bytes, self.batch_kv_lens)?;
-        ctx.gpu
-            .copy_h2d(&attention_args, self.batch_attention_args)?;
+        gpu.copy_h2d_async_retained(&ptr_bytes, self.batch_block_table_ptrs, stream)?;
+        gpu.copy_h2d_async_retained(&cu_bytes, self.batch_cu_seqlens, stream)?;
+        gpu.copy_h2d_async_retained(&kv_bytes, self.batch_kv_lens, stream)?;
+        gpu.copy_h2d_async_retained(&attention_args, self.batch_attention_args, stream)?;
         if batch_slots_ready {
             let slot_bytes: Vec<u8> = batch_slot_mapping
                 .iter()
                 .flat_map(|slot| slot.to_le_bytes())
                 .collect();
-            ctx.gpu.copy_h2d(&slot_bytes, self.batch_slot_mapping)?;
+            gpu.copy_h2d_async_retained(&slot_bytes, self.batch_slot_mapping, stream)?;
         }
         crate::layers::ops::batched_embed(
             ctx.gpu,

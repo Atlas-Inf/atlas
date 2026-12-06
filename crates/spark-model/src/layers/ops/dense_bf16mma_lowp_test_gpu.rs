@@ -191,6 +191,7 @@ fn lowp_case(mix: &str, a8: bool, slots: Option<u32>) -> Result<()> {
             group,
             codes: scratch[0],
             scales: scratch[1],
+            reuse_input: false,
         };
         let mu = m as u32;
         // Whether the W4A4 launch for `kernel` ran a twin on K-tiled tokens.
@@ -341,6 +342,7 @@ fn dense_mx_handoff_matches_reference() -> Result<()> {
             group,
             codes: scratch[0],
             scales: scratch[1],
+            reuse_input: false,
         };
         ensure!(
             kernels.mx_on(&lowp(LowpMix::GATE_UP), [H as u32, IM as u32]),

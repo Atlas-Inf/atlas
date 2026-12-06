@@ -5,7 +5,7 @@
 // — anything but the native-FP8 (block-scaled-on-disk) path which stays
 // inline because it owns enough closures to fight extraction.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::GpuBackend;
 use spark_runtime::kv_cache::KvCacheDtype;
@@ -18,6 +18,16 @@ use crate::weight_map::{
     AttentionWeights, DenseWeight, Nvfp4Variant, dense_auto, free_loader_source, load_kv_scales,
     quantize_to_nvfp4, quantize_to_nvfp4_scaled_by, quantized_auto,
 };
+
+/// `ATLAS_QWEN4EXP_FP8_QSA=1`: keep BF16 for prefill and attach a 128x128
+/// block-scaled FP8 E4M3 copy of q/k/v/o for decode (`w8a16_gemv` at M=1,
+/// `w8a16_gemv_batch4/8` at M=2..8) — 550 MB of QSA weights read as 275 MB.
+fn fp8_qsa_enabled() -> bool {
+    matches!(
+        std::env::var("ATLAS_QWEN4EXP_FP8_QSA").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_full_attention_nvfp4(
@@ -224,7 +234,9 @@ pub(crate) fn build_full_attention_nvfp4(
                 k_scale,
                 v_scale,
             };
-            if keep_bf16 {
+            if keep_bf16 || fp8_qsa_enabled() {
+                // FP8_QSA drops the NVFP4 decode copies (the FP8 copy takes
+                // that slot) and keeps `o_dense` for BF16 prefill.
                 (attn, None, None, None, Some(o_dense))
             } else {
                 (attn, Some(q_nvfp4), Some(k_nvfp4), Some(v_nvfp4), None)
@@ -259,6 +271,57 @@ pub(crate) fn build_full_attention_nvfp4(
     } else {
         num_heads * head_dim
     };
+    if fp8_qsa_enabled()
+        && let Some(ref o_bf16) = o_dense_bf16
+    {
+        // ATLAS_QWEN4EXP_FP8_QSA=1: 128x128 block-scaled FP8 decode copy of
+        // Q/K/V/O. Prefill hides them (`fp8w_decode_only`) and keeps the
+        // BF16 GEMMs; the NVFP4 decode/transposed copies were never attached.
+        let kv_dim = num_kv_heads * head_dim;
+        let q_in = num_heads * head_dim;
+        ensure!(
+            q_proj_n.is_multiple_of(128)
+                && kv_dim.is_multiple_of(128)
+                && h.is_multiple_of(128)
+                && q_in.is_multiple_of(128),
+            "ATLAS_QWEN4EXP_FP8_QSA: dims {q_proj_n}/{kv_dim}/{h}/{q_in} must be \
+             multiples of 128 for block scales"
+        );
+        let qbs = gpu.kernel(
+            "quantize_bf16_to_fp8_blockscaled",
+            "quantize_bf16_to_fp8_blockscaled",
+        )?;
+        let qf = crate::weight_map::quantize_to_fp8_blockscaled(
+            &layer.attn.q_proj,
+            q_proj_n,
+            h,
+            gpu,
+            qbs,
+            stream,
+        )?;
+        let kf = crate::weight_map::quantize_to_fp8_blockscaled(
+            &layer.attn.k_proj,
+            kv_dim,
+            h,
+            gpu,
+            qbs,
+            stream,
+        )?;
+        let vf = crate::weight_map::quantize_to_fp8_blockscaled(
+            &layer.attn.v_proj,
+            kv_dim,
+            h,
+            gpu,
+            qbs,
+            stream,
+        )?;
+        let of = crate::weight_map::quantize_to_fp8_blockscaled(o_bf16, h, q_in, gpu, qbs, stream)?;
+        layer.set_fp8_qsa_decode_weights(qf, kf, vf, of);
+        tracing::info!(
+            "Layer {i}: ATLAS_QWEN4EXP_FP8_QSA=1: quantized QSA full-attention \
+             Q/K/V/O to 128x128 block-scaled FP8 for decode (BF16 kept for prefill)"
+        );
+    }
     if let Some(ref qw) = q_nvfp4 {
         let qt = qw.transpose_for_gemm(gpu, q_proj_n, h)?;
         let kt = k_nvfp4

@@ -1,1 +1,1 @@
-../../gb10/common/w4a16_gemm.cu
+../../strix-hip/common/w4a16_gemm.cu

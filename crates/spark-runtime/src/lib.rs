@@ -20,6 +20,9 @@ pub mod cutlass;
 pub mod cutlass;
 #[cfg(unix)]
 pub mod fast_weights;
+#[cfg(windows)]
+#[path = "fast_weights/portable.rs"]
+pub mod fast_weights;
 #[cfg(feature = "cuda")]
 pub mod flashinfer;
 #[cfg(not(feature = "cuda"))]

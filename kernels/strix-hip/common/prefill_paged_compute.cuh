@@ -77,6 +77,21 @@ __device__ __forceinline__ void atlas_cp_wait()   {}
 typedef __bf16 v16bf __attribute__((ext_vector_type(16)));
 typedef __fp16 v16h  __attribute__((ext_vector_type(16)));
 typedef float  v8f   __attribute__((ext_vector_type(8)));
+#if defined(__SCALE__)
+typedef short atlas_v16i16 __attribute__((ext_vector_type(16)));
+typedef _Float16 atlas_v16f16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f atlas_wmma_bf16_w32(v16bf a, v16bf b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(atlas_v16i16, a), __builtin_bit_cast(atlas_v16i16, b), c);
+}
+__device__ __forceinline__ v8f atlas_wmma_f16_w32(v16h a, v16h b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+        __builtin_bit_cast(atlas_v16f16, a), __builtin_bit_cast(atlas_v16f16, b), c);
+}
+#else
+#define atlas_wmma_bf16_w32(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32((a), (b), (c))
+#define atlas_wmma_f16_w32(a, b, c)  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a), (b), (c))
+#endif
 
 // Softmax exponential. Forward-port of NVIDIA PR #90 (Phase 2b precision
 // fix, 2026-05-24): the prior degree-3 Taylor polynomial advertised
@@ -353,7 +368,7 @@ extern "C" __global__ void KERNEL_NAME(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)(float)smem_K[key_row][k_off + k];
-                    acc_s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_s[nt]);
+                    acc_s[nt] = atlas_wmma_bf16_w32(a, bb, acc_s[nt]);
                 }
             }
 
@@ -479,7 +494,7 @@ extern "C" __global__ void KERNEL_NAME(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_bf16_w32(a, bb, acc_o[nt]);
                 }
 #else
                 v16h a;
@@ -494,7 +509,7 @@ extern "C" __global__ void KERNEL_NAME(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__fp16)(float)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_f16_w32(a, bb, acc_o[nt]);
                 }
 #endif
             }
@@ -814,7 +829,7 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)(float)smem_K[key_row][k_off + k];
-                    acc_s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_s[nt]);
+                    acc_s[nt] = atlas_wmma_bf16_w32(a, bb, acc_s[nt]);
                 }
             }
 
@@ -938,7 +953,7 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
                     #pragma unroll
                     for (int k = 0; k < 16; k++)
                         bb[k] = (__bf16)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_bf16_w32(a, bb, acc_o[nt]);
                 }
 #else
                 v16h a;
@@ -956,7 +971,7 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
 #else
                         bb[k] = (__fp16)(float)smem_K[k_off + k][d_col]; // buffer-share: smem_K holds V here
 #endif
-                    acc_o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bb, acc_o[nt]);
+                    acc_o[nt] = atlas_wmma_f16_w32(a, bb, acc_o[nt]);
                 }
 #endif
             }

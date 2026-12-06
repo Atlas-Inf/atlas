@@ -91,9 +91,16 @@ fn stage_split_for(sms: u32, num_tokens: u32, max_split: u32) -> u32 {
 /// warps of FN_DW dims cover H. Row count is deliberately NOT an input.
 pub(super) fn hc_mma_shape_fits(hidden_size: u32, hc_mult: u32, rank: u32) -> bool {
     let k = hc_mult * hidden_size;
+    // qwen3.8-flash-next compiles with HCM_FN_U = 5 (rank 320); GB10
+    // qwen4-35b-a3b compiles with HCM_FN_U = 4 (rank 256).
+    let fn_u = if hidden_size == 2048 && rank == 256 {
+        4
+    } else {
+        FN_U
+    };
     hc_mult == 4
         && k.is_multiple_of(32 * DN_CL * DN_WK * DN_U)
-        && rank.is_multiple_of(16 * FN_WK * FN_U)
+        && rank.is_multiple_of(16 * FN_WK * fn_u)
         && hidden_size.is_multiple_of(FN_DW)
 }
 

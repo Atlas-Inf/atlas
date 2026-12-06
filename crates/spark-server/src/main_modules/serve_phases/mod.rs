@@ -22,9 +22,9 @@ pub(super) use build::{
     maybe_run_ep_worker, self_spec_supported, validate_head_high_speed_swap,
 };
 pub(super) use config::{
-    apply_model_default_dflash_gamma, apply_model_default_num_drafts, cap_vocab_size_to_tokenizer,
-    configure_attn_projection, load_model_config, merge_sidecar_quant_config, resolve_model_dir,
-    tokenizer_vocab_size,
+    apply_model_default_dflash_gamma, apply_model_default_dflash_window,
+    apply_model_default_num_drafts, cap_vocab_size_to_tokenizer, configure_attn_projection,
+    load_model_config, merge_sidecar_quant_config, resolve_model_dir, tokenizer_vocab_size,
 };
 pub(super) use fp4_local_precision::warn_if_native_precision_unset;
 pub(super) use kernel_gate::audit_and_gate;

@@ -14,7 +14,9 @@ use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
-use super::qwen4exp_decode_fuse::{GDN_D, aligned, gdn_geometry_fits};
+use super::qwen4exp_decode_fuse::{
+    GDN_D, aligned, gdn_geometry_fits_repeat, gdn_grid_x_block, qwen4exp_gdn_repeat,
+};
 
 /// Sequences one `qwen4exp_gdn_decode_fused_rows` launch takes
 /// (`QDF_ROWS_MAX`: the by-value state table's length).
@@ -61,18 +63,25 @@ pub fn gdn_decode_rows(
     eps: f32,
     stream: u64,
 ) -> Result<bool> {
-    static K: OnceLock<KernelHandle> = OnceLock::new();
-    let k = *K.get_or_init(|| {
-        crate::layers::try_kernel(
-            gpu,
-            "qwen4exp_decode_fuse",
-            "qwen4exp_gdn_decode_fused_rows",
-        )
-    });
+    let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
+        return Ok(false);
+    };
+    static K3: OnceLock<KernelHandle> = OnceLock::new();
+    static K2: OnceLock<KernelHandle> = OnceLock::new();
+    let (slot, name) = if repeat == 3 {
+        (&K3, "qwen4exp_gdn_decode_fused_rows")
+    } else {
+        (&K2, "qwen4exp_gdn_decode_fused_rows_r2")
+    };
+    let k = *slot.get_or_init(|| crate::layers::try_kernel(gpu, "qwen4exp_decode_fuse", name));
     let conv_dim = 2 * nk * kd + nv * vd;
     let fits = k.0 != 0
         && !b.states.is_empty()
-        && gdn_geometry_fits(nk, nv, kd, vd, d_conv, ba_k)
+        && kd == GDN_D
+        && vd == GDN_D
+        && nv == repeat * nk
+        && d_conv == 4
+        && ba_k.is_multiple_of(8)
         && b.states.iter().all(|&(_, conv)| conv.0.is_multiple_of(16))
         && aligned(&[b.ba_in, b.ba_w], 16)
         && b.qkvz_stride.is_multiple_of(4)
@@ -81,6 +90,50 @@ pub fn gdn_decode_rows(
         return Ok(false);
     }
     let (bf16, fp32) = (2usize, 4usize);
+    if b.states.len() > GDN_ROWS_MAX {
+        const GDN_ROWS_WIDE: usize = 48;
+        static K48: OnceLock<KernelHandle> = OnceLock::new();
+        let k48 = *K48.get_or_init(|| {
+            crate::layers::try_shipped_kernel(
+                gpu,
+                "qwen4_gdn_rows48",
+                "qwen4exp_gdn_decode_fused_rows48",
+            )
+        });
+        if k48.0 != 0 {
+            let (grid_x, block) = super::qwen4exp_decode_fuse::gdn_grid_x_block(nv, repeat);
+            for (chunk, states) in b.states.chunks(GDN_ROWS_WIDE).enumerate() {
+                let first = chunk * GDN_ROWS_WIDE;
+                let mut table = [0u64; 2 * GDN_ROWS_WIDE];
+                for (i, &(h, conv)) in states.iter().enumerate() {
+                    table[i] = h.0;
+                    table[GDN_ROWS_WIDE + i] = conv.0;
+                }
+                KernelLaunch::new(gpu, k48)
+                    .grid([grid_x, states.len() as u32, 1])
+                    .block([block, 1, 1])
+                    .arg_words(&table)
+                    .arg_ptr(b.qkvz.offset(first * b.qkvz_stride as usize * bf16))
+                    .arg_ptr(b.conv_w)
+                    .arg_ptr(b.ba_in.offset(first * ba_k as usize * bf16))
+                    .arg_ptr(b.ba_w)
+                    .arg_ptr(b.a_log)
+                    .arg_ptr(b.dt_bias)
+                    .arg_ptr(b.gates.offset(first * 2 * nv as usize * fp32))
+                    .arg_ptr(b.norm_w)
+                    .arg_ptr(b.out.offset(first * (nv * vd) as usize * bf16))
+                    .arg_u32(nk)
+                    .arg_u32(nv)
+                    .arg_u32(ba_k)
+                    .arg_u32(kd)
+                    .arg_u32(b.qkvz_stride)
+                    .arg_f32(l2_eps)
+                    .arg_f32(eps)
+                    .launch(stream)?;
+            }
+            return Ok(true);
+        }
+    }
     for (chunk, states) in b.states.chunks(GDN_ROWS_MAX).enumerate() {
         let first = chunk * GDN_ROWS_MAX;
         // QdfRowStates: h[8], then conv[8]; unused slots stay null.
@@ -89,7 +142,7 @@ pub fn gdn_decode_rows(
             table[i] = h.0;
             table[GDN_ROWS_MAX + i] = conv.0;
         }
-        let (grid_x, block) = super::qwen4exp_decode_fuse::gdn_grid_x_block(nv);
+        let (grid_x, block) = gdn_grid_x_block(nv, repeat);
         KernelLaunch::new(gpu, k)
             .grid([grid_x, states.len() as u32, 1])
             .block([block, 1, 1])
@@ -164,18 +217,21 @@ pub fn gdn_verify_rows(
     eps: f32,
     stream: u64,
 ) -> Result<bool> {
-    static K: OnceLock<KernelHandle> = OnceLock::new();
-    let k = *K.get_or_init(|| {
-        crate::layers::try_kernel(
-            gpu,
-            "qwen4exp_decode_fuse",
-            "qwen4exp_gdn_verify_fused_rows",
-        )
-    });
+    let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
+        return Ok(false);
+    };
+    static K3: OnceLock<KernelHandle> = OnceLock::new();
+    static K2: OnceLock<KernelHandle> = OnceLock::new();
+    let (slot, name) = if repeat == 3 {
+        (&K3, "qwen4exp_gdn_verify_fused_rows")
+    } else {
+        (&K2, "qwen4exp_gdn_verify_fused_rows_r2")
+    };
+    let k = *slot.get_or_init(|| crate::layers::try_kernel(gpu, "qwen4exp_decode_fuse", name));
     let conv_dim = 2 * nk * kd + nv * vd;
     let fits = k.0 != 0
         && !b.seqs.is_empty()
-        && gdn_geometry_fits(nk, nv, kd, vd, d_conv, 8)
+        && gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, 8, repeat)
         && b.seqs.iter().all(|q| {
             (1..=GDN_VERIFY_KMAX as u32).contains(&q.k)
                 && aligned(&[q.conv], 16)
@@ -199,9 +255,10 @@ pub fn gdn_verify_rows(
             }
             w[WORDS - 1] = u64::from(q.row0) | u64::from(q.k) << 32;
         }
+        let (grid_x, block) = gdn_grid_x_block(nv, repeat);
         KernelLaunch::new(gpu, k)
-            .grid([nv, seqs.len() as u32, 1])
-            .block([GDN_D, 1, 1])
+            .grid([grid_x, seqs.len() as u32, 1])
+            .block([block, 1, 1])
             .arg_words(&table)
             .arg_ptr(b.qkvz)
             .arg_ptr(b.conv_w)

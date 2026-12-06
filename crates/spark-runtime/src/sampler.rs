@@ -480,6 +480,7 @@ pub fn apply_penalties_and_bias(
 }
 
 mod absent;
+mod fast_top_k;
 mod sample_impl;
 pub use absent::{Absent, sample_with_absent};
 pub use sample_impl::{
@@ -602,5 +603,7 @@ fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
     f32::from_bits(bits << 16)
 }
 
+#[cfg(test)]
+mod sample_impl_tests;
 #[cfg(test)]
 mod tests;

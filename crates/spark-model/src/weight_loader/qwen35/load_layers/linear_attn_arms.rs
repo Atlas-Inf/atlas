@@ -587,6 +587,26 @@ pub(crate) fn build_linear_attention_nvfp4(
     // HF). Test fix for long-context drift root cause (commit 1db7572
     // and onward investigation). ssm35.out_proj is the BF16 weight
     // (loaded via dense_auto with FP8→BF16 dequant).
+    // ATLAS_QWEN4EXP_NVFP4_GDN_DECODE=1 (gfx1151): the NVFP4 copies serve the
+    // decode GEMVs only — prefill skips `qkvz_nvfp4*`/`out_proj_nvfp4_t`
+    // (`nvfp4_decode_only`) and runs the BF16 `in_proj_qkvz` / `out_proj`
+    // copies through hipBLASLt (`ssm.in_proj_qkvz` is already BF16;
+    // `out_proj_local` is kept as `out_proj_dense`).
+    if matches!(
+        std::env::var("ATLAS_QWEN4EXP_NVFP4_GDN_DECODE")
+            .ok()
+            .as_deref(),
+        Some("1")
+    ) {
+        layer.out_proj_dense = Some(out_proj_local);
+        layer.nvfp4_decode_only = true;
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "ATLAS_QWEN4EXP_NVFP4_GDN_DECODE=1: NVFP4 GDN decode copy active (BF16 hipBLASLt kept for prefill)"
+            );
+        }
+    }
     if matches!(
         std::env::var("ATLAS_GDN_BF16_WEIGHTS").ok().as_deref(),
         Some("1")

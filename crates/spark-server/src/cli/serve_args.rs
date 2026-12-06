@@ -634,11 +634,12 @@ pub struct ServeArgs {
 
     /// DFlash drafter sliding-window size for long context. The drafter
     /// runs full-prefix attention by default; at Atlas's typical 16K
-    /// `--max-seq-len`, drafter attention dominates per-step cost. The
-    /// upstream sglang / vLLM default is 4096. Set to 0 to disable
-    /// (full attention).
-    #[arg(long, default_value_t = 4096)]
-    pub dflash_window_size: usize,
+    /// `--max-seq-len`, drafter attention dominates per-step cost. Precedence
+    /// (highest wins): this flag → MODEL.toml `[dflash].window_size` → the
+    /// drafter `config.json`'s `sliding_window` → `UNIFORM_CTX_WINDOW`
+    /// (4096). Set to 0 to disable (full attention).
+    #[arg(long)]
+    pub dflash_window_size: Option<usize>,
 
     /// Number of draft tokens per speculative step (1=K=2, 2=K=3, 3=K=4 verify).
     /// Higher K verifies more drafts per step. Uses WY-chunkwise GDN kernels.

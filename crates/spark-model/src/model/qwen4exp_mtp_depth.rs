@@ -98,9 +98,29 @@ fn lever_from(
     Ok(Some(depth))
 }
 
+/// Effective `Model::verify_max_drafts` ceiling before the dense exact-verify clamp.
+///
+/// Native MTP on `qwen4_exp` keeps the GDN layers' `Some(1)` throughput clamp unless
+/// `ATLAS_QWEN4EXP_MTP_DEPTH` overrides it. A DFlash2 drafter (`dflash = true`) verifies
+/// up to [`DEEP_MAX_DEPTH`] drafts (`K = 8`, matching `wy5..wy8` and `VERIFY_SNAP_SLOTS = 9`).
+pub(crate) fn effective_verify_max_drafts(
+    model_type: &str,
+    dflash: bool,
+    mtp_depth_override: Option<usize>,
+    layer_min: Option<usize>,
+) -> Option<usize> {
+    if let Some(depth) = mtp_depth_override {
+        return Some(depth);
+    }
+    if dflash && model_type == "qwen4_exp" {
+        return Some(DEEP_MAX_DEPTH);
+    }
+    layer_min
+}
+
 #[cfg(test)]
 mod tests {
-    use super::lever_from;
+    use super::{DEEP_MAX_DEPTH, effective_verify_max_drafts, lever_from};
 
     #[test]
     fn depth_is_qwen4exp_only_and_bounded_by_the_exact_verify_width() {
@@ -121,5 +141,25 @@ mod tests {
             assert!(lever_from(d, "qwen4_exp", true, false).is_err());
             assert!(lever_from(d, "qwen4_exp", false, true).is_err());
         }
+    }
+
+    #[test]
+    fn dflash_lifts_qwen4exp_verify_ceiling_to_deep_max_depth() {
+        assert_eq!(
+            effective_verify_max_drafts("qwen4_exp", false, None, Some(1)),
+            Some(1)
+        );
+        assert_eq!(
+            effective_verify_max_drafts("qwen4_exp", true, None, Some(1)),
+            Some(DEEP_MAX_DEPTH)
+        );
+        assert_eq!(
+            effective_verify_max_drafts("qwen4_exp", true, Some(3), Some(1)),
+            Some(3)
+        );
+        assert_eq!(
+            effective_verify_max_drafts("qwen3_5", true, None, Some(4)),
+            Some(4)
+        );
     }
 }

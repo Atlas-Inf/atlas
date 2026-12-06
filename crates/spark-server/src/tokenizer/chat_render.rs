@@ -30,6 +30,9 @@ pub(crate) struct RenderFlags<'a> {
     /// applies, as transformers/vLLM render it (MODEL.toml
     /// `[behavior].verbatim_prompt`).
     pub template_effort_default: bool,
+    /// Template spells disabled reasoning effort as `"off"` instead of `"none"`
+    /// (Qwen4-35B-A3B). Translates `"none"` / disabled-default to `"off"`.
+    pub effort_uses_off: bool,
     /// Tri-state `preserve_thinking` (Qwen3.6+ dense templates). `None` =
     /// the variable is left UNDEFINED in the Jinja context so the model
     /// template's own default applies (Qwen3.6 strips historical `<think>`
@@ -90,12 +93,17 @@ pub(crate) fn render_chat(
     // (see `RenderFlags::reasoning_effort`). The server-level default
     // (`--default-chat-template-kwargs`, MODEL.toml
     // `default_reasoning_effort`) is resolved in api/chat/prepare.rs.
+    let off_effort = if flags.effort_uses_off { "off" } else { "none" };
     let reasoning_effort: minijinja::Value = if let Some(effort) = flags.reasoning_effort {
-        effort.into()
+        if flags.effort_uses_off && effort == "none" {
+            "off".into()
+        } else {
+            effort.into()
+        }
     } else if enable_thinking {
         minijinja::Value::UNDEFINED
     } else {
-        "none".into()
+        off_effort.into()
     };
     // Tri-state → UNDEFINED (not `none`!) when unset; see RenderFlags doc.
     let preserve_thinking = flags

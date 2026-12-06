@@ -65,83 +65,98 @@ __device__ __forceinline__ void w8a16_gemv_batchm_impl(
     for (int row_index = 0; row_index < MAX_M; ++row_index)
         acc2[row_index] = 0.0f;
 
-    if (valid_n) {
-        for (unsigned int k16 = lane; k16 < k16_count; k16 += k16_stride) {
-            const unsigned int k2 = k16 + lanes_per_out;
-            const bool k2v = VLANES == 2 && k2 < k16_count;
-            // Both logical lanes' loads issue before either is decoded.
-            const unsigned int base_k = k16 * 16;
-            const float scale = block_scale[n_block * k_blocks + base_k / FP8_BLOCK];
-            const uint4 packed_weights =
-                reinterpret_cast<const uint4*>(B + (unsigned long long)n * K)[k16];
-            const uint4 packed_weights2 = k2v
-                ? reinterpret_cast<const uint4*>(B + (unsigned long long)n * K)[k2]
-                : make_uint4(0, 0, 0, 0);
-            const float scale2 = k2v
-                ? block_scale[n_block * k_blocks + (k2 * 16) / FP8_BLOCK]
-                : 0.0f;
-            const unsigned int weight_words[4] = {
-                packed_weights.x, packed_weights.y, packed_weights.z, packed_weights.w
-            };
-            float weights[16];
-            #pragma unroll
-            for (int word = 0; word < 4; ++word) {
-                const unsigned int packed = weight_words[word];
-                weights[word * 4] = e4m3_lut[packed & 0xffu] * scale;
-                weights[word * 4 + 1] = e4m3_lut[(packed >> 8) & 0xffu] * scale;
-                weights[word * 4 + 2] = e4m3_lut[(packed >> 16) & 0xffu] * scale;
-                weights[word * 4 + 3] = e4m3_lut[packed >> 24] * scale;
-            }
-            const unsigned int weight_words2[4] = {
-                packed_weights2.x, packed_weights2.y, packed_weights2.z, packed_weights2.w
-            };
-            float weights2[16];
-            #pragma unroll
-            for (int word = 0; word < 4; ++word) {
-                const unsigned int packed = weight_words2[word];
-                weights2[word * 4] = e4m3_lut[packed & 0xffu] * scale2;
-                weights2[word * 4 + 1] = e4m3_lut[(packed >> 8) & 0xffu] * scale2;
-                weights2[word * 4 + 2] = e4m3_lut[(packed >> 16) & 0xffu] * scale2;
-                weights2[word * 4 + 3] = e4m3_lut[packed >> 24] * scale2;
-            }
+    // MAX_M <= 8 && M > 1: stage each 64-k16 slab (128 uint4 per row) into
+    // LDS so the 4/8 KiB-stride row loads stop aliasing onto one L1 set.
+    // Every thread runs the slab loop so the barriers stay uniform; M == 1
+    // keeps the direct global loads. Load/FMA order is unchanged.
+    const bool staged = MAX_M <= 8 && M > 1;
+    __shared__ uint4 s_a[MAX_M <= 8 ? MAX_M : 1][128];
 
-            #pragma unroll
-            for (int row_index = 0; row_index < MAX_M; ++row_index) {
-                if ((unsigned int)row_index >= M) continue;
+    auto rows_fma = [&](unsigned int k16x, const float wts[16], float* accr) {
+        #pragma unroll
+        for (int row_index = 0; row_index < MAX_M; ++row_index) {
+            if ((unsigned int)row_index >= M) continue;
+            uint4 lo, hi;
+            if (staged) {
+                lo = s_a[row_index][(k16x & 63u) * 2];
+                hi = s_a[row_index][(k16x & 63u) * 2 + 1];
+            } else {
                 const __nv_bfloat16* row = A + (unsigned long long)row_index * K;
-                const uint4 lo = reinterpret_cast<const uint4*>(row)[k16 * 2];
-                const uint4 hi = reinterpret_cast<const uint4*>(row)[k16 * 2 + 1];
-                const unsigned int activation_words[8] = {
-                    lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w
-                };
-                #pragma unroll
-                for (int pair = 0; pair < 8; ++pair) {
-                    const unsigned int packed = activation_words[pair];
-                    acc[row_index] +=
-                        atlas_bf16_bits_to_f32(packed & 0xffffu) * weights[pair * 2]
-                        + atlas_bf16_bits_to_f32(packed >> 16) * weights[pair * 2 + 1];
-                }
+                lo = reinterpret_cast<const uint4*>(row)[k16x * 2];
+                hi = reinterpret_cast<const uint4*>(row)[k16x * 2 + 1];
             }
-            if (VLANES == 2 && k2v) {
-                #pragma unroll
-                for (int row_index = 0; row_index < MAX_M; ++row_index) {
-                    if ((unsigned int)row_index >= M) continue;
-                    const __nv_bfloat16* row = A + (unsigned long long)row_index * K;
-                    const uint4 lo = reinterpret_cast<const uint4*>(row)[k2 * 2];
-                    const uint4 hi = reinterpret_cast<const uint4*>(row)[k2 * 2 + 1];
-                    const unsigned int activation_words[8] = {
-                        lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w
-                    };
-                    #pragma unroll
-                    for (int pair = 0; pair < 8; ++pair) {
-                        const unsigned int packed = activation_words[pair];
-                        acc2[row_index] +=
-                            atlas_bf16_bits_to_f32(packed & 0xffffu) * weights2[pair * 2]
-                            + atlas_bf16_bits_to_f32(packed >> 16) * weights2[pair * 2 + 1];
-                    }
-                }
+            const unsigned int activation_words[8] = {
+                lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w
+            };
+            #pragma unroll
+            for (int pair = 0; pair < 8; ++pair) {
+                const unsigned int packed = activation_words[pair];
+                accr[row_index] +=
+                    atlas_bf16_bits_to_f32(packed & 0xffffu) * wts[pair * 2]
+                    + atlas_bf16_bits_to_f32(packed >> 16) * wts[pair * 2 + 1];
             }
         }
+    };
+
+    auto step = [&](unsigned int k16) {
+        const unsigned int k2 = k16 + lanes_per_out;
+        const bool k2v = VLANES == 2 && k2 < k16_count;
+        // Both logical lanes' loads issue before either is decoded.
+        const unsigned int base_k = k16 * 16;
+        const float scale = block_scale[n_block * k_blocks + base_k / FP8_BLOCK];
+        const uint4 packed_weights =
+            reinterpret_cast<const uint4*>(B + (unsigned long long)n * K)[k16];
+        const uint4 packed_weights2 = k2v
+            ? reinterpret_cast<const uint4*>(B + (unsigned long long)n * K)[k2]
+            : make_uint4(0, 0, 0, 0);
+        const float scale2 = k2v
+            ? block_scale[n_block * k_blocks + (k2 * 16) / FP8_BLOCK]
+            : 0.0f;
+        const unsigned int weight_words[4] = {
+            packed_weights.x, packed_weights.y, packed_weights.z, packed_weights.w
+        };
+        float weights[16];
+        #pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            const unsigned int packed = weight_words[word];
+            weights[word * 4] = e4m3_lut[packed & 0xffu] * scale;
+            weights[word * 4 + 1] = e4m3_lut[(packed >> 8) & 0xffu] * scale;
+            weights[word * 4 + 2] = e4m3_lut[(packed >> 16) & 0xffu] * scale;
+            weights[word * 4 + 3] = e4m3_lut[packed >> 24] * scale;
+        }
+        const unsigned int weight_words2[4] = {
+            packed_weights2.x, packed_weights2.y, packed_weights2.z, packed_weights2.w
+        };
+        float weights2[16];
+        #pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            const unsigned int packed = weight_words2[word];
+            weights2[word * 4] = e4m3_lut[packed & 0xffu] * scale2;
+            weights2[word * 4 + 1] = e4m3_lut[(packed >> 8) & 0xffu] * scale2;
+            weights2[word * 4 + 2] = e4m3_lut[(packed >> 16) & 0xffu] * scale2;
+            weights2[word * 4 + 3] = e4m3_lut[packed >> 24] * scale2;
+        }
+        rows_fma(k16, weights, acc);
+        if (k2v)
+            rows_fma(k2, weights2, acc2);
+    };
+
+    if (staged) {
+        for (unsigned int k16_base = 0; k16_base < k16_count; k16_base += 64) {
+            for (unsigned int i = threadIdx.x; i < M * 128u; i += BLOCK_SIZE) {
+                const unsigned int r = i >> 7, v = i & 127u;
+                if (k16_base * 2 + v < k16_count * 2)
+                    s_a[r][v] = reinterpret_cast<const uint4*>(
+                        A + (unsigned long long)r * K)[k16_base * 2 + v];
+            }
+            __syncthreads();
+            if (valid_n && k16_base + lane < k16_count)
+                step(k16_base + lane);
+            __syncthreads();
+        }
+    } else if (valid_n) {
+        for (unsigned int k16 = lane; k16 < k16_count; k16 += k16_stride)
+            step(k16);
     }
 
     if (VLANES == 2) {
@@ -275,7 +290,24 @@ extern "C" __global__ void __launch_bounds__(256) w8a16_gemv_batch8_dyn_vl2_n2(
     float acc_b[2][8] = {}; // [vlane][row] for n1
     const unsigned int nb0 = n0 / FP8_BLOCK, nb1 = n1 / FP8_BLOCK;
 
-    for (unsigned int k16 = lane; k16 < k16_count; k16 += 64) {
+    // M > 1: stage each 64-k16 slab (128 uint4 per row) into LDS so the
+    // 4/8 KiB-stride row loads stop aliasing onto one L1 set. All threads run
+    // the slab loop so the barriers stay uniform; M == 1 keeps direct loads.
+    const bool staged = M > 1;
+    __shared__ uint4 s_a[8][128];
+
+    for (unsigned int k16_base = 0; k16_base < k16_count; k16_base += 64) {
+        if (staged) {
+            for (unsigned int i = threadIdx.x; i < M * 128u; i += BLOCK_SIZE) {
+                const unsigned int r = i >> 7, v = i & 127u;
+                if (k16_base * 2 + v < k16_count * 2)
+                    s_a[r][v] = reinterpret_cast<const uint4*>(
+                        A + (unsigned long long)r * K)[k16_base * 2 + v];
+            }
+            __syncthreads();
+        }
+        const unsigned int k16 = k16_base + lane;
+        if (k16 < k16_count) {
         const unsigned int k2 = k16 + 32;
         const bool k2v = k2 < k16_count;
         const unsigned int base_k = k16 * 16;
@@ -316,8 +348,12 @@ extern "C" __global__ void __launch_bounds__(256) w8a16_gemv_batch8_dyn_vl2_n2(
         for (int row = 0; row < 8; ++row) {
             if (row >= M) continue;
             const __nv_bfloat16* arow = A + (unsigned long long)row * K;
-            const uint4 lo = reinterpret_cast<const uint4*>(arow)[k16 * 2];
-            const uint4 hi = reinterpret_cast<const uint4*>(arow)[k16 * 2 + 1];
+            const uint4 lo = staged
+                ? s_a[row][lane * 2]
+                : reinterpret_cast<const uint4*>(arow)[k16 * 2];
+            const uint4 hi = staged
+                ? s_a[row][lane * 2 + 1]
+                : reinterpret_cast<const uint4*>(arow)[k16 * 2 + 1];
             const unsigned int aw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
             #pragma unroll
             for (int pair = 0; pair < 8; ++pair) {
@@ -353,8 +389,12 @@ extern "C" __global__ void __launch_bounds__(256) w8a16_gemv_batch8_dyn_vl2_n2(
             for (int row = 0; row < 8; ++row) {
                 if (row >= M) continue;
                 const __nv_bfloat16* arow = A + (unsigned long long)row * K;
-                const uint4 lo = reinterpret_cast<const uint4*>(arow)[k2 * 2];
-                const uint4 hi = reinterpret_cast<const uint4*>(arow)[k2 * 2 + 1];
+                const uint4 lo = staged
+                    ? s_a[row][(lane + 32) * 2]
+                    : reinterpret_cast<const uint4*>(arow)[k2 * 2];
+                const uint4 hi = staged
+                    ? s_a[row][(lane + 32) * 2 + 1]
+                    : reinterpret_cast<const uint4*>(arow)[k2 * 2 + 1];
                 const unsigned int aw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
                 #pragma unroll
                 for (int pair = 0; pair < 8; ++pair) {
@@ -365,6 +405,8 @@ extern "C" __global__ void __launch_bounds__(256) w8a16_gemv_batch8_dyn_vl2_n2(
                 }
             }
         }
+        }
+        if (staged) __syncthreads();
     }
 
     // Per output, one warp of 32 physical lanes owns logical lanes p and

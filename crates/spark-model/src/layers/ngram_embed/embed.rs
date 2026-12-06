@@ -212,8 +212,8 @@ impl NgramEmbedding {
                 #[cfg(feature = "cuda")]
                 NgramTable::Cached(_) => unreachable!("resolved above"),
                 #[cfg(feature = "cuda")]
-                NgramTable::ResidentNvfp4 { .. } => anyhow::bail!(
-                    "ngram embed: the resident NVFP4 table is PLE-only; this \
+                NgramTable::ResidentNvfp4 { .. } | NgramTable::ResidentFp8 { .. } => anyhow::bail!(
+                    "ngram embed: the resident PLE table is PLE-only; this \
                      model's n-gram tables gather BF16/FP8 rows"
                 ),
             }

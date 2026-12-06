@@ -133,18 +133,9 @@ pub fn prefill_attention_paged_64(
     inv_sqrt_d: f32,
     stream: u64,
 ) -> Result<()> {
-    // Paged prefill kernels clamp BR64 64->32 on AMD (gfx1151 LDS cap;
-    // prefill_paged_compute.cuh). The grid stride must match the kernel's BR64
-    // or query rows 32..63 of every 64-row band are dropped (same class as the
-    // non-paged prefill_attention_64 fix). cfg!(atlas_scale) = strix+strix-hip;
-    // NVIDIA keeps 64 byte-identical.
-    // Native HIP's prefill_paged_compute.cuh runs BR64=64 on 8 warps; the SCALE
-    // `strix` tree still clamps to 32.
-    let br = if cfg!(atlas_scale) && !cfg!(atlas_hip) {
-        32u32
-    } else {
-        64u32
-    };
+    // Both NVIDIA and gfx1151 (`strix-hip` + `strix`/SCALE, via strix-hip's
+    // AMD-WMMA prefill_paged_compute.cuh) run BR64=64 on 8 warps.
+    let br = 64u32;
     KernelLaunch::new(gpu, kernel)
         .grid([num_q_heads, div_ceil(q_len, br), 1])
         .block([256, 1, 1])
@@ -192,18 +183,9 @@ pub fn prefill_attention_paged_fp8_64(
     cache_stride: u64,
     stream: u64,
 ) -> Result<()> {
-    // Paged prefill kernels clamp BR64 64->32 on AMD (gfx1151 LDS cap;
-    // prefill_paged_compute.cuh). The grid stride must match the kernel's BR64
-    // or query rows 32..63 of every 64-row band are dropped (same class as the
-    // non-paged prefill_attention_64 fix). cfg!(atlas_scale) = strix+strix-hip;
-    // NVIDIA keeps 64 byte-identical.
-    // Native HIP's prefill_paged_compute.cuh runs BR64=64 on 8 warps; the SCALE
-    // `strix` tree still clamps to 32.
-    let br = if cfg!(atlas_scale) && !cfg!(atlas_hip) {
-        32u32
-    } else {
-        64u32
-    };
+    // Both NVIDIA and gfx1151 (`strix-hip` + `strix`/SCALE, via strix-hip's
+    // AMD-WMMA prefill_paged_compute.cuh) run BR64=64 on 8 warps.
+    let br = 64u32;
     KernelLaunch::new(gpu, kernel)
         .grid([num_q_heads, div_ceil(q_len, br), 1])
         .block([256, 1, 1])
@@ -353,18 +335,9 @@ pub fn prefill_attention_paged_nvfp4_64(
     data_section_bytes: u64,
     stream: u64,
 ) -> Result<()> {
-    // Paged prefill kernels clamp BR64 64->32 on AMD (gfx1151 LDS cap;
-    // prefill_paged_compute.cuh). The grid stride must match the kernel's BR64
-    // or query rows 32..63 of every 64-row band are dropped (same class as the
-    // non-paged prefill_attention_64 fix). cfg!(atlas_scale) = strix+strix-hip;
-    // NVIDIA keeps 64 byte-identical.
-    // Native HIP's prefill_paged_compute.cuh runs BR64=64 on 8 warps; the SCALE
-    // `strix` tree still clamps to 32.
-    let br = if cfg!(atlas_scale) && !cfg!(atlas_hip) {
-        32u32
-    } else {
-        64u32
-    };
+    // Both NVIDIA and gfx1151 (`strix-hip` + `strix`/SCALE, via strix-hip's
+    // AMD-WMMA prefill_paged_compute.cuh) run BR64=64 on 8 warps.
+    let br = 64u32;
     KernelLaunch::new(gpu, kernel)
         .grid([num_q_heads, div_ceil(q_len, br), 1])
         .block([256, 1, 1])

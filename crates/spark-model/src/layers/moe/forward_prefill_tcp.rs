@@ -53,7 +53,8 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<bool> {
-        if h != 2560 || inter != 640 {
+        let k2048 = (h, inter) == (2048, 512);
+        if !(k2048 || (h, inter) == (2560, 640)) {
             return Ok(false);
         }
         let gpu = ctx.gpu;
@@ -61,13 +62,22 @@ impl MoeLayer {
         let k_gu = crate::layers::try_kernel(
             gpu,
             "qwen4exp_moe_tcp",
-            if nc {
-                "qwen4exp_moe_tcp_gate_up_nc"
-            } else {
-                "qwen4exp_moe_tcp_gate_up"
+            match (k2048, nc) {
+                (true, true) => "qwen4exp_moe_tcp_gate_up_nc_2048",
+                (true, false) => "qwen4exp_moe_tcp_gate_up_2048",
+                (false, true) => "qwen4exp_moe_tcp_gate_up_nc",
+                (false, false) => "qwen4exp_moe_tcp_gate_up",
             },
         );
-        let k_dn = crate::layers::try_kernel(gpu, "qwen4exp_moe_tcp", "qwen4exp_moe_tcp_down");
+        let k_dn = crate::layers::try_kernel(
+            gpu,
+            "qwen4exp_moe_tcp",
+            if k2048 {
+                "qwen4exp_moe_tcp_down_2048"
+            } else {
+                "qwen4exp_moe_tcp_down"
+            },
+        );
         if k_gu.0 == 0 || k_dn.0 == 0 {
             return Ok(false);
         }
@@ -132,9 +142,9 @@ impl MoeLayer {
         stream: u64,
     ) -> Result<bool> {
         let sh = &self.weights.shared_expert;
+        let k2048 = (h, inter) == (2048, 512);
         if !crate::layers::ops::qwen4exp_rowinv::decode_active()
-            || h != 2560
-            || inter != 640
+            || !(k2048 || (h, inter) == (2560, 640))
             || n == 0
             || sh.gate_proj.weight.0 == 0
             || self.lora.is_some()
@@ -143,9 +153,16 @@ impl MoeLayer {
         }
         let gpu = ctx.gpu;
         // Never clamped, like decode's shared units.
-        let k_gu =
-            crate::layers::try_kernel(gpu, "qwen4exp_moe_tcp", "qwen4exp_moe_tcp_gate_up_nc");
-        let k_dn = crate::layers::try_kernel(gpu, "qwen4exp_moe_tcp", "qwen4exp_moe_tcp_down");
+        let (gu, dn) = if k2048 {
+            (
+                "qwen4exp_moe_tcp_gate_up_nc_2048",
+                "qwen4exp_moe_tcp_down_2048",
+            )
+        } else {
+            ("qwen4exp_moe_tcp_gate_up_nc", "qwen4exp_moe_tcp_down")
+        };
+        let k_gu = crate::layers::try_kernel(gpu, "qwen4exp_moe_tcp", gu);
+        let k_dn = crate::layers::try_kernel(gpu, "qwen4exp_moe_tcp", dn);
         anyhow::ensure!(
             k_gu.0 != 0 && k_dn.0 != 0,
             "ATLAS_QWEN4EXP_PREFILL_ROWINV: the TC prefill MoE kernels are missing"

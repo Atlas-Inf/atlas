@@ -115,7 +115,9 @@ fn an_index_json_alone_is_not_weights() {
 #[test]
 fn nested_metadata_is_not_mistaken_for_the_models_own() {
     assert!(wanted("config.json"));
+    assert!(wanted("hf_quant_config.json"));
     assert!(!wanted("vision_tower/config.json"));
+    assert!(!wanted("vision_tower/hf_quant_config.json"));
     assert!(!wanted("original/params.json"));
 }
 
@@ -186,4 +188,17 @@ fn a_traversing_name_is_dropped_from_the_plan_not_just_from_wanted() {
     let names: Vec<String> = select(&listing).into_iter().map(|f| f.name).collect();
     assert!(!names.iter().any(|n| n.contains("..")), "{names:?}");
     assert_eq!(names.len(), 2);
+}
+
+#[test]
+fn qwen4_tokenizer_compat_files_are_included() {
+    assert!(wanted("tiktoken.model"));
+    assert!(wanted("encoding_qwen4.py"));
+    assert!(wanted("tokenization_qwen4.py"));
+    assert!(wanted("qwen4_detector.py"));
+    assert!(wanted("tokenizer-compat/tokenizer.json"));
+    assert!(wanted("tokenizer-compat/tokenizer_config.json"));
+    assert!(wanted("tokenizer-compat/chat_template.jinja"));
+    assert!(!wanted("tokenizer-compat/config.json"));
+    assert!(!wanted("other-dir/tokenizer.json"));
 }

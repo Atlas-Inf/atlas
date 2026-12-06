@@ -76,13 +76,13 @@ fn parses_metadata_and_tensor_dir() {
     assert_eq!(t.dims, vec![8, 4]);
     assert_eq!(t.ggml_type, GgmlType::F32);
     assert_eq!(t.offset, 0);
-    assert_eq!(t.num_elements(), 32);
+    assert_eq!(t.num_elements().unwrap(), 32);
 
     // default alignment, data section aligned right after the header.
     assert_eq!(f.alignment, 32);
     assert_eq!(f.data_offset, align_up(header_end, 32));
     assert_eq!(f.data_offset % 32, 0);
-    assert_eq!(f.tensor_abs_offset(t), f.data_offset);
+    assert_eq!(f.tensor_abs_offset(t).unwrap(), f.data_offset);
 
     // F32 byte size = 32 elems * 4 bytes.
     assert_eq!(f.tensor_byte_size(t, Q2Group::G128).unwrap(), 128);
@@ -139,6 +139,34 @@ fn nested_array_of_arrays() {
     assert_eq!(inner0[0], MetaValue::U32(10));
     assert_eq!(inner0[1], MetaValue::U32(11));
     assert_eq!(f.arr_len("nested"), Some(2));
+}
+
+#[test]
+fn rejects_excessively_nested_metadata_arrays() {
+    const NESTED_ARRAY_HEADERS: usize = 200_000;
+
+    let mut b = Vec::new();
+    b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+    b.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
+
+    push_str(&mut b, "x");
+    b.extend_from_slice(&9u32.to_le_bytes()); // metadata value = ARRAY
+    for _ in 0..NESTED_ARRAY_HEADERS {
+        b.extend_from_slice(&9u32.to_le_bytes()); // element type = ARRAY
+        b.extend_from_slice(&1u64.to_le_bytes()); // one element
+    }
+    b.extend_from_slice(&0u32.to_le_bytes()); // innermost element type = UINT8
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.push(0);
+    while !b.len().is_multiple_of(32) {
+        b.push(0);
+    }
+
+    let err = GgufFile::parse(&b).expect_err("deeply nested metadata must be rejected");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("nesting"), "unexpected error: {msg}");
 }
 
 #[test]

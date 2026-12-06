@@ -29,6 +29,7 @@ fn inputs(sources: Vec<PathBuf>) -> ClosureInputs {
         flags: vec!["--fmad=false".into()],
         arch: "sm_121a".into(),
         compiler: "nvcc 13.0.2".into(),
+        include_paths: Vec::new(),
     }
 }
 
@@ -175,6 +176,43 @@ fn unresolved_entries_are_keyed_by_the_including_file() {
     write(&b, "#include \"gone.cuh\"\n");
     let closure = hash_with_report(&d, &inputs(vec![a, b])).unwrap();
     assert_eq!(closure.unresolved.len(), 2, "{:?}", closure.unresolved);
+}
+
+/// A declared `-I` root is part of the compile contract, so a header found
+/// through it is content-hashed rather than reported by name. This is the
+/// HIP-compat shape: `vision_encoder.cu` names `atlas_ptx_emu.h` in a HIP-only
+/// preprocessor branch while hipcc receives the compat directory with `-I`.
+#[test]
+fn declared_include_search_paths_are_content_hashed() {
+    let d = tmp();
+    let compat = d.join("compat");
+    std::fs::create_dir_all(&compat).unwrap();
+    let src = d.join("common/x.cu");
+    write(
+        &src,
+        "#include \"emu.h\"
+__global__ void k() {}
+",
+    );
+    write(
+        &compat.join("emu.h"),
+        "#define E 1
+",
+    );
+
+    let mut input = inputs(vec![src.clone()]);
+    input.include_paths = vec![compat];
+    let closure = hash_with_report(&d, &input).unwrap();
+    assert!(closure.unresolved.is_empty(), "{:?}", closure.unresolved);
+    let before = closure.digest;
+    write(
+        &d.join("compat/emu.h"),
+        "#define E 2
+",
+    );
+    let after = hash_with_report(&d, &input).unwrap();
+    assert_ne!(before, after.digest);
+    assert!(after.unresolved.is_empty());
 }
 
 /// A preprocessor conditional is not evaluated, so an include in a branch this

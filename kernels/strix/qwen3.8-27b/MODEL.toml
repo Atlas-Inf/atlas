@@ -159,21 +159,18 @@ max_thinking_budget = 512
 # still pick any tier.
 default_reasoning_effort = "medium"
 
-# default_num_drafts: 1, matching strix/qwen3.6-27b. gb10/qwen3.8-27b leaves
-# this unset on the argument that draft acceptance is a weights property and
-# 3.8 must earn its own K. That argument is right, and 1 is not a tuned K —
-# it is the floor that makes speculative decode WORK at all while a proper
-# chain-widening sweep is run on gfx1151. The Strix serve recipe passes
-# --num-drafts explicitly, which overrides this.
-default_num_drafts = 1
+# default_num_drafts: 3 (K=4 verify), matching strix-hip/qwen3.8-27b.
+default_num_drafts = 3
 
-# default_kv_dtype: deliberately NOT set. gb10/qwen3.8-27b sets "fp8",
-# carrying it with the shared kernel set. The Strix recipe serves
-# `--kv-cache-dtype bf16` (serve-amd.sh, and the certified MLPerf-edge run),
-# because on gfx1151 the SCALE device FP8 encode path is the one this port
-# works around (ATLAS_W4A16_VARIANT=v1 / ATLAS_NO_FP8_PREDEQUANT=1 exist for
-# exactly that reason). Setting an fp8 default here would silently change the
-# KV dtype of the proven configuration for anyone who does not pass the flag.
+# default_kv_dtype: "bf16" — the proven configuration on gfx1151. Must be set
+# explicitly so a bare `spark serve` does not silently fall through to fp8.
+default_kv_dtype = "bf16"
+
+# Tool-call parity with strix-hip/qwen3.8-27b (avoid over-firing tool calls on
+# irrelevance items; render the checkpoint template verbatim).
+tool_call_steering = false
+max_inter_tool_prose = 0
+verbatim_prompt = true
 
 # Upstream reports model_type = "qwen3_5". The MRoPE -> "qwen3_6_moe"
 # dispatch rewrite fires only for MoE checkpoints (is_moe gate in
@@ -185,12 +182,174 @@ default_num_drafts = 1
 model_type = "qwen3_5"
 hidden_size = 5120
 
-# ── DFlash: intentionally ABSENT ───────────────────────────────────────────
-# qwen3.6-27b pairs with z-lab/Qwen3.6-27B-DFlash, whose fc projection
-# consumes Qwen3.6-27B hidden states from target layers [1,16,31,46,61].
-# Qwen3.8-27B has different weights, so that drafter's inputs are
-# out-of-distribution — a mismatched drafter degrades to near-zero acceptance
-# and can only slow decode. Add a [dflash] section when a 3.8-trained drafter
-# exists. Speculative decode on this target rides the native MTP head above.
-# (DFlash2 is wired on the strix-hip kernel tree only — this SCALE tree has
-# no DFlash kernels.)
+# ── DFlash2 speculative decoding ───────────────────────────────────────────
+# The strix (SCALE) kernel tree now carries the DFlash2 kernels (sink paged
+# attention, batchm GEMV, dflash2 conv/candidate selector), matching strix-hip
+# and gb10.
+[dflash]
+draft_model = "incoai/Qwen3.8-27B-DFlash2"
+gamma = 8
+window_size = 4096
+mask_token_id = 248070
+target_layer_ids = [5, 19, 33, 47, 61]
+
+# ── expected_absent ────────────────────────────────────────────────────────
+# Mirrors strix-hip/qwen3.8-27b/MODEL.toml: optional / dtype-gated / Blackwell-
+# only arms that `try_kernel` probes at init while the resolved gfx1151 WMMA /
+# DP4A / FLA / DFlash2 kernels serve every live path. Verified on framework
+# (gfx1151, SCALE 1.8.0) without `--dangerously-allow-unresolved-kernel-lookups`.
+
+[expected_absent.q4k_mmq]
+atlas_q4k_mmq128_nc = "Q4_K MMQ gate/up prefill arm; ATLAS_FFN_MMQ env-gated and requires q4k weights. Resolved w4a16 t_m128 serves prefill."
+atlas_q4k_mmq128_wc = "Weight-column twin of the above; same gate, same fallback."
+atlas_q8_1_quantize_ds4_bf16 = "Q8_1 activation requant for Q4_K MMQ; same gate."
+
+[expected_absent.q4k_quantize]
+q4k_quantize = "Q4_K weight repack for ATLAS_FFN_MMQ; env off, handle!=0 gate."
+
+[expected_absent.dequant_gguf_bf16]
+dequant_q2_0_gn_to_bf16 = "GGUF Q2_0 group dequant; NVFP4 checkpoint."
+
+[expected_absent.q2_0_gemv_vec]
+q2_0_gemv_vec = "Q2_0 GGUF decode GEMV; q2_weights is None on NVFP4 checkpoints."
+q2_0_gemv_vec_batchm = "Batched twin; same dtype gate."
+
+[expected_absent.w4a4]
+w4a4_gemm = "Blackwell W4A4 prefill GEMM; ATLAS_ATTN_W4A4 opt-in. Resolved w4a16 arms serve."
+w4a4_gemm_mfast = "Blackwell mfast twin; same gate."
+
+[expected_absent.w8a16_gemv_fused]
+w8a16_gemv_dual = "Fused gate/up W8A16 GEMV; NVFP4 FFN weights never take this path."
+w8a16_gemv_silu_input = "SiLU-input twin; same dtype gate."
+
+[expected_absent.w8a16_gemm_t]
+w8a16_gemm_t_pipelined = "Pipelined transposed W8A16 GEMM alternate; resolved w8a16_gemm_t / w8a16_gemm_t_m128 serve."
+
+[expected_absent.w4a16]
+int8_gemm_faith2 = "W4A8 requant->int8 MMA prefill; ATLAS_INT8_PREFILL opt-in, off; w4a16 t_m128 serves."
+int8_gemm_i32acc = "faith5 i32-acc twin; same env gate."
+requant_w_nvfp4_int8 = "Weight requant for faith2; dead unless ATLAS_INT8_PREFILL fires."
+requant_a_bf16_int8 = "Activation requant twin; same gate."
+w4a16_gemm_t_m128_bf16 = "BF16-projection prefill twin of w4a16_gemm_t_m128 (resolved)."
+w4a16_gemm_t_m128_bf16_v2 = "8-warp pipelined twin of the bf16 variant; same fallback."
+w4a16_gemm_t_p3 = "3-deep weight-pipeline twin; falls back to resolved w4a16_gemm_t."
+w4a16_gemm_t_k64_p3 = "k64 pipelined twin; falls back to resolved w4a16_gemm_t_k64."
+w4a16_gemm_t_k64_n64_p3 = "Narrow-N deep-K twin; handle!=0 gated."
+fp8_gemm_t_row_scaled = "DFlash FP8 drafter row-scaled GEMM (opt-in ATLAS_DFLASH_DRAFTER_FP8); BF16 drafter serves."
+fp8_gemm_t_row_scaled_m16 = "Small-M twin of the above; same gate."
+
+[expected_absent.nvfp4_mmq]
+atlas_nvfp4_mmq128_nc = "Blackwell FP4 MMA prefill; handle!=0 gated -> resolved w4a16 WMMA t_m128 serves."
+atlas_nvfp4_mmq128_wc = "Same family, weight-column variant."
+atlas_nvfp4_mmq16_nc = "Same family, M=16 tile."
+atlas_nvfp4_mmq16_wc = "Same family."
+atlas_nvfp4_mmq32_nc = "Same family, M=32 tile."
+atlas_nvfp4_mmq32_wc = "Same family."
+atlas_nvfp4_mmq64_nc = "Same family, M=64 tile."
+atlas_nvfp4_mmq64_wc = "Same family."
+atlas_nvfp4_quantize_bf16 = "Activation FP4 quantizer feeding the MMQ arm; dead without it."
+atlas_nvfp4_repack = "Weight repack helper for the MMQ arm; dead without it."
+atlas_nvfp4_scale_bf16 = "Block-scale producer; dead without MMQ."
+atlas_nvfp4_silu_mul_quant = "Scaled-SiLU epilogue for MMQ; dead without it."
+atlas_nvfp4_silu_mul_scaled = "SiLU-mul variant for MMQ; dead without it."
+
+[expected_absent.gated_delta_rule_fla]
+gated_delta_rule_chunk_delta_h_ksplit = "Pre-vfused state spine; resolved chunk_delta_h_vfused is default."
+gated_delta_rule_chunk_delta_h_tc_vblock = "Tensor-core vblock twin; unselected."
+gated_delta_rule_chunk_delta_h_tma = "TMA-descriptor variant (sm90+); not applicable to gfx1151."
+
+[expected_absent.gated_delta_rule_regresident]
+gated_delta_rule_prefill_regresident = "Register-resident prefill spine alternate; resolved FLA/chunk paths serve."
+
+[expected_absent.gated_delta_rule_snap]
+gated_delta_rule_decode_f32_norm_snap = "FP32-norm snapshot-decode variant; base gated_delta_rule_decode resolves."
+gated_delta_rule_decode_f32_strided_norm_snap = "Strided twin; same."
+
+[expected_absent.gated_delta_rule_wy2_resident]
+gated_delta_rule_wy2_resident = "gb10-only register-resident wy2 twin; base wy2 resolves."
+
+[expected_absent.gated_delta_rule_wy2_resident_f16]
+gated_delta_rule_wy2_resident_f16 = "FP16 h-state twin; ATLAS_SSM_H_FP16 off."
+
+[expected_absent.gated_delta_rule_wy3_resident]
+gated_delta_rule_wy3_resident = "gb10-only register-resident wy3 twin; base wy3 resolves."
+
+[expected_absent.gated_delta_rule_wy3_resident_f16]
+gated_delta_rule_wy3_resident_f16 = "FP16 h-state twin; ATLAS_SSM_H_FP16 off."
+
+[expected_absent.gated_delta_rule_wy3_f16]
+gated_delta_rule_wy3_f16 = "FP16 h-state wy3; ATLAS_SSM_H_FP16 off."
+
+[expected_absent.gated_delta_rule_wy4_f16]
+gated_delta_rule_wy4_f16 = "FP16 h-state wy4; ATLAS_SSM_H_FP16 off."
+
+[expected_absent.gated_delta_rule_wy_f16]
+gated_delta_rule_wy2_f16 = "FP16 h-state wy2; ATLAS_SSM_H_FP16 off."
+
+[expected_absent.gdn_verify_fused_conv_kn_f32]
+gdn_verify_fused_conv_kn_f32 = "f32 accumulation variant of fused conv verify; resolved gdn_verify_fused_conv_kn serves."
+
+[expected_absent.ssm_h_dtype]
+ssm_h_state_f16_to_f32 = "FP16 h-state converter; ATLAS_SSM_H_FP16 off."
+ssm_h_state_f32_to_f16 = "Same, reverse direction."
+
+[expected_absent.dense_gemv_fp8w]
+dense_gemv_fp8w = "Redundant probe; GDN FP8 projections resolve through gemv_fp8w (compiled)."
+
+[expected_absent.prefill_paged_turbo2]
+inferspark_prefill_paged_turbo2 = "Turbo2 K/V prefill; turboKV modes off."
+
+[expected_absent.prefill_paged_turbo3]
+inferspark_prefill_paged_turbo3_64 = "Same family, BR=64."
+
+[expected_absent.prefill_paged_turbo4]
+inferspark_prefill_paged_turbo4 = "Same family."
+inferspark_prefill_paged_turbo4_64 = "Same family, BR=64."
+
+[expected_absent.prefill_paged_turbo8]
+inferspark_prefill_paged_turbo8_64 = "Same family, 8-bit-V tile BR=64."
+
+[expected_absent.prefill_paged_bf16k_turbo2v]
+inferspark_prefill_paged_bf16k_turbo2v_64 = "BF16-K + Turbo2-V asym prefill; turboKV off."
+
+[expected_absent.prefill_paged_bf16k_turbo3v]
+inferspark_prefill_paged_bf16k_turbo3v_64 = "BF16-K + Turbo3-V; turboKV off."
+
+[expected_absent.prefill_paged_bf16k_turbo4v]
+inferspark_prefill_paged_bf16k_turbo4v_64 = "BF16-K + Turbo4-V; turboKV off."
+
+[expected_absent.prefill_paged_fp8k_turbo2v]
+inferspark_prefill_paged_fp8k_turbo2v_64 = "FP8-K + Turbo2-V; turboKV off."
+
+[expected_absent.prefill_paged_fp8k_turbo3v]
+inferspark_prefill_paged_fp8k_turbo3v_64 = "FP8-K + Turbo3-V; turboKV off."
+
+[expected_absent.prefill_paged_fp8k_turbo4v]
+inferspark_prefill_paged_fp8k_turbo4v_64 = "FP8-K + Turbo4-V; turboKV off."
+
+[expected_absent.prefill_paged_turbo3k_turbo8v]
+inferspark_prefill_paged_turbo3k_turbo8v_64 = "Both-sides Turbo3K+8V; turboKV off."
+
+[expected_absent.prefill_paged_turbo4k_turbo3v]
+inferspark_prefill_paged_turbo4k_turbo3v_64 = "Both-sides Turbo4K+3V; turboKV off."
+
+[expected_absent.prefill_paged_turbo4k_turbo8v]
+inferspark_prefill_paged_turbo4k_turbo8v_64 = "Both-sides Turbo4K+8V; turboKV off."
+
+[expected_absent.fused_k_norm_rope_cache]
+fused_k_norm_rope_cache_write_bf16 = "Fused K-norm+rope+cache-write; separate norm/rope/reshape_and_cache kernels resolve."
+fused_k_norm_rope_mrope_cache_write_bf16 = "MRoPE twin; same unfused fallback."
+
+[expected_absent.wht_bf16]
+wht_bf16_inplace = "Hadamard transform for TurboQuant+ K path; turboKV off."
+wht_bf16_inplace_inv = "Inverse twin; same."
+
+[expected_absent.tq_plus_innerq_apply]
+tq_plus_innerq_apply_q = "TurboQuant+ inner-quant apply on Q; turboKV off."
+tq_plus_innerq_apply_k = "K-side twin; same."
+
+[expected_absent.token_overlay]
+embed_rowdiff_bf16 = "Routed-token overlay feature; unused on this dense model."
+embed_overlay_routed_bf16 = "Same feature."
+lmhead_overlay_routed_bf16 = "Same feature."
+lmhead_overlay_routed_f32 = "Same feature."
