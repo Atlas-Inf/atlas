@@ -753,7 +753,14 @@ impl GrammarEngine {
             return Err(GrammarError::NoTools);
         }
 
-        let key_to_value = tags.key_to_value();
+        let separator = self.poolside_tag_separator;
+        let key_to_value = tags.key_to_value(separator);
+        // EBNF string literals take JSON escapes: a `\n` tag separator must
+        // reach the lexer escaped, not as a raw line break inside the rule.
+        let key_to_value_lit =
+            serde_json::to_string(&key_to_value).unwrap_or_else(|_| "\"\"".into());
+        let next_key_lit = serde_json::to_string(&format!("{separator}<{}>", tags.key))
+            .unwrap_or_else(|_| "\"\"".into());
         let (call_open, call_close) = if use_triggers {
             (format!("<{}>", tags.call), format!("</{}>", tags.call))
         } else {
@@ -808,7 +815,7 @@ impl GrammarEngine {
                 })
                 .unwrap_or_else(|| {
                     format!(
-                        "pair_body ::= paramname \"{key_to_value}\" value \"{value_close}\"\n\
+                        "pair_body ::= paramname {key_to_value_lit} value \"{value_close}\"\n\
                          {paramname_rule}"
                     )
                 });
@@ -818,7 +825,7 @@ impl GrammarEngine {
                 let body_ebnf = format!(
                     "root ::= first_pair pair*\n\
                      first_pair ::= \"{key}>\" pair_body\n\
-                     pair ::= \"<{key}>\" pair_body\n\
+                     pair ::= {next_key_lit} pair_body\n\
                      {pair_rules}\n\
                      value ::= value_part*\n\
                      value_part ::= {value_ladder}"
@@ -831,9 +838,15 @@ impl GrammarEngine {
             // at `arg_key>`, while the zero-argument end consumes `tool_call>`.
             let (begin, end) = if has_no_parameters {
                 let end = call_close.strip_prefix("</").unwrap_or(&call_close);
-                (format!("{call_open}{name}</"), end.to_string())
+                (
+                    format!("{call_open}{name}{separator}</"),
+                    end.to_string(),
+                )
             } else {
-                (format!("{call_open}{name}<"), call_close.clone())
+                (
+                    format!("{call_open}{name}{separator}<"),
+                    format!("{separator}{call_close}"),
+                )
             };
             tag_entries.push(serde_json::json!({
                 "type": "tag",

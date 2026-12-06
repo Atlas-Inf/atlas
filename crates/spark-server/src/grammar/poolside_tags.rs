@@ -40,9 +40,11 @@ pub const HY4_TAGS: PoolsideTags = PoolsideTags {
 };
 
 impl PoolsideTags {
-    /// `</KEY><VALUE>`, between an argument name and its value.
-    pub(super) fn key_to_value(&self) -> String {
-        format!("</{}><{}>", self.key, self.value)
+    /// `</KEY>{separator}<VALUE>`, between an argument name and its value.
+    /// `separator` is `GrammarEngine::poolside_tag_separator` (`"\n"` for
+    /// bailing_moe_v3_vl's checkpoint layout, `""` for every other format).
+    pub(super) fn key_to_value(&self, separator: &str) -> String {
+        format!("</{}>{separator}<{}>", self.key, self.value)
     }
 
     /// The (opener, closer) wrapping a forced call: the call tag inside the
