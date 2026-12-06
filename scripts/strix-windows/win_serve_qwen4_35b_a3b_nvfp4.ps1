@@ -106,7 +106,7 @@ if (-not $env:ATLAS_UMA_COMMIT_LIMIT_GB) { $env:ATLAS_UMA_COMMIT_LIMIT_GB = '96'
 if (-not $env:ATLAS_MTP_ACCEPT_DEBUG) { $env:ATLAS_MTP_ACCEPT_DEBUG = '1' }
 if (-not $env:ATLAS_QSA_VERIFY_ACTIVE) { $env:ATLAS_QSA_VERIFY_ACTIVE = '1' }
 if ($env:SPEED -eq '1') {
-    if ($LmHead -eq 'bf16' -and -not $env:LM_HEAD) { $LmHead = 'fp8' }
+    if (-not $env:LM_HEAD) { $env:LM_HEAD = 'fp8' }
     if (-not $env:ATLAS_QWEN4EXP_FP8_GDN) { $env:ATLAS_QWEN4EXP_FP8_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_BF16_GDN) { $env:ATLAS_QWEN4EXP_BF16_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE) { $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE = '1' }

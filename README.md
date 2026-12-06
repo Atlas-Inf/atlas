@@ -139,11 +139,12 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && sourc
 sudo apt install rocm-hip-dev
 
 ./build-amd.sh                                       # strix-hip backend, all targets
-./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # Qwen4-35B-A3B + MTP K=2 (port 8081, 40K ctx)
-DFLASH=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4 # Qwen4-35B-A3B + DFlash2 γ=8
+./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # Ultra-Quality OOTB (BFCL 85.53, KL 0.00195)
+SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4  # Speed preset (BFCL 85.03, 70.5 code, +45.4% AA-AgentPerf)
+DFLASH=1 SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4 # DFlash2 γ=8 (92.0 tok/s think-on)
 ```
 
-Measured head-to-head on AMD DevLab Strix Halo (`RadixArk/Qwen4-35B-A3B-NVFP4`, zero env overrides): **88.0 tok/s** thinking-on decode with DFlash2 γ=8 (2.13× `llama.cpp`, [run `47542811625`](https://github.com/Atlas-Inf/atlas/actions/runs/47542811625)), **1,871 / 1,738 tok/s** cold prefill at 7.4K / 29.4K (up to 1.88× `llama.cpp`), **+10.9% E2E** on 168-turn `AA-AgentPerf-Local` ([run `47584855156`](https://github.com/Atlas-Inf/atlas/actions/runs/47584855156)), and **85.33 / 83.89** BFCL ST-995 ([run `47542820161`](https://github.com/Atlas-Inf/atlas/actions/runs/47542820161); `mean_KL=0.0046`). Same binary also serves Qwen3.8-27B (`./serve-amd.sh`) and Inkling 2 Mini (`MODE=spark scripts/serve-inkling2-strix-linux.sh`).
+Measured head-to-head on AMD DevLab Strix Halo (`RadixArk/Qwen4-35B-A3B-NVFP4`, native HIP): **92.0 tok/s** (`94.1` peak) thinking-on decode with DFlash2 γ=8 (**2.23×** `llama.cpp`) and **70.5 / 62.4 / 54.9 tok/s** code / JSON / prose MTP (`SPEED=1`, [run `47638476480`](https://github.com/Atlas-Inf/atlas/actions/runs/47638476480)), **2,303 / 2,183 / 2,085 / 2,001 tok/s** cold prefill at 2K / 7.4K / 14.7K / 29.4K (**2.00–2.17×** `llama.cpp`), **+45.4% E2E** (`40.98` vs `28.18`, OOTB `+32.9%` / `2.20×` lower P95 TTFT) on 168-turn `AA-AgentPerf-Local` ([run `47638567502`](https://github.com/Atlas-Inf/atlas/actions/runs/47638567502)), and **85.53 / 84.56** Golden BFCL ST-995 OOTB ([run `47634131978`](https://github.com/Atlas-Inf/atlas/actions/runs/47634131978); `mean_KL=0.00195` [run `47631400726`](https://github.com/Atlas-Inf/atlas/actions/runs/47631400726); `SPEED=1` **85.03 / 85.03** DFlash2 [run `47634122616`](https://github.com/Atlas-Inf/atlas/actions/runs/47634122616), **85.03 / 83.13** MTP [run `47634113928`](https://github.com/Atlas-Inf/atlas/actions/runs/47634113928)). Same binary also serves Qwen3.8-27B (`./serve-amd.sh`) and Inkling 2 Mini (`MODE=spark scripts/serve-inkling2-strix-linux.sh`).
 
 **Windows 11** (native MSVC + ROCm 10 / TheRock, no WSL, no container):
 
@@ -152,12 +153,13 @@ git clone https://github.com/Atlas-Inf/atlas.git; cd atlas
 winget install Rustlang.Rustup   # plus MSVC Desktop C++ and ROCm SDK (HIP_PATH)
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4"
 
-.\build-amd.ps1                                       # run from PowerShell, not Git Bash
-.\serve-amd.ps1 -Model qwen4-35b-a3b                  # Qwen4-35B-A3B + MTP K=2 (port 8097)
-.\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2    # Qwen4-35B-A3B + DFlash2 γ=8
+.\build-amd.ps1                                              # run from PowerShell, not Git Bash
+.\serve-amd.ps1 -Model qwen4-35b-a3b                         # Ultra-Quality OOTB (port 8097)
+$env:SPEED='1'; .\serve-amd.ps1 -Model qwen4-35b-a3b         # Speed preset (67.5 dec avg / 74.5 code)
+.\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2           # DFlash2 γ=8
 ```
 
-Measured natively on Windows 11 (Ryzen AI Max+ 395, ROCm 10 / TheRock, zero env overrides): **1,859 tok/s** 7K cold prefill, **69.3 tok/s** code decode, **62.1 tok/s** thinking-on decode (`-Spec dflash2`), 0 unresolved kernels across 126 HIP modules. Prebuilt zip (`spark-windows-x86_64-amd-hip`) works by setting `$env:ATLAS_BIN`; see [`STRIX_WINDOWS_HIP.md`](docs/porting/STRIX_WINDOWS_HIP.md) and [`BENCH.toml`](kernels/strix-hip/qwen3.8-27b/BENCH.toml).
+Measured natively on Windows 11 (Ryzen AI Max+ 395, ROCm 10 / TheRock, `q38_speed.py`, 0 unresolved kernels across 134 HIP modules): **2,219 tok/s** 16K / **2,033 tok/s** 8K cold prefill and **67.5 tok/s** decode avg (**74.5** code, **60.6** prose) under `SPEED=1` (**57.3** decode avg / **2,217** 16K prefill OOTB). Prebuilt zip (`spark-windows-x86_64-amd-hip`) works by setting `$env:ATLAS_BIN`; see [`STRIX_WINDOWS_HIP.md`](docs/porting/STRIX_WINDOWS_HIP.md) and [`BENCH.toml`](kernels/strix-hip/qwen3.8-27b/BENCH.toml).
 
 ### Hitting the Endpoint
 
