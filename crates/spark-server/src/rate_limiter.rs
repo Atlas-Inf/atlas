@@ -115,7 +115,7 @@ pub struct RateDecision {
     pub allowed: bool,
     pub requests: BucketSnapshot,
     pub tokens: BucketSnapshot,
-    /// Seconds client should wait before retrying (Retry-After header).
+    /// Seconds until the denied request would fit (Retry-After header).
     /// Zero when `allowed`.
     pub retry_after_secs: u64,
     /// Which bucket triggered the denial — used for the error message.
@@ -195,15 +195,69 @@ impl Bucket {
     }
 }
 
+/// Seconds until `cost` fits in a bucket holding `available` and refilling
+/// at `rate_per_sec`. `None` when it never fits because it exceeds `burst`.
+fn secs_until_fits(cost: f64, available: f64, rate_per_sec: f64, burst: f64) -> Option<u64> {
+    (cost <= burst).then(|| ((cost - available).max(0.0) / rate_per_sec).ceil() as u64)
+}
+
 struct KeyState {
     requests: Bucket,
     tokens: Bucket,
 }
 
+impl KeyState {
+    fn new(cfg: &RateLimitConfig) -> Self {
+        Self {
+            requests: Bucket::new(cfg.burst_rpm),
+            tokens: Bucket::new(cfg.burst_tpm),
+        }
+    }
+
+    fn last_active(&self) -> Instant {
+        self.requests.last_refill.max(self.tokens.last_refill)
+    }
+}
+
+/// Per-identity state, bounded at `MAX_KEYS` entries.
+struct KeyMap {
+    keys: HashMap<String, KeyState>,
+    /// Shared by every new identity that arrives while `keys` is full of
+    /// active entries: the map stays bounded and those identities are still
+    /// limited, as one.
+    overflow: KeyState,
+    /// No entry in `keys` can go idle before this, so sweeping earlier
+    /// would free nothing.
+    next_evictable: Instant,
+}
+
+impl KeyMap {
+    fn new(cfg: &RateLimitConfig) -> Self {
+        Self {
+            keys: HashMap::new(),
+            overflow: KeyState::new(cfg),
+            next_evictable: Instant::now(),
+        }
+    }
+
+    fn evict_idle(&mut self, now: Instant) {
+        let mut oldest_kept = now;
+        self.keys.retain(|_, state| {
+            let last = state.last_active();
+            let keep = now.saturating_duration_since(last) < IDLE_EVICT;
+            if keep {
+                oldest_kept = oldest_kept.min(last);
+            }
+            keep
+        });
+        self.next_evictable = oldest_kept + IDLE_EVICT;
+    }
+}
+
 /// Shared concurrent rate-limiter state.
 pub struct RateLimiter {
     cfg: RateLimitConfig,
-    inner: Mutex<HashMap<String, KeyState>>,
+    inner: Mutex<KeyMap>,
     /// Last-scrubbed timestamp for idle-entry cleanup. We sweep once per
     /// `SCRUB_INTERVAL` on the admission hot path.
     last_scrub: Mutex<Instant>,
@@ -215,23 +269,19 @@ const IDLE_EVICT: Duration = Duration::from_secs(600);
 /// Cap the per-key map at this size. Prevents OOM under a DoS where a
 /// malicious client rotates the Bearer header every request to balloon
 /// the map past `SCRUB_INTERVAL`. When the cap is hit, force an
-/// out-of-band scrub regardless of the timer.
+/// out-of-band scrub regardless of the timer; identities that still do not
+/// fit share `KeyMap::overflow`.
 const MAX_KEYS: usize = 100_000;
 
 impl RateLimiter {
     pub fn from_env() -> Arc<Self> {
-        Arc::new(Self {
-            cfg: RateLimitConfig::from_env(),
-            inner: Mutex::new(HashMap::new()),
-            last_scrub: Mutex::new(Instant::now()),
-        })
+        Self::with_config(RateLimitConfig::from_env())
     }
 
-    #[cfg(test)]
     pub fn with_config(cfg: RateLimitConfig) -> Arc<Self> {
         Arc::new(Self {
             cfg,
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(KeyMap::new(&cfg)),
             last_scrub: Mutex::new(Instant::now()),
         })
     }
@@ -275,25 +325,46 @@ impl RateLimiter {
         let tok_rate = tpm as f64 / 60.0;
         let req_burst = self.cfg.burst_rpm as f64;
         let tok_burst = self.cfg.burst_tpm as f64;
+        // Seconds until both buckets admit this request, from each bucket's
+        // `(available, reset)` snapshot. A cost above burst never fits, so
+        // that bucket falls back to its full refill.
+        let retry_after = |(req_avail, req_reset): (f64, u64),
+                           (tok_avail, tok_reset): (f64, u64)| {
+            let req_wait = if rpm > 0 {
+                secs_until_fits(1.0, req_avail, req_rate, req_burst).unwrap_or(req_reset)
+            } else {
+                0
+            };
+            let tok_wait = if tpm > 0 {
+                secs_until_fits(estimated_tokens as f64, tok_avail, tok_rate, tok_burst)
+                    .unwrap_or(tok_reset)
+            } else {
+                0
+            };
+            req_wait.max(tok_wait).max(1)
+        };
 
-        let mut map = self.inner.lock();
-        // DoS guard: if the map has grown past MAX_KEYS without natural
-        // scrubbing kicking in, force-evict every idle entry now. The
-        // periodic scrub still runs every SCRUB_INTERVAL on its own.
-        if map.len() >= MAX_KEYS && !map.contains_key(key) {
-            map.retain(|_, state| {
-                state.requests.last_refill.elapsed() < IDLE_EVICT
-                    || state.tokens.last_refill.elapsed() < IDLE_EVICT
-            });
-            // If the cap is still hit (every key is genuinely active),
-            // fail-open for the new key — better to admit than to OOM.
-            // Real production with this many distinct identities should
-            // have an upstream gateway shaping traffic.
+        let mut guard = self.inner.lock();
+        let map = &mut *guard;
+        // DoS guard: if the map has grown to MAX_KEYS without natural
+        // scrubbing kicking in, force-evict every idle entry now, unless the
+        // last sweep proved none can be idle yet. The periodic scrub still
+        // runs every SCRUB_INTERVAL on its own.
+        let tracked = map.keys.contains_key(key);
+        if !tracked && map.keys.len() >= MAX_KEYS && now >= map.next_evictable {
+            map.evict_idle(now);
         }
-        let state = map.entry(key.to_string()).or_insert_with(|| KeyState {
-            requests: Bucket::new(self.cfg.burst_rpm),
-            tokens: Bucket::new(self.cfg.burst_tpm),
-        });
+        // If every key is genuinely active, the new identity shares the
+        // overflow buckets rather than growing the map. Real production with
+        // this many distinct identities should have an upstream gateway
+        // shaping traffic.
+        let state = if tracked || map.keys.len() < MAX_KEYS {
+            map.keys
+                .entry(key.to_string())
+                .or_insert_with(|| KeyState::new(&self.cfg))
+        } else {
+            &mut map.overflow
+        };
 
         // Request bucket.
         let req_allowed = if rpm > 0 {
@@ -316,7 +387,7 @@ impl RateLimiter {
                     remaining: self.cfg.advertised_remaining_tpm(tok_avail.max(0.0) as u64),
                     reset_secs: tok_reset,
                 },
-                retry_after_secs: req_reset.max(1),
+                retry_after_secs: retry_after((req_avail, req_reset), (tok_avail, tok_reset)),
                 denied_by: Some(DenialReason::Requests),
             };
         }
@@ -348,7 +419,7 @@ impl RateLimiter {
                     remaining: self.cfg.advertised_remaining_tpm(tok_avail.max(0.0) as u64),
                     reset_secs: tok_reset,
                 },
-                retry_after_secs: tok_reset.max(1),
+                retry_after_secs: retry_after((req_avail, req_reset), (tok_avail, tok_reset)),
                 denied_by: Some(DenialReason::Tokens),
             };
         }
@@ -379,7 +450,7 @@ impl RateLimiter {
             return;
         }
         let mut map = self.inner.lock();
-        if let Some(state) = map.get_mut(key) {
+        if let Some(state) = map.keys.get_mut(key) {
             state
                 .tokens
                 .refund(amount as f64, self.cfg.burst_tpm as f64);
@@ -393,60 +464,14 @@ impl RateLimiter {
         }
         *last = now;
         drop(last);
-        let mut map = self.inner.lock();
-        map.retain(|_, state| {
-            state.requests.last_refill.elapsed() < IDLE_EVICT
-                || state.tokens.last_refill.elapsed() < IDLE_EVICT
-        });
+        self.inner.lock().evict_idle(now);
     }
 }
 
-/// Resolve a stable identity from the request headers + peer addr. Used by
-/// the axum middleware; exposed here so tests can reuse it.
-pub fn extract_identity(
-    headers: &axum::http::HeaderMap,
-    peer: Option<std::net::SocketAddr>,
-) -> String {
-    use axum::http::header;
-    // 1. Bearer token.
-    if let Some(v) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(tok) = v.strip_prefix("Bearer ")
-    {
-        let tok = tok.trim();
-        if !tok.is_empty() {
-            // Hash the token so we don't retain sensitive data in the map
-            // keys or Prometheus labels (if ever exposed).
-            return format!("bearer:{}", hash_token(tok));
-        }
-    }
-    // 2. X-Forwarded-For.
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = xff.split(',').next()
-    {
-        let first = first.trim();
-        if !first.is_empty() {
-            return format!("xff:{first}");
-        }
-    }
-    // 3. Peer socket.
-    match peer {
-        Some(addr) => format!("peer:{}", addr.ip()),
-        None => "peer:unknown".to_string(),
-    }
-}
+#[path = "rate_limiter/identity.rs"]
+mod identity;
 
-/// FNV-1a 64-bit hash. Avoids pulling a crypto dep; unnecessary here since
-/// we only need a stable opaque label, not collision resistance.
-fn hash_token(tok: &str) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in tok.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
-}
+pub use identity::extract_identity;
 
 #[cfg(test)]
 #[path = "rate_limiter/tests.rs"]

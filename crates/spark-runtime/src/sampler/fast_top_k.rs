@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ATLAS_SAMPLER_FAST_TOPK`: the single-pass top-k selection over a scaled
+//! `ATLAS_SAMPLER_FAST_TOPK`: the single-pass top-k selection over an unscaled
 //! logits row (moved out of `sample_impl.rs` to keep it under the 500-LoC
 //! cap).
 
@@ -13,12 +13,12 @@ pub(super) fn fast_top_k_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_SAMPLER_FAST_TOPK").map_or(true, |v| v != "0"))
 }
 
-/// The `k` best finite `logit / temperature` values of `raw`, as `(id, value)`
-/// sorted value-descending then id-ascending (`draw`'s order). `None` when at
-/// most `k` are finite. Ids arrive ascending, so a later equal value never
+/// The `k` best finite logit values of `raw`, as `(id, value)` sorted
+/// value-descending then id-ascending (`draw`'s order). `None` when at most
+/// `k` are finite. Ids arrive ascending, so a later equal value never
 /// displaces an earlier one, and it enters below every equal value already
 /// kept: both match the total order's lower-id tie-break.
-pub(super) fn top_k_scaled(raw: &[f32], k: usize, temperature: f32) -> Option<Vec<(u32, f32)>> {
+pub(super) fn top_k_unscaled(raw: &[f32], k: usize) -> Option<Vec<(u32, f32)>> {
     let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
     let mut finite = 0usize;
     for (i, &v) in raw.iter().enumerate() {
@@ -26,17 +26,16 @@ pub(super) fn top_k_scaled(raw: &[f32], k: usize, temperature: f32) -> Option<Ve
             continue;
         }
         finite += 1;
-        let x = v / temperature;
         if top.len() == k {
             // Full: only a strictly greater value enters.
-            if x <= top[k - 1].1 {
+            if v <= top[k - 1].1 {
                 continue;
             }
             top.pop();
         }
-        // First slot whose value is strictly below `x`.
-        let at = top.partition_point(|&(_, y)| y >= x);
-        top.insert(at, (i as u32, x));
+        // First slot whose value is strictly below `v`.
+        let at = top.partition_point(|&(_, y)| y >= v);
+        top.insert(at, (i as u32, v));
     }
     (finite > k).then_some(top)
 }
@@ -45,14 +44,14 @@ pub(super) fn top_k_scaled(raw: &[f32], k: usize, temperature: f32) -> Option<Ve
 mod tests {
     use super::super::SamplingParams;
     use super::super::sample_impl::draw;
-    use super::top_k_scaled;
+    use super::top_k_unscaled;
 
-    fn old_select(raw: &[f32], k: usize, t: f32) -> Vec<(u32, f32)> {
+    fn old_select(raw: &[f32], k: usize) -> Vec<(u32, f32)> {
         let mut logits: Vec<(u32, f32)> = raw
             .iter()
             .enumerate()
             .filter(|(_, v)| v.is_finite())
-            .map(|(i, v)| (i as u32, v / t))
+            .map(|(i, &v)| (i as u32, v))
             .collect();
         let cmp = |a: &(u32, f32), b: &(u32, f32)| {
             b.1.partial_cmp(&a.1)
@@ -85,9 +84,8 @@ mod tests {
                 })
                 .collect();
             let k = 1 + (next() % 64) as usize;
-            let t = [0.3f32, 0.7, 1.0, 1.3][trial % 4];
-            let fast = top_k_scaled(&raw, k, t).expect("more than k finite");
-            let old = old_select(&raw, k, t);
+            let fast = top_k_unscaled(&raw, k).expect("more than k finite");
+            let old = old_select(&raw, k);
             assert_eq!(fast.len(), old.len());
             for (a, b) in fast.iter().zip(&old) {
                 assert_eq!(a.0, b.0, "trial {trial}");
@@ -99,8 +97,8 @@ mod tests {
     #[test]
     fn declines_when_at_most_k_finite() {
         let raw = [1.0f32, f32::NEG_INFINITY, 2.0, f32::NAN];
-        assert!(top_k_scaled(&raw, 2, 0.7).is_none());
-        assert!(top_k_scaled(&raw, 1, 0.7).is_some());
+        assert!(top_k_unscaled(&raw, 2).is_none());
+        assert!(top_k_unscaled(&raw, 1).is_some());
     }
 
     #[test]
@@ -121,16 +119,11 @@ mod tests {
         params.top_k = 20;
         params.top_p = 0.8;
         for seed in 0..200u64 {
-            let fast = draw(
-                top_k_scaled(&raw, 20, 0.7).unwrap(),
-                &params,
-                Some(seed),
-                None,
-            );
+            let fast = draw(top_k_unscaled(&raw, 20).unwrap(), &params, Some(seed), None);
             let all: Vec<(u32, f32)> = raw
                 .iter()
                 .enumerate()
-                .map(|(i, v)| (i as u32, v / 0.7))
+                .map(|(i, &v)| (i as u32, v))
                 .collect();
             let old = draw(all, &params, Some(seed), None);
             assert_eq!(fast, old, "seed {seed}");
