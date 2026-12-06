@@ -124,6 +124,25 @@ extern "C" __global__ void batched_embed_fp8(
     }
 }
 
+// Resident FP8-table batched embedding gather with a single per-tensor f32 scale
+// (Qwen4-35B-A3B-NVFP4's 20 GB FP8 PLE n-gram table held directly in device RAM).
+// Grid: (num_tokens, 1, 1)  Block: (256, 1, 1)
+extern "C" __global__ void batched_embed_fp8_const(
+    const unsigned int* __restrict__ token_ids,    // [num_tokens] row ids on device
+    const unsigned char* __restrict__ embed_table, // [rows, hidden_size] FP8 E4M3 bytes
+    float scale,                                   // per-tensor f32 dequant scale
+    __nv_bfloat16* __restrict__ output,            // [num_tokens, hidden_size]
+    unsigned int hidden_size
+) {
+    const unsigned int token_idx = blockIdx.x;
+    const unsigned int row = token_ids[token_idx];
+    const unsigned char* src = embed_table + (unsigned long long)row * hidden_size;
+    __nv_bfloat16* dst = output + (unsigned long long)token_idx * hidden_size;
+    for (unsigned int i = threadIdx.x; i < hidden_size; i += blockDim.x) {
+        dst[i] = __float2bfloat16(ngram_fp8_decode(src[i]) * scale);
+    }
+}
+
 // NVFP4-table batched embedding gather (FP4-Local's PLE n-gram table):
 // rows are packed E2M1 pairs (low nibble first) with one E4M3 block scale
 // per `group` elements and a per-tensor f32 global. BIT-IDENTICAL to the

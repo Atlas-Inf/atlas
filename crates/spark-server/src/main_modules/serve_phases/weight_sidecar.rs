@@ -31,11 +31,16 @@ fn single_file_dir(file: &Path, tag: &str) -> Result<PathBuf> {
     let link = dir.join("model.safetensors");
     let _ = std::fs::remove_file(&link);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&file, &link)
-        .with_context(|| format!("link {} -> {}", link.display(), file.display()))?;
+    {
+        std::os::unix::fs::symlink(&file, &link)
+            .with_context(|| format!("link {} -> {}", link.display(), file.display()))?;
+        Ok(dir)
+    }
     #[cfg(not(unix))]
-    anyhow::bail!("a weight file outside model.safetensors* needs a Unix host");
-    Ok(dir)
+    {
+        let _ = (&file, &link, dir);
+        anyhow::bail!("a weight file outside model.safetensors* needs a Unix host")
+    }
 }
 
 /// The `*.safetensors` files of an overlay directory, name-sorted.

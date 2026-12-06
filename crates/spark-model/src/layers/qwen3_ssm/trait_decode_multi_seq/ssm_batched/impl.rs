@@ -411,7 +411,9 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             }
-        } else if let Some(ref out_proj_dense) = self.out_proj_dense {
+        } else if !self.nvfp4_decode_only
+            && let Some(ref out_proj_dense) = self.out_proj_dense
+        {
             // Same cuBLASLt swap as the QKVZ arm (513 -> 194 us at n=2).
             ops::cublas_bf16_proj_dense(
                 normed_out_base,

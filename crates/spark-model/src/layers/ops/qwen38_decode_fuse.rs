@@ -138,7 +138,21 @@ pub fn gdn_decode(
         }
         k
     });
-    launch_gdn_fused(gpu, k, b, nk, nv, kd, vd, d_conv, ba_k, l2_eps, eps, stream)
+    launch_gdn_fused(
+        gpu,
+        k,
+        b,
+        nv / nk.max(1),
+        nk,
+        nv,
+        kd,
+        vd,
+        d_conv,
+        ba_k,
+        l2_eps,
+        eps,
+        stream,
+    )
 }
 
 /// One sequence's exact-verify GDN rows between its projections: the
@@ -209,7 +223,7 @@ pub fn gdn_verify_tree(
     if !fits {
         return Ok(false);
     }
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, nv / nk.max(1));
     KernelLaunch::new(gpu, k)
         .grid([grid_x, 1, 1])
         .block([block, 1, 1])
@@ -270,7 +284,7 @@ pub fn gdn_verify_tree_defer(
     if !fits {
         return Ok(false);
     }
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, nv / nk.max(1));
     KernelLaunch::new(gpu, k)
         .grid([grid_x, 1, 1])
         .block([block, 1, 1])
@@ -329,7 +343,7 @@ pub fn gdn_commit_rows(
         "deferred GDN commit: rows {rows:?} past the staged window"
     );
     let packed = pack_rows(rows);
-    let (grid_x, block) = gdn_grid_x_block(nv);
+    let (grid_x, block) = gdn_grid_x_block(nv, nv / nk.max(1));
     for chunk in layers.chunks(GDN_COMMIT_LAYERS) {
         KernelLaunch::new(gpu, k)
             .grid([grid_x, chunk.len() as u32, 1])

@@ -185,6 +185,33 @@ impl Qwen3AttentionLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        // ATLAS_QWEN4EXP_BATCH_PROF=1: attention-side stage clock at n >= 4 —
+        // 50 calls each at n <= 4 and n > 4 (each mark syncs — not for serving).
+        static P4: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(50);
+        static P8: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(50);
+        let prof = c.n >= 4
+            && std::env::var("ATLAS_QWEN4EXP_BATCH_PROF").as_deref() == Ok("1")
+            && (if c.n <= 4 { &P4 } else { &P8 })
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+                > 0;
+        let mut t = prof.then(|| {
+            ctx.gpu.synchronize(stream).ok();
+            std::time::Instant::now()
+        });
+        macro_rules! astage {
+            ($s:expr) => {
+                if let Some(t0) = t.as_mut() {
+                    ctx.gpu.synchronize(stream).ok();
+                    tracing::info!(
+                        "hc-attn-batch n={} [{}]: {}us",
+                        c.n,
+                        $s,
+                        t0.elapsed().as_micros()
+                    );
+                    *t0 = std::time::Instant::now();
+                }
+            };
+        }
         if let Some(phase) = self.ms_hc_attention_norm_impl(
             &c,
             kv_cache,
@@ -195,7 +222,9 @@ impl Qwen3AttentionLayer {
             qsa_rows,
             seq_lens,
         )? {
+            astage!("attn_block");
             self.ms_hc_ffn_post(&c, phase, ctx, stream)?;
+            astage!("moe_post");
         }
         Ok(())
     }

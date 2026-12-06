@@ -72,6 +72,51 @@ impl BlockDiffusionDraftHead {
                 stream,
             )?;
         } else if let Some(nvfp4) = self.lm_head_nvfp4.as_ref() {
+            if !self.startup.native_batch_authoritative
+                && batch_rows >= 32
+                && ctx.buffers.max_batch_tokens() >= 128
+                && let Some((head_sfb, in_scale)) = self.twins.lm_head_cutlass
+                && !ctx.buffers.ffn_act_a().is_null()
+                && !ctx.buffers.ffn_act_scale().is_null()
+            {
+                use spark_runtime::cutlass::{
+                    Nvfp4Act, nvfp4_gemm_prequant, nvfp4_quant_act_scaled,
+                };
+                let a = Nvfp4Act {
+                    packed: ctx.buffers.ffn_act_a().0,
+                    sf: ctx.buffers.ffn_act_scale().0,
+                };
+                nvfp4_quant_act_scaled(self.batch_norm.0, a, batch_rows, hidden, in_scale, stream)?;
+                nvfp4_gemm_prequant(
+                    a,
+                    head_sfb,
+                    in_scale * nvfp4.weight_scale_2,
+                    self.batch_logits.0,
+                    batch_rows,
+                    vocab,
+                    hidden,
+                    stream,
+                )?;
+                return Ok(());
+            }
+            if !self.startup.native_batch_authoritative
+                && batch_rows >= 32
+                && let Some((wt, ldb, kernel)) = self.twins.lm_head_nvfp4_t.as_ref()
+            {
+                crate::layers::ops::w4a16_gemm_n128_ldb(
+                    ctx.gpu,
+                    *kernel,
+                    self.batch_norm,
+                    wt,
+                    self.batch_logits,
+                    batch_rows,
+                    vocab,
+                    hidden,
+                    *ldb,
+                    stream,
+                )?;
+                return Ok(());
+            }
             let kernel = super::batched_ctx::nvfp4_lm_head_wave_kernel(
                 batch_rows,
                 self.kernels.w4a16_gemv_batch4,

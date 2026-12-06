@@ -113,6 +113,16 @@ enum ProjectionWeight {
     Bf16(DenseWeight),
 }
 
+/// See `MtpHead::moe_bf16_fused`.
+#[derive(Clone, Copy)]
+struct MtpBf16FusedMoe {
+    gate_ptrs: DevicePtr,
+    up_ptrs: DevicePtr,
+    down_ptrs: DevicePtr,
+    gate_up_k: KernelHandle,
+    silu_down_k: KernelHandle,
+}
+
 /// Per-sequence MTP proposer state.
 pub struct MtpProposerState {
     /// Block table for MTP's own KV cache.
@@ -137,6 +147,16 @@ impl ProposerState for MtpProposerState {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// `ATLAS_FAST_ARGMAX` handles on the MTP head: the 16-CTA
+/// `argmax_bf16_sliced` + 1-CTA merge, and the 128 B buffer of the 16
+/// (value, index) partials. Bit-identical lowest-index max.
+#[derive(Debug)]
+pub(crate) struct MtpFastArgmax {
+    pub(crate) sliced: KernelHandle,
+    pub(crate) merge: KernelHandle,
+    pub(crate) partials: DevicePtr,
 }
 
 /// MTP prediction head.
@@ -216,13 +236,25 @@ pub struct MtpHead {
     bf16_concat_rows_k: KernelHandle,
     batched_embed_k: KernelHandle,
     argmax_k: KernelHandle,
+    /// `ATLAS_FAST_ARGMAX`: the sliced 16-CTA argmax + merge pair, replacing
+    /// the single-CTA `argmax_bf16` in `forward_one`.
+    fast_argmax: Option<MtpFastArgmax>,
     embed_from_argmax_k: KernelHandle,
-    /// Fixed device buffer (4 bytes) for deferred draft token ID readback.
+    /// Fixed device buffer for deferred draft token ID readback: slot 0 the
+    /// deferred token, slots 1.. the propose graph's per-draft ids.
     draft_token_id_dev: DevicePtr,
     /// Chain confidence of the last propose (f32 bits; min top-1 softmax
     /// prob across drafts). Written by `forward_one` when
     /// `draft_conf_tau() > 0`; reset to 1.0 at each propose start.
     pub(super) last_conf_bits: std::sync::atomic::AtomicU32,
+    /// Propose graph's chain slot: 0 off, else draft index + 1, with
+    /// `CHAIN_LAST` set on the chain's last draft (`propose_graph.rs`).
+    pub(super) chain_slot: std::sync::atomic::AtomicU32,
+    /// The scratch embedding already holds this draft's input embedding
+    /// (written on device by the previous draft).
+    pub(super) chain_embed_ready: std::sync::atomic::AtomicBool,
+    /// `ATLAS_MTP_PROPOSE_GRAPH` instantiated graphs (`propose_graph.rs`).
+    pub(super) propose_graphs: propose_graph::ProposeGraphs,
     // BF16/FP8 kernel handles (None if NVFP4 mode)
     dense_gemv_k: Option<KernelHandle>,
     dense_gemv_fp8w_k: Option<KernelHandle>,
@@ -235,6 +267,11 @@ pub struct MtpHead {
     lightning: bool,
     /// Shared-expert intermediate for Lightning (3712). Routed uses moe_intermediate.
     shared_inter: u32,
+    /// BF16 head: the routed experts' device pointer tables and the fused
+    /// shared-expert kernels the target's BF16 MoE runs (`moe/forward.rs`),
+    /// so a draft's MoE needs no host sync, no expert-id readback and no
+    /// host-looped GEMVs. `None` keeps the per-expert loop.
+    moe_bf16_fused: Option<MtpBf16FusedMoe>,
     relu2_k: KernelHandle,
     /// Batched BF16 GEMM for the drafter-prefill pass (0 when absent).
     dense_gemm_k: KernelHandle,
@@ -393,12 +430,14 @@ impl MtpHead {
 }
 
 mod batch_caps;
+mod bf16_fused_moe;
 mod draft_proposer;
 mod forward;
 mod forward_batch;
 mod moe_forward;
 mod new;
 mod prefill;
+mod propose_graph;
 pub(crate) mod row_dispatch;
 
 #[cfg(test)]
@@ -447,46 +486,7 @@ pub(crate) fn mtp_rows_to_trim(
 }
 
 #[cfg(test)]
-mod refeed_trim_tests {
-    use super::mtp_rows_to_trim;
+mod refeed_trim_tests;
 
-    #[test]
-    fn flag_off_is_exactly_the_legacy_behaviour() {
-        // Legacy: trim only the rejected rows. These are the K=2/3/4 cases
-        // the schedulers actually produce.
-        assert_eq!(mtp_rows_to_trim(1, 0, false), 1); // K=2 reject
-        assert_eq!(mtp_rows_to_trim(1, 1, false), 0); // K=2 accept
-        assert_eq!(mtp_rows_to_trim(2, 0, false), 2); // K=3 reject
-        assert_eq!(mtp_rows_to_trim(2, 1, false), 1); // K=3 accept-1
-        assert_eq!(mtp_rows_to_trim(2, 2, false), 0); // K=3 accept-2
-        assert_eq!(mtp_rows_to_trim(3, 3, false), 0); // K=4 accept-3
-    }
-
-    #[test]
-    fn flag_on_also_drops_accepted_rows_past_the_first() {
-        // The first accepted draft used the TARGET hidden — it stays.
-        assert_eq!(mtp_rows_to_trim(1, 1, true), 0); // K=2 accept: nothing extra
-        assert_eq!(mtp_rows_to_trim(2, 1, true), 1); // K=3 accept-1: rejected only
-        assert_eq!(mtp_rows_to_trim(2, 2, true), 1); // K=3 accept-2: drop draft 2
-        assert_eq!(mtp_rows_to_trim(3, 2, true), 2); // K=4 accept-2: 1 rejected + 1
-        assert_eq!(mtp_rows_to_trim(3, 3, true), 2); // K=4 accept-3: drop drafts 2,3
-    }
-
-    #[test]
-    fn full_reject_is_identical_with_and_without_the_flag() {
-        // Nothing was accepted, so there is no drafter-hidden row to rebuild.
-        for d in 0..8 {
-            assert_eq!(mtp_rows_to_trim(d, 0, true), mtp_rows_to_trim(d, 0, false));
-        }
-    }
-
-    #[test]
-    fn never_trims_more_rows_than_were_drafted() {
-        for d in 0..8 {
-            for a in 0..=d + 2 {
-                assert!(mtp_rows_to_trim(d, a, true) <= d, "d={d} a={a}");
-                assert!(mtp_rows_to_trim(d, a, false) <= d, "d={d} a={a}");
-            }
-        }
-    }
-}
+/// `chain_slot` flag: this draft ends the propose graph's device chain.
+pub(super) const CHAIN_LAST: u32 = 1 << 31;

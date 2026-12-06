@@ -346,9 +346,23 @@ impl TransformerModel {
                     ctx: &pass_ctx,
                     stream,
                 };
+                let _no_defer = (self.qwen4_dflash_use_next_pre()
+                    && self.config.dflash_capture_layers.contains(&i))
+                .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
                 layer
                     .prefill_multi(&mut pass)
                     .map_err(|e| anyhow::anyhow!("multi-sequence prefill layer {i}: {e}"))?;
+                drop(pass);
+                if self.dflash_drafter() {
+                    for (k, (_, seq)) in seqs.iter_mut().enumerate() {
+                        if !multi[k] {
+                            continue;
+                        }
+                        self.try_dflash_prefill_capture_layer_at(
+                            seq, i, start[k], rows[k], row0[k], stream,
+                        )?;
+                    }
+                }
                 det.tap("out", self.buffers.hc_streams(), (0, total), hc_row);
             }
         }

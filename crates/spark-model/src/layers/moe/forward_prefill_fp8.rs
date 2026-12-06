@@ -459,15 +459,12 @@ impl MoeLayer {
         // the m granularity is PM4_M_TILE=128.
         const PM4_N_TILE: u32 = 64;
         const PM4_M_TILE: u32 = 128;
-        // 2026-05-20: zero expert buffers unconditionally before the grouped
-        // GEMMs. Even with worst-case `max_m_tiles` (which sizes the grid
-        // for one-expert-eats-all), the kernel only writes rows where
-        // `m_idx < M_expert` per expert — rows past the expert's actual
-        // count keep stale data from the previous prefill (or uninit memory
-        // on first prefill) and contaminate unpermute_reduce. Previously
-        // guarded behind `ctx.comm.is_some()` (EP-only), making single-GPU
-        // non-deterministic.
-        {
+        // On EP > 1, remote experts leave NULL slots unwritten in the sorted
+        // expert buffers, so zero them first. On single-GPU (ep_world_size == 1),
+        // every routed token belongs to a local expert and the grouped GEMMs
+        // overwrite every row in [0, total_expanded), so zeroing 800 MB/layer is
+        // pure wasted DRAM bandwidth.
+        if ctx.config.ep_world_size > 1 {
             let gu_bytes = te * inter as usize * 2;
             ctx.gpu.memset_async(expert_gate_out, 0, gu_bytes, stream)?;
             ctx.gpu.memset_async(expert_up_out, 0, gu_bytes, stream)?;
@@ -483,15 +480,24 @@ impl MoeLayer {
         let force_w8a8 = ctx.dispatch.fp8_blockscaled_prefill
             && self.moe_w8a8_grouped_gemm_k.0 != 0
             && self.per_token_group_quant_fp8_k.0 != 0;
+        let buf_sizes = ctx.buffers.sizes();
 
         if force_w8a8 && max_m_tiles > 0 {
             // Quant input [num_tokens, h] → input_fp8 + input_a_scale ONCE,
-            // reuse for both gate and up.
+            // reuse for both gate and up. Prefer the arena's persistent
+            // fp8_act / fp8_act_scale scratch (zero alloc/sync/free).
             let m = num_tokens;
             let a_fp8_bytes = m * h as usize;
             let a_scale_bytes = m * (h as usize / 128) * 4;
-            let input_fp8 = ctx.gpu.alloc(a_fp8_bytes)?;
-            let input_a_scale = ctx.gpu.alloc(a_scale_bytes)?;
+            let use_arena_a = a_fp8_bytes <= buf_sizes.fp8_act
+                && a_scale_bytes <= buf_sizes.fp8_act_scale
+                && !ctx.buffers.fp8_act().is_null()
+                && !ctx.buffers.fp8_act_scale().is_null();
+            let (input_fp8, input_a_scale) = if use_arena_a {
+                (ctx.buffers.fp8_act(), ctx.buffers.fp8_act_scale())
+            } else {
+                (ctx.gpu.alloc(a_fp8_bytes)?, ctx.gpu.alloc(a_scale_bytes)?)
+            };
             ops::per_token_group_quant_fp8(
                 ctx.gpu,
                 self.per_token_group_quant_fp8_k,
@@ -503,17 +509,23 @@ impl MoeLayer {
                 stream,
             )?;
             if self.moe_w8a8_grouped_gemm_pm4_k.0 != 0 && self.moe_build_tile_worklist_k.0 != 0 {
-                // PM4-geometry W8A8 over the compacted work-list (bit-identical
-                // numerics to the dense kernel, ~4.8× at the 36080-row prod
-                // shape). Build the work-list ONCE (gate and up share
-                // expert_offsets / NULL-ness / N=inter tiling), reuse for both.
-                // Builder + GEMMs on the SAME stream (read-after-write of
-                // total_tiles/worklist).
+                // PM4-geometry W8A8 over the compacted work-list. Build the
+                // work-list ONCE (gate and up share expert_offsets / N=inter),
+                // reusing `moe_router_in_f32` as arena scratch (router_in is
+                // dead once gate_logits finished in step 1).
                 let n_tiles_gu = inter.div_ceil(PM4_N_TILE);
                 let wl_cap_items =
                     (te.div_ceil(PM4_M_TILE as usize) + ne + 1) * n_tiles_gu as usize;
-                let wl_gu = ctx.gpu.alloc(wl_cap_items * 2 * 4)?;
-                let tt_gu = ctx.gpu.alloc(4)?;
+                let wl_bytes = wl_cap_items * 2 * 4;
+                let tt_off = wl_bytes.div_ceil(256) * 256;
+                let use_arena_wl = tt_off + 16 <= buf_sizes.moe_router_in_f32
+                    && !ctx.buffers.moe_router_in_f32().is_null();
+                let (wl_gu, tt_gu) = if use_arena_wl {
+                    let base = ctx.buffers.moe_router_in_f32();
+                    (base, base.offset(tt_off))
+                } else {
+                    (ctx.gpu.alloc(wl_bytes)?, ctx.gpu.alloc(4)?)
+                };
                 ops::moe_build_tile_worklist(
                     ctx.gpu,
                     self.moe_build_tile_worklist_k,
@@ -565,9 +577,13 @@ impl MoeLayer {
                     stream,
                 )?;
                 mprof!("grouped_gemm_w8a8");
-                ctx.gpu.synchronize(stream)?;
-                ctx.gpu.free(wl_gu)?;
-                ctx.gpu.free(tt_gu)?;
+                if !use_arena_wl || !use_arena_a {
+                    ctx.gpu.synchronize(stream)?;
+                }
+                if !use_arena_wl {
+                    ctx.gpu.free(wl_gu)?;
+                    ctx.gpu.free(tt_gu)?;
+                }
             } else {
                 ops::moe_w8a8_grouped_gemm(
                     ctx.gpu,
@@ -603,10 +619,14 @@ impl MoeLayer {
                     stream,
                 )?;
                 mprof!("grouped_gemm_w8a8");
-                ctx.gpu.synchronize(stream)?;
+                if !use_arena_a {
+                    ctx.gpu.synchronize(stream)?;
+                }
             }
-            ctx.gpu.free(input_fp8)?;
-            ctx.gpu.free(input_a_scale)?;
+            if !use_arena_a {
+                ctx.gpu.free(input_fp8)?;
+                ctx.gpu.free(input_a_scale)?;
+            }
         } else if max_m_tiles > 0 {
             // Routed-expert FP8 grouped gate+up GEMM via grid-compaction. Build
             // the work-list ONCE (gate and up share the same expert_offsets,
@@ -698,20 +718,22 @@ impl MoeLayer {
         let expert_down_out = ctx.buffers.expert_down_out();
         if force_w8a8 && max_m_tiles > 0 {
             // Quant the permuted post-silu intermediate. Length is
-            // total_expanded, K is `inter` (down_proj input dim).
+            // total_expanded, K is `inter` (down_proj input dim). Prefer
+            // `ssm_deinterleaved` as arena scratch (dead once shared_expert
+            // finished at the top of this function).
             let m: usize = total_expanded as usize;
             let a_fp8_bytes: usize = m * inter as usize;
             let a_scale_bytes: usize = m * (inter as usize / 128) * 4;
-            let down_in_fp8 = ctx.gpu.alloc(a_fp8_bytes)?;
-            let down_in_scale = ctx.gpu.alloc(a_scale_bytes)?;
+            let scale_off = a_fp8_bytes.div_ceil(256) * 256;
+            let use_arena_down = scale_off + a_scale_bytes <= buf_sizes.ssm_deinterleaved
+                && !ctx.buffers.ssm_deinterleaved().is_null();
+            let (down_in_fp8, down_in_scale) = if use_arena_down {
+                let base = ctx.buffers.ssm_deinterleaved();
+                (base, base.offset(scale_off))
+            } else {
+                (ctx.gpu.alloc(a_fp8_bytes)?, ctx.gpu.alloc(a_scale_bytes)?)
+            };
             if self.fused_silu_quant_ok(inter) {
-                // `apply_expert_lora_prefill_down` below consumes the
-                // post-SiLU BF16 `expert_gate_out`. When ANY MoE LoRA is
-                // installed, also write the BF16 rows (exact `moe_silu_mul`
-                // output, in place — group g's slice is fully written before
-                // group g+1's is read, so aliasing gate is safe) rather than
-                // silently dropping the fold's input. Base runs skip the
-                // extra write entirely.
                 let lora_bf16_out = if self.lora.is_some() {
                     expert_gate_out
                 } else {
@@ -752,15 +774,19 @@ impl MoeLayer {
             }
             mprof!("silu_mul_quant");
             if self.moe_w8a8_grouped_gemm_pm4_k.0 != 0 && self.moe_build_tile_worklist_k.0 != 0 {
-                // PM4-geometry W8A8 down-proj: separate work-list (N=h, K=inter
-                // → different n_tiles than gate/up). sorted_token_ids=NULL keeps
-                // the direct-index A-prefetch branch. Builder + GEMM on the SAME
-                // stream (read-after-write of total_tiles/worklist).
                 let n_tiles_dn = h.div_ceil(PM4_N_TILE);
                 let wl_cap_items =
                     (te.div_ceil(PM4_M_TILE as usize) + ne + 1) * n_tiles_dn as usize;
-                let wl_dn = ctx.gpu.alloc(wl_cap_items * 2 * 4)?;
-                let tt_dn = ctx.gpu.alloc(4)?;
+                let wl_bytes = wl_cap_items * 2 * 4;
+                let tt_off = wl_bytes.div_ceil(256) * 256;
+                let use_arena_wl = tt_off + 16 <= buf_sizes.moe_router_in_f32
+                    && !ctx.buffers.moe_router_in_f32().is_null();
+                let (wl_dn, tt_dn) = if use_arena_wl {
+                    let base = ctx.buffers.moe_router_in_f32();
+                    (base, base.offset(tt_off))
+                } else {
+                    (ctx.gpu.alloc(wl_bytes)?, ctx.gpu.alloc(4)?)
+                };
                 ops::moe_build_tile_worklist(
                     ctx.gpu,
                     self.moe_build_tile_worklist_k,
@@ -793,9 +819,13 @@ impl MoeLayer {
                     stream,
                 )?;
                 mprof!("grouped_gemm_w8a8");
-                ctx.gpu.synchronize(stream)?;
-                ctx.gpu.free(wl_dn)?;
-                ctx.gpu.free(tt_dn)?;
+                if !use_arena_wl || !use_arena_down {
+                    ctx.gpu.synchronize(stream)?;
+                }
+                if !use_arena_wl {
+                    ctx.gpu.free(wl_dn)?;
+                    ctx.gpu.free(tt_dn)?;
+                }
             } else {
                 ops::moe_w8a8_grouped_gemm(
                     ctx.gpu,
@@ -814,10 +844,14 @@ impl MoeLayer {
                     stream,
                 )?;
                 mprof!("grouped_gemm_w8a8");
-                ctx.gpu.synchronize(stream)?;
+                if !use_arena_down {
+                    ctx.gpu.synchronize(stream)?;
+                }
             }
-            ctx.gpu.free(down_in_fp8)?;
-            ctx.gpu.free(down_in_scale)?;
+            if !use_arena_down {
+                ctx.gpu.free(down_in_fp8)?;
+                ctx.gpu.free(down_in_scale)?;
+            }
         } else if max_m_tiles > 0 {
             ops::silu_mul(
                 ctx.gpu,
@@ -889,37 +923,32 @@ impl MoeLayer {
 
         // 7. Unpermute + weighted reduce + shared blend
         let output = ctx.buffers.moe_output();
-        ops::moe_unpermute_reduce_indexed(
-            ctx.gpu,
-            self.moe_unpermute_reduce,
+        let is_ep_prefill = ctx.comm.is_some() && ctx.config.ep_world_size > 1;
+        let tp1_fuse_blend =
+            has_shared && !is_ep_prefill && std::env::var_os("ATLAS_MOE_DUMP").is_none();
+        let blended = self.unpermute_ep_prefill(
             expert_down_out,
+            None,
             output,
             token_to_perm,
+            indices_dev,
             weights_dev,
             h,
             n,
             top_k,
+            tp1_fuse_blend.then_some(input),
+            ctx,
             stream,
         )?;
         mprof!("unpermute_reduce");
 
         // EP all-reduce of routed-expert output FIRST.
-        // Shared experts are NOT EP-sharded (every rank loads the full
-        // shared_expert weights — see fast_weights/mod.rs:85-104), so
-        // their down-projection output already contains the full
-        // contribution and must be blended AFTER the routed-expert
-        // allreduce — otherwise the shared term gets summed across ranks
-        // (multiplied by world_size). Sibling of forward()/forward_k2()/
-        // forward_k3() which already do this in the right order; mirrors
-        // vllm PR #39181.
-        if let Some(comm) = ctx.comm
-            && ctx.config.ep_world_size > 1
-        {
+        if is_ep_prefill && let Some(comm) = ctx.comm {
             comm.all_reduce_async(output.0, num_tokens * h as usize * 2, stream)?;
         }
 
-        // Shared expert blend (post-allreduce).
-        if has_shared {
+        // Shared expert blend (post-allreduce, or fallback when unfused).
+        if has_shared && !blended {
             let shared_down_out = ctx.buffers.attn_output();
             super::dump::dump_routed_only(ctx.gpu, stream, output, n, h)?;
             super::dump::dump_shared_out(ctx.gpu, stream, shared_down_out, n, h)?;

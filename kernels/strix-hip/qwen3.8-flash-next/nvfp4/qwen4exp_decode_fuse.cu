@@ -88,19 +88,39 @@ __device__ __forceinline__ float qdf_conv_step(float (&wq)[QDF_DCONV], float (&w
     return v_i;
 }
 
-__device__ __forceinline__ float qdf_recur(float (&H_reg)[QDF_D], const float* smem_k,
+// Half-register streaming form of the H column: only j = 0..63 lives in
+// `H_lo` (64 VGPRs); the j = 64..127 half is read straight from `H_global`
+// (L1/L2-resident, still untouched) in both passes. The per-lane accumulate
+// order (hk0..3 / qd0..3 over j += 4) is preserved exactly, so the FP32
+// arithmetic stays bit-identical to the full-register version.
+__device__ __forceinline__ float qdf_recur(float* __restrict__ H_global,
+                                           const unsigned int col,
+                                           const float* smem_k,
                                            const float* smem_q, const float gate,
                                            const float bt, const float v_i,
                                            const unsigned int head_dim) {
     float g = fminf(fmaxf(gate, 1e-6f), 1.0f - 1e-6f);
 
+    float H_lo[QDF_D / 2];
+    #pragma unroll
+    for (int j = 0; j < QDF_D / 2; j++) {
+        H_lo[j] = H_global[j * QDF_D + col];
+    }
+
     float hk0 = 0.0f, hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
     #pragma unroll
-    for (int j = 0; j < QDF_D; j += 4) {
-        hk0 += H_reg[j]     * smem_k[j];
-        hk1 += H_reg[j + 1] * smem_k[j + 1];
-        hk2 += H_reg[j + 2] * smem_k[j + 2];
-        hk3 += H_reg[j + 3] * smem_k[j + 3];
+    for (int j = 0; j < QDF_D / 2; j += 4) {
+        hk0 += H_lo[j]     * smem_k[j];
+        hk1 += H_lo[j + 1] * smem_k[j + 1];
+        hk2 += H_lo[j + 2] * smem_k[j + 2];
+        hk3 += H_lo[j + 3] * smem_k[j + 3];
+    }
+    #pragma unroll
+    for (int j = QDF_D / 2; j < QDF_D; j += 4) {
+        hk0 += H_global[j * QDF_D + col]       * smem_k[j];
+        hk1 += H_global[(j + 1) * QDF_D + col] * smem_k[j + 1];
+        hk2 += H_global[(j + 2) * QDF_D + col] * smem_k[j + 2];
+        hk3 += H_global[(j + 3) * QDF_D + col] * smem_k[j + 3];
     }
     float hk_dot = (hk0 + hk1) + (hk2 + hk3);
 
@@ -108,15 +128,30 @@ __device__ __forceinline__ float qdf_recur(float (&H_reg)[QDF_D], const float* s
 
     float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f;
     #pragma unroll
-    for (int j = 0; j < QDF_D; j += 4) {
-        float h0 = g * H_reg[j]     + smem_k[j]     * v_new;
-        float h1 = g * H_reg[j + 1] + smem_k[j + 1] * v_new;
-        float h2 = g * H_reg[j + 2] + smem_k[j + 2] * v_new;
-        float h3 = g * H_reg[j + 3] + smem_k[j + 3] * v_new;
-        H_reg[j]     = h0;
-        H_reg[j + 1] = h1;
-        H_reg[j + 2] = h2;
-        H_reg[j + 3] = h3;
+    for (int j = 0; j < QDF_D / 2; j += 4) {
+        float h0 = g * H_lo[j]     + smem_k[j]     * v_new;
+        float h1 = g * H_lo[j + 1] + smem_k[j + 1] * v_new;
+        float h2 = g * H_lo[j + 2] + smem_k[j + 2] * v_new;
+        float h3 = g * H_lo[j + 3] + smem_k[j + 3] * v_new;
+        H_global[j * QDF_D + col]       = h0;
+        H_global[(j + 1) * QDF_D + col] = h1;
+        H_global[(j + 2) * QDF_D + col] = h2;
+        H_global[(j + 3) * QDF_D + col] = h3;
+        qd0 += h0 * smem_q[j];
+        qd1 += h1 * smem_q[j + 1];
+        qd2 += h2 * smem_q[j + 2];
+        qd3 += h3 * smem_q[j + 3];
+    }
+    #pragma unroll
+    for (int j = QDF_D / 2; j < QDF_D; j += 4) {
+        float h0 = g * H_global[j * QDF_D + col]       + smem_k[j]     * v_new;
+        float h1 = g * H_global[(j + 1) * QDF_D + col] + smem_k[j + 1] * v_new;
+        float h2 = g * H_global[(j + 2) * QDF_D + col] + smem_k[j + 2] * v_new;
+        float h3 = g * H_global[(j + 3) * QDF_D + col] + smem_k[j + 3] * v_new;
+        H_global[j * QDF_D + col]       = h0;
+        H_global[(j + 1) * QDF_D + col] = h1;
+        H_global[(j + 2) * QDF_D + col] = h2;
+        H_global[(j + 3) * QDF_D + col] = h3;
         qd0 += h0 * smem_q[j];
         qd1 += h1 * smem_q[j + 1];
         qd2 += h2 * smem_q[j + 2];
@@ -198,7 +233,10 @@ __device__ __forceinline__ void qdf_gated_norm(const float x,
     }
 }
 
-// One QDF_BLOCK-thread block = gb10's cluster of QDF_REPEAT blocks (see the head of this file).
+// One REPEAT * QDF_D-thread block = gb10's cluster of REPEAT blocks (see the
+// head of this file). REPEAT is the compiled value-head grouping: 3 for
+// Flash-Next (QDF_REPEAT), 2 for Qwen4-35B-A3B's 16K / 32V (_r2 variants).
+template <unsigned int REPEAT>
 __device__ __forceinline__ void qdf_gdn_block(
     float* __restrict__ h_state,               // [nv, 128, 128] FP32
     float* __restrict__ conv_state,            // [conv_dim, 4] FP32
@@ -222,24 +260,21 @@ __device__ __forceinline__ void qdf_gdn_block(
     const float eps
 ) {
     const unsigned int sub = threadIdx.x / QDF_D;              // gb10: block rank in the cluster
-    const unsigned int vh = blockIdx.x * QDF_REPEAT + sub;     // gb10: blockIdx.x
+    const unsigned int vh = blockIdx.x * REPEAT + sub;     // gb10: blockIdx.x
     const unsigned int tid = threadIdx.x % QDF_D;              // gb10: the whole thread index
     const unsigned int vpg = num_v_heads / num_k_heads;
     const unsigned int kh = vh / vpg;
     const unsigned int key_dim = num_k_heads * QDF_D;
     float* H_global = h_state + (unsigned long long)vh * QDF_D * QDF_D;
 
-    // The recurrence state is this block's alone and the bulk of its traffic:
-    // issue it first so it streams while the gates and the conv run.
-    float H_reg[QDF_D];
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = H_global[j * QDF_D + tid];
-    }
+    // The recurrence state is this block's alone and the bulk of its traffic.
+    // It is read half-register / half-L1 inside `qdf_recur` AFTER the BA gates
+    // and Conv have run (their temporaries are dead by then), keeping peak
+    // live VGPRs under the gfx1151 scratch-spill limit.
 
     // ── BA gates: half 0 the beta row, half 1 the alpha row of v-head vh ──
-    __shared__ float smem_ba_all[QDF_REPEAT][4];
-    __shared__ float smem_gb_all[QDF_REPEAT][2];
+    __shared__ float smem_ba_all[REPEAT][4];
+    __shared__ float smem_gb_all[REPEAT][2];
     float* smem_ba = smem_ba_all[sub];
     float* smem_gb = smem_gb_all[sub];
     {
@@ -300,9 +335,9 @@ __device__ __forceinline__ void qdf_gdn_block(
     qdf_load_window(conv_state + (unsigned long long)cq * QDF_DCONV, wq);
     qdf_load_window(conv_state + (unsigned long long)ck * QDF_DCONV, wk);
     qdf_load_window(conv_state + (unsigned long long)cv * QDF_DCONV, wv);
-    __shared__ float smem_k_all[QDF_REPEAT][QDF_D];
-    __shared__ float smem_q_all[QDF_REPEAT][QDF_D];
-    __shared__ float ws_all[QDF_REPEAT][4];
+    __shared__ float smem_k_all[REPEAT][QDF_D];
+    __shared__ float smem_q_all[REPEAT][QDF_D];
+    __shared__ float ws_all[REPEAT][4];
     float* smem_k = smem_k_all[sub];
     float* smem_q = smem_q_all[sub];
     const float v_i = qdf_conv_step(wq, wk, wv, qkv, cq, ck, cv, conv_w, smem_q, smem_k, ws_all[sub],
@@ -318,18 +353,13 @@ __device__ __forceinline__ void qdf_gdn_block(
     qdf_store_window(conv_state + (unsigned long long)cv * QDF_DCONV, wv);
 
     // ── Recurrence: gated_delta_rule_decode_f32 ──
-    const float x = qdf_recur(H_reg, smem_k, smem_q, smem_gb[0], smem_gb[1], v_i, head_dim);
+    const float x = qdf_recur(H_global, tid, smem_k, smem_q, smem_gb[0], smem_gb[1], v_i, head_dim);
 
     // ── gated_rms_norm_f32_input_sigmoid over this head (block = 128) ──
-    __shared__ float x_cache_all[QDF_REPEAT][QDF_D];
-    __shared__ float warp_sums_all[QDF_REPEAT][32];
+    __shared__ float x_cache_all[REPEAT][QDF_D];
+    __shared__ float warp_sums_all[REPEAT][32];
     qdf_gated_norm(x, z_gate + vh * QDF_D, norm_w, out + vh * QDF_D, head_dim, eps, tid,
                    x_cache_all[sub], warp_sums_all[sub]);
-
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        H_global[j * QDF_D + tid] = H_reg[j];
-    }
 }
 
 extern "C" __global__ void __launch_bounds__(QDF_BLOCK, 1)
@@ -356,9 +386,41 @@ qwen4exp_gdn_decode_fused(
     const float eps
 ) {
     atlas_pdl_enter();
-    qdf_gdn_block(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias, gate_out,
-                  beta_out, z_gate, norm_w, out, num_k_heads, num_v_heads, ba_k, head_dim,
-                  l2_eps, eps);
+    qdf_gdn_block<QDF_REPEAT>(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias,
+                              gate_out, beta_out, z_gate, norm_w, out, num_k_heads,
+                              num_v_heads, ba_k, head_dim, l2_eps, eps);
+}
+
+// ── _r2 variants (Qwen4-35B-A3B: nk = 16, nv = 32, vpg = 2) ──
+// The same fused step with two value heads per block instead of three:
+// grid.x = nv / 2, block 2 * QDF_D = 256 threads. vpg stays a runtime value,
+// so nothing else differs.
+extern "C" __global__ void __launch_bounds__(2 * QDF_D, 1)
+qwen4exp_gdn_decode_fused_r2(
+    float* __restrict__ h_state,               // [nv, 128, 128] FP32
+    float* __restrict__ conv_state,            // [conv_dim, 4] FP32
+    const __nv_bfloat16* __restrict__ qkv,     // [conv_dim]: Q nk*128 | K nk*128 | V nv*128
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const __nv_bfloat16* __restrict__ ba_in,   // [ba_k] (the mixer input row)
+    const __nv_bfloat16* __restrict__ ba_w,    // [2 * nv, ba_k], groups of 2 * vpg rows
+    const float* __restrict__ a_log,           // [nv]
+    const float* __restrict__ dt_bias,         // [nv]
+    float* __restrict__ gate_out,              // [nv]
+    float* __restrict__ beta_out,              // [nv]
+    const __nv_bfloat16* __restrict__ z_gate,  // [nv, 128]
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [nv, 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int ba_k,
+    const unsigned int head_dim,
+    const float l2_eps,
+    const float eps
+) {
+    atlas_pdl_enter();
+    qdf_gdn_block<2>(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias,
+                     gate_out, beta_out, z_gate, norm_w, out, num_k_heads,
+                     num_v_heads, ba_k, head_dim, l2_eps, eps);
 }
 
 // ── qwen4exp_gdn_decode_fused_rows (ATLAS_QWEN4EXP_BATCH_SMALL) ──
@@ -407,10 +469,43 @@ qwen4exp_gdn_decode_fused_rows(
     const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
     const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
     float* g = gates + 2ull * r * num_v_heads;
-    qdf_gdn_block(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
-                  ba_w, a_log, dt_bias, g, g + num_v_heads, qkv + conv_dim, norm_w,
-                  out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads, num_v_heads,
-                  ba_k, head_dim, l2_eps, eps);
+    qdf_gdn_block<QDF_REPEAT>(states.h[r], states.conv[r], qkv, conv_w,
+                              ba_in + (unsigned long long)r * ba_k, ba_w, a_log, dt_bias, g,
+                              g + num_v_heads, qkv + conv_dim, norm_w,
+                              out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads,
+                              num_v_heads, ba_k, head_dim, l2_eps, eps);
+}
+
+// ── qwen4exp_gdn_decode_fused_rows_r2 (Qwen4-35B-A3B: nv = 2 * nk) ──
+extern "C" __global__ void __launch_bounds__(2 * QDF_D, 1)
+qwen4exp_gdn_decode_fused_rows_r2(
+    const QdfRowStates states,
+    const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const __nv_bfloat16* __restrict__ ba_in,   // [rows, ba_k]
+    const __nv_bfloat16* __restrict__ ba_w,    // [2 * nv, ba_k]
+    const float* __restrict__ a_log,           // [nv]
+    const float* __restrict__ dt_bias,         // [nv]
+    float* __restrict__ gates,                 // [rows, 2 * nv]: gate | beta
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int ba_k,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    const unsigned int r = blockIdx.y;
+    const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
+    const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
+    float* g = gates + 2ull * r * num_v_heads;
+    qdf_gdn_block<2>(states.h[r], states.conv[r], qkv, conv_w,
+                     ba_in + (unsigned long long)r * ba_k, ba_w, a_log, dt_bias, g,
+                     g + num_v_heads, qkv + conv_dim, norm_w,
+                     out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads,
+                     num_v_heads, ba_k, head_dim, l2_eps, eps);
 }
 
 // ── moe_blend_hc_post ──

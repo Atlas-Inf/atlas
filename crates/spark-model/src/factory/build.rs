@@ -1603,6 +1603,9 @@ pub fn build_model(
 
     // A worker rank carries the drafter config only; the head proposes.
     if let Some(mut head) = dflash_head {
+        if let Some(twin) = model.lm_head_nvfp4_t_ref() {
+            head.set_lm_head_nvfp4_t(twin, model.gpu_backend());
+        }
         // ATLAS_GLM_DRAFT_TP: on the TP2 pair or the TP4 chain every
         // rank holds the drafter and computes its share of a propose;
         // a worker's copy serves its share and proposes nothing.

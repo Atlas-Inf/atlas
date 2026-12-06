@@ -9,28 +9,32 @@ use spark_runtime::kernel_args::KernelLaunch;
 use super::{HcSiteWeights, HcWeights, Qwen3AttentionLayer};
 use crate::layer::ForwardContext;
 use crate::layers::ops;
+fn prefill_flags() -> (bool, bool) {
+    static FLAGS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let flag = |name| {
+            matches!(
+                std::env::var(name).ok().as_deref(),
+                Some("1" | "true" | "yes")
+            )
+        };
+        (
+            flag("ATLAS_HC_CUBLAS_PREFILL"),
+            flag("ATLAS_GLM_HC_FUSED_PREFILL"),
+        )
+    })
+}
 
 pub(super) fn fast_prefill(tokens: u32) -> bool {
     // A packed prefill takes the fused mixer at every row count.
     if crate::layers::glm_packed_scope::active() {
         return true;
     }
-    tokens >= 128
-        && matches!(
-            std::env::var("ATLAS_HC_CUBLAS_PREFILL").ok().as_deref(),
-            Some("1" | "true" | "yes")
-        )
+    tokens >= 128 && prefill_flags().0
 }
 
 pub(super) fn fused_prefill(model: &str, hidden: u32, hc_mult: u32, tokens: u32) -> bool {
-    model == "glm5_next"
-        && hidden == 4096
-        && hc_mult == 4
-        && tokens > 8
-        && matches!(
-            std::env::var("ATLAS_GLM_HC_FUSED_PREFILL").ok().as_deref(),
-            Some("1" | "true" | "yes")
-        )
+    model == "glm5_next" && hidden == 4096 && hc_mult == 4 && tokens > 8 && prefill_flags().1
 }
 
 /// `ATLAS_GLM_HC_PREFILL_FUSE2=1`: a prefill pre site's finalizer also writes

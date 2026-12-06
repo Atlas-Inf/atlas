@@ -256,7 +256,13 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
                         state.reasoning_xml_opener_hits =
                             state.reasoning_xml_opener_hits.saturating_add(1);
                         let threshold = ctx.state.chat.in_think_leak_openers;
-                        if threshold != 0 && state.reasoning_xml_opener_hits >= threshold {
+                        // `--reference-mode` keeps every stream-side cut off
+                        // (handle_token.rs): an exact-length benchmark turn
+                        // must run to max_tokens.
+                        if threshold != 0
+                            && !ctx.state.reference_mode
+                            && state.reasoning_xml_opener_hits >= threshold
+                        {
                             state.reasoning_xml_leak_detected = true;
                             // Name the cut for the --dump body / Done event;
                             // `tool_loop_capped` wires finish_reason

@@ -144,7 +144,7 @@ impl NgramRowCache {
                 for (dst, (path, base)) in arena.chunks_mut(shard_bytes).zip(shards.iter()) {
                     let (path, base) = (path.clone(), *base);
                     hs.push(sc.spawn(move || -> Result<()> {
-                        use std::os::unix::fs::FileExt;
+                        use crate::pread::FileExt;
                         std::fs::File::open(&path)
                             .with_context(|| format!("scale shard {path:?}"))?
                             .read_exact_at(dst, base)

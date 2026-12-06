@@ -57,6 +57,7 @@ fn dense_lowp_bench_d3_shapes() -> Result<()> {
         group,
         codes: scratch[0],
         scales: scratch[1],
+        reuse_input: false,
     };
     let mu = m as u32;
     let time = |name: &str, flops: f64, f: &dyn Fn() -> Result<()>| -> Result<()> {

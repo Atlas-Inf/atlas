@@ -8,6 +8,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math.h>
+#if defined(__HIP_PLATFORM_AMD__)
+#include "atlas_ptx_emu.h"
+#endif
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -554,11 +557,17 @@ void vision_bf16_copy(
 
 __device__ __forceinline__ void vit_mma_bf16(float c[4], const unsigned int a[4],
                                              unsigned int b0, unsigned int b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // strix-hip: the lane-exact stand-in (crates/atlas-kernels/hip/compat/atlas_ptx_emu.h); every
+    // caller below runs it with the whole wave (rows past seq are zero fragments, not branches).
+    atlas_emu::mma_m16n8k16<false>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ unsigned int vit_pack_bf16(float lo, float hi) {

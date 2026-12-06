@@ -183,6 +183,46 @@ pub fn parse_quantization_config(raw: &serde_json::Value) -> Option<Quantization
         }
     }
 
+    // ModelOpt's HF-standard `config_groups` spelling carries the same fact
+    // as `quantized_layers`, but keyed by group: each group's `targets` are
+    // the module prefixes and its `weights.num_bits/type/group_size` are the
+    // scheme. RadixArk/Qwen4-35B-A3B-NVFP4 uses this form (NVFP4 experts +
+    // an FP8 PLE table) while its explicit `quantized_layers` map lives in
+    // the sibling hf_quant_config.json. Keep the explicit map authoritative
+    // and synthesize only entries the config itself does not already carry.
+    if let Some(groups) = qc.get("config_groups").and_then(|g| g.as_object()) {
+        for group in groups.values() {
+            let Some(weights) = group.get("weights") else {
+                continue;
+            };
+            let algo = match (
+                weights.get("num_bits").and_then(|b| b.as_u64()),
+                weights.get("type").and_then(|t| t.as_str()),
+            ) {
+                (Some(4), Some("float")) => "NVFP4",
+                (Some(8), Some("float")) => "FP8",
+                _ => continue,
+            };
+            let group_size = weights
+                .get("group_size")
+                .and_then(|g| g.as_u64())
+                .unwrap_or(0) as usize;
+            let Some(targets) = group.get("targets").and_then(|t| t.as_array()) else {
+                continue;
+            };
+            for target in targets.iter().filter_map(|t| t.as_str()) {
+                quantized_layers
+                    .entry(target.to_string())
+                    .or_insert(QuantLayerSpec {
+                        quant_algo: algo.to_string(),
+                        group_size,
+                        weight_scale_encoding: Some(String::new()),
+                        weight_block_size: Vec::new(),
+                    });
+            }
+        }
+    }
+
     // An empty quant_method with empty ignore list is not a real quant
     // config — skip so callers can fall through to heuristic detection.
     if quant_method.is_empty()
@@ -336,6 +376,72 @@ mod tests {
         assert_eq!(qc.quant_method, "modelopt");
         assert_eq!(qc.quant_algo, "MIXED_PRECISION");
         assert!(qc.ignore_modules.is_empty());
+    }
+
+    /// RadixArk/Qwen4-35B-A3B-NVFP4 uses HF's `config_groups` spelling rather
+    /// than an explicit `quantized_layers` map. The targets still have to
+    /// become per-component specs: group 0 is NVFP4 experts and group 1 the
+    /// FP8 PLE n-gram table.
+    #[test]
+    fn modelopt_config_group_targets_become_quantized_layers() {
+        let target = |i: usize| format!("model.language_model.layers.{i}.mlp.experts");
+        let raw = serde_json::json!({
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "config_groups": {
+                    "group_0": {
+                        "targets": [target(0), target(1)],
+                        "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+                        "input_activations": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16}
+                    },
+                    "group_1": {
+                        "targets": ["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"],
+                        "weights": {"dynamic": false, "num_bits": 8, "type": "float"},
+                        "input_activations": {"dynamic": false, "num_bits": 8, "type": "float"}
+                    }
+                },
+                "ignore": ["lm_head"]
+            }
+        });
+        let qc = parse_quantization_config(&raw).expect("config_groups must parse");
+        assert_eq!(qc.quant_algo, "NVFP4");
+        assert_eq!(qc.quantized_layers.len(), 3);
+        for i in 0..2 {
+            let spec = &qc.quantized_layers[&target(i)];
+            assert_eq!(spec.quant_algo, "NVFP4");
+            assert_eq!(spec.group_size, 16);
+        }
+        let ple =
+            &qc.quantized_layers["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"];
+        assert_eq!(ple.quant_algo, "FP8");
+        assert_eq!(ple.group_size, 0);
+    }
+
+    /// An explicit per-layer entry wins over a config-group target of the same
+    /// name; the synthesis fills gaps and must not overwrite the more specific
+    /// ModelOpt sidecar spelling.
+    #[test]
+    fn explicit_quantized_layers_win_over_config_groups() {
+        let path = "model.language_model.layers.0.mlp.experts";
+        let raw = serde_json::json!({
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    path: {"quant_algo": "W4A16_NVFP4", "group_size": 16, "weight_scale_encoding": "csf"}
+                },
+                "config_groups": {
+                    "group_0": {
+                        "targets": [path],
+                        "weights": {"num_bits": 4, "type": "float", "group_size": 16}
+                    }
+                }
+            }
+        });
+        let qc = parse_quantization_config(&raw).expect("must parse");
+        let spec = &qc.quantized_layers[path];
+        assert_eq!(spec.quant_algo, "W4A16_NVFP4");
+        assert_eq!(spec.weight_scale_encoding.as_deref(), Some("csf"));
     }
 
     /// nvidia/Qwen3.8-Flash-Next-NVFP4: flat ModelOpt block, `MIXED_PRECISION`

@@ -1,0 +1,1 @@
+../../inkling-2-mini/nvfp4/dflash2_selector_conf.cu

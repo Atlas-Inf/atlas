@@ -56,14 +56,6 @@ impl Qwen3SsmLayer {
             None
         };
 
-        // Diagnostic: sync at entry to catch prior-layer errors
-        if k > 4096 {
-            tracing::info!("SSM prefill ENTRY: k={k} h={h}");
-            ctx.gpu
-                .synchronize(stream)
-                .map_err(|e| anyhow::anyhow!("SSM prefill ENTRY: stream broken (k={k}): {e}"))?;
-        }
-
         // ATLAS_GDN_DUMP hook #0a: pre-input-norm hidden state for THIS
         // layer (= last layer's output + residual). If this matches HF
         // byte-perfectly while gnorm doesn't, drift originates INSIDE
@@ -104,12 +96,6 @@ impl Qwen3SsmLayer {
             &super::debug::DUMP_L2,
             stream,
         )?;
-        if k > 4096 {
-            ctx.gpu
-                .synchronize(stream)
-                .map_err(|e| anyhow::anyhow!("SSM prefill: SYNC after rms_norm (k={k}): {e}"))?;
-        }
-
         prof!("rms_norm_residual", t0);
         t0 = if ctx.profile {
             ctx.gpu.synchronize(stream)?;
@@ -122,7 +108,10 @@ impl Qwen3SsmLayer {
             self.prefill_block(normed, num_tokens, state, ssm_layer_idx, ctx, stream)?;
 
         // ATLAS_DUMP_EXPERT_IDS=1: also dumps residual_add_rms_norm INPUTS (hidden + out_proj_buf) for drift attribution.
-        if std::env::var("ATLAS_DUMP_EXPERT_IDS").ok().as_deref() == Some("1") {
+        static DUMP_EXPERT_IDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DUMP_EXPERT_IDS
+            .get_or_init(|| std::env::var("ATLAS_DUMP_EXPERT_IDS").ok().as_deref() == Some("1"))
+        {
             ctx.gpu.synchronize(stream)?;
             let offset = (num_tokens - 1) * h * 2;
             // Read hidden

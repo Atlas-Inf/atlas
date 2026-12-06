@@ -144,13 +144,13 @@ impl TransformerModel {
         // kernels/strix-hip/common, so other builds issue no lookup (handle 0,
         // no boot-gate row) and the float ladder runs.
         let lm_head_dp4a_gemv_kernel = crate::layers::try_kernel_gated(
-            cfg!(atlas_hip),
+            cfg!(atlas_scale),
             gpu.as_ref(),
             "w4a16_gemv_dp4a",
             "w4a16_gemv_dp4a_batch4_d4",
         );
         let lm_head_dp4a_quant_kernel = crate::layers::try_kernel_gated(
-            cfg!(atlas_hip),
+            cfg!(atlas_scale),
             gpu.as_ref(),
             "w4a16_gemv_dp4a",
             "quantize_act_int8_g16_batch4_d4",
@@ -162,6 +162,14 @@ impl TransformerModel {
             gpu.as_ref(),
             "dense_gemv_fp8w_batch2",
             "dense_gemv_fp8w_batch2",
+        );
+        // FP8 batched GEMV (M<=8 chunks) for the same FP8 LM head: one pass
+        // over the weight serves all rows of a batched decode / verify. Absent
+        // kernel -> handle 0 -> the per-row `dense_gemv_fp8w` loop.
+        let dense_gemv_fp8w_batchm_kernel = crate::layers::try_kernel(
+            gpu.as_ref(),
+            "dense_gemv_fp8w_batchm",
+            "dense_gemv_fp8w_batchm",
         );
         // BF16 dual-GEMV (batch=2) for the K=2 verify lm_head on a BF16 LM
         // head. Every build's kernel is bit-identical to two `dense_gemv_bf16`
@@ -185,6 +193,33 @@ impl TransformerModel {
             .kernel("argmax", "argmax_bf16_batch")
             .unwrap_or(spark_runtime::gpu::KernelHandle(0));
         let argmax_logits_kernel = gpu.kernel("argmax", "argmax_fp32")?;
+        // `ATLAS_FAST_ARGMAX`: the 16-CTA sliced argmax + merge for the
+        // graphed verify rows and any other `verify_argmax_row` user
+        // (bit-identical lowest-index max; ~5 us vs ~35 us a row).
+        let fast_argmax = if std::env::var("ATLAS_FAST_ARGMAX").ok().as_deref() == Some("1") {
+            let sliced = gpu
+                .kernel("argmax", "argmax_bf16_sliced")
+                .unwrap_or(KernelHandle(0));
+            let merge = gpu
+                .kernel("argmax", "argmax_bf16_sliced_merge")
+                .unwrap_or(KernelHandle(0));
+            match gpu.alloc(128) {
+                Ok(partials) if sliced.0 != 0 && merge.0 != 0 => {
+                    tracing::info!("ATLAS_FAST_ARGMAX=1: 16-CTA sliced argmax + merge");
+                    Some(super::types::FastArgmax {
+                        sliced,
+                        merge,
+                        partials,
+                    })
+                }
+                _ => {
+                    tracing::warn!("ATLAS_FAST_ARGMAX=1 ignored: target lacks argmax_bf16_sliced");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let batched_embed_kernel = gpu.kernel("embed_from_argmax", "batched_embed")?;
         let fill_slots_kernel = gpu.kernel("metadata_fill", "fill_slots_from_block_table")?;
         let profile = config.profile;
@@ -382,8 +417,8 @@ impl TransformerModel {
         // `proposer.is_some()` here is often false and used to leave the stash
         // NULL — which made can_batch_verify refuse N-seq DSpark. 32×H BF16
         // is ~168 KB.
-        let verify_hidden_stash =
-            gpu.alloc(crate::layer::VERIFY_WY_TABLE_SEQS * config.hidden_size * 2)?;
+        let stash_seqs = crate::layer::verify_batch_max_seqs();
+        let verify_hidden_stash = gpu.alloc(stash_seqs * config.hidden_size * 2)?;
         // Stream-highway twin of the stash above, for a drafter whose input
         // is the pre-mixer residual rather than the collapsed hidden
         // (qwen4_exp). `hc_streams` is [M, hc, H] FP32, so one slot is hc*H*4.
@@ -391,7 +426,7 @@ impl TransformerModel {
         // `has_mtp`, not `proposer.is_some()`: qwen4_exp's proposer is installed
         // after construction, so the latter is false exactly where this matters.
         let verify_stream_stash = if has_mtp && hc_for_stash > 0 {
-            gpu.alloc(crate::layer::VERIFY_WY_TABLE_SEQS * hc_for_stash * config.hidden_size * 4)?
+            gpu.alloc(stash_seqs * hc_for_stash * config.hidden_size * 4)?
         } else {
             DevicePtr::NULL
         };
@@ -749,6 +784,7 @@ impl TransformerModel {
             w4a16_gemv_batch16_kernel,
             dense_gemv_fp8w_kernel,
             dense_gemv_fp8w_batch2_kernel,
+            dense_gemv_fp8w_batchm_kernel,
             dense_gemv_bf16_batch2_kernel,
             lm_head_dp4a_gemv_kernel,
             lm_head_dp4a_quant_kernel,
@@ -756,6 +792,7 @@ impl TransformerModel {
             dense_gemv_batchm_kernel,
             qwen4exp_wide_rows,
             argmax_kernel,
+            fast_argmax,
             argmax_batch_kernel,
             argmax_logits_kernel,
             batched_embed_kernel,

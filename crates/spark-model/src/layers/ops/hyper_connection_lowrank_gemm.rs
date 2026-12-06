@@ -68,12 +68,27 @@ pub(crate) fn hc_token_fused() -> bool {
 /// and measured 1.6x per mHC site at T=1 on GB10 (stage + down + finish +
 /// post 124 -> 76 us; 1.48x at T=4, 124 -> 84 us; 1.25x at T=8, 131 ->
 /// 105 us). Default off until A/B'd end to end.
-/// Never on under HIP: the strix-hip twin of `hyper_connection.cu` does not
-/// carry these kernels. Read once per process.
+/// The strix-hip twin carries the same `*_vec*` entry points (the PTX
+/// streaming loads replaced by plain vector loads — gfx1151 has no
+/// `ld.global.nc`), so the flag enables them there too. Read once per
+/// process.
 pub(crate) fn hc_fast() -> bool {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FAST.get_or_init(|| {
-        !cfg!(atlas_hip) && std::env::var("ATLAS_QWEN4EXP_HC_FAST").as_deref() == Ok("1")
+    *FAST.get_or_init(|| std::env::var("ATLAS_QWEN4EXP_HC_FAST").as_deref() == Ok("1"))
+}
+
+/// `ATLAS_QWEN4EXP_FP8_MHC` (read once, default off): quantize each site's
+/// mHC `down_w`/`up_w` to per-row FP8 E4M3 at load so the gfx1151
+/// `hc_pre_{down,finish}_vec{,8}_fp8` decode arms read half the weight
+/// bytes. Opt-in numerics path; off leaves the weights BF16 and the fp8
+/// handles NULL.
+pub(crate) fn fp8_mhc_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("ATLAS_QWEN4EXP_FP8_MHC").as_deref(),
+            Ok("1") | Ok("true")
+        )
     })
 }
 
@@ -152,6 +167,18 @@ pub(crate) fn hc_gemm(
     // kernel incl. the wide up-projection), so try it unconditionally; any
     // Err lands on the same warn-once + gemm_raw fallback.
     if cfg!(atlas_hip) || n.div_ceil(128) * m.div_ceil(128) < sm_count {
+        // On NVIDIA, call cuBLASLt directly so `ATLAS_BF16_GEMM_CUTLASS=1`
+        // (which runs non-split-K 128x128 tiles and leaves most SMs idle on
+        // skinny N=256 / slab<=2048 shapes) does not starve `hc_low`.
+        #[cfg(not(atlas_hip))]
+        if spark_runtime::cublaslt::available() {
+            match spark_runtime::cublaslt::bf16_gemm_act_weight_t(a.0, w.0, out.0, m, n, k, stream)
+            {
+                Ok(()) => return Ok(()),
+                Err(e) if spark_runtime::cutlass::launch_failed(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
         match crate::layers::ops::cublas_bf16_proj_dense(a, w, out, m, n, k, stream) {
             Ok(()) => return Ok(()),
             // A failed launch may have written part of `out`: never rerun it.

@@ -326,13 +326,19 @@ impl OptionalKernels {
                 "moe_w8a8_grouped_gemm",
                 "moe_w8a8_grouped_gemm",
             ),
-            // PM4-geometry W8A8 grouped GEMM (same module). Handle may be 0 on
-            // targets/images without it; dispatch falls back to the dense grid.
-            moe_w8a8_grouped_gemm_pm4_k: super::super::try_kernel(
+            // PM4-geometry W8A8 grouped GEMM (prefer target-local SM120 FP8 MMA).
+            moe_w8a8_grouped_gemm_pm4_k: match super::super::try_shipped_kernel(
                 gpu,
-                "moe_w8a8_grouped_gemm",
-                "moe_w8a8_grouped_gemm_pm4",
-            ),
+                "qwen4_moe_w8a8_sm120",
+                "qwen4_moe_w8a8_grouped_sm120",
+            ) {
+                k if k.0 != 0 => k,
+                _ => super::super::try_kernel(
+                    gpu,
+                    "moe_w8a8_grouped_gemm",
+                    "moe_w8a8_grouped_gemm_pm4",
+                ),
+            },
             per_token_group_quant_fp8_k: super::super::try_kernel(
                 gpu,
                 "per_token_group_quant_fp8",
@@ -347,7 +353,8 @@ impl OptionalKernels {
                 "moe_silu_mul",
                 "silu_mul_quant_fp8",
             ),
-            fp8_gemm_t_blockscaled_k: super::super::try_kernel(
+            fp8_gemm_t_blockscaled_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "fp8_gemm_t_blockscaled",
                 "fp8_gemm_t_blockscaled",
@@ -378,7 +385,8 @@ impl OptionalKernels {
                 "moe_expert_silu_down_shared_bf16_batch2",
             ),
             w8a16_gemm_k: super::super::try_kernel(gpu, "w8a16_gemm", "w8a16_gemm"),
-            w8a16_gemm_pipelined_k: super::super::try_kernel(
+            w8a16_gemm_pipelined_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_pipelined",
                 "w8a16_gemm_pipelined",

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Ported from Enntity/atlas 0d71e9941 (AGPL-3.0-only).
+# Target-local GB10 (sm_121) overlay for Qwen4-35B-A3B (`kernel_source = "qwen3.8-flash-next"`).
+#
+# Recompiles the inherited `qwen4_exp` shape-specialized kernels at
+# Qwen4-35B-A3B's exact geometry:
+#   - H=2048, I=512 (MoE TC3 persistent fused decode, rows pair, units, TCP prefill)
+#   - GDN head_repeat = 32V / 16K = 2 (fused decode, verify rows, deferred verify & commit)
+#   - mHC rank = 256 (HCM_FN_U = 4 divides 256 / 16 = 16 evenly for tensor-core mHC)
+# plus target-local symlinks for GB10 tensor-core GDN prefill (`gdn_chunk_tc`),
+# L1-allocating `cp.async.ca` small-M BF16/FP8 GEMVs (`bf16_gemv_m32`, `fp8_gemv_m32`),
+# the DFlash2 confidence selector (`dflash2_selector_conf`), and official block-128
+# FP8 MoE kernels (`qwen4_moe_fp8_tc3`, `qwen4_moe_w8a8_sm120`).
+
+[build]
+extra_nvcc_flags = [
+    "-DC8_H=2048u",
+    "-DC8_I=512u",
+    "-DQU_INTER=512u",
+    "-DQDF_REPEAT=2",
+    "-DHCM_FN_U=4u",
+    "-DQBA_MAX_GROUPS=16",
+]

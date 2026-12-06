@@ -61,6 +61,21 @@ pub struct MockGpuBackend {
     live_events: AtomicUsize,
     /// Lendable carveout ([`Self::with_carveout`]); `None` = no carveout.
     carveout: Mutex<Option<super::carveout::CarveoutArena>>,
+    /// `"module::name"` of every `kernel` lookup (see
+    /// [`Self::kernel_requests_snapshot`]): lets a test assert which symbol a
+    /// dispatch resolved.
+    kernel_requests: Mutex<Vec<String>>,
+}
+
+/// The handle `kernel` returns for `module::name`: a deterministic nonzero
+/// hash, so a test can tell WHICH kernel a dispatch resolved from
+/// `MockLaunch::func` (a constant handle cannot).
+pub fn kernel_handle_for(module: &str, func_name: &str) -> KernelHandle {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    module.hash(&mut h);
+    func_name.hash(&mut h);
+    KernelHandle(h.finish() | 1)
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +116,7 @@ impl MockGpuBackend {
             live_streams: AtomicUsize::new(0),
             live_events: AtomicUsize::new(0),
             carveout: Mutex::new(None),
+            kernel_requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -111,6 +127,11 @@ impl MockGpuBackend {
             self.live_streams.load(Ordering::Relaxed),
             self.live_events.load(Ordering::Relaxed),
         )
+    }
+
+    /// `"module::name"` of every `kernel` lookup so far, in order.
+    pub fn kernel_requests_snapshot(&self) -> Vec<String> {
+        self.kernel_requests.lock().clone()
     }
 
     /// Queue one `free` failure: the next `free` call returns an error and

@@ -221,6 +221,6 @@ impl BlockDiffusionDraftHead {
             std::ptr::write_unaligned(ptr as *mut [u32; 2], [last_token, ban_depth]);
         }
         let host = unsafe { std::slice::from_raw_parts(ptr, super::MARKOV_PREV_BYTES) };
-        gpu.copy_h2d_async(host, scratch.markov_prev_dev, stream)
+        gpu.copy_h2d_async_retained(host, scratch.markov_prev_dev, stream)
     }
 }

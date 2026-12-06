@@ -293,6 +293,83 @@ impl BlockDiffusionDraftHead {
         }
         self.drafter_dense_gemm(gpu, src, w_bf16, dst, m, n_out, k_in, stream)
     }
+
+    /// An NVFP4 twin's `out[m, n] = input[m, k] · Wᵀ`: the tensor-core
+    /// tiers first, then the scalar `w4a16_gemv_batch{4,8,16}` pieces.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nvfp4_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        w: &QuantizedWeight,
+        input: DevicePtr,
+        out: DevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
+        stream: u64,
+    ) -> Result<bool> {
+        Ok(self.nvfp4_tc_rows(gpu, w, input, out, m, n, k, stream)?
+            || self.nvfp4_scalar_rows(gpu, w, input, out, m, n, k, stream)?)
+    }
+
+    /// The scalar-tier fallback for NVFP4 twins on targets without the
+    /// tensor-core tiers (strix-hip): `rows` in pieces of up to 16 through
+    /// `w4a16_gemv_batch{4,8,16}`. `Ok(false)` (nothing launched) when any
+    /// piece's kernel is not resolved.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nvfp4_scalar_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        q4: &QuantizedWeight,
+        input: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        n: u32,
+        k: u32,
+        stream: u64,
+    ) -> Result<bool> {
+        let kernel = |m: u32| match m {
+            1..=4 => self.kernels.w4a16_gemv_batch4,
+            5..=8 => self.kernels.w4a16_gemv_batch8,
+            _ => self.kernels.w4a16_gemv_batch16,
+        };
+        let chunks: Vec<(u32, u32)> = (0..rows)
+            .step_by(16)
+            .map(|first| (first, (rows - first).min(16)))
+            .collect();
+        if chunks.iter().any(|&(_, m)| kernel(m).0 == 0) {
+            return Ok(false);
+        }
+        for (first, m) in chunks {
+            ops::w4a16_gemv_batchm(
+                gpu,
+                kernel(m),
+                input.offset(first as usize * k as usize * 2),
+                q4,
+                out.offset(first as usize * n as usize * 2),
+                m,
+                n,
+                k,
+                stream,
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Maximum row count served by `nvfp4_skinny_rows` (`ATLAS_DFLASH_SKINNY_MAX_M`,
+    /// default 64). Lowering to 16 routes wide batched proposes (`C4`/`C8`, 32–64 rows)
+    /// to cuBLASLt BF16 Tensor Cores instead of `skinny_w4a16_x8`.
+    /// (Enntity/atlas c3e64f7b8.)
+    pub(super) fn nvfp4_skinny_max_m() -> u32 {
+        static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MAX_M.get_or_init(|| {
+            std::env::var("ATLAS_DFLASH_SKINNY_MAX_M")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| (1..=64).contains(&v))
+                .unwrap_or(64)
+        })
+    }
 }
 
 #[cfg(test)]

@@ -92,9 +92,13 @@ static const Buf<float>& ref_conv(const VerifySeq& v, u32 n) { return n < v.k ? 
 
 static bool defer_check(const GdnShape& s, int steps) {
     const u32 NL = 3;  // GDN layers of every sequence, one commit launch over them
-    CUfunction vk = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_verify_fused_rows");
-    CUfunction dk = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_verify_defer_rows");
-    CUfunction ck = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_commit_layers");
+    const bool r2 = s.nv == 2 * s.nk;  // Qwen4's 2:1 value/key-head repeat
+    CUfunction vk = mod("qwen4exp_decode_fuse")
+                        .fn(r2 ? "qwen4exp_gdn_verify_fused_rows_r2" : "qwen4exp_gdn_verify_fused_rows");
+    CUfunction dk = mod("qwen4exp_decode_fuse")
+                        .fn(r2 ? "qwen4exp_gdn_verify_defer_rows_r2" : "qwen4exp_gdn_verify_defer_rows");
+    CUfunction ck = mod("qwen4exp_decode_fuse")
+                        .fn(r2 ? "qwen4exp_gdn_commit_layers_r2" : "qwen4exp_gdn_commit_layers");
     std::vector<GdnWeights> w(NL);
     for (auto& x : w) gdn_weights(s, x);
     int bad = 0, commits = 0, fuse_commits = 0;
@@ -245,9 +249,13 @@ static bool defer_check(const GdnShape& s, int steps) {
 static void defer_time(const GdnShape& s) {
     const int NLT = 8;
     const u32 NS = 8;
-    CUfunction vk = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_verify_fused_rows");
-    CUfunction dk = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_verify_defer_rows");
-    CUfunction ck = mod("qwen4exp_decode_fuse").fn("qwen4exp_gdn_commit_layers");
+    const bool r2 = s.nv == 2 * s.nk;
+    CUfunction vk = mod("qwen4exp_decode_fuse")
+                        .fn(r2 ? "qwen4exp_gdn_verify_fused_rows_r2" : "qwen4exp_gdn_verify_fused_rows");
+    CUfunction dk = mod("qwen4exp_decode_fuse")
+                        .fn(r2 ? "qwen4exp_gdn_verify_defer_rows_r2" : "qwen4exp_gdn_verify_defer_rows");
+    CUfunction ck = mod("qwen4exp_decode_fuse")
+                        .fn(r2 ? "qwen4exp_gdn_commit_layers_r2" : "qwen4exp_gdn_commit_layers");
     std::vector<GdnWeights> ws(NLT);
     std::vector<std::vector<VerifySeq>> seqs(NLT, std::vector<VerifySeq>(NS));
     std::vector<std::vector<DeferStage>> stg(NLT, std::vector<DeferStage>(NS));
@@ -324,6 +332,8 @@ int main(int argc, char** argv) {
         printf("exact deferred GDN commit parity:\n");
         defer_check(tp2, steps);
         defer_check(tp1, steps);
+        defer_check({8, 16, "Qwen4 TP2 8k/16v"}, steps);
+        defer_check({16, 32, "Qwen4 TP1 16k/32v"}, steps);
         printf("%s\n", g_fail ? "FAIL" : "PASS");
         return g_fail ? 1 : 0;
     }

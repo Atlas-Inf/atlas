@@ -363,3 +363,105 @@ fn qwen3_coder_grammar_still_rejects_close_tag_as_first_body_token() {
         "an empty body (immediate close tag) must remain REJECTED"
     );
 }
+
+/// Regression (2026-12-01, RigMark Quality `python-expiry` / `go-transfer-ledger`):
+/// zero-parameter tools (`properties: {}`, `additionalProperties: false`, e.g.
+/// `run_tests()` / `format_go()`) MUST accept `<tool_call>\n<function=NAME>\n</function>\n</tool_call>`
+/// and REJECT any hallucinated `<parameter=...>` tags. Previously `xml_param_value_body_ebnf`
+/// required `1+` `<parameter=...>` blocks and `schema_param_names` fell back to unconstrained
+/// identifiers, masking out `</function>` and trapping Qwen3.8 in 66–128 invalid tool loops.
+#[test]
+fn qwen3_coder_grammar_zero_parameter_tool_accepts_empty_and_rejects_params() {
+    let tools = vec![
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: crate::tool_parser::FunctionDefinition {
+                name: "run_tests".to_string(),
+                description: Some("Run the test suite".to_string()),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                })),
+            },
+        },
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: crate::tool_parser::FunctionDefinition {
+                name: "format_go".to_string(),
+                description: Some("Run gofmt".to_string()),
+                parameters: None,
+            },
+        },
+    ];
+
+    let vocab = test_vocab();
+    let stop_ids = vec![130i32];
+    let mut engine = GrammarEngine::new(&vocab, &stop_ids).unwrap();
+    for use_triggers in [true, false] {
+        let compiled = engine
+            .compile_qwen3_coder_tool_grammar(&tools, use_triggers, "</parameter>")
+            .expect("zero-param tool grammar must compile");
+
+        let zero_call = "<tool_call>\n<function=run_tests>\n</function>\n</tool_call>";
+        assert!(
+            grammar_accepts(&compiled, zero_call),
+            "zero-param call must be accepted (use_triggers={use_triggers}): {zero_call:?}"
+        );
+        let none_params_call = "<tool_call>\n<function=format_go>\n</function>\n</tool_call>";
+        assert!(
+            grammar_accepts(&compiled, none_params_call),
+            "parameters=None tool call must be accepted (use_triggers={use_triggers})"
+        );
+        let hallucinated = "<tool_call>\n<function=run_tests>\n<parameter=run>true</parameter>\n</function>\n</tool_call>";
+        assert!(
+            !grammar_accepts(&compiled, hallucinated),
+            "zero-param tool must REJECT hallucinated parameters (use_triggers={use_triggers})"
+        );
+    }
+}
+
+/// Optional-only tools (properties present, `required` absent or empty, e.g. `list_files`)
+/// must accept BOTH zero parameters and one-or-more valid parameters, while still
+/// rejecting empty parameter values and undeclared parameter keys.
+#[test]
+fn qwen3_coder_grammar_optional_only_tool_accepts_zero_or_more_params() {
+    let tools = vec![ToolDefinition {
+        tool_type: "function".to_string(),
+        function: crate::tool_parser::FunctionDefinition {
+            name: "list_files".to_string(),
+            description: Some("List workspace files".to_string()),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"}
+                },
+                "additionalProperties": false
+            })),
+        },
+    }];
+
+    let vocab = test_vocab();
+    let stop_ids = vec![130i32];
+    let mut engine = GrammarEngine::new(&vocab, &stop_ids).unwrap();
+    let compiled = engine
+        .compile_qwen3_coder_tool_grammar(&tools, true, "</parameter>")
+        .expect("optional-only tool grammar must compile");
+
+    assert!(grammar_accepts(
+        &compiled,
+        "<tool_call>\n<function=list_files>\n</function>\n</tool_call>"
+    ));
+    assert!(grammar_accepts(
+        &compiled,
+        "<tool_call>\n<function=list_files>\n<parameter=path>src</parameter>\n</function>\n</tool_call>"
+    ));
+    assert!(!grammar_accepts(
+        &compiled,
+        "<tool_call>\n<function=list_files>\n<parameter=bogus>src</parameter>\n</function>\n</tool_call>"
+    ));
+    assert!(!grammar_accepts(
+        &compiled,
+        "<tool_call>\n<function=list_files>\n<parameter=path></parameter>\n</function>\n</tool_call>"
+    ));
+}

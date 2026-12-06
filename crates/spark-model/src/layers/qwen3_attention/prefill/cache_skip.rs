@@ -10,6 +10,30 @@ use super::super::Qwen3AttentionLayer;
 use crate::layer::{BatchedAttnMetadata, ForwardContext};
 use crate::layers::ops;
 
+fn host_timing_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_PREFILL_HOST_TIMING").as_deref() == Ok("1"))
+}
+
+fn fused_qrope_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ATLAS_ATTN_PREFILL_FUSED_QROPE")
+            .ok()
+            .as_deref()
+            == Some("1")
+    })
+}
+
+fn weight_pre_rotated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TQ_PLUS_WEIGHT_ROTATION")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
 impl Qwen3AttentionLayer {
     /// Prefill attention with optional KV cache write skip for prefix caching.
     ///
@@ -162,7 +186,7 @@ impl Qwen3AttentionLayer {
         }
 
         // ── Standard Q/K/V projection (non-MLA models) ──
-        let ht = std::env::var("ATLAS_PREFILL_HOST_TIMING").as_deref() == Ok("1");
+        let ht = host_timing_requested();
         let tp0 = ht.then(std::time::Instant::now);
         if self.mla.is_none() {
             self.prefill_attention_cache_skip_qkv(
@@ -202,10 +226,7 @@ impl Qwen3AttentionLayer {
             && !self.attn.q_norm.weight.is_null()
             && self.mrope_interleaved
             && !self.rope_proportional
-            && std::env::var("ATLAS_ATTN_PREFILL_FUSED_QROPE")
-                .ok()
-                .as_deref()
-                == Some("1")
+            && fused_qrope_requested()
             && self.deinterleave_qg_split_qnorm_mrope_k.0 != 0
             && self.rope_mrope_interleaved_k_only_k.0 != 0;
         if q_rope_fused {
@@ -605,10 +626,7 @@ impl Qwen3AttentionLayer {
         let (wht_k_dtype, wht_v_dtype) = self.kv_dtype.kv_pair();
         let k_is_turbo = wht_k_dtype.is_wht_rotated();
         let v_is_turbo = wht_v_dtype.is_wht_rotated();
-        let weight_pre_rotated = std::env::var("TQ_PLUS_WEIGHT_ROTATION")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let wht_runtime_active = !weight_pre_rotated && (hd == 128 || hd == 256 || hd == 512);
+        let wht_runtime_active = !weight_pre_rotated() && (hd == 128 || hd == 256 || hd == 512);
         if wht_runtime_active && kv_write_start > 0 && self.wht_bf16_k.0 != 0 {
             use spark_runtime::kernel_args::KernelLaunch;
             let prefix_heads = kv_write_start as u32 * nkv;
@@ -806,9 +824,21 @@ impl Qwen3AttentionLayer {
             )?;
         }
 
-        // ── 9. Sigmoid gate × attn_out (gated only) — single batched kernel ──
+        // ── 9. Sigmoid gate × attn_out (gated only) + 10. O projection ──
         if self.gated {
             let gate_base = qg_out.offset(q_dim * bf16);
+            if let Some(o_out) = self.try_fused_sigmoid_gate_mx8_oproj(
+                attn_out,
+                gate_base,
+                n,
+                nq * hd,
+                q_proj_dim as u32,
+                ctx,
+                stream,
+            )? {
+                aprof!("o_proj", t0);
+                return Ok(o_out);
+            }
             ops::sigmoid_gate_mul_batched(
                 ctx.gpu,
                 self.sigmoid_gate_mul_batched_k,

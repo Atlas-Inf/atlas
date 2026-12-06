@@ -1,1 +1,1 @@
-../../gb10/common/prefill_paged_compute.cuh
+../../strix-hip/common/prefill_paged_compute.cuh

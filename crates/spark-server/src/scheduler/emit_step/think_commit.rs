@@ -67,7 +67,10 @@ impl CommitEnv {
 /// is not an end token the cut is named or it would wire "stop". Then
 /// `<|im_start|>` ([`im_start_stop`]). Returns true when the turn ended.
 pub(in crate::scheduler) fn hard_stop(a: &mut ActiveSeq, tok: u32, env: &CommitEnv) -> bool {
-    if tool_response_stop_enabled() && env.limits.tool_response_hard_stop == Some(tok) {
+    if tool_response_stop_enabled()
+        && env.limits.tool_response_hard_stop == Some(tok)
+        && honors_model_end(a)
+    {
         a.output_tokens.push(tok);
         a.finished = true;
         a.guard_stop = Some(GUARD_STOP_TOOL_RESPONSE);
@@ -77,6 +80,19 @@ pub(in crate::scheduler) fn hard_stop(a: &mut ActiveSeq, tok: u32, env: &CommitE
         return true;
     }
     im_start_stop(a, tok, env)
+}
+
+/// Whether this request still ends at one of the model's own end tokens.
+/// `ignore_eos` (vLLM) leaves them all out of `eos_tokens`: the request must
+/// then run to `max_tokens`, so the `<tool_response>` cut (a guard for a turn
+/// the model should already have ended) does not apply, as the
+/// `<|im_start|>` stop already does not ([`im_start_stop`]). Measured: with
+/// the cut on, 17 of 168 AA-AgentPerf exact-policy turns ended short and the
+/// run was invalid.
+fn honors_model_end(a: &ActiveSeq) -> bool {
+    spark_model::traits::EosBan::model_end_ids()
+        .iter()
+        .any(|&id| id != u32::MAX && a.eos_tokens.contains(&id))
 }
 
 /// `<think>` / `</think>` met OUTSIDE a thinking block consume the token: it

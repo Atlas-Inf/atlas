@@ -159,7 +159,9 @@ impl BlockDiffusionDraftHead {
         let (selector_kernel, draft_conf) = super::draft_conf::selector_kernel(
             gpu,
             glm_series,
-            (glm_series || target_model_type == "inkling2_loop")
+            (glm_series
+                || target_model_type == "inkling2_loop"
+                || (target_model_type == "qwen4_exp" && !cfg!(atlas_hip)))
                 && startup.diagnostics.draft_conf
                 && weights.candidate_selector.is_some(),
             selector_build,
@@ -195,13 +197,19 @@ impl BlockDiffusionDraftHead {
             w4a16_gemm: super::super::try_kernel(gpu, "w4a16", "w4a16_gemm"),
             dense_gemm_pipelined: gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
             bf16_gemv_m32: crate::layers::try_kernel_gated(
-                ricursive_series,
+                ricursive_series
+                    || (!cfg!(atlas_hip)
+                        && target_model_type == "qwen4_exp"
+                        && weights.config.hidden_size == 2048),
                 gpu,
                 "bf16_gemv_m32",
                 "bf16_gemv_m32",
             ),
             fp8_gemv_m32: crate::layers::try_kernel_gated(
-                ricursive_series,
+                ricursive_series
+                    || (!cfg!(atlas_hip)
+                        && target_model_type == "qwen4_exp"
+                        && weights.config.hidden_size == 2048),
                 gpu,
                 "fp8_gemv_m32",
                 "fp8_gemv_m32",
@@ -218,6 +226,21 @@ impl BlockDiffusionDraftHead {
                     "dflash2_candidate_selector",
                     "dflash2_candidate_selector_batched",
                 )
+            } else {
+                spark_runtime::gpu::KernelHandle(0)
+            },
+            dflash2_candidate_selector_batched_conf: if selector_build.full_family
+                && startup.diagnostics.draft_conf
+                && (glm_series
+                    || target_model_type == "inkling2_loop"
+                    || (target_model_type == "qwen4_exp" && !cfg!(atlas_hip)))
+            {
+                let module = if glm_series {
+                    super::draft_conf::conf_module()
+                } else {
+                    "dflash2_selector_conf"
+                };
+                crate::layers::try_kernel(gpu, module, "dflash2_candidate_selector_batched_conf")
             } else {
                 spark_runtime::gpu::KernelHandle(0)
             },
@@ -330,12 +353,12 @@ impl BlockDiffusionDraftHead {
             w4a16_gemv_batch16: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch16")?,
             w4a16_gemv_batch32: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch32")?,
             mxfp8_quantize: crate::layers::try_kernel_gated(
-                glm_series,
+                glm_series || target_model_type == "qwen4_exp",
                 gpu,
                 "mxfp8_gemv",
                 "mxfp8_quantize_bf16",
             ),
-            mxfp8_gemv: mxfp8_gemv_kernels(gpu, glm_series),
+            mxfp8_gemv: mxfp8_gemv_kernels(gpu, glm_series || target_model_type == "qwen4_exp"),
         };
 
         // DFlash2 conv geometry, from the checkpoint tensors (one for every conv).

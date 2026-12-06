@@ -177,6 +177,7 @@ impl Qwen3AttentionLayer {
             k_weight: k_nvfp4.map(QuantWeight::Nvfp4),
             v_weight: v_nvfp4.map(QuantWeight::Nvfp4),
             o_weight: None,
+            fp8w_decode_only: false,
             o_dense_bf16: None,
             mx8_rt: None,
             mla: None,
@@ -242,7 +243,7 @@ impl Qwen3AttentionLayer {
             // ATLAS_TARGET_HW=strix-hip sets cfg!(atlas_hip). On every other
             // target the lookup can never resolve; don't issue it.
             w8a16_gemm_n_m128_k: gate(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_n_m128",
                 "w8a16_gemm_n_m128",
@@ -252,7 +253,8 @@ impl Qwen3AttentionLayer {
                 "per_token_group_quant_fp8",
                 "per_token_group_quant_fp8",
             ),
-            fp8_gemm_t_blockscaled_k: super::super::try_kernel(
+            fp8_gemm_t_blockscaled_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "fp8_gemm_t_blockscaled",
                 "fp8_gemm_t_blockscaled",
@@ -327,19 +329,19 @@ impl Qwen3AttentionLayer {
             // and the boot kernel gate would refuse the model. Gate it like
             // the other Strix-only lookups (#87).
             w8a16_gemv_batch8_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemv_batch4",
                 "w8a16_gemv_batch8",
             ),
             w8a16_gemv_batch8_dyn_vl2_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemv_batch4",
                 "w8a16_gemv_batch8_dyn_vl2",
             ),
             w8a16_gemv_batch8_dyn_vl2_n2_k: super::super::try_kernel_gated(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemv_batch4",
                 "w8a16_gemv_batch8_dyn_vl2_n2",
@@ -350,7 +352,8 @@ impl Qwen3AttentionLayer {
                 "w8a16_gemv_batch16",
             ),
             w8a16_gemm_k: super::super::try_kernel(gpu, "w8a16_gemm", "w8a16_gemm"),
-            w8a16_gemm_pipelined_k: super::super::try_kernel(
+            w8a16_gemm_pipelined_k: super::super::try_kernel_gated(
+                !cfg!(atlas_scale),
                 gpu,
                 "w8a16_gemm_pipelined",
                 "w8a16_gemm_pipelined",
@@ -701,19 +704,19 @@ impl Qwen3AttentionLayer {
             // ATLAS_TARGET_HW=strix-hip sets cfg!(atlas_hip). On every other
             // target the lookup can never resolve; don't issue it.
             dp4a_quant_batch4_k: gate(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "quantize_act_int8_g16_batch4_d4",
             ),
             dp4a_gemv_batch4_k: gate(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_batch4_d4",
             ),
             dp4a_gemv_batch4_os_k: gate(
-                cfg!(atlas_hip),
+                cfg!(atlas_scale),
                 gpu,
                 "w4a16_gemv_dp4a",
                 "w4a16_gemv_dp4a_batch4_d4_os",
