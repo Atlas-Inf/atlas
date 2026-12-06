@@ -129,17 +129,14 @@ impl MoeLayer {
             self.reject_decode_lora(ctx, "forward_rows")?;
         }
         let output = ctx.buffers.moe_output();
-        // Wide verify batches (R >= 20) on native HIP read every active expert
-        // once via the grouped prefill body instead of once per 8-row lane.
-        // Before the MXFP8 fork: nothing to join on return.
         if self.rows_grouped_eligible(rows, ctx) {
             self.forward_prefill_grouped(input, rows, false, ctx, stream)?;
             return Ok(Some((output, false)));
         }
-        // An MXFP8 shared expert's rows run on the side lane, forked here.
         let side = self.fork_mxfp8_shared(input, rows, ctx, stream)?;
         let shared_out = side.unwrap_or(ctx.buffers.attn_output());
-        if self.rows_pair_eligible(rows, ctx) {
+        let prefer_t_rows = cfg!(atlas_hip) && self.t_rows_chunks_eligible(rows, ctx);
+        if !prefer_t_rows && self.rows_pair_eligible(rows, ctx) {
             self.forward_rows_pair(input, rows, output, shared_out, ctx, stream)?;
         } else if self.t_rows_chunks_eligible(rows, ctx) {
             let mut first = 0usize;

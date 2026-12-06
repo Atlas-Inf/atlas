@@ -189,6 +189,26 @@ hosts. Do not add temperature-triggered aborts or watchdogs that terminate
 benchmarks; thermal data is observability only, and launched runs are expected
 to finish.
 
+## Mandatory Cross-Platform E2E Integration Gate (Linux + Windows 11)
+
+Every key optimization, kernel change, or change touching the launch path,
+scripts (`serve-amd.sh`, `serve-amd.ps1`, `build-amd.*`,
+`scripts/strix-windows/*`), configs (`MODEL.toml`, `KERNEL.toml`), or
+deployment/mainframe plumbing MUST be verified **end-to-end as a real end
+user** on **both Linux and native Windows 11** before merging or claiming
+readiness (never let Windows silently break for AMD devs or consumers):
+
+- **Linux (`strix` / DevLab Strix Halo runners)**: build via `./build-amd.sh`
+  and serve via `./serve-amd.sh` with zero hidden env overrides, verifying
+  strict boot kernel audit (`0` unresolved kernel lookups), coherent
+  thinking-on/off generation, exact tool calling, and prefill/decode checks.
+- **Native Windows 11 (`winbox`, always-on MSVC + TheRock / ROCm host, or a
+  Windows runner)**: build natively via `.\build-amd.ps1` (catching any
+  Unix-only Rust/HIP regressions under `#![deny(warnings)]`) and serve via
+  `.\serve-amd.ps1` end-to-end as a consumer, verifying strict boot kernel
+  audit (`0` unresolved lookups), thinking-on/off + tool-call + prefill
+  sanity, and clean shutdown.
+
 ## Code Principles & Agent Workflow
 
 To ensure high code quality, all agents contributing to Atlas must strictly adhere to these core programming principles:
