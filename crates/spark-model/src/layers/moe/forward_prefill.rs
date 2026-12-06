@@ -172,6 +172,60 @@ impl MoeLayer {
             }
         }
 
+        self.forward_prefill_grouped(input, num_tokens, defer_shared_hc, ctx, stream)
+    }
+
+    /// ATLAS_HIP_MOE_ROWS_GROUPED_MIN (default 12, `0` = off): the row count
+    /// at which `forward_rows` on native HIP hands the batch to the grouped
+    /// prefill body — every active expert read once instead of once per
+    /// 8-row lane. `.max(9)` keeps plain C1–C8 decode and the K=2 verify
+    /// arms on their proven paths byte-for-byte.
+    fn hip_rows_grouped_min() -> usize {
+        static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MIN.get_or_init(
+            || match std::env::var("ATLAS_HIP_MOE_ROWS_GROUPED_MIN").as_deref() {
+                Ok("0") => usize::MAX,
+                Ok(v) => v.parse().unwrap_or(20).max(9),
+                Err(_) => 20,
+            },
+        )
+    }
+
+    /// Whether a wide `forward_rows` batch on native HIP takes the grouped
+    /// prefill body instead of the per-8-row lanes: only the NVFP4/F16
+    /// grouped twins with none of the hooks the row lanes cover, and no EP
+    /// (`forward_rows`' own reduce tail is skipped by the early return).
+    pub(super) fn rows_grouped_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
+        cfg!(atlas_hip)
+            && rows >= Self::hip_rows_grouped_min()
+            && !self.rows_pair_eligible(rows, ctx)
+            && self.bf16_gate_weight_ptrs.is_none()
+            && self.fp8_gate_weight_ptrs.is_none()
+            && self.moe_f16_prefill
+            && !self.btile_storage.is_published()
+            && !self.nvfp4_mmq_layout
+            && self.lora.is_none()
+            && self.pre_expert_norm.is_none()
+            && self.weights.router_pre_norm.is_none()
+            && self.tid2eid_dev.is_none()
+            && self.correction_bias_dev.is_none()
+            && ctx.comm.is_none()
+    }
+
+    /// The grouped-GEMM prefill body: transpose → shared expert → route and
+    /// sort → grouped gate/up → SiLU → grouped down → unpermute + blend.
+    /// `forward_prefill_mode` lands here after its early arms; `forward_rows`
+    /// reaches it via `rows_grouped_eligible` (always `defer_shared_hc`
+    /// false there — the GLM K=5 deferral is prefill-only).
+    #[allow(unused_assignments)]
+    pub(super) fn forward_prefill_grouped(
+        &self,
+        input: DevicePtr,
+        num_tokens: usize,
+        defer_shared_hc: bool,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
         // Lazy down_proj transpose: synchronous on the compute stream.
         // (See `kick_off_lazy_transpose` for an attempted overlap path
         // that regressed by 30 % on GB10 — SM contention dominated the

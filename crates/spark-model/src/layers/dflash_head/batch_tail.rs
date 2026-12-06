@@ -71,6 +71,23 @@ impl BlockDiffusionDraftHead {
                 hidden,
                 stream,
             )?;
+        } else if cfg!(atlas_hip)
+            && !self.startup.native_batch_authoritative
+            && batch_rows >= 32
+            && self.lm_head_shared.0 != 0
+        {
+            // Wide batched propose on gfx1151 (32-64 rows): one hipBLASLt BF16
+            // pass over the shared head (~4.8 ms) beats 4-8 waves of
+            // w4a16_gemv_batch8 (~18 ms).
+            spark_runtime::cublaslt::bf16_gemm_act_weight_t(
+                self.batch_norm.0,
+                self.lm_head_shared.0,
+                self.batch_logits.0,
+                batch_rows,
+                vocab,
+                hidden,
+                stream,
+            )?;
         } else if let Some(nvfp4) = self.lm_head_nvfp4.as_ref() {
             if !self.startup.native_batch_authoritative
                 && batch_rows >= 32
