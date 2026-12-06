@@ -25,7 +25,9 @@
 //! tables stay device-resident, byte-identical to before.
 
 use anyhow::{Context, Result, ensure};
-use memmap2::{Advice, Mmap, MmapOptions};
+#[cfg(unix)]
+use memmap2::Advice;
+use memmap2::{Mmap, MmapOptions};
 use spark_runtime::{
     gpu::{DevicePtr, GpuBackend},
     weights::{DeferredTensor, WeightDtype},
@@ -37,7 +39,9 @@ pub(crate) const ENABLED_ENV: &str = "ATLAS_HY4_ENGRAM_NVMAP";
 /// `ATLAS_HY4_ENGRAM_NVMAP_WILLNEED_MB`: how many MiB of the slice head get
 /// `MADV_WILLNEED` so first requests fault in quickly (default 64; `0`
 /// disables). The rest of the mapping is never prefaulted.
+#[cfg(any(unix, test))]
 pub(crate) const WILLNEED_ENV: &str = "ATLAS_HY4_ENGRAM_NVMAP_WILLNEED_MB";
+#[cfg(any(unix, test))]
 const DEFAULT_WILLNEED_MB: usize = 64;
 /// `mmap` offsets must be page-aligned. Grace's arm64 kernel runs 64 KiB
 /// pages, so the file offset is aligned DOWN to 64 KiB — a multiple of the
@@ -55,6 +59,7 @@ pub(crate) fn enabled_from_env(enabled_var: Option<&str>) -> bool {
 
 /// Pure parse of the WILLNEED head: unset → 64 MiB; `0` → off; else the
 /// parsed MiB count (an unparsable value logs once and keeps the default).
+#[cfg(any(unix, test))]
 pub(crate) fn willneed_mb_from_env(var: Option<&str>) -> usize {
     var.and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_WILLNEED_MB)
@@ -72,6 +77,7 @@ pub(crate) fn enabled(fp8_table: bool) -> bool {
     enabled_from_env(std::env::var(ENABLED_ENV).ok().as_deref())
 }
 
+#[cfg(unix)]
 fn willneed_bytes() -> usize {
     let var = std::env::var(WILLNEED_ENV).ok();
     if let Some(v) = var.as_deref()
@@ -131,11 +137,14 @@ impl TableMap {
         // readahead but faults nothing in, so cold rows below the head stay
         // on NVMe. A filesystem that rejects the advice keeps the model load
         // alive; the pages simply fault on first touch instead.
-        let head = willneed_bytes().min(bytes);
-        if head > 0
-            && let Err(e) = map.advise_range(Advice::WillNeed, skip, head)
+        #[cfg(unix)]
         {
-            tracing::debug!("{WILLNEED_ENV} head advice failed: {e}");
+            let head = willneed_bytes().min(bytes);
+            if head > 0
+                && let Err(e) = map.advise_range(Advice::WillNeed, skip, head)
+            {
+                tracing::debug!("{WILLNEED_ENV} head advice failed: {e}");
+            }
         }
         Ok(Self { map, skip, bytes })
     }

@@ -124,8 +124,14 @@ impl Qwen3SsmLayer {
         stream: u64,
     ) -> Result<Option<DevicePtr>> {
         let [conv_out_buf, deinterleaved, gates_buf, gdn_out_buf] = bufs;
-        let (nk, kd) = (ctx.config.linear_num_key_heads, ctx.config.linear_key_head_dim);
-        let (nv, vd) = (ctx.config.linear_num_value_heads, ctx.config.linear_value_head_dim);
+        let (nk, kd) = (
+            ctx.config.linear_num_key_heads,
+            ctx.config.linear_key_head_dim,
+        );
+        let (nv, vd) = (
+            ctx.config.linear_num_value_heads,
+            ctx.config.linear_value_head_dim,
+        );
         let conv_dim = nk * kd * 2 + nv * vd;
         let qkvz_size = ctx.config.ssm_qkvz_size();
         let gate_stride = nv * 2;

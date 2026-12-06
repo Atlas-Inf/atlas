@@ -277,9 +277,16 @@ impl Qwen3SsmLayer {
             && self.gdn_chunk_tc_serves(ctx)
             && !self.midchunk_ckpt_needed(ctx, midcap_idx, num_tokens);
         let reg_bufs = [conv_out_buf, deinterleaved, gates_buf, gdn_out_buf];
-        if !use_chunk_tc && !det.active()
+        if !use_chunk_tc
+            && !det.active()
             && let Some(out) = self.try_prefill_gdn_regfused_hip(
-                segs, reg_bufs, num_tokens, midcap_idx, ssm_layer_idx, ctx, stream,
+                segs,
+                reg_bufs,
+                num_tokens,
+                midcap_idx,
+                ssm_layer_idx,
+                ctx,
+                stream,
             )?
         {
             return Ok(out);
