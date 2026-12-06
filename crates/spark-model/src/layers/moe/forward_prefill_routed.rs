@@ -73,6 +73,25 @@ impl MoeLayer {
             !quantized || self.k128w_prequant(n, h, inter, self.verify_decode_batch(false, ctx, n)),
             "a quantized MoE input needs the K128W prequant path"
         );
+        if !prerouted
+            && !quantized
+            && self.hip_f16_wl_eligible(num_tokens, h, inter, num_experts, top_k, ctx)
+        {
+            self.run_hip_f16_wl(
+                expert_input,
+                expert_offsets,
+                sorted_token_ids,
+                num_tokens,
+                h,
+                inter,
+                num_experts,
+                top_k,
+                ctx,
+                stream,
+            )?;
+            prof_step!("grouped_wl");
+            return Ok(None);
+        }
         let avg_per_expert = (num_tokens * top_k as usize).div_ceil(ne);
         // Default to the absolute worst case (one expert receives every routed
         // token) to prevent silent truncation. An opt-in load-factor cap lets
