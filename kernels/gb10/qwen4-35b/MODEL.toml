@@ -1,0 +1,187 @@
+# GB10 (sm_121) target for Qwen4-35B — dense `qwen4_exp` backbone (H=5120,
+# 4x5120=20480 mHC highway, GDN + QSA/full attention, PLE n-gram, dense SwiGLU
+# FFN, 1 MTP layer).
+#
+# DAY-0 DRAFT TARGET: architectural counts below reflect the pre-release spec
+# and are informational only — runtime layer assembly reads `config.json`.
+# Update `hf_id` and lock these fields once the release checkpoint drops.
+#
+# Pre-rebase synthetic 64-layer BF16 prototype (16 full attn + 48 GDN, H=5120,
+# I=14336, no PLE) on one GB10 (sparky):
+#   - Boot: 25-30 s, weights 47.7 GB (dense BF16 stayed BF16), KV 59.2 GB @ 32K
+#     (54.4 GB with MTP-4).
+#   - Prefill: 8.4K prompt TTFT 14.5 s (~580 tok/s).
+#   - Decode (no spec): 6.29 tok/s (~45 GB/tok, ~284 GB/s — BF16 bandwidth bound).
+#   - MTP-4 engagement: 14.8 tok/s @ tok_step 4.92 (random weights, engage only).
+#   - Flash-Next FP4-Local control: byte-identical to main.
+[model]
+name = "qwen4-35b"
+hf_id = "Qwen/Qwen4-35B"
+architecture = "GDN + QSA sparse attention + mHC + PLE n-gram + dense SwiGLU FFN"
+params = "35B"
+active_params = "35B"
+
+# Tentative pre-release geometry; runtime reads config.json.
+layers_total = 64
+layers_linear_attention = 48
+layers_full_attention = 16
+layer_pattern = "3:1 (linear, linear, linear, full)"
+
+hidden_dim = 5120
+head_dim = 256
+q_heads = 24
+kv_heads = 4
+intermediate_size = 14336
+
+linear_attn_key_heads = 16
+linear_attn_key_dim = 128
+linear_attn_value_heads = 48
+linear_attn_value_dim = 128
+linear_conv_kernel = 4
+
+vocab_size = 248320
+max_position_embeddings = 262144
+rope_theta = 10000000
+partial_rotary_factor = 0.25
+attn_output_gate = true
+mrope_interleaved = true
+mrope_section = [11, 11, 10]
+
+# Multi-hyperconnection: 4 residual streams x 5120 = 20480, low-rank 320.
+hc_count = 4
+hc_lowrank = 320
+
+# QSA indexer (if present on full-attention layers in the release checkpoint).
+indexer_n_heads = 4
+indexer_head_dim = 128
+indexer_budget = 2048
+indexer_compress_ratio = 4
+
+# PLE n-gram injection (if present in the release checkpoint).
+ngram_size = 3
+ngram_heads = 16
+ngram_dim = 160
+ngram_split_parts = 128
+ple_layer_ids = [2]
+ple_conv_kernel_size = 4
+
+mtp_layers = 1
+mtp_type = "full_attention"
+vision = true
+
+# Disambiguates against any future (qwen4_exp, 5120) sibling and matches both
+# the Qwen4-35B release name and early Qwen4-27B prework checkpoint naming.
+match_names = [
+    "qwen4-35b",
+    "qwen4-27b",
+]
+
+# Unique pair: qwen3.8-flash-next binds (qwen4_exp, 2560).
+[[model_types]]
+model_type = "qwen4_exp"
+hidden_size = 5120
+
+# Sampling: neutral Qwen4Exp family defaults (revisit against the released
+# generation_config.json / model card on day 0).
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.non_thinking]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.tools]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+# ── expected_absent ────────────────────────────────────────────────────────
+# Combined gb10/qwen3.8-27b (dense FFN, w4a16_gemm from qwen3.6-27b) +
+# gb10/qwen3.8-flash-next (qwen4_exp GDN) audit exemptions.
+
+[expected_absent.w4a4]
+w4a4_gemm_mfast = """
+w4a4_gemm.cu defines only w4a4_gemm; mfast exists solely in
+nemotron-labs-3-puzzle-75b-a9b. Dispatch falls back to w4a4_gemm."""
+
+[expected_absent.w4a16]
+w4a16_gemm_t_m128_k16 = """
+K16-tile w4a16 GEMM variant, exists only in
+strix-hip/qwen3.6-27b/nvfp4/w4a16_gemm.cu (ATLAS_W4A16_K16=1). gb10 uses the
+compiled w4a16_gemm_t_m128 / w4a16_gemm arms; handle!=0 gated."""
+
+[expected_absent.gated_delta_rule]
+gated_delta_rule_decode_f16_norm = "FP16 h-state twin; F32 fused-norm arm resolves (mirrors gb10/qwen3.8-flash-next)."
+gated_delta_rule_decode_f16_strided_norm_half = "FP16 h-state twin; F32 strided-norm arm resolves."
+gated_delta_rule_decode_f32_strided_norm_half = "Half-register twin; gated behind ATLAS_GDN_HALF_REG (off by default)."
+gated_delta_rule_decode_f32_strided_norm_smem = "SMEM-staged twin; gated behind ATLAS_GDN_SMEM_STAGE + ATLAS_GDN_HALF_REG (off)."
+
+[expected_absent.gated_delta_rule_snap]
+gated_delta_rule_decode_f32_norm_snap = "Exact-verify snapshot twin (qwen3.6-27b shadow only); exact arm falls back to gdn_f32_norm + copy_d2d."
+gated_delta_rule_decode_f32_strided_norm_snap = "Batched exact-verify snapshot twin; falls back to per-sequence exact loop."
+
+[expected_absent.gdn_verify_fused_conv_kn_f32]
+gdn_verify_fused_conv_kn_f32 = "FP32 fused verify conv for exact-verify chain (qwen3.6-27b shadow only); falls back to per-token conv launches."
+
+# Required by atlas-kernels lib_tests (`only qwen3.8-flash-next ships
+# moe_persist_marker`). Dense backbone never builds MoeLayer.
+[expected_absent.moe_persist_marker]
+moe_w4a16_k64_strides_m_tiles = "Persistent-MoE marker probe; dense backbone has no MoE experts and only qwen3.8-flash-next ships this module."
+
+# Strix-hip-only probes in shared dense_ffn / qwen3_ssm / qwen3_attention init.
+[expected_absent.dense_gemv_fp8w]
+dense_gemv_fp8w = "Redundant probe for dense_ spelling; gb10 FP8 projections resolve through compiled gemv_fp8w, handle!=0 gated."
+
+[expected_absent.w4a16_gemv_dp4a]
+quantize_act_int8_g16 = "Strix-hip dp4a int8 activation quantizer; gb10 uses non-dp4a w4a16_gemv. handle!=0 gated."
+quantize_act_int8_g16_batch4_d4 = "Strix-hip dp4a batch4 quantizer; not compiled for sm_121. handle!=0 gated."
+silu_mul_quant_int8_g16 = "Strix-hip dp4a fused SiLU+quantizer; not compiled for sm_121. handle!=0 gated."
+w4a16_gemv_dp4a = "Strix-hip dp4a w4a16 GEMV; not compiled for sm_121. handle!=0 gated."
+w4a16_gemv_dp4a_batch4_d4 = "Strix-hip dp4a batch4 GEMV; not compiled for sm_121. handle!=0 gated."
+w4a16_gemv_dp4a_batch4_d4_dyn = "Strix-hip dp4a batch4 GEMV (dyn); not compiled for sm_121. handle!=0 gated."
+w4a16_gemv_dp4a_batch4_d4_os = "Strix-hip dp4a batch4 GEMV (outlier-split); not compiled for sm_121. handle!=0 gated."
+w4a16_gemv_dp4a_dual_batch4_d4 = "Strix-hip dp4a dual batch4 GEMV; not compiled for sm_121. handle!=0 gated."
+w4a16_gemv_dp4a_dual_batch4_d4_dyn = "Strix-hip dp4a dual batch4 GEMV (dyn); not compiled for sm_121. handle!=0 gated."
+
+[expected_absent.w8a16_gemm_n_m128]
+w8a16_gemm_n_m128 = "N-major w8a16 GEMM variant (strix-hip only); gb10 resolves compiled w8a16_gemm_t_m128 (handle!=0 gated)."
+
+[behavior]
+thinking_default = true
+thinking_in_tools = true
+default_kv_dtype = "bf16"
+# Conservative day-0 default; tune on real weights (spec notes MTP draft
+# length 4, reachable via --num-drafts 4 + ATLAS_QWEN4EXP_MTP_DEPTH=4 on the
+# exact verify lane).
+default_num_drafts = 1
+tool_call_parser = "qwen3_coder"
+use_sampling_presets_for_core = true
+use_sampling_preset_penalties_for_core = false
+min_reasoning_floor_tokens = 0
+verbatim_prompt = true
+tool_call_steering = false
+max_inter_tool_prose = 0
+ban_tool_call_without_tools = true
+max_thinking_budget = 0
+cap_thinking_at_max_tokens = false
+confidence_early_stop = false
+enable_think_loop_watchdog = false
+eos_ends_thinking = true
+enable_loop_watchdog = false
+enable_stream_loop_guards = false

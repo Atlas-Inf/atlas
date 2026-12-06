@@ -141,3 +141,43 @@ fn strix_hip_qwen4_35b_declares_moe_persist_marker_absent() {
         "strix-hip/qwen4-35b/MODEL.toml must declare expected_absent.moe_persist_marker"
     );
 }
+
+#[test]
+fn gb10_qwen4_35b_resolves_without_colliding_with_flash_next() {
+    assert_eq!(
+        resolve_on("gb10", "qwen4_exp", 5120, &["Qwen/Qwen4-35B"]),
+        Some("qwen4-35b")
+    );
+    assert_eq!(
+        resolve_on("gb10", "qwen4_exp", 5120, &[]),
+        Some("qwen4-35b")
+    );
+    assert_eq!(
+        resolve_on(
+            "gb10",
+            "qwen4_exp",
+            2560,
+            &["nvidia/Qwen3.8-Flash-Next-NVFP4"]
+        ),
+        Some("qwen3.8-flash-next")
+    );
+}
+
+#[test]
+fn gb10_qwen4_35b_declares_moe_persist_marker_absent() {
+    let root = hw_dir("gb10").join("qwen4-35b");
+    assert!(
+        !root.join("nvfp4/moe_persist_marker.cu").exists(),
+        "dense qwen4-35b must not ship moe_persist_marker.cu"
+    );
+    let text = std::fs::read_to_string(root.join("MODEL.toml")).expect("readable MODEL.toml");
+    let toml: toml::Value = toml::from_str(&text).expect("valid TOML");
+    let absent = toml
+        .get("expected_absent")
+        .and_then(|v| v.get("moe_persist_marker"))
+        .and_then(|v| v.get("moe_w4a16_k64_strides_m_tiles"));
+    assert!(
+        absent.is_some(),
+        "gb10/qwen4-35b/MODEL.toml must declare expected_absent.moe_persist_marker"
+    );
+}
