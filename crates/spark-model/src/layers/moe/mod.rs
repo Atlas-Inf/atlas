@@ -14,6 +14,7 @@ use crate::layers::ops;
 use crate::layers::w4a16_gemv_tiers::W4a16BatchmTiers;
 use crate::weight_map::{DenseWeight, Fp8ExpertWeight, MoeWeights, Mxfp8Proj, QuantizedWeight};
 mod btile_model_owners;
+mod hip_f16_wl;
 pub(crate) use btile_model_owners::{
     bind as bind_resident_btile_arenas, invalidate as invalidate_resident_btile_readers,
 };
