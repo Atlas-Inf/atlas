@@ -114,7 +114,24 @@ fn kernel_params(src: &str, name: &str) -> Vec<String> {
             _ => {}
         }
     }
-    src[open + 1..close.expect("closing paren")]
+    let mut active = String::new();
+    let mut skip_hot = false;
+    for line in src[open + 1..close.expect("closing paren")].lines() {
+        let t = line.trim();
+        if t.starts_with("#ifdef DF2_SEL_HOT_VOCAB") {
+            skip_hot = true;
+            continue;
+        }
+        if skip_hot {
+            if t.starts_with("#endif") {
+                skip_hot = false;
+            }
+            continue;
+        }
+        active.push_str(line);
+        active.push('\n');
+    }
+    active
         .split(',')
         .map(|param| param.trim().to_owned())
         .collect()
