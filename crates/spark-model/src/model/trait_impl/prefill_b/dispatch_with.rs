@@ -343,15 +343,22 @@ impl TransformerModel {
 
         // ── Mid-chunk tail SSM capture (opt-in): plan BEFORE the forward
         // pass so SSM layers split their h/conv kernels at `tb` in-pass.
-        // `None` (flag off or pass doesn't span `tb`) => no split. ──
-        let midcap_plan = self.plan_pass_capture(
-            tokens,
-            seq,
-            &mut kv_cache,
-            [proc_start, proc_count],
-            is_last_chunk,
-            stream,
-        )?;
+        // `None` (flag off or pass doesn't span `tb`) => no split. A pass
+        // under a layer budget (`ATLAS_GLM_PREFILL_YIELD_MS`) pauses between
+        // layers, and the in-pass capture cannot span the pause: skip it —
+        // the chunk loses its tail anchor, the decoders keep their slices. ──
+        let midcap_plan = if super::pass_slice::armed() {
+            None
+        } else {
+            self.plan_pass_capture(
+                tokens,
+                seq,
+                &mut kv_cache,
+                [proc_start, proc_count],
+                is_last_chunk,
+                stream,
+            )?
+        };
         anyhow::ensure!(
             midcap_plan.is_none() || passenger_run.is_none(),
             "GLM fused chunk cannot split the SSM recurrence mid-chunk"

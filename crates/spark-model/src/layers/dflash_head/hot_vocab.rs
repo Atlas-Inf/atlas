@@ -32,6 +32,15 @@ pub struct HotVocabHead {
     pub k_batched_conf: KernelHandle,
 }
 
+/// The fewest batched sequences for which `lm_head_hot` pays: at C=1..3 the
+/// full-vocab head is faster (the `D3` ablation measured -11% at C=1 for a
+/// ~+1% gain at C>=8), so the batched tail keeps the full head there.
+pub(super) const HOT_VOCAB_MIN_BATCH: u32 = 4;
+
+fn hot_vocab_serves_batch(batch_size: u32) -> bool {
+    batch_size >= HOT_VOCAB_MIN_BATCH
+}
+
 fn requested_hot_vocab(full_vocab: usize) -> Option<usize> {
     let raw = std::env::var("ATLAS_DFLASH_HOT_VOCAB").ok()?;
     let n: usize = raw.trim().parse().ok()?;
@@ -49,8 +58,10 @@ impl BlockDiffusionDraftHead {
         let Some(hot_n) = requested_hot_vocab(self.vocab_size) else {
             return Ok(false);
         };
+        // Batch-gated pair with `lm_head_nvfp4`: both heads may be installed
+        // (the batched tail picks hot only at `batch_size >=
+        // HOT_VOCAB_MIN_BATCH`, C=1 keeps the full-vocab head).
         if self.lm_head_shared.0 == 0
-            || self.lm_head_nvfp4.is_some()
             || self.candidate_selector.is_none()
             || !self.startup.diagnostics.draft_conf
         {
@@ -138,6 +149,9 @@ impl BlockDiffusionDraftHead {
         let Some(selector) = self.candidate_selector.as_ref() else {
             return Ok(false);
         };
+        if self.lm_head_nvfp4.is_some() || self.twins.lm_head_q4.is_some() {
+            return Ok(false);
+        }
         if has_grammar
             || !self.startup.diagnostics.draft_conf
             || self.startup.diagnostics.block_dump
@@ -212,6 +226,11 @@ impl BlockDiffusionDraftHead {
         let Some(selector) = self.candidate_selector.as_ref() else {
             return Ok(false);
         };
+        // Batch gate (`D3` ablation): below `HOT_VOCAB_MIN_BATCH` sequences
+        // the full-vocab head is faster AND drafts at full acceptance.
+        if !hot_vocab_serves_batch(batch_size) {
+            return Ok(false);
+        }
         if !self.startup.diagnostics.draft_conf
             || self.batch_dflash2_projected == DevicePtr::NULL
             || self.batch_dflash2_selector_scratch == DevicePtr::NULL
@@ -339,5 +358,20 @@ impl BlockDiffusionDraftHead {
                 .launch(stream)?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_vocab_batch_gate_flips_at_four() {
+        for n in 0..4 {
+            assert!(!hot_vocab_serves_batch(n), "n={n} keeps the full head");
+        }
+        for n in 4..64 {
+            assert!(hot_vocab_serves_batch(n), "n={n} uses the hot head");
+        }
     }
 }

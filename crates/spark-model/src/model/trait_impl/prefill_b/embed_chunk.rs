@@ -41,6 +41,12 @@ pub(super) fn take_staged_ids() -> Option<Vec<u32>> {
     STAGED_IDS.with(|s| s.borrow_mut().take())
 }
 
+/// Re-arm [`take_staged_ids`] for a pass resumed after a `pass_slice` pause:
+/// the same chunk ids the original upload staged.
+pub(super) fn stage_ids(chunk_tokens: &[u32]) {
+    STAGED_IDS.with(|s| *s.borrow_mut() = host_ids_requested().then(|| chunk_tokens.to_vec()));
+}
+
 /// Where each placeholder of `tokens[start..start + count]` that the prefill
 /// COMPUTES reads its encoder row: `(offset in the range, physical buf_out
 /// row)`.

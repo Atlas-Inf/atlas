@@ -265,7 +265,6 @@ impl TransformerModel {
         let pausable = self.pass_slices()
             && passengers.is_none()
             && midcap.is_none()
-            && host_ids.is_none()
             && proc_count >= super::pass_slice::MIN_ROWS;
         if first_layer == 0
             && let Some(rows) = self.glm_pipe2_rows(proc_count, plain, &ctx)
@@ -320,9 +319,12 @@ impl TransformerModel {
             }
             let dflash_needs_no_defer = self.config.dflash_capture_layers.contains(&i)
                 && (sp.is_some() || !pending_dflash_cap || self.qwen4_dflash_use_next_pre());
+            // A slice's last layer also flushes the deferred mHC
+            // post-inject into `hc_streams` before `pass_stash` reads it.
             let _no_defer = (qsp.is_some_and(|p| p.active && i + 1 == p.first_layer)
-                || dflash_needs_no_defer)
-                .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
+                || dflash_needs_no_defer
+                || (pausable && i + 1 < self.layers.len() && super::pass_slice::will_stop_here()))
+            .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             let det_out = sp.map_or((0, proc_count), |sp| (sp.row0, sp.rows));
             let t_pf = host_timing.then(std::time::Instant::now);
             let lt0 = if profile_now {

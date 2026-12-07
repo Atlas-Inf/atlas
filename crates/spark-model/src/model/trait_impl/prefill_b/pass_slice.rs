@@ -90,10 +90,22 @@ impl Drop for Budget {
     }
 }
 
+/// Whether this thread's chunk call carries a layer budget.
+pub(in crate::model) fn armed() -> bool {
+    LEFT.with(|c| c.get() != usize::MAX)
+}
+
 /// Limit this thread's chunk call to `layers` more layers.
 pub(in crate::model) fn begin(layers: Option<usize>) -> Budget {
     LEFT.with(|c| c.set(layers.unwrap_or(usize::MAX)));
     Budget(())
+}
+
+/// Whether the layer about to run is the slice's last (`true` when the
+/// call has exactly one layer of budget left). Read BEFORE `layer_done`
+/// counts it, to scope a boundary flush like `NoDefer`.
+pub(super) fn will_stop_here() -> bool {
+    LEFT.with(|c| c.get() == 1)
 }
 
 /// Count one layer; true when the call may run no more.
@@ -140,11 +152,15 @@ impl TransformerModel {
     /// Whether a pass may stop between layers on this model: the GLM pair.
     pub(in crate::model) fn pass_slices(&self) -> bool {
         let c = &self.config;
-        c.model_type == "glm5_next"
+        (c.model_type == "glm5_next"
             && c.hc_mult > 0
             && c.tp_world_size == 2
             && c.ep_world_size == 2
-            && self.multi_rank_protocol_active()
+            && self.multi_rank_protocol_active())
+            || (c.model_type == "qwen4_exp"
+                && c.hc_mult > 0
+                && c.tp_world_size == 1
+                && c.ep_world_size == 1)
     }
 
     /// Stop before `next_layer`: copy the rows a decode step may write out
@@ -237,6 +253,10 @@ impl TransformerModel {
             )?;
         }
         self.pass_unstash(&p, stream)?;
+        // `ATLAS_QWEN4EXP_PREFILL_HOST_IDS`: the original chunk upload's
+        // staged ids were taken by the first slice's forward; re-arm them
+        // from the same chunk tokens so the resumed pass sees them too.
+        super::embed_chunk::stage_ids(&tokens[chunk_start..chunk_start + chunk_len]);
         let stopped = self.prefill_b_forward_layers(
             seq,
             tokens,
@@ -398,6 +418,23 @@ mod tests {
         assert!(!layer_done());
         let _b = begin(None);
         assert!(!layer_done());
+    }
+
+    #[test]
+    fn will_stop_here_fires_only_on_the_budgets_last_layer() {
+        {
+            let _b = begin(Some(3));
+            assert!(!will_stop_here());
+            assert!(!layer_done());
+            assert!(!will_stop_here());
+            assert!(!layer_done());
+            assert!(will_stop_here());
+            assert!(layer_done());
+            // The budget is spent: nothing marks a next layer "last".
+            assert!(!will_stop_here());
+        }
+        let _b = begin(None);
+        assert!(!will_stop_here());
     }
 
     #[test]
