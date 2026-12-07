@@ -970,23 +970,25 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     if (lane < 16) s_lut[lane] = E2M1_LUT_T[lane];
     __shared__ unsigned char s_pk[2][ROWS_TKH * STRIDE];
     __shared__ unsigned char s_sc[2][(ROWS_TKH / 8) * STRIDE];
-    __shared__ __nv_bfloat16 s_a[2][ROWS * ROWS_TKH * 2];
 #if defined(__HIP_PLATFORM_AMD__)
-    // s2 is constant for the whole CTA (blockIdx.z picks gate OR up), so
-    // fold it into the scale decode: sc = s_fp8_lut[scale_byte].
-    // s_e2m1_bf2 packs both nibbles of every byte into one BF16x2 word for
-    // hardware `v_dot2_f32_bf16` (all 16 E2M1 values are exact in BF16).
+    // Wave 22: per-16-group INT8 activations + exact 2x-E2M1 INT8 weight pairs
+    // feeding hardware `v_dot4` (`__builtin_amdgcn_sudot4`, 4 MACs/instr).
+    // 0.5f folded into s_fp8_lut undoes the 2x E2M1 integer scaling.
+    __shared__ __align__(16) unsigned int s_aq[2][ROWS][ROWS_TKH / 8u][4];
+    __shared__ float s_asc[2][ROWS][ROWS_TKH / 8u];
     __shared__ float s_fp8_lut[256];
-    __shared__ unsigned int s_e2m1_bf2[256];
-    s_fp8_lut[lane] = mx_block_scale<false>((unsigned char)lane, s2);
+    __shared__ unsigned short s_e2m1_i8x2[256];
+    s_fp8_lut[lane] = mx_block_scale<false>((unsigned char)lane, s2) * 0.5f;
     {
-        const __nv_bfloat16 bl = __float2bfloat16(E2M1_LUT_T[lane & 0xFu]);
-        const __nv_bfloat16 bh = __float2bfloat16(E2M1_LUT_T[(lane >> 4) & 0xFu]);
-        unsigned short ul, uh;
-        __builtin_memcpy(&ul, &bl, 2);
-        __builtin_memcpy(&uh, &bh, 2);
-        s_e2m1_bf2[lane] = ((unsigned int)uh << 16) | (unsigned int)ul;
+        static constexpr signed char kE2m1_2x[16] = {
+            0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+        };
+        const unsigned char lo = (unsigned char)kE2m1_2x[lane & 0xFu];
+        const unsigned char hi = (unsigned char)kE2m1_2x[(lane >> 4) & 0xFu];
+        s_e2m1_i8x2[lane] = (unsigned short)(((unsigned int)hi << 8) | (unsigned int)lo);
     }
+#else
+    __shared__ __nv_bfloat16 s_a[2][ROWS * ROWS_TKH * 2];
 #endif
     __syncthreads();
 
@@ -1040,18 +1042,38 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
             *(uint4*)&s_sc[buf][sg * STRIDE + cb] =
                 *(const uint4*)&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + cb];
         }
-        _Pragma("unroll")
 #if defined(__HIP_PLATFORM_AMD__)
-        // Only the active rows, packed as ri -> s_a[ri]: the compute loop
-        // reads them back by compact index.
-        for (unsigned int j = lane; j < n_active * (ROWS_TKH * 2 / 8u); j += BS) {
-            const unsigned int ri = j / (ROWS_TKH * 2 / 8u);
+        // Quantize n_active x ng groups of 16 BF16 activations -> symmetric int8
+        // (1 thread per 16-elem group, <= 16 threads total per tile).
+        if (lane < n_active * ng) {
+            const unsigned int ri = lane / ng;
+            const unsigned int g = lane % ng;
             const unsigned int row = active_rows[ri];
-            const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
-            *(uint4*)&s_a[buf][ri * ROWS_TKH * 2 + chunk * 8] =
-                *(const uint4*)&A[(unsigned long long)row * h + tg * ROWS_TKH * 2 + chunk * 8];
+            const __nv_bfloat16* ap = A + (unsigned long long)row * h + (tg * ng + g) * 16u;
+            float fv[16];
+            float amax = 0.0f;
+            _Pragma("unroll")
+            for (int i = 0; i < 16; i++) {
+                fv[i] = __bfloat162float(ap[i]);
+                amax = fmaxf(amax, fabsf(fv[i]));
+            }
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            s_asc[buf][ri][g] = amax * (1.0f / 127.0f);
+            _Pragma("unroll")
+            for (int q = 0; q < 4; q++) {
+                unsigned int w = 0u;
+                _Pragma("unroll")
+                for (int b = 0; b < 4; b++) {
+                    int qi = __float2int_rn(fv[q * 4 + b] * inv);
+                    if (qi > 127) qi = 127;
+                    else if (qi < -127) qi = -127;
+                    w |= ((unsigned int)(unsigned char)(signed char)qi) << (b * 8);
+                }
+                s_aq[buf][ri][g][q] = w;
+            }
         }
 #else
+        _Pragma("unroll")
         for (unsigned int j = lane; j < ROWS * (ROWS_TKH * 2 / 8u); j += BS) {
             const unsigned int row = j / (ROWS_TKH * 2 / 8u);
             const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
@@ -1073,84 +1095,66 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
         if (tg + 1u < ntg) stage(tg + 1u, (tg + 1u) & 1u);
         const unsigned int buf = tg & 1u;
         if (any) {
-            if constexpr (VEC) {
 #if defined(__HIP_PLATFORM_AMD__)
-                // Wave 18: 256-entry packed E2M1 BF16x2 LUT + hardware
-                // v_dot2_f32_bf16 with one scale multiply per 16-elem group
-                // (bit-identical: all E2M1 values are exact in BF16).
+            // Wave 22: hardware v_dot4 (`__builtin_amdgcn_sudot4`) on exact
+            // 2x-E2M1 int8 weight pairs + per-16-group int8 activations.
+            _Pragma("unroll")
+            for (unsigned int g = 0; g < ROWS_TKH / 8u; g++) {
+                float sc[COLS];
+                unsigned int w4[COLS][4];
                 _Pragma("unroll")
-                for (unsigned int g = 0; g < ROWS_TKH / 8u; g++) {
-                    float sc[COLS];
+                for (unsigned int c = 0; c < COLS; c++) {
+                    sc[c] = s_fp8_lut[s_sc[buf][g * STRIDE + lane + c * BS]];
                     _Pragma("unroll")
-                    for (unsigned int c = 0; c < COLS; c++)
-                        sc[c] = s_fp8_lut[s_sc[buf][g * STRIDE + lane + c * BS]];
-                    if (n_active == 1) {
-                        float grp[COLS];
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) grp[c] = 0.0f;
-                        _Pragma("unroll")
-                        for (unsigned int j = 0; j < 8; j++) {
-                            const unsigned int rr = g * 8 + j;
-                            const unsigned int ab = *(const unsigned int*)&s_a[buf][rr * 2];
-                            _Pragma("unroll")
-                            for (unsigned int c = 0; c < COLS; c++) {
-                                const unsigned int wb = s_e2m1_bf2[s_pk[buf][rr * STRIDE + lane + c * BS]];
-                                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c]) : "v"(ab), "v"(wb));
-                            }
-                        }
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) acc[c][0] = fmaf(grp[c], sc[c], acc[c][0]);
-                    } else if (n_active == 2) {
-                        float grp[COLS][2];
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) { grp[c][0] = 0.0f; grp[c][1] = 0.0f; }
-                        _Pragma("unroll")
-                        for (unsigned int j = 0; j < 8; j++) {
-                            const unsigned int rr = g * 8 + j;
-                            const unsigned int ab0 = *(const unsigned int*)&s_a[buf][rr * 2];
-                            const unsigned int ab1 = *(const unsigned int*)&s_a[buf][ROWS_TKH * 2 + rr * 2];
-                            _Pragma("unroll")
-                            for (unsigned int c = 0; c < COLS; c++) {
-                                const unsigned int wb = s_e2m1_bf2[s_pk[buf][rr * STRIDE + lane + c * BS]];
-                                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c][0]) : "v"(ab0), "v"(wb));
-                                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c][1]) : "v"(ab1), "v"(wb));
-                            }
-                        }
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) {
-                            acc[c][0] = fmaf(grp[c][0], sc[c], acc[c][0]);
-                            acc[c][1] = fmaf(grp[c][1], sc[c], acc[c][1]);
-                        }
-                    } else {
-                        float grp[COLS][ROWS];
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++)
-                            _Pragma("unroll")
-                            for (unsigned int ri = 0; ri < ROWS; ri++) grp[c][ri] = 0.0f;
-                        _Pragma("unroll")
-                        for (unsigned int j = 0; j < 8; j++) {
-                            const unsigned int rr = g * 8 + j;
-                            unsigned int wb[COLS];
-                            _Pragma("unroll")
-                            for (unsigned int c = 0; c < COLS; c++)
-                                wb[c] = s_e2m1_bf2[s_pk[buf][rr * STRIDE + lane + c * BS]];
-                            _Pragma("unroll")
-                            for (unsigned int ri = 0; ri < ROWS; ri++) {
-                                if (ri >= n_active) break;
-                                const unsigned int ab = *(const unsigned int*)&s_a[buf][ri * ROWS_TKH * 2 + rr * 2];
-                                _Pragma("unroll")
-                                for (unsigned int c = 0; c < COLS; c++)
-                                    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c][ri]) : "v"(ab), "v"(wb[c]));
-                            }
-                        }
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++)
-                            _Pragma("unroll")
-                            for (unsigned int ri = 0; ri < ROWS; ri++)
-                                if (ri < n_active) acc[c][ri] = fmaf(grp[c][ri], sc[c], acc[c][ri]);
+                    for (unsigned int q = 0; q < 4u; q++) {
+                        const unsigned int rr = g * 8u + q * 2u;
+                        const unsigned short lo2 = s_e2m1_i8x2[s_pk[buf][rr * STRIDE + lane + c * BS]];
+                        const unsigned short hi2 = s_e2m1_i8x2[s_pk[buf][(rr + 1u) * STRIDE + lane + c * BS]];
+                        w4[c][q] = ((unsigned int)hi2 << 16) | (unsigned int)lo2;
                     }
                 }
+                if (n_active == 1) {
+                    const float asc0 = s_asc[buf][0][g];
+                    _Pragma("unroll")
+                    for (unsigned int c = 0; c < COLS; c++) {
+                        int idot = 0;
+                        _Pragma("unroll")
+                        for (unsigned int q = 0; q < 4u; q++)
+                            idot = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][0][g][q], true, (int)w4[c][q], idot, false);
+                        acc[c][0] = fmaf((float)idot, sc[c] * asc0, acc[c][0]);
+                    }
+                } else if (n_active == 2) {
+                    const float asc0 = s_asc[buf][0][g];
+                    const float asc1 = s_asc[buf][1][g];
+                    _Pragma("unroll")
+                    for (unsigned int c = 0; c < COLS; c++) {
+                        int id0 = 0, id1 = 0;
+                        _Pragma("unroll")
+                        for (unsigned int q = 0; q < 4u; q++) {
+                            id0 = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][0][g][q], true, (int)w4[c][q], id0, false);
+                            id1 = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][1][g][q], true, (int)w4[c][q], id1, false);
+                        }
+                        acc[c][0] = fmaf((float)id0, sc[c] * asc0, acc[c][0]);
+                        acc[c][1] = fmaf((float)id1, sc[c] * asc1, acc[c][1]);
+                    }
+                } else {
+                    _Pragma("unroll")
+                    for (unsigned int ri = 0; ri < ROWS; ri++) {
+                        if (ri >= n_active) break;
+                        const float ascr = s_asc[buf][ri][g];
+                        _Pragma("unroll")
+                        for (unsigned int c = 0; c < COLS; c++) {
+                            int idot = 0;
+                            _Pragma("unroll")
+                            for (unsigned int q = 0; q < 4u; q++)
+                                idot = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][ri][g][q], true, (int)w4[c][q], idot, false);
+                            acc[c][ri] = fmaf((float)idot, sc[c] * ascr, acc[c][ri]);
+                        }
+                    }
+                }
+            }
 #else
+            if constexpr (VEC) {
                 _Pragma("unroll")
                 for (unsigned int rr4 = 0; rr4 < ROWS_TKH / 4u; rr4++) {
                     __nv_bfloat16 av[ROWS][8];
@@ -1178,7 +1182,6 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                         }
                     }
                 }
-#endif
             } else {
                 _Pragma("unroll 8")
                 for (unsigned int rr = 0; rr < ROWS_TKH; rr++) {
@@ -1200,6 +1203,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                     }
                 }
             }
+#endif
         }
     }
     __syncthreads();
@@ -1281,19 +1285,20 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     // CTA (the single-row kernel's s_act precompute, tiled) instead of per
     // element per column thread. Same bytes budget as the s_g/s_u pair.
 #if defined(__HIP_PLATFORM_AMD__)
-    // Wave 18: stage SiLU*up directly as packed BF16 pairs (matching prefill's
-    // BF16 rounding before down) to feed hardware `v_dot2_f32_bf16`.
-    __shared__ __align__(16) unsigned int s_act_bf2[2][ROWS * ROWS_TKH];
+    // Wave 22: stage FP32 SiLU*up directly as per-16-group INT8 activations +
+    // exact 2x-E2M1 INT8 weight pairs feeding hardware `v_dot4` (`sudot4`).
+    __shared__ __align__(16) unsigned int s_aq[2][ROWS][ROWS_TKH / 8u][4];
+    __shared__ float s_asc[2][ROWS][ROWS_TKH / 8u];
     __shared__ float s_fp8_lut[256];
-    __shared__ unsigned int s_e2m1_bf2[256];
-    s_fp8_lut[lane] = mx_block_scale<false>((unsigned char)lane, s2);
+    __shared__ unsigned short s_e2m1_i8x2[256];
+    s_fp8_lut[lane] = mx_block_scale<false>((unsigned char)lane, s2) * 0.5f;
     {
-        const __nv_bfloat16 bl = __float2bfloat16(E2M1_LUT_T[lane & 0xFu]);
-        const __nv_bfloat16 bh = __float2bfloat16(E2M1_LUT_T[(lane >> 4) & 0xFu]);
-        unsigned short ul, uh;
-        __builtin_memcpy(&ul, &bl, 2);
-        __builtin_memcpy(&uh, &bh, 2);
-        s_e2m1_bf2[lane] = ((unsigned int)uh << 16) | (unsigned int)ul;
+        static constexpr signed char kE2m1_2x[16] = {
+            0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+        };
+        const unsigned char lo = (unsigned char)kE2m1_2x[lane & 0xFu];
+        const unsigned char hi = (unsigned char)kE2m1_2x[(lane >> 4) & 0xFu];
+        s_e2m1_i8x2[lane] = (unsigned short)(((unsigned int)hi << 8) | (unsigned int)lo);
     }
 #else
     __shared__ float s_act[2][ROWS * ROWS_TKH * 2];
@@ -1364,37 +1369,41 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
             *(uint4*)&s_sc[buf][sg * STRIDE + cb] =
                 *(const uint4*)&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + cb];
         }
-        _Pragma("unroll")
 #if defined(__HIP_PLATFORM_AMD__)
-        // Only the active rows, packed as ri -> s_act[ri]: at n_active == 1
-        // one row's worth of expf()/SiLU runs instead of ROWS.
-        for (unsigned int j = lane; j < n_active * (ROWS_TKH * 2 / 8u); j += BS) {
-            const unsigned int ri = j / (ROWS_TKH * 2 / 8u);
+        // Compute FP32 SiLU(gate)*up and quantize directly to per-16-group INT8
+        // for active rows (1 thread per 16-elem group, <= 16 threads total).
+        if (lane < n_active * ng) {
+            const unsigned int ri = lane / ng;
+            const unsigned int g = lane % ng;
             const unsigned int row = active_rows[ri];
-            const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
-            const __nv_bfloat16* g8 =
-                (const __nv_bfloat16*)&g_base[row][tg * ROWS_TKH * 2 + chunk * 8];
-            const __nv_bfloat16* u8 =
-                (const __nv_bfloat16*)&u_base[row][tg * ROWS_TKH * 2 + chunk * 8];
-            float a8[8];
+            const __nv_bfloat16* gp = g_base[row] + (tg * ng + g) * 16u;
+            const __nv_bfloat16* up = u_base[row] + (tg * ng + g) * 16u;
+            float fv[16];
+            float amax = 0.0f;
             _Pragma("unroll")
-            for (unsigned int i = 0; i < 8; i++) {
-                const float gf = __bfloat162float(g8[i]);
-                const float uf = __bfloat162float(u8[i]);
-                a8[i] = (gf / (1.0f + __expf(-gf))) * uf;
+            for (int i = 0; i < 16; i++) {
+                const float gf = __bfloat162float(gp[i]);
+                const float uf = __bfloat162float(up[i]);
+                fv[i] = (gf / (1.0f + __expf(-gf))) * uf;
+                amax = fmaxf(amax, fabsf(fv[i]));
             }
-            const __nv_bfloat162 p0 = __floats2bfloat162_rn(a8[0], a8[1]);
-            const __nv_bfloat162 p1 = __floats2bfloat162_rn(a8[2], a8[3]);
-            const __nv_bfloat162 p2 = __floats2bfloat162_rn(a8[4], a8[5]);
-            const __nv_bfloat162 p3 = __floats2bfloat162_rn(a8[6], a8[7]);
-            uint4 pk;
-            __builtin_memcpy(&pk.x, &p0, 4);
-            __builtin_memcpy(&pk.y, &p1, 4);
-            __builtin_memcpy(&pk.z, &p2, 4);
-            __builtin_memcpy(&pk.w, &p3, 4);
-            *(uint4*)&s_act_bf2[buf][ri * ROWS_TKH + chunk * 4] = pk;
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            s_asc[buf][ri][g] = amax * (1.0f / 127.0f);
+            _Pragma("unroll")
+            for (int q = 0; q < 4; q++) {
+                unsigned int w = 0u;
+                _Pragma("unroll")
+                for (int b = 0; b < 4; b++) {
+                    int qi = __float2int_rn(fv[q * 4 + b] * inv);
+                    if (qi > 127) qi = 127;
+                    else if (qi < -127) qi = -127;
+                    w |= ((unsigned int)(unsigned char)(signed char)qi) << (b * 8);
+                }
+                s_aq[buf][ri][g][q] = w;
+            }
         }
 #else
+        _Pragma("unroll")
         for (unsigned int j = lane; j < ROWS * (ROWS_TKH * 2 / 8u); j += BS) {
             const unsigned int row = j / (ROWS_TKH * 2 / 8u);
             const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
@@ -1429,83 +1438,66 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
         if (tg + 1u < ntg) stage(tg + 1u, (tg + 1u) & 1u);
         const unsigned int buf = tg & 1u;
         if (any) {
-            if constexpr (VEC) {
 #if defined(__HIP_PLATFORM_AMD__)
-                // Wave 18: hardware v_dot2_f32_bf16 + s_e2m1_bf2[256] + 1 scale
-                // multiply per 16-element group (matches gate_up).
+            // Wave 22: hardware v_dot4 (`__builtin_amdgcn_sudot4`) on exact
+            // 2x-E2M1 int8 weight pairs + per-16-group int8 SiLU*up activations.
+            _Pragma("unroll")
+            for (unsigned int g = 0; g < ROWS_TKH / 8u; g++) {
+                float sc[COLS];
+                unsigned int w4[COLS][4];
                 _Pragma("unroll")
-                for (unsigned int g = 0; g < ROWS_TKH / 8u; g++) {
-                    float sc[COLS];
+                for (unsigned int c = 0; c < COLS; c++) {
+                    sc[c] = s_fp8_lut[s_sc[buf][g * STRIDE + lane + c * BS]];
                     _Pragma("unroll")
-                    for (unsigned int c = 0; c < COLS; c++)
-                        sc[c] = s_fp8_lut[s_sc[buf][g * STRIDE + lane + c * BS]];
-                    if (n_active == 1) {
-                        float grp[COLS];
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) grp[c] = 0.0f;
-                        _Pragma("unroll")
-                        for (unsigned int j = 0; j < 8; j++) {
-                            const unsigned int rr = g * 8 + j;
-                            const unsigned int ab = s_act_bf2[buf][rr];
-                            _Pragma("unroll")
-                            for (unsigned int c = 0; c < COLS; c++) {
-                                const unsigned int wb = s_e2m1_bf2[s_pk[buf][rr * STRIDE + lane + c * BS]];
-                                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c]) : "v"(ab), "v"(wb));
-                            }
-                        }
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) acc[c][0] = fmaf(grp[c], sc[c], acc[c][0]);
-                    } else if (n_active == 2) {
-                        float grp[COLS][2];
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) { grp[c][0] = 0.0f; grp[c][1] = 0.0f; }
-                        _Pragma("unroll")
-                        for (unsigned int j = 0; j < 8; j++) {
-                            const unsigned int rr = g * 8 + j;
-                            const unsigned int ab0 = s_act_bf2[buf][rr];
-                            const unsigned int ab1 = s_act_bf2[buf][ROWS_TKH + rr];
-                            _Pragma("unroll")
-                            for (unsigned int c = 0; c < COLS; c++) {
-                                const unsigned int wb = s_e2m1_bf2[s_pk[buf][rr * STRIDE + lane + c * BS]];
-                                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c][0]) : "v"(ab0), "v"(wb));
-                                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c][1]) : "v"(ab1), "v"(wb));
-                            }
-                        }
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++) {
-                            acc[c][0] = fmaf(grp[c][0], sc[c], acc[c][0]);
-                            acc[c][1] = fmaf(grp[c][1], sc[c], acc[c][1]);
-                        }
-                    } else {
-                        float grp[COLS][ROWS];
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++)
-                            _Pragma("unroll")
-                            for (unsigned int ri = 0; ri < ROWS; ri++) grp[c][ri] = 0.0f;
-                        _Pragma("unroll")
-                        for (unsigned int j = 0; j < 8; j++) {
-                            const unsigned int rr = g * 8 + j;
-                            unsigned int wb[COLS];
-                            _Pragma("unroll")
-                            for (unsigned int c = 0; c < COLS; c++)
-                                wb[c] = s_e2m1_bf2[s_pk[buf][rr * STRIDE + lane + c * BS]];
-                            _Pragma("unroll")
-                            for (unsigned int ri = 0; ri < ROWS; ri++) {
-                                if (ri >= n_active) break;
-                                const unsigned int ab = s_act_bf2[buf][ri * ROWS_TKH + rr];
-                                _Pragma("unroll")
-                                for (unsigned int c = 0; c < COLS; c++)
-                                    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(grp[c][ri]) : "v"(ab), "v"(wb[c]));
-                            }
-                        }
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++)
-                            _Pragma("unroll")
-                            for (unsigned int ri = 0; ri < ROWS; ri++)
-                                if (ri < n_active) acc[c][ri] = fmaf(grp[c][ri], sc[c], acc[c][ri]);
+                    for (unsigned int q = 0; q < 4u; q++) {
+                        const unsigned int rr = g * 8u + q * 2u;
+                        const unsigned short lo2 = s_e2m1_i8x2[s_pk[buf][rr * STRIDE + lane + c * BS]];
+                        const unsigned short hi2 = s_e2m1_i8x2[s_pk[buf][(rr + 1u) * STRIDE + lane + c * BS]];
+                        w4[c][q] = ((unsigned int)hi2 << 16) | (unsigned int)lo2;
                     }
                 }
+                if (n_active == 1) {
+                    const float asc0 = s_asc[buf][0][g];
+                    _Pragma("unroll")
+                    for (unsigned int c = 0; c < COLS; c++) {
+                        int idot = 0;
+                        _Pragma("unroll")
+                        for (unsigned int q = 0; q < 4u; q++)
+                            idot = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][0][g][q], true, (int)w4[c][q], idot, false);
+                        acc[c][0] = fmaf((float)idot, sc[c] * asc0, acc[c][0]);
+                    }
+                } else if (n_active == 2) {
+                    const float asc0 = s_asc[buf][0][g];
+                    const float asc1 = s_asc[buf][1][g];
+                    _Pragma("unroll")
+                    for (unsigned int c = 0; c < COLS; c++) {
+                        int id0 = 0, id1 = 0;
+                        _Pragma("unroll")
+                        for (unsigned int q = 0; q < 4u; q++) {
+                            id0 = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][0][g][q], true, (int)w4[c][q], id0, false);
+                            id1 = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][1][g][q], true, (int)w4[c][q], id1, false);
+                        }
+                        acc[c][0] = fmaf((float)id0, sc[c] * asc0, acc[c][0]);
+                        acc[c][1] = fmaf((float)id1, sc[c] * asc1, acc[c][1]);
+                    }
+                } else {
+                    _Pragma("unroll")
+                    for (unsigned int ri = 0; ri < ROWS; ri++) {
+                        if (ri >= n_active) break;
+                        const float ascr = s_asc[buf][ri][g];
+                        _Pragma("unroll")
+                        for (unsigned int c = 0; c < COLS; c++) {
+                            int idot = 0;
+                            _Pragma("unroll")
+                            for (unsigned int q = 0; q < 4u; q++)
+                                idot = __builtin_amdgcn_sudot4(true, (int)s_aq[buf][ri][g][q], true, (int)w4[c][q], idot, false);
+                            acc[c][ri] = fmaf((float)idot, sc[c] * ascr, acc[c][ri]);
+                        }
+                    }
+                }
+            }
 #else
+            if constexpr (VEC) {
                 _Pragma("unroll")
                 for (unsigned int rr4 = 0; rr4 < ROWS_TKH / 4u; rr4++) {
                     float a8[ROWS][8];
@@ -1535,33 +1527,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                         }
                     }
                 }
-#endif
             } else {
-#if defined(__HIP_PLATFORM_AMD__)
-                // Non-VEC fallback on the packed-BF16 staging: unpack the same
-                // s_act_bf2 / s_e2m1_bf2 pairs the v_dot2 path consumes.
-                _Pragma("unroll 8")
-                for (unsigned int rr = 0; rr < ROWS_TKH; rr++) {
-                    float w_lo[COLS], w_hi[COLS];
-                    _Pragma("unroll")
-                    for (unsigned int c = 0; c < COLS; c++) {
-                        float sc = s_fp8_lut[s_sc[buf][(rr >> 3) * STRIDE + lane + c * BS]];
-                        const unsigned int wb = s_e2m1_bf2[s_pk[buf][rr * STRIDE + lane + c * BS]];
-                        w_lo[c] = __uint_as_float(wb << 16) * sc;
-                        w_hi[c] = __uint_as_float(wb & 0xffff0000u) * sc;
-                    }
-                    _Pragma("unroll")
-                    for (unsigned int ri = 0; ri < ROWS; ri++) {
-                        if (ri >= n_active) break;
-                        const unsigned int ab = s_act_bf2[buf][ri * ROWS_TKH + rr];
-                        const float act0 = __uint_as_float(ab << 16);
-                        const float act1 = __uint_as_float(ab & 0xffff0000u);
-                        _Pragma("unroll")
-                        for (unsigned int c = 0; c < COLS; c++)
-                            acc[c][ri] += act0 * w_lo[c] + act1 * w_hi[c];
-                    }
-                }
-#else
                 _Pragma("unroll 8")
                 for (unsigned int rr = 0; rr < ROWS_TKH; rr++) {
                     float w_lo[COLS], w_hi[COLS];
@@ -1581,8 +1547,8 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                             acc[c][r] += act0 * w_lo[c] + act1 * w_hi[c];
                     }
                 }
-#endif
             }
+#endif
         }
     }
     __syncthreads();
