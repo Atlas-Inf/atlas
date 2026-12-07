@@ -567,6 +567,9 @@ impl Qwen3AttentionLayer {
             )?;
         }
         aprof!("kv_cache_write", t0);
+        if crate::layers::qwen3_attention::last_layer_crop::skip_all() {
+            return Ok(ctx.buffers.attn_output());
+        }
         t0 = if ctx.profile {
             ctx.gpu.synchronize(stream)?;
             Some(std::time::Instant::now())

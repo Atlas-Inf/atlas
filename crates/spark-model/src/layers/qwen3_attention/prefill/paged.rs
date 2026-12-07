@@ -502,6 +502,9 @@ impl Qwen3AttentionLayer {
 
         // ── 8. Paged Flash Attention for chunk 1+ ── (extracted to paged_attn.rs)
         let attn_out = ctx.buffers.attn_output();
+        if crate::layers::qwen3_attention::last_layer_crop::skip_all() {
+            return Ok(attn_out);
+        }
         let inv_sqrt_d = self.effective_attn_scale(hd);
         // In Q12 batched mode `num_tokens` is the stacked token count
         // (`batch_size * chunk_len`), while paged-attention kernels consume

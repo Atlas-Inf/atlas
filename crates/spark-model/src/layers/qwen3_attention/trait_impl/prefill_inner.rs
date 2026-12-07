@@ -888,6 +888,26 @@ impl Qwen3AttentionLayer {
             )?;
         }
 
+        if crate::layers::qwen3_attention::last_layer_crop::skip_all() {
+            return Ok(());
+        }
+        if crate::layers::qwen3_attention::last_layer_crop::last_row_only()
+            && is_last_layer
+            && num_tokens > 1
+            && !diag_this
+            && sp.is_none()
+            && batched_meta.is_none()
+            && !ffn_overlapped
+            && !self.ffn.is_none()
+            && self.post_attn_out_norm.is_none()
+            && self.post_ffn_out_norm.is_none()
+        {
+            return self.prefill_last_layer_tail_row(
+                hc, attn_out, hc_streams, post, comb, hidden, num_tokens, h, hc_mult, eps,
+                block_norm, ctx, stream,
+            );
+        }
+
         if let Some(ref post_norm) = self.post_attn_out_norm {
             ops::rms_norm(
                 ctx.gpu,

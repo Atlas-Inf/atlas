@@ -362,6 +362,21 @@ impl TransformerModel {
                     )
                     .map_err(|e| anyhow::anyhow!("Prefill-as-decode layer {i} failed: {e}"))?;
             } else {
+                let _crop = crate::layers::qwen3_attention::last_layer_crop::enter(
+                    cfg!(atlas_hip)
+                        && i + 1 == self.layers.len()
+                        && proc_count > 1
+                        && seq.collect_prompt_logprobs.is_none()
+                        && !self.config.dflash_capture_layers.contains(&i)
+                        && passengers.is_none()
+                        && sp.is_none()
+                        && !probe_hp
+                        && !profile_now
+                        && std::env::var_os("ATLAS_NEMO_DUMP").is_none()
+                        && std::env::var_os("ATLAS_DUMP_HYPER_RMS").is_none()
+                        && !crate::layers::qwen4exp_mtp::qwen4exp_mtp_prompt::enabled(),
+                    is_last_chunk,
+                );
                 layer
                     .prefill(
                         hidden,
