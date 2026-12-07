@@ -29,6 +29,21 @@
 #define WARP_SIZE 32
 #define VEC_SIZE 8  // BF16 values per vectorized load (uint4 = 16 bytes)
 
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int bf16b2_u4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 bf16b2_ld_nt(const uint4* p) {
+    const bf16b2_u4 v = __builtin_nontemporal_load(reinterpret_cast<const bf16b2_u4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ float bf16b2_dot8(float acc, uint4 a, uint4 b) {
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.x), "v"(b.x));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.y), "v"(b.y));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.z), "v"(b.z));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.w), "v"(b.w));
+    return acc;
+}
+#endif
+
 extern "C" __global__ void dense_gemv_bf16_batch2(
     const __nv_bfloat16* __restrict__ A,  // [2, K]
     const __nv_bfloat16* __restrict__ B,  // [N, K]
@@ -51,6 +66,15 @@ extern "C" __global__ void dense_gemv_bf16_batch2(
     const uint4* A1_vec = (const uint4*)(A + K);
     const uint4* B_vec = (const uint4*)(B + (unsigned long long)n * K);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    for (unsigned int kv = lane; kv < K_VEC; kv += WARP_SIZE) {
+        const uint4 b_data = bf16b2_ld_nt(B_vec + kv);
+        const uint4 a0_data = A0_vec[kv];
+        const uint4 a1_data = A1_vec[kv];
+        acc0 = bf16b2_dot8(acc0, a0_data, b_data);
+        acc1 = bf16b2_dot8(acc1, a1_data, b_data);
+    }
+#else
     for (unsigned int kv = lane; kv < K_VEC; kv += WARP_SIZE) {
         uint4 a0_data = A0_vec[kv];
         uint4 a1_data = A1_vec[kv];
@@ -80,6 +104,7 @@ extern "C" __global__ void dense_gemv_bf16_batch2(
             acc1 += __bfloat162float(a_hi) * bf_hi;
         }
     }
+#endif
 
     // Scalar tail for K not divisible by VEC_SIZE (never hits for model dims)
     {

@@ -108,6 +108,23 @@ __device__ __constant__ float E4M3_LUT[256] = {
 // block_scale is [ceil(N/BS), ceil(K/BS)] in FP32, stored row-major.
 // Each 128×128 block of weights shares one scale factor.
 
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int w8m1_u4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 w8m1_ld_nt(const uint4* p) {
+    const w8m1_u4 v = __builtin_nontemporal_load(reinterpret_cast<const w8m1_u4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ float w8m1_dot8_zero(
+    unsigned int w0, unsigned int w1, unsigned int w2, unsigned int w3, uint4 a) {
+    float acc = 0.0f;
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.x), "v"(w0));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.y), "v"(w1));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.z), "v"(w2));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.w), "v"(w3));
+    return acc;
+}
+#endif
+
 extern "C" __global__ void w8a16_gemv(
     const __nv_bfloat16* __restrict__ A,            // [1, K]
     const unsigned char* __restrict__ B,             // [N, K] FP8 E4M3
@@ -122,12 +139,42 @@ extern "C" __global__ void w8a16_gemv(
     const unsigned int lane = threadIdx.x % threads_per_out;
 
     const unsigned int n = blockIdx.x * N_PER_BLOCK + local_out;
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ unsigned short s_fp8_bf16[256];
+    __shared__ float smem[N_PER_BLOCK * 2];
+    s_fp8_bf16[threadIdx.x] =
+        __bfloat16_as_ushort(__float2bfloat16(E4M3_LUT[threadIdx.x]));
+    __syncthreads();
     if (n >= N) return;
+#else
+    if (n >= N) return;
+#endif
 
     const unsigned int K16 = K / 16;
     const unsigned int k_blocks = (K + FP8_BLOCK - 1) / FP8_BLOCK;  // ceil(K/128)
     const unsigned int n_block = n / FP8_BLOCK;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 25 (gfx1151): exact E4M3->BF16 LUT + v_dot2_f32_bf16 + factored
+    // block scale + nontemporal B loads (matches w8a16_gemv_batch4/8/vl2_n2).
+    float acc = 0.0f;
+    const uint4* B_vec = (const uint4*)(B + (unsigned long long)n * K);
+    const uint4* A_vec = (const uint4*)A;
+    for (unsigned int k16 = lane; k16 < K16; k16 += threads_per_out) {
+        const float scale = block_scale[n_block * k_blocks + (k16 * 16u) / FP8_BLOCK];
+        const uint4 bv = w8m1_ld_nt(B_vec + k16);
+        const unsigned int w0 = (unsigned int)s_fp8_bf16[bv.x & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.x >> 8) & 0xFFu] << 16);
+        const unsigned int w1 = (unsigned int)s_fp8_bf16[(bv.x >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.x >> 24) & 0xFFu] << 16);
+        const unsigned int w2 = (unsigned int)s_fp8_bf16[bv.y & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.y >> 8) & 0xFFu] << 16);
+        const unsigned int w3 = (unsigned int)s_fp8_bf16[(bv.y >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.y >> 24) & 0xFFu] << 16);
+        const unsigned int w4 = (unsigned int)s_fp8_bf16[bv.z & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.z >> 8) & 0xFFu] << 16);
+        const unsigned int w5 = (unsigned int)s_fp8_bf16[(bv.z >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.z >> 24) & 0xFFu] << 16);
+        const unsigned int w6 = (unsigned int)s_fp8_bf16[bv.w & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.w >> 8) & 0xFFu] << 16);
+        const unsigned int w7 = (unsigned int)s_fp8_bf16[(bv.w >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.w >> 24) & 0xFFu] << 16);
+        acc = fmaf(w8m1_dot8_zero(w0, w1, w2, w3, A_vec[k16 * 2u]), scale, acc);
+        acc = fmaf(w8m1_dot8_zero(w4, w5, w6, w7, A_vec[k16 * 2u + 1u]), scale, acc);
+    }
+#else
     // Load E4M3 LUT into shared memory (256 entries, 1 KB)
     __shared__ float s_lut[256];
     __shared__ float smem[N_PER_BLOCK * 2];
@@ -205,6 +252,7 @@ extern "C" __global__ void w8a16_gemv(
             acc += __bfloat162float(a3) * w3;
         }
     }
+#endif
 
     // Cross-warp reduction
     #pragma unroll

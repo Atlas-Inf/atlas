@@ -33,6 +33,21 @@
 #define WARP_SIZE 32
 #define VEC_SIZE 8  // BF16 values per vectorized load (uint4 = 16 bytes)
 
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int bf16m1_u4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 bf16m1_ld_nt(const uint4* p) {
+    const bf16m1_u4 v = __builtin_nontemporal_load(reinterpret_cast<const bf16m1_u4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ float bf16m1_dot8(float acc, uint4 a, uint4 b) {
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.x), "v"(b.x));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.y), "v"(b.y));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.z), "v"(b.z));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.w), "v"(b.w));
+    return acc;
+}
+#endif
+
 // GEMV: C[n] = sum_k A[k] * B[n, k]  for n in [block_n .. block_n + N_PER_BLOCK)
 //
 // Grid: (ceil(N / N_PER_BLOCK), 1, 1)   Block: (256, 1, 1)
@@ -60,6 +75,11 @@ extern "C" __global__ void dense_gemv_bf16(
     const uint4* A_vec = (const uint4*)A;
     const uint4* B_vec = (const uint4*)(B + (unsigned long long)n * K);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
+        acc = bf16m1_dot8(acc, A_vec[kv], bf16m1_ld_nt(B_vec + kv));
+    }
+#else
     for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
         uint4 a_data = A_vec[kv];
         uint4 b_data = B_vec[kv];
@@ -79,6 +99,7 @@ extern "C" __global__ void dense_gemv_bf16(
             acc += __bfloat162float(a_hi) * __bfloat162float(b_hi);
         }
     }
+#endif
 
     // Scalar tail for K not divisible by VEC_SIZE (never hits for model dims)
     {
@@ -131,6 +152,11 @@ extern "C" __global__ void dense_gemv_bf16_fp32out(
     const uint4* A_vec = (const uint4*)A;
     const uint4* B_vec = (const uint4*)(B + (unsigned long long)n * K);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
+        acc = bf16m1_dot8(acc, A_vec[kv], bf16m1_ld_nt(B_vec + kv));
+    }
+#else
     for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
         uint4 a_data = A_vec[kv];
         uint4 b_data = B_vec[kv];
@@ -149,6 +175,7 @@ extern "C" __global__ void dense_gemv_bf16_fp32out(
             acc += __bfloat162float(a_hi) * __bfloat162float(b_hi);
         }
     }
+#endif
 
     {
         const unsigned int tail_start = K_VEC * VEC_SIZE;
