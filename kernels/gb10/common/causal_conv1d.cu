@@ -595,6 +595,102 @@ causal_conv1d_update_prefill_tp(
     unsigned int input_stride,
     unsigned int output_stride
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 27 (gfx1151): 2-channel uint32 vectorized path (bit-identical:
+    // 0 / 503,316,480 diffs, 1.17x cold DRAM on 30L T=2048 dim=8192).
+    if (d_conv == 4u && (dim & 1u) == 0u && (input_stride & 1u) == 0u
+        && (output_stride & 1u) == 0u && gridDim.x * 32u < dim) {
+        const unsigned int ch2 = blockIdx.x * blockDim.x + threadIdx.x;
+        const unsigned int ch = ch2 * 2u;
+        if (ch >= dim) return;
+        const unsigned int t0 = (blockIdx.y * blockDim.y + threadIdx.y) * 8u;
+        if (t0 >= seq_len) return;
+
+        const float* st0_in = conv_state + (unsigned long long)ch * 4u;
+        const float* st1_in = conv_state + (unsigned long long)(ch + 1u) * 4u;
+        const __nv_bfloat16* w0p = weight + (unsigned long long)ch * 4u;
+        const __nv_bfloat16* w1p = weight + (unsigned long long)(ch + 1u) * 4u;
+        const float b0 = (bias != nullptr) ? bias[ch] : 0.0f;
+        const float b1 = (bias != nullptr) ? bias[ch + 1u] : 0.0f;
+
+        float w0[4], w1[4];
+        #pragma unroll
+        for (unsigned int k = 0; k < 4; ++k) {
+            w0[k] = __bfloat162float(w0p[k]);
+            w1[k] = __bfloat162float(w1p[k]);
+        }
+
+        const unsigned int in_s2 = input_stride >> 1;
+        const unsigned int out_s2 = output_stride >> 1;
+        const unsigned int* in32 = reinterpret_cast<const unsigned int*>(input);
+        unsigned int* out32 = reinterpret_cast<unsigned int*>(output);
+
+        float a0, a1, a2, c0, c1, c2;
+        if (t0 == 0u) {
+            a0 = st0_in[1]; a1 = st0_in[2]; a2 = st0_in[3];
+            c0 = st1_in[1]; c1 = st1_in[2]; c2 = st1_in[3];
+        } else {
+            const unsigned int p0 = in32[(unsigned long long)(t0 - 3u) * in_s2 + ch2];
+            const unsigned int p1 = in32[(unsigned long long)(t0 - 2u) * in_s2 + ch2];
+            const unsigned int p2 = in32[(unsigned long long)(t0 - 1u) * in_s2 + ch2];
+            __nv_bfloat16 lo, hi;
+            *(unsigned short*)&lo = (unsigned short)(p0 & 0xFFFFu);
+            *(unsigned short*)&hi = (unsigned short)(p0 >> 16);
+            a0 = __bfloat162float(lo); c0 = __bfloat162float(hi);
+            *(unsigned short*)&lo = (unsigned short)(p1 & 0xFFFFu);
+            *(unsigned short*)&hi = (unsigned short)(p1 >> 16);
+            a1 = __bfloat162float(lo); c1 = __bfloat162float(hi);
+            *(unsigned short*)&lo = (unsigned short)(p2 & 0xFFFFu);
+            *(unsigned short*)&hi = (unsigned short)(p2 >> 16);
+            a2 = __bfloat162float(lo); c2 = __bfloat162float(hi);
+        }
+
+        #pragma unroll
+        for (unsigned int i = 0; i < 8u; ++i) {
+            const unsigned int t = t0 + i;
+            if (t >= seq_len) break;
+            const unsigned int pk = in32[(unsigned long long)t * in_s2 + ch2];
+            __nv_bfloat16 lo, hi;
+            *(unsigned short*)&lo = (unsigned short)(pk & 0xFFFFu);
+            *(unsigned short*)&hi = (unsigned short)(pk >> 16);
+            const float a3 = __bfloat162float(lo);
+            const float c3 = __bfloat162float(hi);
+            const float acc0 = b0 + a0 * w0[0] + a1 * w0[1] + a2 * w0[2] + a3 * w0[3];
+            const float acc1 = b1 + c0 * w1[0] + c1 * w1[1] + c2 * w1[2] + c3 * w1[3];
+            const float r0 = acc0 * (1.0f / (1.0f + __expf(-acc0)));
+            const float r1 = acc1 * (1.0f / (1.0f + __expf(-acc1)));
+            const __nv_bfloat16 o0 = __float2bfloat16(r0);
+            const __nv_bfloat16 o1 = __float2bfloat16(r1);
+            const unsigned int out_pk = (unsigned int)(*(const unsigned short*)&o0)
+                | ((unsigned int)(*(const unsigned short*)&o1) << 16);
+            out32[(unsigned long long)t * out_s2 + ch2] = out_pk;
+            a0 = a1; a1 = a2; a2 = a3;
+            c0 = c1; c1 = c2; c2 = c3;
+        }
+
+        if (t0 == 0u) {
+            float* st0_out = conv_state + (unsigned long long)ch * 4u;
+            float* st1_out = conv_state + (unsigned long long)(ch + 1u) * 4u;
+            #pragma unroll
+            for (unsigned int k = 0; k < 4u; ++k) {
+                const long long tt = (long long)seq_len - 4 + (long long)k;
+                if (tt >= 0) {
+                    const unsigned int pk = in32[(unsigned long long)tt * in_s2 + ch2];
+                    __nv_bfloat16 lo, hi;
+                    *(unsigned short*)&lo = (unsigned short)(pk & 0xFFFFu);
+                    *(unsigned short*)&hi = (unsigned short)(pk >> 16);
+                    st0_out[k] = __bfloat162float(lo);
+                    st1_out[k] = __bfloat162float(hi);
+                } else {
+                    const long long idx = 4 + tt;
+                    st0_out[k] = (idx >= 0) ? st0_in[idx] : 0.0f;
+                    st1_out[k] = (idx >= 0) ? st1_in[idx] : 0.0f;
+                }
+            }
+        }
+        return;
+    }
+#endif
     const unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= dim) return;
     const unsigned int t0 = (blockIdx.y * blockDim.y + threadIdx.y) * 8u;

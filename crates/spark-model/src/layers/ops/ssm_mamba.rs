@@ -387,9 +387,20 @@ pub fn conv1d_update_prefill(
     let tp =
         std::env::var("ATLAS_CONV1D_TP").ok().as_deref() != Some("0") && conv1d_prefill_tp_k.0 != 0;
     let (k, grid, block) = if tp {
+        let ch_div = if cfg!(atlas_hip)
+            && d_conv == 4
+            && d_inner > 32
+            && d_inner.is_multiple_of(2)
+            && input_stride.is_multiple_of(2)
+            && output_stride.is_multiple_of(2)
+        {
+            64
+        } else {
+            32
+        };
         (
             conv1d_prefill_tp_k,
-            [div_ceil(d_inner, 32), div_ceil(seq_len, 64), 1],
+            [div_ceil(d_inner, ch_div), div_ceil(seq_len, 64), 1],
             [32u32, 8u32, 1u32],
         )
     } else {
