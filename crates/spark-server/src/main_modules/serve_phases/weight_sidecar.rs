@@ -59,6 +59,73 @@ fn safetensors_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Resolve a `--weight-overlay` specifier to its `*.safetensors` files.
+///
+/// Accepts a single `.safetensors` file path, a local directory containing
+/// `*.safetensors`, or a HuggingFace repo id (which needs no `config.json` —
+/// the Enntity/Inkling-2-Mini-Spark-NVFP4 layout).
+fn resolve_overlay_files(spec: &str, cache_dir: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let as_path = Path::new(spec);
+    if as_path.is_file() {
+        anyhow::ensure!(
+            as_path.extension().is_some_and(|x| x == "safetensors"),
+            "weight overlay file {} must end in .safetensors",
+            as_path.display()
+        );
+        return Ok(vec![as_path.to_path_buf()]);
+    }
+    let dir = resolve_overlay_dir(spec, cache_dir)?;
+    safetensors_files(&dir)
+}
+
+/// Peek only the safetensors JSON header of `file` and report whether any
+/// tensor name starts with `prefix` (zero tensor bytes read).
+fn safetensors_header_has_prefix(file: &Path, prefix: &str) -> Result<bool> {
+    use std::io::Read;
+    let mut f =
+        std::fs::File::open(file).with_context(|| format!("open overlay {}", file.display()))?;
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf)
+        .with_context(|| format!("read safetensors header length {}", file.display()))?;
+    let hdr_len = u64::from_le_bytes(len_buf) as usize;
+    anyhow::ensure!(
+        hdr_len > 0 && hdr_len <= 64 * 1024 * 1024,
+        "invalid safetensors header length {hdr_len} in {}",
+        file.display()
+    );
+    let mut hdr_buf = vec![0u8; hdr_len];
+    f.read_exact(&mut hdr_buf)
+        .with_context(|| format!("read safetensors header {}", file.display()))?;
+    let hdr: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&hdr_buf)
+        .with_context(|| format!("parse safetensors header {}", file.display()))?;
+    Ok(hdr.keys().any(|k| k.starts_with(prefix)))
+}
+
+/// True when the base checkpoint should skip `mtp.*` tensors: either the model
+/// does not use MTP (`base_skip`), or `--weight-overlay` supplies replacement
+/// `mtp.*` weights (e.g. Qwen4's updated `1207` MTP tensors), avoiding both a
+/// duplicate-key conflict in `WeightStore::absorb` and 1.7 GB of peak VRAM.
+pub(crate) fn skip_mtp_overlay(base_skip: bool, args: &crate::cli::ServeArgs) -> Result<bool> {
+    if base_skip {
+        return Ok(true);
+    }
+    let Some(id) = args.weight_overlay.as_deref() else {
+        return Ok(false);
+    };
+    let files = resolve_overlay_files(id, args.cache_dir.as_deref())
+        .with_context(|| format!("resolve --weight-overlay {id}"))?;
+    for file in &files {
+        if safetensors_header_has_prefix(file, "mtp.")? {
+            tracing::info!(
+                "weight overlay {id}: replacing checkpoint mtp.* weights from {}",
+                file.display()
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Resolve a `--weight-overlay` specifier to a local directory.
 ///
 /// Unlike `resolve_model_dir`, an overlay repo needs no `config.json` — the
@@ -79,17 +146,16 @@ pub(crate) fn absorb_weight_overlay(
     store: &mut spark_runtime::weights::WeightStore,
     gpu: &dyn spark_runtime::gpu::GpuBackend,
 ) -> Result<()> {
-    use spark_runtime::weights::WeightLoader;
     let Some(id) = args.weight_overlay.as_deref() else {
         return Ok(());
     };
-    let dir = resolve_overlay_dir(id, args.cache_dir.as_deref())
+    let files = resolve_overlay_files(id, args.cache_dir.as_deref())
         .with_context(|| format!("resolve --weight-overlay {id}"))?;
-    for file in safetensors_files(&dir)? {
+    for file in files {
         let mut loader = spark_runtime::weights::SafetensorsLoader::new();
         loader.peak_memory_multiplier = None;
         let overlay = loader
-            .load(&single_file_dir(&file, "overlay")?, gpu, 0)
+            .load_file(&file, gpu, 0)
             .with_context(|| format!("load weight overlay {}", file.display()))?;
         tracing::info!(
             "weight overlay {id}: {} tensors from {}",
@@ -180,5 +246,29 @@ mod tests {
         // The model resolver still demands config.json — the reason the
         // overlay gets its own resolver.
         assert!(crate::model_resolver::resolve_model_dir("Org/Overlay", Some(tmp.path())).is_err());
+    }
+
+    #[test]
+    fn overlay_accepts_single_safetensors_file_and_detects_mtp_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mtp_file = tmp.path().join("mtp_1207.safetensors");
+        let hdr = br#"{"mtp.fc_hidden.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(hdr);
+        bytes.extend_from_slice(&[0u8; 2]);
+        std::fs::write(&mtp_file, &bytes).unwrap();
+
+        let files = resolve_overlay_files(mtp_file.to_str().unwrap(), None).unwrap();
+        assert_eq!(files, vec![mtp_file.clone()]);
+        assert!(safetensors_header_has_prefix(&mtp_file, "mtp.").unwrap());
+        assert!(!safetensors_header_has_prefix(&mtp_file, "model.").unwrap());
+
+        let other = tmp.path().join("other.safetensors");
+        let hdr2 = br#"{"spark.w":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut b2 = (hdr2.len() as u64).to_le_bytes().to_vec();
+        b2.extend_from_slice(hdr2);
+        b2.extend_from_slice(&[0u8; 2]);
+        std::fs::write(&other, &b2).unwrap();
+        assert!(!safetensors_header_has_prefix(&other, "mtp.").unwrap());
     }
 }

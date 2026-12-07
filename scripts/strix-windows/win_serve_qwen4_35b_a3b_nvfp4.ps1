@@ -148,6 +148,10 @@ if ($Spec -eq 'dflash2') {
     if (-not $env:ATLAS_DFLASH_CONV_TWIN) { $env:ATLAS_DFLASH_CONV_TWIN = 'nvfp4' }
     if (-not $env:ATLAS_DFLASH_BATCH_DEPTH) { $env:ATLAS_DFLASH_BATCH_DEPTH = '1:7,2:0' }
 }
+if ($env:MTP_DEPTH) {
+    if (-not $env:ATLAS_QWEN4EXP_MTP_DEPTH) { $env:ATLAS_QWEN4EXP_MTP_DEPTH = $env:MTP_DEPTH }
+    if (-not $env:NUM_DRAFTS) { $env:NUM_DRAFTS = $env:MTP_DEPTH }
+}
 $NumDrafts = if ($env:NUM_DRAFTS) { $env:NUM_DRAFTS } else { '1' }
 $LmHead = if ($env:LM_HEAD) { $env:LM_HEAD } else { 'bf16' }
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
@@ -195,6 +199,9 @@ if ($Spec -eq 'dflash2') {
     if ($env:DFLASH_GAMMA) { $ServeArgs += '--dflash-gamma', $env:DFLASH_GAMMA }
 } elseif ($NumDrafts -ne '0') {
     $ServeArgs += '--speculative', '--num-drafts', $NumDrafts
+}
+if ($env:WEIGHT_OVERLAY) {
+    $ServeArgs += '--weight-overlay', $env:WEIGHT_OVERLAY
 }
 # 'off' pins the engine kill switch; 'on' makes thinking the SERVER default
 # (per-request off still wins); 'default' passes nothing - this checkpoint's
