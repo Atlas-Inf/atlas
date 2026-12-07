@@ -10,6 +10,7 @@ mod fp4_local_precision;
 mod kernel_gate;
 mod kv_cache;
 mod preflight;
+pub(crate) mod qwen4_defaults;
 mod runtime;
 mod tokenizer_prep;
 mod tokenizer_runtime;
