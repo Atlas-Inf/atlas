@@ -1734,6 +1734,33 @@ extern "C" __global__ void l2_norm_bf16(
     float eps,
     unsigned int stride               // elements between tokens (>= num_heads * head_dim)
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 26 (gfx1151): warp-per-head fast path for head_dim=128 (8 heads/CTA,
+    // single uint2 register load, v_dot2_f32_bf16, pure __shfl_xor_sync, zero
+    // LDS/barriers, 8x fewer CTAs, 2x fewer DRAM reads).
+    if (head_dim == 128u && blockDim.x == 256u) {
+        const unsigned int warp_id = threadIdx.x >> 5;
+        const unsigned int lane_id = threadIdx.x & 31u;
+        const unsigned int head = blockIdx.x * 8u + warp_id;
+        const unsigned int token = blockIdx.y;
+        uint2* x64 = reinterpret_cast<uint2*>(
+            data + (unsigned long long)token * stride + (unsigned long long)head * 128u);
+        const uint2 v = x64[lane_id];
+        float sum_sq = 0.0f;
+        asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(sum_sq) : "v"(v.x), "v"(v.x));
+        asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(sum_sq) : "v"(v.y), "v"(v.y));
+        sum_sq = warp_reduce_sum(sum_sq);
+        const float inv_norm = rsqrtf(sum_sq + eps);
+        float f0, f1, f2, f3;
+        unpack_bf16x2(v.x, f0, f1);
+        unpack_bf16x2(v.y, f2, f3);
+        uint2 out;
+        out.x = pack_bf16x2(f0 * inv_norm, f1 * inv_norm);
+        out.y = pack_bf16x2(f2 * inv_norm, f3 * inv_norm);
+        x64[lane_id] = out;
+        return;
+    }
+#endif
     unsigned int head = blockIdx.x;
     unsigned int token = blockIdx.y;
     unsigned int tid = threadIdx.x;

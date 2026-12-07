@@ -481,6 +481,11 @@ extern "C" __global__ void dense_gemv_ba_gates(
 // Grid: (ceil(N/4), M_tokens, 1)  Block: (256, 1, 1)
 // blockIdx.x = which group of 4 BA outputs (0..N/4-1)
 // blockIdx.y = token index (0..M-1)
+#if defined(__HIP_PLATFORM_AMD__)
+typedef __bf16 ba_v16bf __attribute__((ext_vector_type(16)));
+typedef float  ba_v8f   __attribute__((ext_vector_type(8)));
+#endif
+
 extern "C" __global__ void dense_gemm_ba_gates_prefill(
     const __nv_bfloat16* __restrict__ A,         // [M, K_stride] activations
     const __nv_bfloat16* __restrict__ B,         // [N, K] BA weight (row-major)
@@ -495,6 +500,99 @@ extern "C" __global__ void dense_gemm_ba_gates_prefill(
     unsigned int nv,              // num_v_heads (32)
     unsigned int vheads_per_group // 2
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 26 (gfx1151): 32x64 BF16 WMMA tile (4 wave32s = 128 threads, 13.5 KB
+    // LDS -> 4 CTAs/CU). Replaces 32,768 scalar CTAs/layer (16x redundant A reads)
+    // with 64 WMMA CTAs/layer while keeping exact FP32 gate/beta transforms.
+    if (blockDim.x == 128u) {
+        const unsigned int m0 = blockIdx.y * 32u;
+        const unsigned int n0 = blockIdx.x * 64u;
+        const unsigned int tid = threadIdx.x;
+        const unsigned int warp_id = tid >> 5;
+        const unsigned int lane_id = tid & 31u;
+        const unsigned int lane_lo = lane_id & 15u;
+        const unsigned int lane_hi = lane_id >> 4;
+
+        __shared__ __align__(16) __nv_bfloat16 sA[32][72];
+        __shared__ __align__(16) __nv_bfloat16 sB[64][72];
+
+        ba_v8f acc0 = ba_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        ba_v8f acc1 = ba_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+
+        for (unsigned int kb = 0u; kb < K; kb += 64u) {
+            #pragma unroll
+            for (unsigned int p = 0u; p < 2u; ++p) {
+                const unsigned int i = tid + p * 128u;
+                const unsigned int r = i >> 3;
+                const unsigned int c8 = (i & 7u) << 3;
+                const unsigned int tok = m0 + r;
+                *reinterpret_cast<uint4*>(&sA[r][c8]) = (tok < M)
+                    ? *reinterpret_cast<const uint4*>(&A[(unsigned long long)tok * K_stride + kb + c8])
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            #pragma unroll
+            for (unsigned int p = 0u; p < 4u; ++p) {
+                const unsigned int i = tid + p * 128u;
+                const unsigned int nb = i >> 3;
+                const unsigned int c8 = (i & 7u) << 3;
+                const unsigned int col = n0 + nb;
+                *reinterpret_cast<uint4*>(&sB[nb][c8]) = (col < N)
+                    ? *reinterpret_cast<const uint4*>(&B[(unsigned long long)col * K + kb + c8])
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            const __nv_bfloat16* sBw = &sB[warp_id * 16u + lane_lo][0];
+            const __nv_bfloat16* sA0 = &sA[lane_lo][0];
+            const __nv_bfloat16* sA1 = &sA[16u + lane_lo][0];
+            #pragma unroll
+            for (unsigned int ks = 0u; ks < 4u; ++ks) {
+                const unsigned int ko = ks * 16u;
+                ba_v16bf a0, a1, b;
+                __builtin_memcpy(&b,  sBw + ko, 32);
+                __builtin_memcpy(&a0, sA0 + ko, 32);
+                __builtin_memcpy(&a1, sA1 + ko, 32);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b, acc1);
+            }
+            __syncthreads();
+        }
+
+        const unsigned int col = n0 + warp_id * 16u + lane_lo;
+        if (col < N) {
+            const unsigned int group_dim_ba = 2u * vheads_per_group;
+            const unsigned int within_group = col % group_dim_ba;
+            const unsigned int group = col / group_dim_ba;
+            const bool is_beta = within_group < vheads_per_group;
+            const unsigned int vh = group * vheads_per_group
+                + (is_beta ? within_group : (within_group - vheads_per_group));
+            const unsigned int out_col = is_beta ? (nv + vh) : vh;
+            const float A_val = is_beta ? 0.0f : __expf(fminf(A_log[vh], 20.0f));
+            const float dt_b = is_beta ? 0.0f : dt_bias[vh];
+
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const unsigned int tok0 = m0 + (unsigned int)(2 * e) + lane_hi;
+                if (tok0 < M) {
+                    const float res = acc0[e];
+                    const float val = is_beta
+                        ? (1.0f / (1.0f + __expf(-res)))
+                        : __expf(-A_val * __logf(1.0f + __expf(fminf(res + dt_b, 20.0f))));
+                    gate_out[(unsigned long long)tok0 * gate_stride + out_col] = val;
+                }
+                const unsigned int tok1 = m0 + 16u + (unsigned int)(2 * e) + lane_hi;
+                if (tok1 < M) {
+                    const float res = acc1[e];
+                    const float val = is_beta
+                        ? (1.0f / (1.0f + __expf(-res)))
+                        : __expf(-A_val * __logf(1.0f + __expf(fminf(res + dt_b, 20.0f))));
+                    gate_out[(unsigned long long)tok1 * gate_stride + out_col] = val;
+                }
+            }
+        }
+        return;
+    }
+#endif
     const unsigned int threads_per_out = 256 / 4;  // 64 (2 warps per output)
     const unsigned int local_out = threadIdx.x / threads_per_out;  // 0..3
     const unsigned int lane = threadIdx.x % threads_per_out;        // 0..63

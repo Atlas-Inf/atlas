@@ -45,6 +45,21 @@
 __device__ __forceinline__ void batchm_store(__nv_bfloat16* c, float v) { *c = __float2bfloat16(v); }
 __device__ __forceinline__ void batchm_store(float* c, float v) { *c = v; }
 
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int bf16bm_u4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 bf16bm_ld_nt(const uint4* p) {
+    const bf16bm_u4 v = __builtin_nontemporal_load(reinterpret_cast<const bf16bm_u4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ float bf16bm_dot8(float acc, uint4 a, uint4 b) {
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.x), "v"(b.x));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.y), "v"(b.y));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.z), "v"(b.z));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.w), "v"(b.w));
+    return acc;
+}
+#endif
+
 // The body of the entry below: OutT is the output element (BF16, or FP32
 // unrounded, each row then dense_gemv_bf16_fp32out's: Inkling 2's router,
 // inkling-2-mini/nvfp4/inkling2_router_gemv.cu).
@@ -110,17 +125,7 @@ __device__ __forceinline__ void dense_gemv_bf16_batchm_body(
     const unsigned int steps = m > 1 ? (K_VEC + threads_per_out - 1) / threads_per_out : 0;
     if (m == 1 && live) {
         for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
-            uint4 b_data = B_vec[kv];
-            uint4 a_data = ((const uint4*)A)[kv];
-            const unsigned int b_raw[4] = {b_data.x, b_data.y, b_data.z, b_data.w};
-            const unsigned int a_raw[4] = {a_data.x, a_data.y, a_data.z, a_data.w};
-            float a = acc[0];
-            #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
-                             : "+v"(a) : "v"(a_raw[i]), "v"(b_raw[i]));
-            }
-            acc[0] = a;
+            acc[0] = bf16bm_dot8(acc[0], ((const uint4*)A)[kv], bf16bm_ld_nt(B_vec + kv));
         }
     }
     for (unsigned int s = 0; s < steps; s++) {
@@ -132,19 +137,27 @@ __device__ __forceinline__ void dense_gemv_bf16_batchm_body(
         __syncthreads();
         const unsigned int kv = kv0 + lane;
         if (live && kv < K_VEC) {
-            uint4 b_data = B_vec[kv];
-            const unsigned int b_raw[4] = {b_data.x, b_data.y, b_data.z, b_data.w};
-
-            for (unsigned int t = 0; t < m; t++) {
-                uint4 a_data = s_a[t][lane];
-                const unsigned int a_raw[4] = {a_data.x, a_data.y, a_data.z, a_data.w};
-                float a = acc[t];
-                #pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
-                                 : "+v"(a) : "v"(a_raw[i]), "v"(b_raw[i]));
+            const uint4 b_data = bf16bm_ld_nt(B_vec + kv);
+            if (m == 2u) {
+                acc[0] = bf16bm_dot8(acc[0], s_a[0][lane], b_data);
+                acc[1] = bf16bm_dot8(acc[1], s_a[1][lane], b_data);
+            } else if (m == 4u) {
+                if constexpr (MAX_M >= 4) {
+                    #pragma unroll
+                    for (int t = 0; t < 4; t++)
+                        acc[t] = bf16bm_dot8(acc[t], s_a[t][lane], b_data);
                 }
-                acc[t] = a;
+            } else if (m == 8u) {
+                if constexpr (MAX_M >= 8) {
+                    #pragma unroll
+                    for (int t = 0; t < 8; t++)
+                        acc[t] = bf16bm_dot8(acc[t], s_a[t][lane], b_data);
+                }
+            } else {
+                #pragma unroll
+                for (int t = 0; t < MAX_M; t++)
+                    if ((unsigned int)t < m)
+                        acc[t] = bf16bm_dot8(acc[t], s_a[t][lane], b_data);
             }
         }
         __syncthreads();

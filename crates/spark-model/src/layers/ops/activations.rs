@@ -204,9 +204,18 @@ pub fn l2_norm(
     stride: u32,
     stream: u64,
 ) -> Result<()> {
+    let (grid, block) = if cfg!(atlas_hip)
+        && head_dim == 128
+        && num_heads.is_multiple_of(8)
+        && stride.is_multiple_of(4)
+    {
+        ([num_heads / 8, num_tokens, 1], [256, 1, 1])
+    } else {
+        ([num_heads, num_tokens, 1], [head_dim.min(1024), 1, 1])
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([num_heads, num_tokens, 1])
-        .block([head_dim.min(1024), 1, 1])
+        .grid(grid)
+        .block(block)
         .arg_ptr(data)
         .arg_u32(head_dim)
         .arg_f32(eps)
