@@ -82,12 +82,14 @@ fn projections(gpu: &MockGpuBackend, config: &ModelConfig) -> ([Mxfp8Proj; 4], M
             bytes,
         },
         w8a8: None,
+        decode_tiled: None,
     };
     (projs, rt)
 }
 
 /// Four verify rows: one weight-streaming launch per projection (grid
-/// ceil(N/4)), then three scatter copies a row into `qkv_buf`.
+/// ceil(N/4)), then one fused `qkv_deinterleave_pack_rows` launch (`grid [4, 1, 1]`,
+/// zero D2D scatter copies) when the target ships it.
 #[test]
 fn verify_rows_read_each_mxfp8_projection_once() {
     let config = ModelConfig::qwen3_next_80b_nvfp4();
@@ -96,10 +98,17 @@ fn verify_rows_read_each_mxfp8_projection_once() {
     let (projs, rt) = projections(&gpu, &config);
     l.set_mx8_projections(projs, rt).unwrap();
     let (copies, launches) = qkv_phase_d2d(&gpu, &config, &l, 4);
-    assert_eq!(copies, 3 * 4, "three scatter copies a row");
     let q_rows = 2 * config.num_attention_heads * config.head_dim;
     let kv_rows = config.num_key_value_heads * config.head_dim;
     let grids: Vec<[u32; 3]> = launches.iter().map(|l| l.grid).collect();
+    assert_eq!(
+        copies, 0,
+        "fused qkv_deinterleave_pack_rows replaces D2D scatter copies"
+    );
+    assert!(
+        grids.contains(&[4, 1, 1]),
+        "fused qkv_deinterleave_pack_rows launch missing; grids: {grids:?}"
+    );
     for (what, n) in [("q", q_rows), ("k/v", kv_rows)] {
         assert!(
             grids.contains(&[(n / 4) as u32, 1, 1]),

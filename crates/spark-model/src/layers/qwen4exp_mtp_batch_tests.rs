@@ -147,6 +147,7 @@ pub(crate) fn head(gpu: &MockGpuBackend, c: &ModelConfig) -> (Qwen4ExpMtpHead, C
                 up_fp8_w: DevicePtr::NULL,
                 up_fp8_scale: DevicePtr::NULL,
                 rank: c.hc_lowrank,
+                fp8: None,
             }),
         }),
     };

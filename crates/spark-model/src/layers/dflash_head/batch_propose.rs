@@ -274,42 +274,25 @@ impl BlockDiffusionDraftHead {
                 }
             }
             if let Some(expected) = parity_hidden_oracle.as_ref() {
-                ctx.gpu.synchronize(stream)?;
-                let mut actual = vec![0u8; expected.len()];
-                ctx.gpu.copy_d2h(self.batch_query_embed, &mut actual)?;
-                if native_authoritative {
-                    if actual != *expected {
-                        let first = actual
-                            .chunks_exact(2)
-                            .zip(expected.chunks_exact(2))
-                            .position(|(lhs, rhs)| lhs != rhs)
-                            .unwrap_or(0);
-                        let per_sequence = self.gamma * self.hidden_size;
-                        let sequence = first / per_sequence;
-                        let local = first % per_sequence;
-                        anyhow::bail!(
-                            "DFlash Bxgamma backbone parity mismatch at sequence {sequence} BF16 element {local}"
-                        );
-                    }
-                    tracing::info!("DFlash Bxgamma backbone parity PASS: batch={n}");
-                } else {
-                    // M going γ → B·γ changes GEMM tiling and reduction order,
-                    // so backbone bytes are a report, not a bail.
-                    let (mismatched, max_abs_diff) = parity_report::bf16_diff(&actual, expected);
-                    tracing::info!(
-                        "DFlash Bxgamma backbone parity: batch={} mismatched={}/{} max_abs_diff={:.4e}",
-                        n,
-                        mismatched,
-                        actual.len() / 2,
-                        max_abs_diff
-                    );
-                }
+                self.check_bxgamma_backbone_parity(expected, native_authoritative, n, ctx, stream)?;
             }
             if self.inkling.is_some() {
                 // Inkling 2: the head and its recurrent tail (`inkling_batch.rs`).
                 anyhow::ensure!(!walked, "Inkling 2 DSpark has no rank-split batch");
                 let inputs = (batch_rows, n, num_drafts);
                 self.inkling_batch_head_tail(inputs, grammar_bitmasks, ctx, stream)?;
+            } else if self.try_batched_dflash2_tails(
+                batch_rows,
+                batch_size,
+                n,
+                num_drafts,
+                last_tokens,
+                ban_depths.iter().any(|&depth| depth > 0),
+                walked,
+                grammar_bitmasks.is_some_and(|m| m.iter().any(|e| e.is_some())),
+                ctx,
+                stream,
+            )? {
             } else {
                 if !walked {
                     self.run_batched_tail_base(batch_rows, ctx, stream)?;

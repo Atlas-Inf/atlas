@@ -51,6 +51,17 @@ impl BlockDiffusionDraftHead {
         ctx: &crate::layer::ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        self.batched_head_logits_from(self.batch_norm, batch_rows, ctx, stream)
+    }
+
+    /// The shared LM head over `input` (`[batch_rows, hidden]` BF16) into `batch_logits`.
+    pub(super) fn batched_head_logits_from(
+        &self,
+        input: spark_runtime::gpu::DevicePtr,
+        batch_rows: u32,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
         let hidden = u32::try_from(self.hidden_size)
             .map_err(|_| anyhow::anyhow!("DFlash hidden width exceeds u32"))?;
         let vocab = u32::try_from(self.vocab_size)
@@ -63,7 +74,7 @@ impl BlockDiffusionDraftHead {
             crate::layers::ops::fp8_gemm_n128_row_scaled(
                 ctx.gpu,
                 self.kernels.fp8_gemm_n128_row_scaled,
-                self.batch_norm,
+                input,
                 fp8,
                 self.batch_logits,
                 batch_rows,
@@ -80,7 +91,7 @@ impl BlockDiffusionDraftHead {
             // pass over the shared head (~4.8 ms) beats 4-8 waves of
             // w4a16_gemv_batch8 (~18 ms).
             spark_runtime::cublaslt::bf16_gemm_act_weight_t(
-                self.batch_norm.0,
+                input.0,
                 self.lm_head_shared.0,
                 self.batch_logits.0,
                 batch_rows,
@@ -103,7 +114,7 @@ impl BlockDiffusionDraftHead {
                     packed: ctx.buffers.ffn_act_a().0,
                     sf: ctx.buffers.ffn_act_scale().0,
                 };
-                nvfp4_quant_act_scaled(self.batch_norm.0, a, batch_rows, hidden, in_scale, stream)?;
+                nvfp4_quant_act_scaled(input.0, a, batch_rows, hidden, in_scale, stream)?;
                 nvfp4_gemm_prequant(
                     a,
                     head_sfb,
@@ -123,7 +134,7 @@ impl BlockDiffusionDraftHead {
                 crate::layers::ops::w4a16_gemm_n128_ldb(
                     ctx.gpu,
                     *kernel,
-                    self.batch_norm,
+                    input,
                     wt,
                     self.batch_logits,
                     batch_rows,
@@ -153,7 +164,7 @@ impl BlockDiffusionDraftHead {
                     crate::layers::ops::w4a16_gemv_batchm(
                         ctx.gpu,
                         kernel,
-                        self.batch_norm.offset(row as usize * hidden as usize * 2),
+                        input.offset(row as usize * hidden as usize * 2),
                         nvfp4,
                         self.batch_logits.offset(row as usize * vocab as usize * 2),
                         rows,
@@ -175,7 +186,7 @@ impl BlockDiffusionDraftHead {
                 crate::layers::ops::w4a16_gemm(
                     ctx.gpu,
                     self.kernels.w4a16_gemm,
-                    self.batch_norm,
+                    input,
                     nvfp4,
                     self.batch_logits,
                     batch_rows,
@@ -187,13 +198,7 @@ impl BlockDiffusionDraftHead {
         } else {
             // BF16 shared head (or its NVFP4/MXFP8 drafter twin) through the
             // same dispatch as the serial tail.
-            self.project_head(
-                ctx.gpu,
-                self.batch_norm,
-                self.batch_logits,
-                batch_rows,
-                stream,
-            )?;
+            self.project_head(ctx.gpu, input, self.batch_logits, batch_rows, stream)?;
         }
         Ok(())
     }

@@ -1032,6 +1032,7 @@ impl BlockDiffusionDraftHead {
             batch_markov_bias,
             batch_dflash2_projected,
             batch_dflash2_selector_scratch,
+            batch_selector_gamma: std::sync::atomic::AtomicU32::new(0),
             last_select: parking_lot::Mutex::new(None),
             batch_conv_delta,
             batch_conv_out,

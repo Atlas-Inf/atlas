@@ -579,143 +579,158 @@ impl BlockDiffusionDraftHead {
             {
                 return Ok(());
             }
-            // Phase G: lm_head GEMM. Largest GEMM in the drafter
-            // (γ × vocab=248320). FP8 path uses the small-M kernel
-            // fp8_gemm_t_row_scaled_m16 (M_TILE=16, 1 warp/CTA) against
-            // the FP8 mirror of the shared lm_head weight. The earlier
-            // 0%-accept bug was a half-loaded smem_A K-tile in that
-            // kernel (fixed: 2-round A-load covers all 32 K-cols).
-            // BF16 path (default, or Fp8 mirror missing) unchanged.
-            let lm_head_fp8 = self
-                .lm_head_shared_fp8
-                .as_ref()
-                .filter(|_| matches!(self.quant, super::DflashQuantization::Fp8Weights));
-            if let Some(fp8) = lm_head_fp8 {
-                ops::fp8_gemm_n128_row_scaled_m16(
-                    gpu,
-                    self.kernels.fp8_gemm_n128_row_scaled_m16,
-                    norm_noise_local,
-                    fp8,
-                    scratch.logits,
-                    self.gamma as u32,
-                    self.vocab_size as u32,
-                    h_local,
-                    stream,
-                )?;
-            } else if self.kernels.w4a16_gemm.0 != 0 {
-                match self.lm_head_nvfp4.as_ref() {
-                    // Shared lm_head is NVFP4 (pre-packed like Lightning, or
-                    // runtime-quantized): the DenseWeight pointer holds PACKED
-                    // bytes, so a BF16 dense GEMM would read vocab×hidden BF16
-                    // from a half-size buffer (CUDA-700 ILA crash). Draft from
-                    // the same NVFP4 head the verifier uses.
-                    Some(nvfp4) => {
-                        // γ-row vocab projection: the batchm GEMV streams the
-                        // packed weight ONCE at memory bandwidth; the M64-tile
-                        // w4a16_gemm pads M=γ to 64 rows — ~7/8 of its MMA is
-                        // dead work on γ=8 (rocprof on gfx1151: ~164 ms/step,
-                        // ~75% of propose). Same pick the batched tail makes
-                        // in batch_forward.rs; w4a16_gemm stays the fallback
-                        // for γ>16 / missing tiers.
-                        let gemv_k = match self.gamma as u32 {
-                            1..=4 => self.kernels.w4a16_gemv_batch4,
-                            5..=8 => self.kernels.w4a16_gemv_batch8,
-                            9..=16 => self.kernels.w4a16_gemv_batch16,
-                            _ => spark_runtime::gpu::KernelHandle(0),
-                        };
-                        if gemv_k.0 != 0 {
-                            ops::w4a16_gemv_batchm(
-                                gpu,
-                                gemv_k,
-                                norm_noise_local,
-                                nvfp4,
-                                scratch.logits,
-                                self.gamma as u32,
-                                self.vocab_size as u32,
-                                h_local,
-                                stream,
-                            )?;
-                        } else {
-                            ops::w4a16_gemm(
-                                gpu,
-                                self.kernels.w4a16_gemm,
-                                norm_noise_local,
-                                nvfp4,
-                                scratch.logits,
-                                self.gamma as u32,
-                                self.vocab_size as u32,
-                                h_local,
-                                stream,
-                            )?;
-                        }
-                    }
-                    None => {
-                        self.project_head(
-                            gpu,
-                            norm_noise_local,
-                            scratch.logits,
-                            self.gamma as u32,
-                            stream,
-                        )?;
-                    }
-                }
-            } else {
-                // BF16 shared head, or its NVFP4/MXFP8 drafter twin.
-                debug_assert_eq!(h_local as usize, self.hidden_size);
-                self.project_head(
-                    gpu,
-                    norm_noise_local,
-                    scratch.logits,
-                    self.gamma as u32,
-                    stream,
-                )?;
-            }
-            if self.startup.diagnostics.block_dump {
-                let n_logits_bytes = self.gamma * self.vocab_size * 2;
-                let mut pre = vec![0u8; n_logits_bytes];
-                if gpu.copy_d2h(scratch.logits, &mut pre).is_ok() {
-                    let _ = std::fs::write("/tmp/atlas_block_logits_pre.bin", &pre);
-                }
-            }
-            // #102: grammar-mask rows 0/1 (anchor + draft 0 — both predict
-            // pos+1, the position the live matcher covers). In-place -inf;
-            // rows 2..γ-1 keep the boundary-truncation guard.
-            if let Some(mask) = grammar_bitmask.filter(|_| self.kernels.grammar_bitmask.0 != 0) {
-                let mask_k = self.kernels.grammar_bitmask;
-                let words = ops::grammar_bitmask_words(self.vocab_size as u32);
-                let bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(mask.as_ptr() as *const u8, mask.len() * 4)
-                };
-                if bytes.len() < words * 4 {
-                    tracing::warn!(
-                        "DFlash grammar bitmask short ({} < {} words): skipping mask",
-                        mask.len(),
-                        words
-                    );
-                } else {
-                    gpu.copy_h2d(&bytes[..words * 4], scratch.grammar_bitmask_dev)?;
-                    for row in 0..2usize.min(self.gamma) {
-                        ops::apply_grammar_bitmask(
-                            gpu,
-                            mask_k,
-                            scratch.logits.offset(row * self.vocab_size * bf16_local),
-                            scratch.grammar_bitmask_dev,
-                            self.vocab_size as u32,
-                            stream,
-                        )?;
-                    }
-                }
-            }
-            self.argmax_block_logits(
+            // Hot-vocab draft head + selector (`ATLAS_DFLASH_HOT_VOCAB=<N>`):
+            // 5x smaller NVFP4 LM head and logit scan, exact full-vocab codebook walk.
+            if self.try_single_hot_vocab_tail(
                 last_token,
                 ban_depth,
                 norm_noise_local,
                 gpu,
                 stream,
                 scratch,
-                markov_embed,
-                markov_bias,
-            )?;
+                grammar_bitmask.is_some(),
+            )? {
+                // Handled logits projection + on-device bilinear selection.
+            } else {
+                // Phase G: lm_head GEMM. Largest GEMM in the drafter
+                // (γ × vocab=248320). FP8 path uses the small-M kernel
+                // fp8_gemm_t_row_scaled_m16 (M_TILE=16, 1 warp/CTA) against
+                // the FP8 mirror of the shared lm_head weight. The earlier
+                // 0%-accept bug was a half-loaded smem_A K-tile in that
+                // kernel (fixed: 2-round A-load covers all 32 K-cols).
+                // BF16 path (default, or Fp8 mirror missing) unchanged.
+                let lm_head_fp8 = self
+                    .lm_head_shared_fp8
+                    .as_ref()
+                    .filter(|_| matches!(self.quant, super::DflashQuantization::Fp8Weights));
+                if let Some(fp8) = lm_head_fp8 {
+                    ops::fp8_gemm_n128_row_scaled_m16(
+                        gpu,
+                        self.kernels.fp8_gemm_n128_row_scaled_m16,
+                        norm_noise_local,
+                        fp8,
+                        scratch.logits,
+                        self.gamma as u32,
+                        self.vocab_size as u32,
+                        h_local,
+                        stream,
+                    )?;
+                } else if self.kernels.w4a16_gemm.0 != 0 {
+                    match self.lm_head_nvfp4.as_ref() {
+                        // Shared lm_head is NVFP4 (pre-packed like Lightning, or
+                        // runtime-quantized): the DenseWeight pointer holds PACKED
+                        // bytes, so a BF16 dense GEMM would read vocab×hidden BF16
+                        // from a half-size buffer (CUDA-700 ILA crash). Draft from
+                        // the same NVFP4 head the verifier uses.
+                        Some(nvfp4) => {
+                            // γ-row vocab projection: the batchm GEMV streams the
+                            // packed weight ONCE at memory bandwidth; the M64-tile
+                            // w4a16_gemm pads M=γ to 64 rows — ~7/8 of its MMA is
+                            // dead work on γ=8 (rocprof on gfx1151: ~164 ms/step,
+                            // ~75% of propose). Same pick the batched tail makes
+                            // in batch_forward.rs; w4a16_gemm stays the fallback
+                            // for γ>16 / missing tiers.
+                            let gemv_k = match self.gamma as u32 {
+                                1..=4 => self.kernels.w4a16_gemv_batch4,
+                                5..=8 => self.kernels.w4a16_gemv_batch8,
+                                9..=16 => self.kernels.w4a16_gemv_batch16,
+                                _ => spark_runtime::gpu::KernelHandle(0),
+                            };
+                            if gemv_k.0 != 0 {
+                                ops::w4a16_gemv_batchm(
+                                    gpu,
+                                    gemv_k,
+                                    norm_noise_local,
+                                    nvfp4,
+                                    scratch.logits,
+                                    self.gamma as u32,
+                                    self.vocab_size as u32,
+                                    h_local,
+                                    stream,
+                                )?;
+                            } else {
+                                ops::w4a16_gemm(
+                                    gpu,
+                                    self.kernels.w4a16_gemm,
+                                    norm_noise_local,
+                                    nvfp4,
+                                    scratch.logits,
+                                    self.gamma as u32,
+                                    self.vocab_size as u32,
+                                    h_local,
+                                    stream,
+                                )?;
+                            }
+                        }
+                        None => {
+                            self.project_head(
+                                gpu,
+                                norm_noise_local,
+                                scratch.logits,
+                                self.gamma as u32,
+                                stream,
+                            )?;
+                        }
+                    }
+                } else {
+                    // BF16 shared head, or its NVFP4/MXFP8 drafter twin.
+                    debug_assert_eq!(h_local as usize, self.hidden_size);
+                    self.project_head(
+                        gpu,
+                        norm_noise_local,
+                        scratch.logits,
+                        self.gamma as u32,
+                        stream,
+                    )?;
+                }
+                if self.startup.diagnostics.block_dump {
+                    let n_logits_bytes = self.gamma * self.vocab_size * 2;
+                    let mut pre = vec![0u8; n_logits_bytes];
+                    if gpu.copy_d2h(scratch.logits, &mut pre).is_ok() {
+                        let _ = std::fs::write("/tmp/atlas_block_logits_pre.bin", &pre);
+                    }
+                }
+                // #102: grammar-mask rows 0/1 (anchor + draft 0 — both predict
+                // pos+1, the position the live matcher covers). In-place -inf;
+                // rows 2..γ-1 keep the boundary-truncation guard.
+                if let Some(mask) = grammar_bitmask.filter(|_| self.kernels.grammar_bitmask.0 != 0)
+                {
+                    let mask_k = self.kernels.grammar_bitmask;
+                    let words = ops::grammar_bitmask_words(self.vocab_size as u32);
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(mask.as_ptr() as *const u8, mask.len() * 4)
+                    };
+                    if bytes.len() < words * 4 {
+                        tracing::warn!(
+                            "DFlash grammar bitmask short ({} < {} words): skipping mask",
+                            mask.len(),
+                            words
+                        );
+                    } else {
+                        gpu.copy_h2d(&bytes[..words * 4], scratch.grammar_bitmask_dev)?;
+                        for row in 0..2usize.min(self.gamma) {
+                            ops::apply_grammar_bitmask(
+                                gpu,
+                                mask_k,
+                                scratch.logits.offset(row * self.vocab_size * bf16_local),
+                                scratch.grammar_bitmask_dev,
+                                self.vocab_size as u32,
+                                stream,
+                            )?;
+                        }
+                    }
+                }
+                self.argmax_block_logits(
+                    last_token,
+                    ban_depth,
+                    norm_noise_local,
+                    gpu,
+                    stream,
+                    scratch,
+                    markov_embed,
+                    markov_bias,
+                )?;
+            }
 
             // ── BLOCK-FORWARD PARITY DUMP (Friday 2026-06-11) ──────────────
             // Tests Ronald's theory: is the block-diffusion forward COMPUTING

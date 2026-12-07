@@ -131,7 +131,7 @@ pub fn qsa_prefill_attn_tc3(
 pub const QSC_BM: u32 = 16;
 pub const QSC_BN: u32 = if cfg!(atlas_hip) { 64 } else { 32 };
 
-fn qsa_score_rows_tc_smem(n_heads: u32, hd: u32) -> u32 {
+pub(crate) fn qsa_score_rows_tc_smem(n_heads: u32, hd: u32) -> u32 {
     let ldq = hd + 8;
     if cfg!(atlas_hip) {
         (QSC_BN + QSC_BM) * ldq * 2
@@ -140,7 +140,10 @@ fn qsa_score_rows_tc_smem(n_heads: u32, hd: u32) -> u32 {
     }
 }
 
-/// Whether the tensor-core scorer can serve this geometry (4 heads, hd%16==0).
+/// Whether the tensor-core scorer can serve this geometry.
+///
+/// One warp per indexer head, so exactly 4 heads (the block is 128 threads),
+/// and `hd` a multiple of the 16-wide MMA k-step.
 pub fn qsa_score_rows_tc_ok(n_heads: u32, hd: u32) -> bool {
     n_heads == 4 && hd.is_multiple_of(16) && qsa_score_rows_tc_smem(n_heads, hd) <= 96 * 1024
 }

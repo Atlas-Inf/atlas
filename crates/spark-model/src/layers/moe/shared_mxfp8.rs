@@ -106,6 +106,8 @@ pub(crate) struct Mxfp8SharedExpert {
     gate_up: Mxfp8Proj,
     /// `[hidden, inter]`.
     down: Mxfp8Proj,
+    /// Optional chunk-tiled decode copy of `down` (`ATLAS_QWEN4EXP_MXFP8_TILED=1`).
+    down_dec: Option<crate::weight_map::Mxfp8Weight>,
     /// The W8A8 prefill operands over the same bytes (gate/up, down).
     w8a8: Option<(MxW8a8, MxW8a8)>,
     /// Under EP (see the module docs).
@@ -172,9 +174,12 @@ impl Mxfp8SharedExpert {
         } else {
             None
         };
+        let down_dec = crate::weight_loader::qwen4_exp::mx8_common::tiled_decode_copy(gpu, &down)?
+            .map(|p| p.w);
         Ok(Self {
             gate_up,
             down,
+            down_dec,
             w8a8,
             side,
             split,
@@ -207,14 +212,15 @@ impl Mxfp8SharedExpert {
             h,
             stream,
         )?;
+        let down_w = self.down_dec.as_ref().unwrap_or(&self.down.w);
         for first in (0..rows).step_by(32) {
             let m = (rows - first).min(32) as u32;
             ops::mxfp8_gemv(
                 gpu,
-                self.k.rows[ops::mxfp8_tier(m)],
+                ops::mxfp8_kernel(gpu, down_w, &self.k.rows, m),
                 act.offset(first * i * 2),
-                self.down.w.data,
-                self.down.w.scales,
+                down_w.data,
+                down_w.scales,
                 out.offset(first * h * 2),
                 m,
                 h as u32,

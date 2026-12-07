@@ -213,7 +213,7 @@ fn gemv_rows(
 ) -> Result<()> {
     let Mxfp8Proj { w, n, k } = *proj;
     if kernels.tc[0].0 != 0 {
-        let tier = kernels.tc[super::mxfp8_tier(m as u32)];
+        let tier = super::mxfp8_kernel(gpu, &w, &kernels.tc, m as u32);
         return super::mxfp8_gemv(
             gpu, tier, act, w.data, w.scales, out, m as u32, n, k, n, stream,
         );

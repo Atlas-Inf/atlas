@@ -274,7 +274,7 @@ pub const DFLASH2_SELECTOR_THREADS: u32 = 512;
 /// Vocab slices per row of the fused selector: about one block per SM on
 /// GB10 over the `gamma` rows (six at gamma 8, the fastest on GLM-5.3's
 /// 154880-entry vocabulary, ennspark03 2026-10-11).
-fn dflash2_selector_splits(gamma: u32) -> u32 {
+pub fn dflash2_selector_splits(gamma: u32) -> u32 {
     (48 / gamma.max(1)).clamp(1, DFLASH2_SELECTOR_MAX_SPLITS as u32)
 }
 

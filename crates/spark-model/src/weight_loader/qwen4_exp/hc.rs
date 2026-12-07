@@ -20,7 +20,7 @@
 //! model's FINAL NORMALIZATION, which is why this checkpoint ships no
 //! `model.norm.weight`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use atlas_core::config::ModelConfig;
@@ -28,7 +28,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 use spark_runtime::weights::WeightStore;
 
-use crate::layers::qwen3_attention::{HcHeadWeights, HcLowRank, HcSiteWeights};
+use crate::layers::qwen3_attention::{HcFp8Pair, HcHeadWeights, HcLowRank, HcSiteWeights};
 use crate::weight_map::{dense, dense_keep_f32};
 
 /// Flips every `input_mix_weight_up` from the checkpoint's `[hc*H, rank]` to
@@ -60,15 +60,41 @@ pub(super) struct UpTranspose<'a> {
     /// Columns of the checkpoint layout, `rank`.
     cols: u32,
     seen: HashSet<u64>,
+    /// Optional block-scaled FP8 quantizers (`ATLAS_QWEN4EXP_HC_FP8=1`).
+    fp8_quant_down: KernelHandle,
+    fp8_quant_up: KernelHandle,
+    hidden: u32,
+    fp8_cache: HashMap<u64, (DevicePtr, DevicePtr)>,
 }
 
 impl<'a> UpTranspose<'a> {
     pub(super) fn new(gpu: &'a dyn GpuBackend, config: &ModelConfig) -> Result<Self> {
+        let hidden = config.hidden_size as u32;
         let rows = (config.hc_mult * config.hidden_size) as u32;
         let cols = config.hc_lowrank as u32;
         let staging = gpu
             .alloc(rows as usize * cols as usize * 2)
             .context("qwen4_exp mHC: up_w transpose staging buffer")?;
+        let fp8_on = std::env::var("ATLAS_QWEN4EXP_HC_FP8").as_deref() == Ok("1");
+        let (fp8_quant_down, fp8_quant_up) = if fp8_on && config.hc_mult == 4 {
+            let kd =
+                crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_quant_down_blk32_fp8");
+            let ku =
+                crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_quant_up_blk32x4_fp8");
+            if kd.0 != 0 && ku.0 != 0 {
+                tracing::info!(
+                    "qwen4_exp mHC: ATLAS_QWEN4EXP_HC_FP8=1 active (block-32/128 E4M3 FP16-MMA down_w + up_w)"
+                );
+                (kd, ku)
+            } else {
+                tracing::warn!(
+                    "qwen4_exp mHC: ATLAS_QWEN4EXP_HC_FP8=1 requested but block-FP8 quantizer kernels absent"
+                );
+                (KernelHandle(0), KernelHandle(0))
+            }
+        } else {
+            (KernelHandle(0), KernelHandle(0))
+        };
         Ok(Self {
             gpu,
             kernel: gpu.kernel("hyper_connection", "hc_transpose_bf16")?,
@@ -76,7 +102,93 @@ impl<'a> UpTranspose<'a> {
             rows,
             cols,
             seen: HashSet::new(),
+            fp8_quant_down,
+            fp8_quant_up,
+            hidden,
+            fp8_cache: HashMap::new(),
         })
+    }
+
+    fn quantize_fp8_down(&mut self, src: DevicePtr) -> Result<(DevicePtr, DevicePtr)> {
+        if let Some(&pair) = self.fp8_cache.get(&src.0) {
+            return Ok(pair);
+        }
+        let n_rows = self.cols; // rank
+        let n_cols = self.rows; // hc_mult * hidden
+        let n_blks = n_cols / 32;
+        let dst = self
+            .gpu
+            .alloc(n_rows as usize * n_cols as usize)
+            .context("qwen4_exp mHC FP8 down weight alloc")?;
+        let scale = self
+            .gpu
+            .alloc(n_rows as usize * n_blks as usize * 2)
+            .context("qwen4_exp mHC FP8 down scale alloc")?;
+        let stream = self.gpu.default_stream();
+        KernelLaunch::new(self.gpu, self.fp8_quant_down)
+            .grid([n_rows, n_blks, 1])
+            .block([32, 1, 1])
+            .arg_ptr(src)
+            .arg_ptr(dst)
+            .arg_ptr(scale)
+            .arg_u32(n_rows)
+            .arg_u32(n_cols)
+            .launch(stream)?;
+        self.gpu.synchronize(stream)?;
+        self.fp8_cache.insert(src.0, (dst, scale));
+        Ok((dst, scale))
+    }
+
+    fn quantize_fp8_up(&mut self, src: DevicePtr) -> Result<(DevicePtr, DevicePtr)> {
+        if let Some(&pair) = self.fp8_cache.get(&src.0) {
+            return Ok(pair);
+        }
+        let n_rows = self.cols; // rank
+        let n_cols = self.rows; // 4 * hidden
+        let h_blks = self.hidden / 32;
+        let dst = self
+            .gpu
+            .alloc(n_rows as usize * n_cols as usize)
+            .context("qwen4_exp mHC FP8 up weight alloc")?;
+        let scale = self
+            .gpu
+            .alloc(h_blks as usize * n_rows as usize * 4)
+            .context("qwen4_exp mHC FP8 up scale alloc")?;
+        let stream = self.gpu.default_stream();
+        KernelLaunch::new(self.gpu, self.fp8_quant_up)
+            .grid([n_rows, h_blks, 1])
+            .block([128, 1, 1])
+            .arg_ptr(src)
+            .arg_ptr(dst)
+            .arg_ptr(scale)
+            .arg_u32(n_rows)
+            .arg_u32(self.hidden)
+            .launch(stream)?;
+        self.gpu.synchronize(stream)?;
+        self.fp8_cache.insert(src.0, (dst, scale));
+        Ok((dst, scale))
+    }
+
+    fn quantize_site_fp8(
+        &mut self,
+        down_w: DevicePtr,
+        up_w: DevicePtr,
+    ) -> Result<Option<HcFp8Pair>> {
+        if self.fp8_quant_down.0 == 0
+            || self.fp8_quant_up.0 == 0
+            || !self.hidden.is_multiple_of(32)
+            || !self.rows.is_multiple_of(32)
+        {
+            return Ok(None);
+        }
+        let (dw, ds) = self.quantize_fp8_down(down_w)?;
+        let (uw, us) = self.quantize_fp8_up(up_w)?;
+        Ok(Some(HcFp8Pair {
+            down_w: dw,
+            down_scale: ds,
+            up_w: uw,
+            up_scale: us,
+        }))
     }
 
     /// Transpose `up_w` in place. Copy out to staging, transpose back over the
@@ -232,6 +344,7 @@ fn load_site(
                 DevicePtr::NULL,
             )
         };
+    let fp8 = tr.quantize_site_fp8(down_w, up_w)?;
     Ok(HcLowRank {
         norm_w,
         down_w,
@@ -242,6 +355,7 @@ fn load_site(
         up_fp8_w,
         up_fp8_scale,
         rank,
+        fp8,
     })
 }
 

@@ -32,6 +32,7 @@ mod draft_conf;
 pub mod dspine;
 pub mod dual;
 mod fp8_m32;
+mod hot_vocab;
 pub mod inkling;
 mod paged_attn_modules;
 pub mod product_policy;
@@ -733,6 +734,8 @@ pub struct BlockDiffusionDraftHead {
     /// DFlash2 selector scratch for the batched tail's per-sequence launches.
     /// NULL when the head has no candidate selector.
     pub batch_dflash2_selector_scratch: DevicePtr,
+    /// Last `gamma` layout written into `batch_dflash2_selector_scratch` (0 = clean).
+    pub batch_selector_gamma: std::sync::atomic::AtomicU32,
     /// The buffers of the last single-sequence DFlash2 selector launch
     /// (`tree_lattice`): what an exact tree verify builds its tree from.
     pub last_select: parking_lot::Mutex<Option<tree_lattice::LastSelect>>,

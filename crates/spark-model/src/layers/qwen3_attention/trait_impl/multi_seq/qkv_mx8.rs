@@ -41,15 +41,88 @@ impl Qwen3AttentionLayer {
         let _w8a8_qkv_reuse = (n > ops::MXFP8_PROJ_MAX_GEMV_ROWS
             && ops::qwen4exp_w8a8::wide_fast())
         .then(ops::qwen4exp_w8a8::begin_quant_reuse);
-        for (w, out) in [
-            (self.q_weight.as_ref(), q_scratch),
-            (self.k_weight.as_ref(), k_scratch),
-            (self.v_weight.as_ref(), v_scratch),
-        ] {
-            self.try_mx8(fwd, w, normed, out, n, true, stream)
-                .unwrap_or_else(|| anyhow::bail!("MXFP8 q_proj with a non-MXFP8 k/v_proj"))?;
+        let mut fused_qkv = false;
+        if n <= ops::MXFP8_PROJ_MAX_GEMV_ROWS
+            && let (Some(q_p), Some(k_p), Some(v_p), Some(rt)) = (
+                self.q_weight.as_ref().and_then(|w| w.as_mxfp8()),
+                self.k_weight.as_ref().and_then(|w| w.as_mxfp8()),
+                self.v_weight.as_ref().and_then(|w| w.as_mxfp8()),
+                self.mx8_rt.as_ref(),
+            )
+            && rt.kernels.tc[0].0 != 0
+        {
+            let resolve = |p: &crate::weight_map::Mxfp8Proj| -> crate::weight_map::Mxfp8Proj {
+                rt.decode_tiled
+                    .as_ref()
+                    .and_then(|pairs| pairs.iter().find(|(k, _)| *k == p.w.data).map(|(_, d)| *d))
+                    .unwrap_or(*p)
+            };
+            let (qd, kd, vd) = (resolve(q_p), resolve(k_p), resolve(v_p));
+            let nk = ops::native_kernels(fwd.gpu);
+            if qd.w.tiled == kd.w.tiled
+                && qd.w.tiled == vd.w.tiled
+                && qd.k == kd.k
+                && qd.k == vd.k
+                && nk.mx_multi.complete(qd.w.tiled)
+            {
+                let parts = [
+                    ops::MxPart::mx(&qd.w, q_scratch, qd.n as usize),
+                    ops::MxPart::mx(&kd.w, k_scratch, kd.n as usize),
+                    ops::MxPart::mx(&vd.w, v_scratch, vd.n as usize),
+                ];
+                ops::mx_multi_rows(
+                    fwd.gpu,
+                    &nk.mx_multi,
+                    qd.w.tiled,
+                    normed,
+                    &parts,
+                    n,
+                    qd.k as usize,
+                    stream,
+                )?;
+                fused_qkv = true;
+            }
+        }
+        if !fused_qkv {
+            for (w, out) in [
+                (self.q_weight.as_ref(), q_scratch),
+                (self.k_weight.as_ref(), k_scratch),
+                (self.v_weight.as_ref(), v_scratch),
+            ] {
+                self.try_mx8(fwd, w, normed, out, n, true, stream)
+                    .unwrap_or_else(|| anyhow::bail!("MXFP8 q_proj with a non-MXFP8 k/v_proj"))?;
+            }
         }
         drop(_w8a8_qkv_reuse);
+        let k_pack = if !self.q_lora_active()
+            && hd.is_multiple_of(8)
+            && q_proj_dim.is_multiple_of(8)
+            && (nkv * hd).is_multiple_of(8)
+            && (per_seq_qkv / bf16).is_multiple_of(8)
+            && q_scratch != qkv_buf
+            && k_scratch != qkv_buf
+        {
+            crate::layers::try_kernel(fwd.gpu, "qwen4_qkv_qsa_fast", "qkv_deinterleave_pack_rows")
+        } else {
+            spark_runtime::gpu::KernelHandle(0)
+        };
+        if k_pack.0 != 0 {
+            spark_runtime::kernel_args::KernelLaunch::new(fwd.gpu, k_pack)
+                .grid([n as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(q_scratch)
+                .arg_ptr(k_scratch)
+                .arg_ptr(v_scratch)
+                .arg_ptr(qkv_buf)
+                .arg_u32(nq)
+                .arg_u32(hd)
+                .arg_u32(q_proj_dim)
+                .arg_u32(nkv * hd)
+                .arg_u32((per_seq_qkv / bf16) as u32)
+                .arg_u32(u32::from(self.gated))
+                .launch(stream)?;
+            return Ok(true);
+        }
         if self.gated && !self.q_lora_active() {
             ops::deinterleave_qg(
                 fwd.gpu,
