@@ -322,7 +322,6 @@ pub(super) fn start_new_requests(
                 queue_first::first_chunk(
                     defer,
                     sched.levers.prefill_queue_first_chunk,
-                    model.is_ep(),
                     !prefilling.is_empty(),
                     req.has_image_pixels(),
                     req.num_beams() > 1,
