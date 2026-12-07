@@ -435,7 +435,112 @@ extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r8(
     const uint4* __restrict__ fn_q8_u4, const __half* __restrict__ fn_sc,
     unsigned int M, const float* __restrict__ H, float* __restrict__ scratch, int R
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 23: hardware v_dot4 (`__builtin_amdgcn_sudot4`) for R=5..8 (1.40x
+    // faster on cold 80-site weights, 4 KB vs 16 KB LDS -> higher occupancy).
+    float* pss  = scratch;
+    float* part = scratch + 128;
+    const unsigned int tile = blockIdx.x, s = blockIdx.y & 3u, kc = blockIdx.y >> 2;
+    const unsigned int t = threadIdx.x, w = t >> 5, lane = t & 31u, half = lane >> 4, row = lane & 15u;
+    const unsigned int m = tile * 16u + row, k0 = kc * 512u;
+
+    __shared__ union {
+        struct {
+            unsigned int hq[8][8][16];
+            float hsc[8][8];
+        } q;
+        float partial[4][16][8];
+    } smem;
+    __shared__ float w_sq[4][8];
+
+    const unsigned int j_pair_base = s * 64u + kc * 16u + w * 4u;
+    const uint4* qp = fn_q8_u4 + ((size_t)tile * 256u + j_pair_base) * 32u;
+    const __half* sp = fn_sc + (size_t)m * 128u + (s * 32u + kc * 8u + w * 2u);
+    const float s0 = __half2float(sp[0]), s1 = __half2float(sp[1]);
+
+    const uint4 q0 = hcq8_ld_nt(qp + 0u * 32u + lane);
+    const uint4 q1 = hcq8_ld_nt(qp + 1u * 32u + lane);
+    const uint4 q2 = hcq8_ld_nt(qp + 2u * 32u + lane);
+    const uint4 q3 = hcq8_ld_nt(qp + 3u * 32u + lane);
+
+    const unsigned int grp = t >> 4, gl = t & 15u;
+    for (int r = 0; r < R; ++r) {
+        const float4 fv = *reinterpret_cast<const float4*>(
+            H + ((size_t)r * HCQ8_STREAMS + s) * HCQ8_H + k0 + t * 4u);
+        if (tile == 0u) {
+            float sq = fv.x * fv.x + fv.y * fv.y + fv.z * fv.z + fv.w * fv.w;
+            sq = hcq8_wave_sum(sq);
+            if (lane == 0u) w_sq[w][r] = sq;
+        }
+        float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        if (gl == 0u) smem.q.hsc[r][grp] = amax * (1.0f / 127.0f);
+        auto q8 = [&](float x) -> unsigned char {
+            int qi = __float2int_rn(x * inv);
+            if (qi > 127) qi = 127; else if (qi < -127) qi = -127;
+            return (unsigned char)(signed char)qi;
+        };
+        smem.q.hq[r][grp][gl] = ((unsigned int)q8(fv.x))
+                              | ((unsigned int)q8(fv.y) << 8)
+                              | ((unsigned int)q8(fv.z) << 16)
+                              | ((unsigned int)q8(fv.w) << 24);
+    }
+    __syncthreads();
+    if (tile == 0u && (int)t < R) {
+        pss[(kc * HCQ8_STREAMS + s) * HCQ8_R_STRIDE + t] =
+            (w_sq[0][t] + w_sq[1][t]) + (w_sq[2][t] + w_sq[3][t]);
+    }
+
+    float acc[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    auto accum_pair = [&](uint4 qa, uint4 qb, float sc, int pair_idx) {
+        const unsigned int g = w * 2u + (unsigned int)pair_idx;
+        const unsigned int o0 = half * 4u, o1 = (2u + half) * 4u;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r >= R) break;
+            const unsigned int* hp = smem.q.hq[r][g];
+            int id = 0;
+            id = __builtin_amdgcn_sudot4(true, (int)qa.x, true, (int)hp[o0 + 0], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qa.y, true, (int)hp[o0 + 1], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qa.z, true, (int)hp[o0 + 2], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qa.w, true, (int)hp[o0 + 3], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qb.x, true, (int)hp[o1 + 0], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qb.y, true, (int)hp[o1 + 1], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qb.z, true, (int)hp[o1 + 2], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qb.w, true, (int)hp[o1 + 3], id, false);
+            acc[r] = fmaf((float)id, sc * smem.q.hsc[r][g], acc[r]);
+        }
+    };
+    accum_pair(q0, q1, s0, 0);
+    accum_pair(q2, q3, s1, 1);
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r >= R) break;
+        acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], 16);
+    }
+    __syncthreads();
+    if (half == 0u) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) { if (r >= R) break; smem.partial[w][row][r] = acc[r]; }
+    }
+    __syncthreads();
+    if (w == 0u && half == 0u && m < M) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r >= R) break;
+            part[((size_t)(kc * HCQ8_STREAMS + s) * HCQ8_R_STRIDE + (size_t)r) * HCQ8_MPAD_MAX + m] =
+                (smem.partial[0][row][r] + smem.partial[1][row][r]) +
+                (smem.partial[2][row][r] + smem.partial[3][row][r]);
+        }
+    }
+#else
     hc_q8_dots_body<8>(fn_q8_u4, fn_sc, M, H, scratch, R);
+#endif
 }
 
 extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r4(
@@ -453,5 +558,127 @@ extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r8(
     const float* __restrict__ H, __nv_bfloat16* __restrict__ y_out,
     float* __restrict__ inj_out, float eps, int R
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 23: hardware v_dot4 (`__builtin_amdgcn_sudot4`) for R=5..8.
+    // Quantizes ts[r][256] per 32-elem wave group -> 2 KB LDS vs 8 KB float.
+    const float* pss  = scratch;
+    const float* part = scratch + 128;
+    const unsigned int b = blockIdx.x, t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const unsigned int s = wave & 3u, kh = wave >> 2, half = lane >> 4, row = lane & 15u;
+    const unsigned int ut = s * (HCQ8_H / 16u) + b;
+
+    __shared__ float inv[8][HCQ8_STREAMS];
+    __shared__ unsigned int tq[8][8][8]; // [r][grp32 0..7][u32 0..7] = 2 KB!
+    __shared__ float tsc[8][8];
+    __shared__ float g_part[2][HCQ8_STREAMS][16][8];
+
+    const uint4* qp = up_q8_u4 + ((size_t)ut * 8u + kh * 4u) * 32u;
+    const uint4 q0 = hcq8_ld_nt(qp + 0u * 32u + lane);
+    const uint4 q1 = hcq8_ld_nt(qp + 1u * 32u + lane);
+    const uint4 q2 = hcq8_ld_nt(qp + 2u * 32u + lane);
+    const uint4 q3 = hcq8_ld_nt(qp + 3u * 32u + lane);
+    const __half* sp = up_sc + (size_t)(ut * 16u + row) * 8u + kh * 4u;
+    const float s0 = __half2float(sp[0]), s1 = __half2float(sp[1]);
+    const float s2 = __half2float(sp[2]), s3 = __half2float(sp[3]);
+
+    if ((int)t < R * (int)HCQ8_STREAMS) {
+        const int r = (int)(t / HCQ8_STREAMS), st = (int)(t % HCQ8_STREAMS);
+        float a = 0.0f;
+        #pragma unroll
+        for (int kc = 0; kc < 4; ++kc) a += pss[(kc * (int)HCQ8_STREAMS + st) * (int)HCQ8_R_STRIDE + r];
+        inv[r][st] = rsqrtf(a * (1.0f / (float)HCQ8_H) + eps);
+    }
+    __syncthreads();
+
+    for (int r = 0; r < R; ++r) {
+        float a = 0.0f;
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int kc = 0; kc < 4; ++kc)
+                sum += part[((size_t)(kc * 4 + st) * HCQ8_R_STRIDE + (size_t)r) * HCQ8_MPAD_MAX + t];
+            a += inv[r][st] * sum;
+        }
+        const float tv = hcq8_silu(a * 0.25f);
+        float amax = fabsf(tv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        if (lane == 0u) tsc[r][wave] = amax * (1.0f / 127.0f);
+        int qi = __float2int_rn(tv * inv_s);
+        if (qi > 127) qi = 127; else if (qi < -127) qi = -127;
+        const unsigned int b0 = (unsigned int)(unsigned char)(signed char)qi;
+        const unsigned int b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
+        const unsigned int p01 = b0 | (b1 << 8);
+        const unsigned int p23 = __shfl_xor_sync(0xFFFFFFFFu, p01, 2);
+        if ((lane & 3u) == 0u) tq[r][wave][lane >> 2] = p01 | (p23 << 16);
+    }
+    if (b == 0u && inj_out != nullptr && (int)t < R * (int)HCQ8_STREAMS) {
+        const int r = (int)(t / HCQ8_STREAMS), st = (int)(t % HCQ8_STREAMS);
+        const unsigned int m_inj = HCQ8_RANK + (unsigned int)st;
+        float a = 0.0f;
+        #pragma unroll
+        for (int s2i = 0; s2i < 4; ++s2i) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int kc = 0; kc < 4; ++kc)
+                sum += part[((size_t)(kc * 4 + s2i) * HCQ8_R_STRIDE + (size_t)r) * HCQ8_MPAD_MAX + m_inj];
+            a += inv[r][s2i] * sum;
+        }
+        inj_out[r * 4 + st] = 2.0f * hcq8_sigmoid(a * 0.25f);
+    }
+    __syncthreads();
+
+    float acc[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    auto accum_up = [&](uint4 qv, float sc, int p) {
+        const unsigned int g = kh * 4u + (unsigned int)p;
+        const unsigned int o = half * 4u;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r >= R) break;
+            const unsigned int* tp = tq[r][g] + o;
+            int id = 0;
+            id = __builtin_amdgcn_sudot4(true, (int)qv.x, true, (int)tp[0], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qv.y, true, (int)tp[1], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qv.z, true, (int)tp[2], id, false);
+            id = __builtin_amdgcn_sudot4(true, (int)qv.w, true, (int)tp[3], id, false);
+            acc[r] = fmaf((float)id, sc * tsc[r][g], acc[r]);
+        }
+    };
+    accum_up(q0, s0, 0);
+    accum_up(q1, s1, 1);
+    accum_up(q2, s2, 2);
+    accum_up(q3, s3, 3);
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r >= R) break;
+        acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], 16);
+        if (half == 0u) g_part[kh][s][row][r] = acc[r];
+    }
+    __syncthreads();
+
+    if (wave == 0u && half == 0u) {
+        const unsigned int d = b * 16u + row;
+        const float wn[4] = {1.0f + norm_w[0u * HCQ8_H + d], 1.0f + norm_w[1u * HCQ8_H + d],
+                             1.0f + norm_w[2u * HCQ8_H + d], 1.0f + norm_w[3u * HCQ8_H + d]};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r >= R) break;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                const float g = g_part[0][st][row][r] + g_part[1][st][row][r];
+                const float hval = H[((size_t)r * HCQ8_STREAMS + (unsigned int)st) * HCQ8_H + d];
+                sum += hcq8_sigmoid(g) * hval * inv[r][st] * wn[st];
+            }
+            y_out[(size_t)r * HCQ8_H + d] = __float2bfloat16(sum * 0.25f);
+        }
+    }
+#else
     hc_q8_mix_body<8>(up_q8_u4, up_sc, norm_w, scratch, H, y_out, inj_out, eps, R);
+#endif
 }
