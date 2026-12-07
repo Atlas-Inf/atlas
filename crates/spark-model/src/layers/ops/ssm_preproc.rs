@@ -335,9 +335,15 @@ pub fn dense_gemm_ba_gates_prefill(
     vheads_per_group: u32,
     stream: u64,
 ) -> Result<()> {
+    let (grid, block) =
+        if cfg!(atlas_hip) && m >= 32 && k.is_multiple_of(64) && n.is_multiple_of(16) {
+            ([div_ceil(n, 64), div_ceil(m, 32), 1], [128, 1, 1])
+        } else {
+            ([div_ceil(n, 4), m, 1], [256, 1, 1])
+        };
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 4), m, 1])
-        .block([256, 1, 1])
+        .grid(grid)
+        .block(block)
         .arg_ptr(input)
         .arg_ptr(ba_weight.weight)
         .arg_ptr(a_log)
