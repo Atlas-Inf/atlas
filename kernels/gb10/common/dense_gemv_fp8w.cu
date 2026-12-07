@@ -129,6 +129,22 @@ extern "C" __global__ void quantize_bf16_to_fp8(
 // GEMV: C[n] = sum_k A[k] * (B_fp8[n,k] * row_scale[n])
 //
 // Grid: (ceil(N / N_PER_BLOCK), 1, 1)   Block: (256, 1, 1)
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int fp8m1_u4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 fp8m1_ld_nt(const uint4* p) {
+    const fp8m1_u4 v = __builtin_nontemporal_load(reinterpret_cast<const fp8m1_u4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ float fp8m1_dot8(
+    float acc, unsigned int w0, unsigned int w1, unsigned int w2, unsigned int w3, uint4 a) {
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.x), "v"(w0));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.y), "v"(w1));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.z), "v"(w2));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.w), "v"(w3));
+    return acc;
+}
+#endif
+
 extern "C" __global__ void dense_gemv_fp8w(
     const __nv_bfloat16* __restrict__ A,          // [1, K]
     const unsigned char* __restrict__ B,           // [N, K] FP8 E4M3
@@ -143,6 +159,12 @@ extern "C" __global__ void dense_gemv_fp8w(
     const unsigned int lane = threadIdx.x % threads_per_out;
 
     const unsigned int n = blockIdx.x * N_PER_BLOCK + local_out;
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ unsigned short s_fp8_bf16[256];
+    s_fp8_bf16[threadIdx.x] =
+        __bfloat16_as_ushort(__float2bfloat16(scl_fp8((unsigned char)threadIdx.x)));
+    __syncthreads();
+#endif
     if (n >= N) return;
 
     // Load per-row scale once
@@ -154,6 +176,23 @@ extern "C" __global__ void dense_gemv_fp8w(
     const unsigned int K_VEC = K / VEC_SIZE;
     const uint4* B_vec = (const uint4*)(B + (unsigned long long)n * K);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 24 (gfx1151): 256-entry FP8->BF16 LUT + v_dot2_f32_bf16 + nontemporal B loads.
+    const uint4* Ap = (const uint4*)A;
+    for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
+        const uint4 bv = fp8m1_ld_nt(B_vec + kv);
+        const unsigned int w0 = (unsigned int)s_fp8_bf16[bv.x & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.x >> 8) & 0xFFu] << 16);
+        const unsigned int w1 = (unsigned int)s_fp8_bf16[(bv.x >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.x >> 24) & 0xFFu] << 16);
+        const unsigned int w2 = (unsigned int)s_fp8_bf16[bv.y & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.y >> 8) & 0xFFu] << 16);
+        const unsigned int w3 = (unsigned int)s_fp8_bf16[(bv.y >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.y >> 24) & 0xFFu] << 16);
+        const unsigned int w4 = (unsigned int)s_fp8_bf16[bv.z & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.z >> 8) & 0xFFu] << 16);
+        const unsigned int w5 = (unsigned int)s_fp8_bf16[(bv.z >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.z >> 24) & 0xFFu] << 16);
+        const unsigned int w6 = (unsigned int)s_fp8_bf16[bv.w & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.w >> 8) & 0xFFu] << 16);
+        const unsigned int w7 = (unsigned int)s_fp8_bf16[(bv.w >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.w >> 24) & 0xFFu] << 16);
+        acc = fp8m1_dot8(acc, w0, w1, w2, w3, Ap[kv * 2u]);
+        acc = fp8m1_dot8(acc, w4, w5, w6, w7, Ap[kv * 2u + 1u]);
+    }
+#else
     for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
         // Load 16 FP8 weights via uint4 (16 bytes)
         uint4 b_data = B_vec[kv];
@@ -243,6 +282,7 @@ extern "C" __global__ void dense_gemv_fp8w(
 #endif
         }
     }
+#endif
 
     // Apply per-row scale after full K accumulation (better precision)
     acc *= scale;

@@ -69,6 +69,22 @@ __device__ __forceinline__ void mac4(float& acc, unsigned int a32_lo, unsigned i
          + __bfloat162float(a2) * wf2 + __bfloat162float(a3) * wf3;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int fp8b2_u4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 fp8b2_ld_nt(const uint4* p) {
+    const fp8b2_u4 v = __builtin_nontemporal_load(reinterpret_cast<const fp8b2_u4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ float fp8b2_dot8(
+    float acc, unsigned int w0, unsigned int w1, unsigned int w2, unsigned int w3, uint4 a) {
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.x), "v"(w0));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.y), "v"(w1));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.z), "v"(w2));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.w), "v"(w3));
+    return acc;
+}
+#endif
+
 extern "C" __global__ void dense_gemv_fp8w_batch2(
     const __nv_bfloat16* __restrict__ A,    // [2, K] BF16
     const unsigned char* __restrict__ B,     // [N, K] FP8 E4M3
@@ -82,6 +98,12 @@ extern "C" __global__ void dense_gemv_fp8w_batch2(
     const unsigned int lane = threadIdx.x % threads_per_out;
 
     const unsigned int n = blockIdx.x * N_PER_BLOCK + local_out;
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ unsigned short s_fp8_bf16[256];
+    s_fp8_bf16[threadIdx.x] =
+        __bfloat16_as_ushort(__float2bfloat16(scl_fp8_b2((unsigned char)threadIdx.x)));
+    __syncthreads();
+#endif
     if (n >= N) return;
 
     const float scale = row_scale[n];
@@ -92,6 +114,29 @@ extern "C" __global__ void dense_gemv_fp8w_batch2(
     const __nv_bfloat16* A0 = A;                      // token 0 row
     const __nv_bfloat16* A1 = A + (unsigned long long)K; // token 1 row
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 24 (gfx1151): 256-entry FP8->BF16 LUT + v_dot2_f32_bf16 + nontemporal B
+    // loads (230 GB/s, 1.17x on cold 508 MB FP8 lm_head at C1 MTP K=2).
+    const uint4* A0v = (const uint4*)A0;
+    const uint4* A1v = (const uint4*)A1;
+    for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
+        const uint4 bv = fp8b2_ld_nt(B_vec + kv);
+        const unsigned int w0 = (unsigned int)s_fp8_bf16[bv.x & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.x >> 8) & 0xFFu] << 16);
+        const unsigned int w1 = (unsigned int)s_fp8_bf16[(bv.x >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.x >> 24) & 0xFFu] << 16);
+        const unsigned int w2 = (unsigned int)s_fp8_bf16[bv.y & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.y >> 8) & 0xFFu] << 16);
+        const unsigned int w3 = (unsigned int)s_fp8_bf16[(bv.y >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.y >> 24) & 0xFFu] << 16);
+        const unsigned int w4 = (unsigned int)s_fp8_bf16[bv.z & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.z >> 8) & 0xFFu] << 16);
+        const unsigned int w5 = (unsigned int)s_fp8_bf16[(bv.z >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.z >> 24) & 0xFFu] << 16);
+        const unsigned int w6 = (unsigned int)s_fp8_bf16[bv.w & 0xFFu]         | ((unsigned int)s_fp8_bf16[(bv.w >> 8) & 0xFFu] << 16);
+        const unsigned int w7 = (unsigned int)s_fp8_bf16[(bv.w >> 16) & 0xFFu] | ((unsigned int)s_fp8_bf16[(bv.w >> 24) & 0xFFu] << 16);
+        const uint4 a00 = A0v[kv * 2u], a01 = A0v[kv * 2u + 1u];
+        const uint4 a10 = A1v[kv * 2u], a11 = A1v[kv * 2u + 1u];
+        acc0 = fp8b2_dot8(acc0, w0, w1, w2, w3, a00);
+        acc0 = fp8b2_dot8(acc0, w4, w5, w6, w7, a01);
+        acc1 = fp8b2_dot8(acc1, w0, w1, w2, w3, a10);
+        acc1 = fp8b2_dot8(acc1, w4, w5, w6, w7, a11);
+    }
+#else
     for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
         uint4 b_data = B_vec[kv];
         const unsigned int b_raw[4] = {b_data.x, b_data.y, b_data.z, b_data.w};
@@ -123,6 +168,7 @@ extern "C" __global__ void dense_gemv_fp8w_batch2(
             mac4(acc1, a1_raw1[i * 2], a1_raw1[i * 2 + 1], w0, w1, w2, w3);
         }
     }
+#endif
 
     acc0 *= scale;
     acc1 *= scale;
