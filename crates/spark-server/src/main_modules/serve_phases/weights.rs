@@ -129,7 +129,8 @@ pub(crate) fn load_weight_store(
         !ling || use_fast_load(args),
         "Ling routed experts require the fast loader for demand paging"
     );
-    let store = if use_fast_load(args) {
+    let skip_mtp_flag = super::weight_sidecar::skip_mtp_overlay(skip_mtp(config, args), args)?;
+    let mut store = if use_fast_load(args) {
         #[cfg(unix)]
         {
             tracing::info!("Using fast weight loader (O_DIRECT + pipelined read/copy)");
@@ -175,7 +176,7 @@ pub(crate) fn load_weight_store(
                 );
             }
             loader.skip_activation_scales = skip_activation_scales(config);
-            loader.skip_mtp = skip_mtp(config, args);
+            loader.skip_mtp = skip_mtp_flag;
             loader.skip_layer_prefix = unused_mtp_prefix.clone();
             loader.skip_prefixes = dead_ns.clone();
             loader.pack_slab = slab_pack;
@@ -231,14 +232,13 @@ pub(crate) fn load_weight_store(
         }
         loader.peak_memory_multiplier = mult;
         loader.skip_activation_scales = skip_activation_scales(config);
-        loader.skip_mtp = skip_mtp(config, args);
+        loader.skip_mtp = skip_mtp_flag;
         loader.skip_layer_prefix = unused_mtp_prefix;
         loader.skip_prefixes = dead_ns;
         loader
             .load(model_dir, gpu, oom_reserve_bytes)
             .context("Failed to load model weights")?
     };
-    let mut store = store;
     super::weight_sidecar::absorb_weight_overlay(args, &mut store, gpu)?;
     tracing::info!("Loaded {} weight tensors", store.len());
     Ok(store)

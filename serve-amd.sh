@@ -46,6 +46,10 @@ case "$MODEL:${MODEL_NAME:-}" in
   *Qwen4-35B*|*qwen4-35b*|*Qwen4_35B*|*qwen4_35b*) IS_QWEN4_35B=1 ;;
 esac
 if [ "$IS_QWEN4_35B" = 1 ]; then
+  if [ -n "${MTP_DEPTH:-}" ]; then
+    export ATLAS_QWEN4EXP_MTP_DEPTH="${ATLAS_QWEN4EXP_MTP_DEPTH:-$MTP_DEPTH}"
+    NUM_DRAFTS="${NUM_DRAFTS:-$MTP_DEPTH}"
+  fi
   NUM_DRAFTS="${NUM_DRAFTS:-1}"
   # Optional SPEED=1 preset: FP8 lm_head + NVFP4 GDN decode (BF16 QSA kept for
   # full prefill) — BFCL ST-995 85.03 / 83.13 (run 47634113928), 70.5 code /
@@ -324,13 +328,15 @@ fi
 # (s212d, C8 ~33); it pays now that the rest of the step is faster.
 SSM_BATCH_ARGS=()
 case "$MODEL" in *27B*|*27b*) [ "${MAX_BATCH:-1}" -gt 1 ] && SSM_BATCH_ARGS=(--ssm-batched-recurrent) ;; esac
+OVERLAY_ARGS=()
+[ -n "${WEIGHT_OVERLAY:-}" ] && OVERLAY_ARGS=(--weight-overlay "$WEIGHT_OVERLAY")
 exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-8081}" \
   --max-seq-len "$MAX_SEQ_LEN" \
   --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
   --gpu-memory-utilization "$GPU_UTIL" \
   --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
-  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" \
+  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" "${OVERLAY_ARGS[@]}" \
   --ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL" \
   ${ALLOW_FALLBACKS[@]+"${ALLOW_FALLBACKS[@]}"} \
   "$@"

@@ -9,6 +9,25 @@ use std::path::Path;
 use super::{SafetensorsLoader, WeightLoader, WeightStore};
 use crate::gpu::GpuBackend;
 
+impl SafetensorsLoader {
+    /// Load a single `.safetensors` file directly (used by `--weight-overlay`
+    /// without creating temporary symlink directories, so overlays work
+    /// identically on Linux, macOS, and native Windows).
+    pub fn load_file(
+        &self,
+        file: &Path,
+        gpu: &dyn GpuBackend,
+        oom_reserve_bytes: usize,
+    ) -> Result<WeightStore> {
+        let skip_fn = |name: &str| self.should_skip_tensor(name);
+        let mut csf = super::nvfp4_csf::CsfAssembler::new();
+        let weight_map = load_single(file, gpu, oom_reserve_bytes, &skip_fn, &mut csf)?;
+        let deferred = HashMap::new();
+        csf.finish(|n| super::loaded_shape(&weight_map, &deferred, n))?;
+        Ok(WeightStore::from_map(weight_map))
+    }
+}
+
 impl WeightLoader for SafetensorsLoader {
     fn load(
         &self,
