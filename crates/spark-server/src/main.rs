@@ -85,6 +85,10 @@ pub type ModelBehavior = atlas_kernels::ModelBehavior;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // The GB10 auto-profile writes `ATLAS_*` defaults into the environment;
+    // it must run while the process is still single-threaded, so it happens
+    // strictly before the multi-thread runtime is built below.
+    let defaults_note = main_modules::serve_phases::qwen4_defaults::maybe_apply(&cli);
     if let Command::DisplayCarveout(args) = cli.command {
         tracing_subscriber::fmt().with_env_filter("info").init();
         return display_carveout::run(args);
@@ -92,10 +96,10 @@ fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(cli))
+        .block_on(run(cli, defaults_note))
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli, defaults_note: Option<String>) -> Result<()> {
     // Parse BEFORE subscriber install so the TUI gate can see `--no-tui`.
     // clap emits no tracing events, so plain-mode output is unchanged.
     let no_tui = match &cli.command {
@@ -119,10 +123,16 @@ async fn run(cli: Cli) -> Result<()> {
                     .unwrap_or_else(|_| "info".into()),
             )
             .init();
+        if let Some(note) = &defaults_note {
+            tracing::info!("{note}");
+        }
         None
     } else {
         let (progress_tx, progress_rx) = std::sync::mpsc::channel();
         tui::init::install_tty_subscriber(progress_tx);
+        if let Some(note) = &defaults_note {
+            tracing::info!("{note}");
+        }
         Some(progress_rx)
     };
 
