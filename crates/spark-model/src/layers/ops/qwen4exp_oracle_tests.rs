@@ -222,6 +222,7 @@ fn make_site(g: &dyn GpuBackend, rng: &mut Rng, inject: bool) -> Site {
             up_fp8_w: DevicePtr::NULL,
             up_fp8_scale: DevicePtr::NULL,
             rank: RANK,
+            fp8: None,
         },
         norm,
         down,

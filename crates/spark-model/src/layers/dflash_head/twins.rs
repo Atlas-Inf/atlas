@@ -103,6 +103,8 @@ pub struct DflashTwins {
     /// run on the main model's WMMA `w4a16_gemm_t_m128_f16a` (its 32-row twin at
     /// M <= 32) instead of `w4a16_gemv_batch16`. The kernel handle, or `None`.
     pub nvfp4_t: Option<spark_runtime::gpu::KernelHandle>,
+    /// Draft-only hot-vocab NVFP4 LM head (`ATLAS_DFLASH_HOT_VOCAB=<N>`).
+    pub lm_head_hot: Option<super::hot_vocab::HotVocabHead>,
     /// NVFP4 twin of the shared BF16 lm_head (`ATLAS_DFLASH_NVFP4_HEAD=1`),
     /// half the MXFP8 bytes, on the tensor-core tiers in 32-row pieces.
     /// Unlike a target NVFP4 head it is the drafter's own copy.

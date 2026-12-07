@@ -117,6 +117,7 @@ fn hc_mma_rows_are_invariant_and_accurate() {
         up_fp8_w: DevicePtr::NULL,
         up_fp8_scale: DevicePtr::NULL,
         rank: RANK,
+        fp8: None,
     };
     let nx = upload(g, &normed);
     let (solo, got) = (Outs::new(g), Outs::new(g));

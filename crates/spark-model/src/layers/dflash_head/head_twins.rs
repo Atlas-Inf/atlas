@@ -87,6 +87,9 @@ impl BlockDiffusionDraftHead {
             weight: self.lm_head_shared,
         };
         let (vocab, h) = (self.vocab_size, self.hidden_size);
+        if self.install_hot_vocab_head(gpu)? {
+            return Ok(());
+        }
         if env_on("ATLAS_DFLASH_NVFP4_HEAD") {
             let stream = gpu.default_stream();
             self.twins.lm_head_q4 = Some(crate::weight_map::quantize_to_nvfp4(

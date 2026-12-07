@@ -105,9 +105,7 @@ impl Qwen3AttentionLayer {
             return Ok(());
         };
         if crate::layers::qsa::staged_ingest() {
-            for i in 0..c.active {
-                qsa.stage_row(c.normed.offset(i * c.h * c.bf16), i, c.fwd.gpu, c.stream)?;
-            }
+            qsa.stage_rows_batch(c.normed, c.active, c.fwd.gpu, c.stream)?;
             return Ok(());
         }
         for i in 0..c.active {

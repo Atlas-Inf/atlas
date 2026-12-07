@@ -31,6 +31,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 
 use super::hyper_connection as sinkhorn;
 use super::hyper_connection_lowrank as lowrank;
+use super::hyper_connection_lowrank_mma::hc_mma_fp8_wide_rows;
 use super::hyper_connection_lowrank_split::{HC_V_ROWS_MAX, hc_pre_rows_wide, hc_pre_split};
 use super::qwen4exp_decode_fuse::{HcPostFold, hc_post_stage_fits};
 use crate::layers::qwen3_attention::{HcHeadWeights, HcSiteWeights, HcWeights};
@@ -156,6 +157,26 @@ pub fn hc_pre_site_rows(
     max_rows: u32,
     stream: u64,
 ) -> Result<()> {
+    if num_tokens > HC_V_ROWS_MAX
+        && num_tokens <= 64
+        && let Some(w) = &site.lowrank
+        && !w.inject_w.is_null()
+        && hc_mma_fp8_wide_rows(
+            gpu,
+            streams,
+            w,
+            y_out,
+            post_out,
+            scratch,
+            num_tokens,
+            hidden_size,
+            hc.hc_mult as u32,
+            norm_eps,
+            stream,
+        )?
+    {
+        return Ok(());
+    }
     if !(max_rows > 0 && site.lowrank.is_some() && num_tokens > max_rows && !scratch.is_null())
         || (super::qwen4exp_w8a8::wide_fast() && num_tokens > HC_V_ROWS_MAX)
     {
@@ -376,6 +397,25 @@ pub fn hc_head_site_rows(
     max_rows: u32,
     stream: u64,
 ) -> Result<()> {
+    if num_tokens > HC_V_ROWS_MAX
+        && num_tokens <= 64
+        && let Some(w) = &head.lowrank
+        && hc_mma_fp8_wide_rows(
+            gpu,
+            streams,
+            w,
+            y_out,
+            DevicePtr::NULL,
+            scratch,
+            num_tokens,
+            hidden_size,
+            hc.hc_mult as u32,
+            norm_eps,
+            stream,
+        )?
+    {
+        return Ok(());
+    }
     let chunk = if max_rows > 0
         && head.lowrank.is_some()
         && !scratch.is_null()

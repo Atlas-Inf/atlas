@@ -25,6 +25,9 @@ pub struct Mx8AttnRt {
     pub kernels: Mxfp8ProjKernels,
     pub scratch: Mxfp8Scratch,
     pub w8a8: Option<MxPrefill<4>>,
+    /// Optional chunk-tiled decode copies (`ATLAS_QWEN4EXP_MXFP8_TILED=1`),
+    /// keyed by the untiled `Mxfp8Weight::data` pointer.
+    pub decode_tiled: Option<[(DevicePtr, Mxfp8Proj); 4]>,
 }
 
 impl Qwen3AttentionLayer {
@@ -95,10 +98,20 @@ impl Qwen3AttentionLayer {
                     {
                         Ok(())
                     } else if exact {
+                        let dec_proj = rt
+                            .decode_tiled
+                            .as_ref()
+                            .and_then(|pairs| {
+                                pairs
+                                    .iter()
+                                    .find(|(k, _)| *k == proj.w.data)
+                                    .map(|(_, p)| p)
+                            })
+                            .unwrap_or(proj);
                         ops::mxfp8_proj_exact_rows(
                             ctx.gpu,
                             &rt.kernels,
-                            proj,
+                            dec_proj,
                             input,
                             out,
                             m,

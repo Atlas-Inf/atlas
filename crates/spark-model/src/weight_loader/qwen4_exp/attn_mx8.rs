@@ -130,6 +130,22 @@ pub(super) fn build(
         config.fp8_kv_calibration_tokens,
         config,
     )?;
+    let decode_tiled = if mx8_common::tiled_decode_enabled() {
+        let mut pairs = [(DevicePtr::NULL, projs[0]); 4];
+        let mut all_ok = true;
+        for (i, p) in projs.iter().enumerate() {
+            match mx8_common::tiled_decode_copy(gpu, p)? {
+                Some(tp) => pairs[i] = (p.w.data, tp),
+                None => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        all_ok.then_some(pairs)
+    } else {
+        None
+    };
     layer
         .set_mx8_projections(
             projs,
@@ -137,6 +153,7 @@ pub(super) fn build(
                 kernels: Mxfp8ProjKernels::resolve(gpu)?,
                 scratch,
                 w8a8: mx8_common::w8a8_prefill(gpu, projs.each_ref(), config)?,
+                decode_tiled,
             },
         )
         .with_context(|| format!("MXFP8 attention layer {layer_idx}"))?;

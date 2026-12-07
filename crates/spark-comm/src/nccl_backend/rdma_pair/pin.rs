@@ -10,6 +10,8 @@ use std::path::Path;
 /// ([`fastest_core`] of its affinity mask), unless `ATLAS_RDMA_PROXY_PIN=0`.
 /// Best effort: logs and runs on unpinned if the cores cannot be read or set.
 pub(super) fn pin_proxy() {
+    // Off-Linux the cfg'd call below compiles away, leaving `return` trailing.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::needless_return))]
     if std::env::var("ATLAS_RDMA_PROXY_PIN").as_deref() == Ok("0") {
         return;
     }

@@ -26,6 +26,9 @@ use crate::layers::ops::{self, Mxfp8Proj, Mxfp8ProjKernels, Mxfp8Scratch};
 pub struct Mx8Gdn {
     pub qkvz: Mxfp8Proj,
     pub out: Mxfp8Proj,
+    /// Optional chunk-tiled decode copies (`ATLAS_QWEN4EXP_MXFP8_TILED=1`).
+    pub qkvz_dec: Option<Mxfp8Proj>,
+    pub out_dec: Option<Mxfp8Proj>,
     pub kernels: Mxfp8ProjKernels,
     pub scratch: Mxfp8Scratch,
     pub w8a8: Option<MxPrefill<2>>,
@@ -73,7 +76,12 @@ impl Qwen3SsmLayer {
         prefill: bool,
         stream: u64,
     ) -> Result<()> {
-        Self::mx8_proj(mx8, &mx8.qkvz, ctx, act, dst, m, prefill, stream)
+        let proj = if !prefill {
+            mx8.qkvz_dec.as_ref().unwrap_or(&mx8.qkvz)
+        } else {
+            &mx8.qkvz
+        };
+        Self::mx8_proj(mx8, proj, ctx, act, dst, m, prefill, stream)
     }
 
     /// `dst[m, hidden] = act[m, value_dim] @ W_out^T`.
@@ -88,7 +96,12 @@ impl Qwen3SsmLayer {
         prefill: bool,
         stream: u64,
     ) -> Result<()> {
-        Self::mx8_proj(mx8, &mx8.out, ctx, act, dst, m, prefill, stream)
+        let proj = if !prefill {
+            mx8.out_dec.as_ref().unwrap_or(&mx8.out)
+        } else {
+            &mx8.out
+        };
+        Self::mx8_proj(mx8, proj, ctx, act, dst, m, prefill, stream)
     }
 
     /// A prefill pass takes the W8A8 GEMM where it is installed; everything

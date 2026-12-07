@@ -84,7 +84,7 @@ mod gdn_mx8;
 mod hc;
 pub mod mode;
 mod mtp;
-mod mx8_common;
+pub(crate) mod mx8_common;
 mod ple;
 mod probe;
 mod shared_mx8;

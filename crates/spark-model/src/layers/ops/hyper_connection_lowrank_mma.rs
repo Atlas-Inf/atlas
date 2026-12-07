@@ -134,6 +134,15 @@ pub(super) fn hc_mma_down_finish(
     hc_mma_launch(gpu, w, normed, low, y_out, inj_out, t, h, hc, stream)
 }
 
+/// `ATLAS_QWEN4EXP_HC_FP8=1` (read once, default off): per-row E4M3 mHC
+/// decode/verify (`qwen4exp_hc_fp8_mma.cu`).
+pub(crate) fn hc_fp8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(atlas_hip) && std::env::var("ATLAS_QWEN4EXP_HC_FP8").as_deref() == Ok("1")
+    })
+}
+
 /// [`hc_mma_down_finish`] without the switch (the GPU test's entry).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hc_mma_launch(
@@ -156,12 +165,52 @@ pub(super) fn hc_mma_launch(
         (1..=HC_MMA_MAX_T).contains(&num_tokens),
         "hc_mma_down_finish: {num_tokens} rows, the kernels take 1..={HC_MMA_MAX_T}"
     );
+    let rows = rank + if inj_out.is_null() { 0 } else { hc_mult };
+    if hc_fp8()
+        && let Some(fp8) = w.fp8
+    {
+        let k_down = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_down_fp8");
+        let k_fin = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_finish_fp8");
+        if k_down.0 != 0 && k_fin.0 != 0 {
+            KernelLaunch::new(gpu, k_down)
+                .grid([rows.div_ceil(16).div_ceil(DN_WM), DN_CL, 1])
+                .block([32 * DN_WM * DN_WK, 1, 1])
+                .arg_ptr(normed)
+                .arg_ptr(fp8.down_w)
+                .arg_ptr(fp8.down_scale)
+                .arg_ptr(if inj_out.is_null() {
+                    DevicePtr::NULL
+                } else {
+                    w.inject_w
+                })
+                .arg_ptr(low)
+                .arg_ptr(inj_out)
+                .arg_u32(hidden_size)
+                .arg_u32(hc_mult)
+                .arg_u32(rank)
+                .arg_u32(num_tokens)
+                .launch(stream)?;
+            KernelLaunch::new(gpu, k_fin)
+                .grid([hidden_size / FN_DW, 1, 1])
+                .block([128 * FN_WK, 1, 1])
+                .shared_mem(hc_mma_finish_smem(rank, num_tokens))
+                .arg_ptr(normed)
+                .arg_ptr(low)
+                .arg_ptr(fp8.up_w)
+                .arg_ptr(fp8.up_scale)
+                .arg_ptr(y_out)
+                .arg_u32(hidden_size)
+                .arg_u32(rank)
+                .arg_u32(num_tokens)
+                .launch(stream)?;
+            return Ok(true);
+        }
+    }
     let k_down = crate::layers::try_kernel(gpu, "qwen4exp_hc_mma", "hc_mma_down");
     let k_fin = crate::layers::try_kernel(gpu, "qwen4exp_hc_mma", "hc_mma_finish");
     if k_down.0 == 0 || k_fin.0 == 0 {
         return Ok(false);
     }
-    let rows = rank + if inj_out.is_null() { 0 } else { hc_mult };
     KernelLaunch::new(gpu, k_down)
         .grid([rows.div_ceil(16).div_ceil(DN_WM), DN_CL, 1])
         .block([32 * DN_WM * DN_WK, 1, 1])
@@ -186,6 +235,98 @@ pub(super) fn hc_mma_launch(
         .arg_ptr(normed)
         .arg_ptr(low)
         .arg_ptr(w.up_w)
+        .arg_ptr(y_out)
+        .arg_u32(hidden_size)
+        .arg_u32(rank)
+        .arg_u32(num_tokens)
+        .launch(stream)?;
+    Ok(true)
+}
+
+/// Wide-batch FP8 mHC collapse for `33..=64` rows (e.g. C8 verify at depth
+/// 5..7) in ONE single stage + down + finish pass, row-invariant with
+/// `hc_mma_down_fp8` / `hc_mma_finish_fp8`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hc_mma_fp8_wide_rows(
+    gpu: &dyn GpuBackend,
+    streams: DevicePtr,
+    w: &HcLowRank,
+    y_out: DevicePtr,
+    inj_out: DevicePtr,
+    scratch: DevicePtr,
+    num_tokens: u32,
+    hidden_size: u32,
+    hc_mult: u32,
+    norm_eps: f32,
+    stream: u64,
+) -> Result<bool> {
+    if !hc_mma() || !hc_fp8() || !(HC_MMA_MAX_T + 1..=64).contains(&num_tokens) || scratch.is_null()
+    {
+        return Ok(false);
+    }
+    let Some(fp8) = w.fp8 else {
+        return Ok(false);
+    };
+    let rank = w.rank as u32;
+    if !hc_mma_shape_fits(hidden_size, hc_mult, rank) {
+        return Ok(false);
+    }
+    let k_stage = crate::layers::try_kernel(gpu, "hyper_connection", "hc_pre_stage_vec");
+    let k_down = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_down_fp8_rows");
+    let k_fin = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_finish_fp8_rows");
+    if k_stage.0 == 0 || k_down.0 == 0 || k_fin.0 == 0 {
+        return Ok(false);
+    }
+    let hc_dim = (hc_mult * hidden_size) as usize;
+    let normed = scratch;
+    let low = scratch.offset(64 * hc_dim * 4);
+    let split = hc_stage_split(gpu, num_tokens, 8, 1);
+    KernelLaunch::new(gpu, k_stage)
+        .grid([num_tokens, split, 1])
+        .block([1024, 1, 1])
+        .arg_ptr(streams)
+        .arg_ptr(w.norm_w)
+        .arg_ptr(normed)
+        .arg_u32(hidden_size)
+        .arg_u32(hc_mult)
+        .arg_f32(norm_eps)
+        .launch(stream)?;
+    const ROWS_WM: u32 = 7;
+    const ROWS_DN_T: u32 = 96;
+    const ROWS_FN_T: u32 = 64;
+    let rows = rank + if inj_out.is_null() { 0 } else { hc_mult };
+    KernelLaunch::new(gpu, k_down)
+        .grid([
+            rows.div_ceil(16).div_ceil(ROWS_WM),
+            DN_CL,
+            num_tokens.div_ceil(ROWS_DN_T),
+        ])
+        .block([32 * ROWS_WM * DN_WK, 1, 1])
+        .arg_ptr(normed)
+        .arg_ptr(fp8.down_w)
+        .arg_ptr(fp8.down_scale)
+        .arg_ptr(if inj_out.is_null() {
+            DevicePtr::NULL
+        } else {
+            w.inject_w
+        })
+        .arg_ptr(low)
+        .arg_ptr(inj_out)
+        .arg_u32(hidden_size)
+        .arg_u32(hc_mult)
+        .arg_u32(rank)
+        .arg_u32(num_tokens)
+        .launch(stream)?;
+    let nt = num_tokens.min(ROWS_FN_T).div_ceil(8);
+    let mix_smem = 4 * nt * 8 * FN_DW * 4;
+    KernelLaunch::new(gpu, k_fin)
+        .grid([hidden_size / FN_DW, 1, num_tokens.div_ceil(ROWS_FN_T)])
+        .block([128 * FN_WK, 1, 1])
+        .shared_mem(mix_smem)
+        .arg_ptr(normed)
+        .arg_ptr(low)
+        .arg_ptr(fp8.up_w)
+        .arg_ptr(fp8.up_scale)
         .arg_ptr(y_out)
         .arg_u32(hidden_size)
         .arg_u32(rank)

@@ -62,7 +62,11 @@ impl Qwen3SsmLayer {
             {
                 return Ok(true);
             }
-            ops::mxfp8_proj_exact_rows(ctx.gpu, &mx8.kernels, p, input, output, rows, stream)?;
+            let dec_p = match proj {
+                GdnProj::Qkvz => mx8.qkvz_dec.as_ref().unwrap_or(p),
+                GdnProj::Out => mx8.out_dec.as_ref().unwrap_or(p),
+            };
+            ops::mxfp8_proj_exact_rows(ctx.gpu, &mx8.kernels, dec_p, input, output, rows, stream)?;
             return Ok(true);
         }
         // The exact batching lane, or the dense exact verify (`ATLAS_EXACT_VERIFY`).

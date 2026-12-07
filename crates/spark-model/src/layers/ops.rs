@@ -259,6 +259,8 @@ mod q4k_mmq;
 mod qsa;
 #[path = "ops/qsa_prefill_attn.rs"]
 mod qsa_prefill_attn;
+#[path = "ops/qsa_prefill_fast.rs"]
+mod qsa_prefill_fast;
 #[path = "ops/qsa_rows.rs"]
 mod qsa_rows;
 #[path = "ops/qsa_yarn.rs"]
@@ -443,6 +445,7 @@ pub use q2_0_mmq::*;
 pub use q4k_mmq::*;
 pub use qsa::*;
 pub use qsa_prefill_attn::*;
+pub use qsa_prefill_fast::*;
 pub use qsa_rows::*;
 pub use qsa_yarn::*;
 pub use quant_dispatch::*;

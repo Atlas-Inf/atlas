@@ -202,3 +202,57 @@ pub(super) fn w8a8_prefill<const N: usize>(
         e.context("MXFP8 W8A8 prefill install (ATLAS_QWEN4EXP_PREFILL_W8A8=0 loads without it)")
     })
 }
+
+/// `ATLAS_QWEN4EXP_MXFP8_TILED=1`: keep a chunk-tiled copy of each MXFP8
+/// projection for decode/verify (`mxfp8_gemv_tc{8,16,32}_tiled`, bit-identical
+/// to row-major `mxfp8_gemv_tc`) while prefill W8A8 keeps reading row-major.
+pub(crate) fn tiled_decode_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ops::mxfp8_decode_tc() && std::env::var("ATLAS_QWEN4EXP_MXFP8_TILED").as_deref() == Ok("1")
+    })
+}
+
+/// Build a chunk-tiled decode copy of `proj` when `ATLAS_QWEN4EXP_MXFP8_TILED=1`
+/// and the shape + `_tiled` kernels fit. Returns `Ok(None)` when disabled.
+pub(crate) fn tiled_decode_copy(
+    gpu: &dyn GpuBackend,
+    proj: &Mxfp8Proj,
+) -> Result<Option<Mxfp8Proj>> {
+    if !tiled_decode_enabled() {
+        return Ok(None);
+    }
+    let (n, k) = (proj.n as usize, proj.k as usize);
+    if !n.is_multiple_of(16) || !k.is_multiple_of(64) {
+        return Ok(None);
+    }
+    if crate::layers::try_kernel(gpu, "mxfp8_gemv", "mxfp8_gemv_tc8_tiled").0 == 0
+        || crate::layers::try_kernel(gpu, "mxfp8_gemv", "mxfp8_tile16").0 == 0
+    {
+        return Ok(None);
+    }
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "qwen4_exp MXFP8: ATLAS_QWEN4EXP_MXFP8_TILED=1 active (chunk-tiled decode twins)"
+        );
+    });
+    let stream = gpu.default_stream();
+    let mut copy = crate::weight_map::Mxfp8Weight::alloc(gpu, n, k)?;
+    let built = (|| -> Result<()> {
+        gpu.copy_d2d_async(proj.w.data, copy.data, n * k, stream)?;
+        gpu.copy_d2d_async(proj.w.scales, copy.scales, n * k / ops::MXFP8_BLOCK, stream)?;
+        gpu.synchronize(stream)?;
+        ops::mxfp8_tile_in_place(gpu, &mut copy, n, k, stream)
+    })();
+    if let Err(e) = built {
+        let _ = gpu.free(copy.data);
+        let _ = gpu.free(copy.scales);
+        return Err(e);
+    }
+    Ok(Some(Mxfp8Proj {
+        w: copy,
+        n: proj.n,
+        k: proj.k,
+    }))
+}

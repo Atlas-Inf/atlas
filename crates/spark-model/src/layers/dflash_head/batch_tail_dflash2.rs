@@ -11,6 +11,7 @@
 //! rank-split propose with the candidate swap (`ATLAS_GLM_DRAFT_TP_TOPK`)
 //! walks each sequence over every rank's lists in place of that launch.
 
+use super::parity_report;
 use anyhow::Result;
 use spark_runtime::gpu::DevicePtr;
 
@@ -23,6 +24,32 @@ impl BlockDiffusionDraftHead {
     pub(super) fn run_batched_dflash2_tail(
         &self,
         batch_size: u32,
+        last_tokens: &[u32],
+        has_end_ban: bool,
+        lists: Option<&super::rank_split::TopkSelect>,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let gamma =
+            u32::try_from(self.gamma).map_err(|_| anyhow::anyhow!("DFlash gamma exceeds u32"))?;
+        self.run_batched_dflash2_tail_with_norm(
+            batch_size,
+            gamma,
+            self.batch_norm,
+            last_tokens,
+            has_end_ban,
+            lists,
+            ctx,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_batched_dflash2_tail_with_norm(
+        &self,
+        batch_size: u32,
+        gamma: u32,
+        norm_in: DevicePtr,
         last_tokens: &[u32],
         has_end_ban: bool,
         lists: Option<&super::rank_split::TopkSelect>,
@@ -54,8 +81,6 @@ impl BlockDiffusionDraftHead {
             last_tokens.len(),
             batch_size
         );
-        let gamma =
-            u32::try_from(self.gamma).map_err(|_| anyhow::anyhow!("DFlash gamma exceeds u32"))?;
         let hidden = u32::try_from(self.hidden_size)
             .map_err(|_| anyhow::anyhow!("DFlash hidden width exceeds u32"))?;
         let vocab = u32::try_from(self.vocab_size)
@@ -97,7 +122,7 @@ impl BlockDiffusionDraftHead {
             for sequence in 0..batch_size as usize {
                 self.drafter_dense_gemm(
                     ctx.gpu,
-                    self.batch_norm.offset(sequence * seq_hidden_bytes),
+                    norm_in.offset(sequence * seq_hidden_bytes),
                     &selector.hidden_projection,
                     self.batch_dflash2_projected
                         .offset(sequence * seq_projected_bytes),
@@ -110,7 +135,7 @@ impl BlockDiffusionDraftHead {
         } else {
             self.drafter_dense_gemm(
                 ctx.gpu,
-                self.batch_norm,
+                norm_in,
                 &selector.hidden_projection,
                 self.batch_dflash2_projected,
                 total_rows,
@@ -120,14 +145,52 @@ impl BlockDiffusionDraftHead {
             )?;
         }
 
+        // Scratch layout (`df2_sel_scratch(scratch, gamma)`) places row tickets at
+        // an offset dependent on `gamma`. When `gamma` changes across steps, reset
+        // the scratch to zero so stale slice values from a wider `gamma` cannot
+        // corrupt the new `row_tickets` atomic counters.
+        let prev_gamma = self
+            .batch_selector_gamma
+            .swap(gamma, std::sync::atomic::Ordering::Relaxed);
+        if prev_gamma != 0 && prev_gamma != gamma {
+            ctx.gpu.memset_zero_async(
+                self.batch_dflash2_selector_scratch,
+                ops::dflash2_selector_scratch_bytes(self.gamma),
+                stream,
+            )?;
+        }
+
         // (b) Selector chain: one grid-wide launch (CTA = sequence) when
-        // the batched kernel resolved — job 596: 16 × 4.70 ms sequential
-        // launches on one SM each. The batched entry retains its per-CTA
-        // selector body; the single-sequence entry uses the grid-wide
-        // selector. Both read the same per-sequence anchors from
-        // `batch_markov_prev`. Confidence output or end-token bans require
-        // the per-sequence fallback below on CUDA. HIP keeps upstream's
-        // unmasked draft picks; its target verifier enforces min_tokens.
+        // the batched kernel resolved.
+        if self.startup.diagnostics.draft_conf
+            && lists.is_none()
+            && self.kernels.dflash2_candidate_selector_batched_conf.0 != 0
+            && (!has_end_ban || !ops::DFLASH2_SELECTOR_BANS_END_TOKENS)
+            && batch_size >= 2
+            && selector.top_k <= ops::DFLASH2_SELECTOR_MAX_TOP_K
+        {
+            let out_stride_words = (self.draft_record_bytes() / 4) as u32;
+            let conf_gamma = self.gamma as u32;
+            return spark_runtime::kernel_args::KernelLaunch::new(
+                ctx.gpu,
+                self.kernels.dflash2_candidate_selector_batched_conf,
+            )
+            .grid([batch_size, 1, 1])
+            .block([ops::DFLASH2_SELECTOR_THREADS, 1, 1])
+            .arg_ptr(self.batch_logits)
+            .arg_ptr(self.batch_dflash2_projected)
+            .arg_ptr(selector.predecessor_codebook.weight)
+            .arg_ptr(selector.successor_codebook.weight)
+            .arg_ptr(self.batch_tokens)
+            .arg_ptr(self.batch_markov_prev)
+            .arg_u32(gamma)
+            .arg_u32(out_stride_words)
+            .arg_u32(conf_gamma)
+            .arg_u32(vocab)
+            .arg_u32(rank)
+            .arg_u32(selector.top_k as u32)
+            .launch(stream);
+        }
         if self.kernels.dflash2_candidate_selector_batched.0 != 0
             && !self.startup.diagnostics.draft_conf
             && gamma as usize == self.gamma
@@ -201,6 +264,164 @@ impl BlockDiffusionDraftHead {
                 self.batch_dflash2_selector_scratch,
                 stream,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Compact active `(num_drafts + 1)` rows per sequence before the shared LM
+    /// head and DFlash2 candidate selector.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_compacted_dflash2_tail(
+        &self,
+        batch_rows: u32,
+        batch_size: u32,
+        num_drafts: usize,
+        last_tokens: &[u32],
+        has_end_ban: bool,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let eff_gamma = (num_drafts + 1).max(2).min(self.gamma);
+        let row_bytes = self.hidden_size * 2;
+        self.batched_final_norm(batch_rows, ctx, stream)?;
+        ctx.gpu.copy_d2d_2d_async(
+            self.batch_norm,
+            self.gamma * row_bytes,
+            self.batch_query_embed,
+            eff_gamma * row_bytes,
+            eff_gamma * row_bytes,
+            batch_size as usize,
+            stream,
+        )?;
+        if self.try_batched_hot_vocab_tail(
+            batch_size,
+            eff_gamma as u32,
+            self.batch_query_embed,
+            last_tokens,
+            has_end_ban,
+            ctx,
+            stream,
+        )? {
+            return Ok(());
+        }
+        self.batched_head_logits_from(
+            self.batch_query_embed,
+            batch_size * eff_gamma as u32,
+            ctx,
+            stream,
+        )?;
+        self.run_batched_dflash2_tail_with_norm(
+            batch_size,
+            eff_gamma as u32,
+            self.batch_query_embed,
+            last_tokens,
+            has_end_ban,
+            None,
+            ctx,
+            stream,
+        )
+    }
+    /// Batched DFlash2 fast tails ahead of the generic `else` arm in
+    /// `propose_batch_staged_dispatch`: the compacted `(num_drafts + 1)`-row
+    /// tail, then the hot-vocab tail. Returns `true` when either handled the
+    /// batch. Split out of `batch_propose.rs` for the 500-LoC cap.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_batched_dflash2_tails(
+        &self,
+        batch_rows: u32,
+        batch_size: u32,
+        n: usize,
+        num_drafts: usize,
+        last_tokens: &[u32],
+        has_end_ban: bool,
+        walked: bool,
+        has_grammar: bool,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        if self.candidate_selector.is_none() || walked || has_grammar {
+            return Ok(false);
+        }
+        if n >= 2 && !self.startup.native_batch_authoritative && (num_drafts + 1) < self.gamma {
+            self.run_compacted_dflash2_tail(
+                batch_rows,
+                batch_size,
+                num_drafts,
+                last_tokens,
+                has_end_ban,
+                ctx,
+                stream,
+            )?;
+            return Ok(true);
+        }
+        if self.twins.lm_head_hot.is_some() {
+            self.batched_final_norm(batch_rows, ctx, stream)?;
+            let gamma_u32 = u32::try_from(self.gamma)
+                .map_err(|_| anyhow::anyhow!("DFlash gamma exceeds u32"))?;
+            if !self.try_batched_hot_vocab_tail(
+                batch_size,
+                gamma_u32,
+                self.batch_norm,
+                last_tokens,
+                has_end_ban,
+                ctx,
+                stream,
+            )? {
+                self.batched_head_logits(batch_rows, ctx, stream)?;
+                self.run_batched_dflash2_tail(
+                    batch_size,
+                    last_tokens,
+                    has_end_ban,
+                    None,
+                    ctx,
+                    stream,
+                )?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `parity_hidden_oracle` check: strict bail in the native-authoritative
+    /// path, report-only elsewhere. Split out of `batch_propose.rs` for the
+    /// 500-LoC cap.
+    pub(super) fn check_bxgamma_backbone_parity(
+        &self,
+        expected: &[u8],
+        native_authoritative: bool,
+        n: usize,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        ctx.gpu.synchronize(stream)?;
+        let mut actual = vec![0u8; expected.len()];
+        ctx.gpu.copy_d2h(self.batch_query_embed, &mut actual)?;
+        if native_authoritative {
+            if actual != *expected {
+                let first = actual
+                    .chunks_exact(2)
+                    .zip(expected.chunks_exact(2))
+                    .position(|(lhs, rhs)| lhs != rhs)
+                    .unwrap_or(0);
+                let per_sequence = self.gamma * self.hidden_size;
+                let sequence = first / per_sequence;
+                let local = first % per_sequence;
+                anyhow::bail!(
+                    "DFlash Bxgamma backbone parity mismatch at sequence {sequence} BF16 element {local}"
+                );
+            }
+            tracing::info!("DFlash Bxgamma backbone parity PASS: batch={n}");
+        } else {
+            // M going γ → B·γ changes GEMM tiling and reduction order,
+            // so backbone bytes are a report, not a bail.
+            let (mismatched, max_abs_diff) = parity_report::bf16_diff(&actual, expected);
+            tracing::info!(
+                "DFlash Bxgamma backbone parity: batch={} mismatched={}/{} max_abs_diff={:.4e}",
+                n,
+                mismatched,
+                actual.len() / 2,
+                max_abs_diff
+            );
         }
         Ok(())
     }

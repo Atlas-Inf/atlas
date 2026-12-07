@@ -167,7 +167,11 @@ __device__ __forceinline__ void df2_sel_rank_merge(
 // ([warps, K]); the block merges those by rank.
 __device__ __noinline__ void df2_sel_slice_lists(
     const __nv_bfloat16* __restrict__ row_logits, unsigned int lo, unsigned int hi,
-    unsigned int id_base, float* out_v, unsigned int* out_i,
+    unsigned int id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_split, unsigned int tail_offset,
+#endif
+    float* out_v, unsigned int* out_i,
     float* s_v, unsigned int* s_i
 ) {
     const unsigned int tid = threadIdx.x;
@@ -182,7 +186,11 @@ __device__ __noinline__ void df2_sel_slice_lists(
     }
     for (unsigned int c = lo + tid; c < hi; c += blockDim.x) {
         const float v = __bfloat162float(row_logits[c]);
+#ifdef DF2_SEL_HOT_VOCAB
+        const unsigned int i = (hot_split != 0u && c >= hot_split) ? (c + tail_offset) : (id_base + c);
+#else
         const unsigned int i = id_base + c;
+#endif
         if (!df2_sel_before(v, i, vals[DF2_SEL_MAX_TOP_K - 1], ids[DF2_SEL_MAX_TOP_K - 1])) continue;
         vals[DF2_SEL_MAX_TOP_K - 1] = v;
         ids[DF2_SEL_MAX_TOP_K - 1] = i;
@@ -276,7 +284,11 @@ __device__ __forceinline__ void df2_sel_scan(
 // top) takes the register-list path instead; both are exact.
 __device__ __forceinline__ void df2_sel_slice(
     const __nv_bfloat16* __restrict__ row_logits, unsigned int lo, unsigned int hi,
-    unsigned int id_base, float* out_v, unsigned int* out_i, Df2SelShared& sh
+    unsigned int id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_split, unsigned int tail_offset,
+#endif
+    float* out_v, unsigned int* out_i, Df2SelShared& sh
 ) {
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid & 31;
@@ -285,7 +297,11 @@ __device__ __forceinline__ void df2_sel_slice(
     float bv = -INFINITY;
     unsigned int bi = 0xFFFFFFFFu;
     df2_sel_scan(row_logits, lo, hi, [&](unsigned int c, float v) {
+#ifdef DF2_SEL_HOT_VOCAB
+        const unsigned int i = (hot_split != 0u && c >= hot_split) ? (c + tail_offset) : (id_base + c);
+#else
         const unsigned int i = id_base + c;
+#endif
         if (df2_sel_before(v, i, bv, bi)) {
             bv = v;
             bi = i;
@@ -324,7 +340,11 @@ __device__ __forceinline__ void df2_sel_slice(
     const unsigned int ti = sh.tau_i;
     // Pass 2: every candidate that precedes or equals `tau` into the pool.
     df2_sel_scan(row_logits, lo, hi, [&](unsigned int c, float v) {
+#ifdef DF2_SEL_HOT_VOCAB
+        const unsigned int i = (hot_split != 0u && c >= hot_split) ? (c + tail_offset) : (id_base + c);
+#else
         const unsigned int i = id_base + c;
+#endif
         if (df2_sel_before(v, i, tv, ti) || (v == tv && i == ti)) {
             const unsigned int at = atomicAdd(&sh.count, 1u);
             if (at < DF2_SEL_POOL) {
@@ -338,7 +358,12 @@ __device__ __forceinline__ void df2_sel_slice(
     if (n <= DF2_SEL_POOL) {
         df2_sel_rank_merge(sh.v, sh.i, n, out_v, out_i);
     } else {
-        df2_sel_slice_lists(row_logits, lo, hi, id_base, out_v, out_i, sh.v, sh.i);
+        df2_sel_slice_lists(
+            row_logits, lo, hi, id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+            hot_split, tail_offset,
+#endif
+            out_v, out_i, sh.v, sh.i);
     }
 }
 
@@ -390,6 +415,9 @@ __device__ __forceinline__ Df2SelScratch df2_sel_scratch(unsigned int* scratch, 
 // other block.
 __device__ __forceinline__ bool df2_sel_row_topk(
     const __nv_bfloat16* __restrict__ row_logits, unsigned int columns, unsigned int id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_split, unsigned int tail_offset,
+#endif
     const Df2SelScratch& sc, float* row_v, unsigned int* row_i, Df2SelShared& sh
 ) {
     const unsigned int splits = gridDim.x;
@@ -400,7 +428,12 @@ __device__ __forceinline__ bool df2_sel_row_topk(
     const unsigned int hi = min(columns, lo + chunk);
     const unsigned long long rows_base = (unsigned long long)row * splits * DF2_SEL_MAX_TOP_K;
     const unsigned long long base = rows_base + blockIdx.x * DF2_SEL_MAX_TOP_K;
-    df2_sel_slice(row_logits, lo, hi, id_base, sc.cand_v + base, sc.cand_i + base, sh);
+    df2_sel_slice(
+        row_logits, lo, hi, id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+        hot_split, tail_offset,
+#endif
+        sc.cand_v + base, sc.cand_i + base, sh);
     if (!df2_sel_last(sc.row_ticket + row, splits, &sh.last)) return false;
     const unsigned int n = splits * DF2_SEL_MAX_TOP_K;
     for (unsigned int t = threadIdx.x; t < n; t += blockDim.x) {
@@ -681,6 +714,11 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
     const unsigned int* __restrict__ ban_depth,
     unsigned int gamma,
     unsigned int vocab_size,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_cols,
+    unsigned int hot_split,
+    unsigned int tail_offset,
+#endif
     unsigned int rank,
     unsigned int top_k,
     unsigned int end0,
@@ -696,11 +734,19 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
 
     const unsigned int row = blockIdx.y;
     const Df2SelScratch sc = df2_sel_scratch(scratch, gamma);
+#ifdef DF2_SEL_HOT_VOCAB
+    if (!df2_sel_row_topk(
+            logits + (unsigned long long)row * hot_cols, hot_cols, 0, hot_split, tail_offset, sc,
+            sc.merged_v + row * DF2_SEL_MAX_TOP_K, sc.merged_i + row * DF2_SEL_MAX_TOP_K, sh)) {
+        return;
+    }
+#else
     if (!df2_sel_row_topk(
             logits + (unsigned long long)row * vocab_size, vocab_size, 0, sc,
             sc.merged_v + row * DF2_SEL_MAX_TOP_K, sc.merged_i + row * DF2_SEL_MAX_TOP_K, sh)) {
         return;
     }
+#endif
     // The last row's block walks.
     if (!df2_sel_last(scratch, gamma, &sh.last)) return;
     const unsigned int banned_to = ban_depth ? *ban_depth : 0u;
@@ -737,7 +783,11 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_selector_topk(
     const Df2SelScratch sc = df2_sel_scratch(scratch, gamma);
     unsigned int* out_ids = reinterpret_cast<unsigned int*>(out_lists + gamma * DF2_SEL_MAX_TOP_K);
     df2_sel_row_topk(
-        logits + (unsigned long long)row * row_stride, columns, id_base, sc,
+        logits + (unsigned long long)row * row_stride, columns, id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+        0u, 0u,
+#endif
+        sc,
         out_lists + row * DF2_SEL_MAX_TOP_K, out_ids + row * DF2_SEL_MAX_TOP_K, sh);
 }
 
@@ -864,7 +914,7 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_selector_walk_ranks(
         vocab_size, rank, top_k, end0, end1, end2, end3);
 }
 
-#if !defined(DF2_SEL_CONF) && !defined(DF2_SEL_NO_BATCHED)
+#if !defined(DF2_SEL_NO_BATCHED)
 // Insert (v, idx) into a sorted-desc local list of length top_k.
 __device__ __forceinline__ void df2_batch_insert_topk(
     float* __restrict__ vals,
@@ -915,10 +965,8 @@ __device__ __forceinline__ void df2_batch_merge_topk(
     }
 }
 
-// Upstream per-sequence body for the batched entry: one 1024-thread CTA
-// owns every row of one sequence. Unlike the grid-wide single selector,
-// this path needs no cross-block ticket or scratch and supports neither
-// confidence output nor end-token banning (the Rust caller gates those).
+// Per-sequence body for the batched entry: one 1024-thread CTA owns every
+// row of one sequence. Vectorized 16-byte logit scan.
 __device__ __forceinline__ void df2_batch_selector_body(
     const __nv_bfloat16* __restrict__ logits,
     const __nv_bfloat16* __restrict__ projected_hidden,
@@ -943,9 +991,6 @@ __device__ __forceinline__ void df2_batch_selector_body(
     const unsigned int lane = tid % 32;
     const unsigned int warp_id = tid / 32;
 
-    // Host guarantees 1 <= top_k <= DF2_SEL_MAX_TOP_K and
-    // 1 <= rank <= DF2_SEL_MAX_RANK; guard anyway — a violated contract
-    // would otherwise write past the shared arrays.
     if (top_k > DF2_SEL_MAX_TOP_K || top_k == 0) return;
     if (rank > DF2_SEL_MAX_RANK || rank == 0) return;
 
@@ -954,14 +999,9 @@ __device__ __forceinline__ void df2_batch_selector_body(
     }
     __syncthreads();
 
-    // Iterate through all gamma rows.
-    // Row 0: anchor token (unary argmax).
-    // Rows 1..gamma-1: mask draft tokens conditioned on predecessor chain.
     for (unsigned int row = 0; row < gamma; row++) {
         const __nv_bfloat16* row_logits = logits + (unsigned long long)row * (unsigned long long)vocab_size;
 
-        // Phase 1: per-thread local top-k. All DF2_SEL_MAX_TOP_K slots are
-        // carried through the reductions; only the first top_k are meaningful.
         float local_v[DF2_SEL_MAX_TOP_K];
         unsigned int local_i[DF2_SEL_MAX_TOP_K];
         #pragma unroll
@@ -970,12 +1010,27 @@ __device__ __forceinline__ void df2_batch_selector_body(
             local_i[k] = 0xFFFFFFFFu;
         }
 
-        for (unsigned int i = tid; i < vocab_size; i += blockDim.x) {
-            float v = __bfloat162float(row_logits[i]);
-            df2_batch_insert_topk(local_v, local_i, v, i, top_k);
+        if ((reinterpret_cast<unsigned long long>(row_logits) & 15ull) == 0ull && (vocab_size & 7u) == 0u) {
+            const uint4* body = reinterpret_cast<const uint4*>(row_logits);
+            const unsigned int n8 = vocab_size >> 3;
+            for (unsigned int q = tid; q < n8; q += blockDim.x) {
+                const uint4 w = body[q];
+                const unsigned int words[4] = {w.x, w.y, w.z, w.w};
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const float v0 = __uint_as_float(words[k] << 16);
+                    const float v1 = __uint_as_float(words[k] & 0xFFFF0000u);
+                    df2_batch_insert_topk(local_v, local_i, v0, q * 8 + 2 * k, top_k);
+                    df2_batch_insert_topk(local_v, local_i, v1, q * 8 + 2 * k + 1, top_k);
+                }
+            }
+        } else {
+            for (unsigned int i = tid; i < vocab_size; i += blockDim.x) {
+                float v = __bfloat162float(row_logits[i]);
+                df2_batch_insert_topk(local_v, local_i, v, i, top_k);
+            }
         }
 
-        // Phase 2: warp-level top-k reduction (5 steps, all slots shuffled).
         #pragma unroll
         for (int offset = 16; offset > 0; offset /= 2) {
             float other_v[DF2_SEL_MAX_TOP_K];
@@ -995,7 +1050,6 @@ __device__ __forceinline__ void df2_batch_selector_body(
             }
         }
 
-        // Leader of each warp writes its list to shared memory.
         if (lane == 0) {
             #pragma unroll
             for (int k = 0; k < DF2_SEL_MAX_TOP_K; k++) {
@@ -1005,8 +1059,6 @@ __device__ __forceinline__ void df2_batch_selector_body(
         }
         __syncthreads();
 
-        // Phase 3: warp 0 reduces the 32 warp lists — lane w holds warp w's
-        // list (this is why the block must be exactly 1024 threads / 32 warps).
         if (warp_id == 0) {
             float warp0_v[DF2_SEL_MAX_TOP_K];
             unsigned int warp0_i[DF2_SEL_MAX_TOP_K];
@@ -1046,7 +1098,6 @@ __device__ __forceinline__ void df2_batch_selector_body(
         __syncthreads();
 
         if (row == 0) {
-            // Anchor row: top-1 unary argmax (first-index-wins by the order above).
             if (tid == 0) {
                 out_tokens[0] = s_final_i[0];
             }
@@ -1054,7 +1105,6 @@ __device__ __forceinline__ void df2_batch_selector_body(
             continue;
         }
 
-        // Mask row > 0: context vector over the full declared rank.
         if (tid < rank) {
             unsigned int prev = s_prev_token;
             if (prev >= vocab_size) prev = 0;
@@ -1064,7 +1114,6 @@ __device__ __forceinline__ void df2_batch_selector_body(
         }
         __syncthreads();
 
-        // Score candidates: one warp each, dot product over the full rank.
         if (warp_id < top_k) {
             unsigned int cand = s_final_i[warp_id];
             bool valid = cand < vocab_size && s_final_v[warp_id] > -INFINITY;
@@ -1078,13 +1127,15 @@ __device__ __forceinline__ void df2_batch_selector_body(
                 dot += __shfl_down_sync(0xffffffff, dot, offset);
             }
             if (lane == 0) {
+#ifdef DF2_SEL_EDGE
+                s_score[warp_id] = valid ? s_final_v[warp_id] + DF2_SEL_EDGE * dot : -INFINITY;
+#else
                 s_score[warp_id] = valid ? s_final_v[warp_id] + dot : -INFINITY;
+#endif
             }
         }
         __syncthreads();
 
-        // Pick the best-scoring candidate. Strict `>` in list order, so a
-        // score tie resolves to the earlier (higher-unary) candidate.
         if (tid == 0) {
             unsigned int best = s_final_i[0];
             float best_score = s_score[0];
@@ -1101,13 +1152,8 @@ __device__ __forceinline__ void df2_batch_selector_body(
     }
 }
 
-// Batched variant (job 596): one CTA per sequence. The serial-per-seq loop
-// launched this kernel grid (1,1,1) n times on one stream — 4.70 ms each,
-// ~75 ms/step at bs16 on ONE SM at a time. Per-sequence pointers are plain
-// base + seq*stride offsets of the contiguous [seq][gamma][width] staging
-// the batched tail already produces; `last_tokens` is the device array
-// (batch_markov_prev) the prologue already uploads.
-// Grid: (n_seqs, 1, 1)   Block: (1024, 1, 1) — same hard requirement.
+#ifndef DF2_SEL_CONF
+// Batched variant (job 596): one CTA per sequence.
 extern "C" __global__ void dflash2_candidate_selector_batched(
     const __nv_bfloat16* __restrict__ logits,
     const __nv_bfloat16* __restrict__ projected_hidden,
@@ -1134,4 +1180,136 @@ extern "C" __global__ void dflash2_candidate_selector_batched(
         top_k
     );
 }
-#endif // !DF2_SEL_CONF && !DF2_SEL_NO_BATCHED
+#else
+// Fast 512-thread batched confidence selector: uses the 2-pass uint4-vectorized
+// df2_sel_slice top-k scan (same exact total order as dflash2_candidate_selector_conf)
+// with one CTA per sequence and explicit out_stride_words / conf_gamma for
+// compacted eff_gamma <= record_gamma.
+// Grid: (n_seqs, 1, 1)   Block: (DF2_SEL_THREADS, 1, 1)
+extern "C" __global__ void dflash2_candidate_selector_batched_conf(
+    const __nv_bfloat16* __restrict__ logits,
+    const __nv_bfloat16* __restrict__ projected_hidden,
+    const __nv_bfloat16* __restrict__ pred_codebook,
+    const __nv_bfloat16* __restrict__ succ_codebook,
+    unsigned int* __restrict__ out_tokens,
+    const unsigned int* __restrict__ last_tokens,
+    unsigned int gamma,
+    unsigned int out_stride_words,
+    unsigned int conf_gamma,
+    unsigned int vocab_size,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_cols,
+    unsigned int hot_split,
+    unsigned int tail_offset,
+#endif
+    unsigned int rank,
+    unsigned int top_k
+) {
+    __shared__ Df2SelShared sh;
+    __shared__ float s_final_v[DF2_SEL_MAX_TOP_K];
+    __shared__ unsigned int s_final_i[DF2_SEL_MAX_TOP_K];
+    __shared__ float s_score[DF2_SEL_MAX_TOP_K];
+    __shared__ float s_context[DF2_SEL_MAX_RANK];
+    __shared__ unsigned int s_prev_token;
+
+    if (top_k > DF2_SEL_MAX_TOP_K || top_k == 0) return;
+    if (rank > DF2_SEL_MAX_RANK || rank == 0 || rank > blockDim.x) return;
+    if (blockDim.x != DF2_SEL_THREADS) return;
+
+    const unsigned int s = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp_id = tid >> 5;
+
+#ifdef DF2_SEL_HOT_VOCAB
+    const unsigned int stride_cols = hot_cols;
+#else
+    const unsigned int stride_cols = vocab_size;
+#endif
+    const __nv_bfloat16* seq_logits =
+        logits + (unsigned long long)s * (unsigned long long)gamma * (unsigned long long)stride_cols;
+    const __nv_bfloat16* seq_proj =
+        projected_hidden + (unsigned long long)s * (unsigned long long)gamma * (unsigned long long)rank;
+    unsigned int* seq_out = out_tokens + (unsigned long long)s * (unsigned long long)out_stride_words;
+
+    if (tid == 0) {
+        s_prev_token = last_tokens[s];
+    }
+    __syncthreads();
+
+    for (unsigned int row = 0; row < gamma; row++) {
+        const __nv_bfloat16* row_logits =
+            seq_logits + (unsigned long long)row * (unsigned long long)stride_cols;
+        df2_sel_slice(
+            row_logits, 0, stride_cols, 0,
+#ifdef DF2_SEL_HOT_VOCAB
+            hot_split, tail_offset,
+#endif
+            s_final_v, s_final_i, sh);
+        __syncthreads();
+
+        if (row == 0) {
+            if (tid == 0) {
+                seq_out[0] = s_final_i[0];
+                reinterpret_cast<float*>(seq_out)[conf_gamma] = 0.0f;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        if (tid < rank) {
+            unsigned int prev = s_prev_token;
+            if (prev >= vocab_size) prev = 0;
+            float pred_val =
+                __bfloat162float(pred_codebook[(unsigned long long)prev * (unsigned long long)rank + tid]);
+            float h_val =
+                __bfloat162float(seq_proj[(unsigned long long)row * (unsigned long long)rank + tid]);
+            s_context[tid] = pred_val * h_val;
+        }
+        __syncthreads();
+
+        if (warp_id < top_k) {
+            unsigned int cand = s_final_i[warp_id];
+            bool valid = cand < vocab_size && s_final_v[warp_id] > -INFINITY;
+            if (!valid) cand = 0;
+            float dot = 0.0f;
+            for (unsigned int r = lane; r < rank; r += 32) {
+                dot += s_context[r]
+                    * __bfloat162float(succ_codebook[(unsigned long long)cand * (unsigned long long)rank + r]);
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+            }
+            if (lane == 0) {
+#ifdef DF2_SEL_EDGE
+                s_score[warp_id] = valid ? s_final_v[warp_id] + DF2_SEL_EDGE * dot : -INFINITY;
+#else
+                s_score[warp_id] = valid ? s_final_v[warp_id] + dot : -INFINITY;
+#endif
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            unsigned int best = s_final_i[0];
+            float best_score = s_score[0];
+            for (unsigned int c = 1; c < top_k; c++) {
+                if (s_score[c] > best_score) {
+                    best_score = s_score[c];
+                    best = s_final_i[c];
+                }
+            }
+            seq_out[row] = best;
+            s_prev_token = best;
+            float mass = 0.0f;
+            for (unsigned int c = 0; c < top_k; c++) {
+                mass += expf(s_score[c] - best_score);
+            }
+            reinterpret_cast<float*>(seq_out)[conf_gamma + row] = -logf(mass);
+        }
+        __syncthreads();
+    }
+}
+#endif
+#endif // !DF2_SEL_NO_BATCHED

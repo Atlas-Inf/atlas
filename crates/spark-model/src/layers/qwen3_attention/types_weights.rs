@@ -167,6 +167,17 @@ pub struct CompressorWeights {
 /// Present instead of — never alongside — the Sinkhorn `hc_fn`/`hc_base`/
 /// `hc_scale` triple above. DeepSeek-V4 mixes the `hc_mult` streams with a
 /// Sinkhorn-normalized matrix; Qwen mixes them through a rank-`rank` pair.
+/// Per-row FP8 E4M3 copies of `down_w` and transposed `up_w`
+/// (`ATLAS_QWEN4EXP_HC_FP8=1`) for half-bandwidth mHC decode/verify.
+#[derive(Clone, Copy)]
+pub struct HcFp8Pair {
+    pub down_w: DevicePtr,
+    pub down_scale: DevicePtr,
+    pub up_w: DevicePtr,
+    pub up_scale: DevicePtr,
+}
+
+/// Low-rank hyper-connection weights for one site (or the model-level mixer).
 /// Both share the `[T, hc_mult, H]` highway and `hc_mult`, so the presence of
 /// this struct — not the model name — is what selects the kernel.
 ///
@@ -209,6 +220,8 @@ pub struct HcLowRank {
     pub up_fp8_scale: DevicePtr,
     /// `hc_lowrank` (320 on this checkpoint).
     pub rank: usize,
+    /// Optional per-row FP8 E4M3 copies (`ATLAS_QWEN4EXP_HC_FP8=1`).
+    pub fp8: Option<HcFp8Pair>,
 }
 
 /// Per-block Manifold-Constrained Hyper-Connection (mHC) parameters for one

@@ -165,6 +165,55 @@ impl QsaIndexer {
         )
     }
 
+    /// Batched graph half of staged decode ingest for `count` contiguous rows
+    /// `0..count` (`normed` `[count, hidden]` BF16): single-launch row-invariant
+    /// BF16 tensor-core projection into `staged_key(0..count)` when
+    /// `qwen4_qkv_qsa_fast::qsa_stage_keys_rows` is present and `key_only` is
+    /// active, falling back cleanly to per-row `stage_row` otherwise.
+    pub fn stage_rows_batch(
+        &self,
+        normed: DevicePtr,
+        count: usize,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            count <= self.max_staged_rows(),
+            "QSA staged ingest batch: {count} rows past the {} staging rows",
+            self.max_staged_rows()
+        );
+        let k_batch = if self.hd.is_multiple_of(16)
+            && self.hidden.is_multiple_of(128)
+            && std::env::var("ATLAS_QWEN4EXP_QSA_STAGE_BATCH").as_deref() != Ok("0")
+            && self.key_only(gpu, stream)?
+        {
+            crate::layers::try_kernel(gpu, "qwen4_qkv_qsa_fast", "qsa_stage_keys_rows")
+        } else {
+            spark_runtime::gpu::KernelHandle(0)
+        };
+        if k_batch.0 != 0 {
+            return spark_runtime::kernel_args::KernelLaunch::new(gpu, k_batch)
+                .grid([self.hd / 16, (count as u32).div_ceil(8), 1])
+                .block([256, 1, 1])
+                .arg_ptr(normed)
+                .arg_ptr(self.key_proj_w())
+                .arg_ptr(self.staged_key(0))
+                .arg_u32(count as u32)
+                .arg_u32(self.hd)
+                .arg_u32(self.hidden)
+                .arg_u32(self.qk_width() as u32)
+                .launch(stream)
+                .context("QSA batched key projection (staged decode)");
+        }
+        for i in 0..count {
+            self.stage_row(normed.offset(i * self.hidden as usize * 2), i, gpu, stream)?;
+        }
+        Ok(())
+    }
+
     /// The host half: staging row `row` becomes the raw key at `pos`, as
     /// `decode_select`'s ingest leaves it. Inert positions only -- an active
     /// row selects, which no staged step does.

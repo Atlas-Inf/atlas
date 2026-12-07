@@ -127,21 +127,44 @@ impl QsaIndexer {
             && self.k_score_rows_tc_k.0 != 0
             && ops::qsa_score_rows_tc_ok(self.n_heads, self.hd);
         if score_tc {
-            ops::qsa_score_rows_tc(
-                gpu,
-                self.k_score_rows_tc_k,
-                qpost,
-                st.block_keys,
-                scores,
-                rows as u32,
-                n_blocks_max as u32,
-                first_pos as u32,
-                stride as u32,
-                self.ratio,
-                self.n_heads,
-                self.hd,
-                stream,
-            )?;
+            let k_fast = if ops::qsa_prefill_fast_enabled() && self.hd.is_power_of_two() {
+                crate::layers::try_kernel(gpu, "qsa_prefill_fast", "qsa_score_rows_tc_fast")
+            } else {
+                spark_runtime::gpu::KernelHandle(0)
+            };
+            if k_fast.0 != 0 {
+                ops::qsa_score_rows_tc_fast(
+                    gpu,
+                    k_fast,
+                    qpost,
+                    st.block_keys,
+                    scores,
+                    rows as u32,
+                    n_blocks_max as u32,
+                    first_pos as u32,
+                    stride as u32,
+                    self.ratio,
+                    self.n_heads,
+                    self.hd,
+                    stream,
+                )?;
+            } else {
+                ops::qsa_score_rows_tc(
+                    gpu,
+                    self.k_score_rows_tc_k,
+                    qpost,
+                    st.block_keys,
+                    scores,
+                    rows as u32,
+                    n_blocks_max as u32,
+                    first_pos as u32,
+                    stride as u32,
+                    self.ratio,
+                    self.n_heads,
+                    self.hd,
+                    stream,
+                )?;
+            }
         }
         let score_gemm = !score_tc
             && matches!(
@@ -219,18 +242,38 @@ impl QsaIndexer {
         //       and the largest single item in it.
         let host_select = !ops::qsa_topk_rows_ok(topk as u32);
         if !host_select {
-            ops::qsa_topk_rows(
-                gpu,
-                self.k_topk_rows_k,
-                scores,
-                lists,
-                rows as u32,
-                first_pos as u32,
-                stride as u32,
-                self.ratio,
-                topk as u32,
-                stream,
-            )?;
+            let k_radix = if ops::qsa_prefill_fast_enabled() && topk <= 512 {
+                crate::layers::try_kernel(gpu, "qsa_prefill_fast", "qsa_topk_rows_radix")
+            } else {
+                spark_runtime::gpu::KernelHandle(0)
+            };
+            if k_radix.0 != 0 {
+                ops::qsa_topk_rows_radix(
+                    gpu,
+                    k_radix,
+                    scores,
+                    lists,
+                    rows as u32,
+                    first_pos as u32,
+                    stride as u32,
+                    self.ratio,
+                    topk as u32,
+                    stream,
+                )?;
+            } else {
+                ops::qsa_topk_rows(
+                    gpu,
+                    self.k_topk_rows_k,
+                    scores,
+                    lists,
+                    rows as u32,
+                    first_pos as u32,
+                    stride as u32,
+                    self.ratio,
+                    topk as u32,
+                    stream,
+                )?;
+            }
         }
         // ── ATLAS_QSA_UNION_DIAG: how much do neighbouring rows agree? ──
         // Decides whether an EXACT block-sparse tensor-core attention is

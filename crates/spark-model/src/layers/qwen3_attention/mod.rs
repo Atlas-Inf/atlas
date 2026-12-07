@@ -71,8 +71,8 @@ pub(crate) use trait_impl::{
 pub(crate) use types::HeadGateActivation;
 pub use types_layer::Qwen3AttentionLayer;
 pub use types_weights::{
-    CompressorWeights, GlmIndexerWeights, HcHeadWeights, HcLowRank, HcSiteWeights, HcWeights,
-    MlaWeights,
+    CompressorWeights, GlmIndexerWeights, HcFp8Pair, HcHeadWeights, HcLowRank, HcSiteWeights,
+    HcWeights, MlaWeights,
 };
 
 /// `ATLAS_GLM_MLA_MULTI_SEQ=1`: GLM MLA layers decode a batch of sequences
