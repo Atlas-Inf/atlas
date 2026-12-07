@@ -32,7 +32,7 @@ impl Qwen3AttentionLayer {
     /// One HC pre site of the prefill (GLM's own prefill mix, else the
     /// generic site). Returns whether `norm` (GLM only) was written too.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn hc_pre_prefill_site(
+    pub(crate) fn hc_pre_prefill_site(
         &self,
         site: &HcSiteWeights,
         hc: &HcWeights,
@@ -71,7 +71,7 @@ impl Qwen3AttentionLayer {
 
     /// `ATLAS_GLM_HC_PREFILL_FUSE2`: the GLM vanilla block input norm
     /// (`weight` into `out`) for a pre site's finalizer to write.
-    pub(super) fn hc_prefill_norm(
+    pub(crate) fn hc_prefill_norm(
         &self,
         weight: &crate::weight_map::DenseWeight,
         out: DevicePtr,
@@ -213,7 +213,7 @@ impl Qwen3AttentionLayer {
     }
 
     /// GLM's last-layer highway contraction into `hidden`.
-    pub(super) fn hc_contract_prefill(
+    pub(crate) fn hc_contract_prefill(
         &self,
         hc_streams: DevicePtr,
         hidden: DevicePtr,

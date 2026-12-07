@@ -32,6 +32,7 @@ mod init_glm;
 mod init_independent;
 mod init_kernel_dispatch;
 mod kernel_requirements;
+pub(crate) mod last_layer_crop;
 pub(crate) mod mla_native;
 pub(crate) mod mx8;
 mod op_dump;
