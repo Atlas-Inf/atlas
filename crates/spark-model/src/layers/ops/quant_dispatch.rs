@@ -143,13 +143,17 @@ pub fn w4a16_gemv(
         .launch(stream)
 }
 
+/// Output columns per 256-thread CTA for `w4a16_gemv_batch{2..32}`:
+/// 16 on `strix-hip` (8 wave32s × 2 outputs), 4 on CUDA.
+const W4A16_BATCH_COLS: u32 = if cfg!(atlas_hip) { 16 } else { 4 };
+
 /// W4A16 double-GEMV (M=2): reads weights once, computes 2 outputs.
 ///
 /// A: [2, K] BF16 contiguous, B: NVFP4 packed, C: [2, N] BF16 contiguous.
 /// Same weight bandwidth as single GEMV — eliminates GEMM M=2 tile waste.
 ///
 /// Kernel: `w4a16_gemv_batch2(A, B_packed, B_scale, scale2, C, N, K)`
-/// Grid: (ceil(N/4), 1, 1)  Block: (256, 1, 1)
+/// Grid: (ceil(N/W4A16_BATCH_COLS), 1, 1)  Block: (256, 1, 1)
 pub fn w4a16_gemv_batch2(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
@@ -164,7 +168,7 @@ pub fn w4a16_gemv_batch2(
         return Ok(());
     }
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 4), 1, 1])
+        .grid([div_ceil(n, W4A16_BATCH_COLS), 1, 1])
         .block([256, 1, 1])
         .arg_ptr(input)
         .arg_ptr(weight.weight)
@@ -182,7 +186,7 @@ pub fn w4a16_gemv_batch2(
 /// For K=3 speculative verification.
 ///
 /// Kernel: `w4a16_gemv_batch3(A, B_packed, B_scale, scale2, C, N, K)`
-/// Grid: (ceil(N/4), 1, 1)  Block: (256, 1, 1)
+/// Grid: (ceil(N/W4A16_BATCH_COLS), 1, 1)  Block: (256, 1, 1)
 pub fn w4a16_gemv_batch3(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
@@ -197,7 +201,7 @@ pub fn w4a16_gemv_batch3(
         return Ok(());
     }
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 4), 1, 1])
+        .grid([div_ceil(n, W4A16_BATCH_COLS), 1, 1])
         .block([256, 1, 1])
         .arg_ptr(input)
         .arg_ptr(weight.weight)
@@ -310,7 +314,7 @@ pub fn w4a16_gemv_batchm(
     let (grid, block) = if tc {
         (div_ceil(n, 16), 256)
     } else {
-        (div_ceil(n, 4), 256)
+        (div_ceil(n, W4A16_BATCH_COLS), 256)
     };
     KernelLaunch::new(gpu, kernel)
         .grid([grid, 1, 1])
@@ -463,7 +467,7 @@ pub fn w4a16_gemv_batchm_os(
 ) -> Result<()> {
     debug_assert!(m <= 8, "w4a16_gemv_batchm_os caps at M=8 (m={m})");
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 4), 1, 1])
+        .grid([div_ceil(n, W4A16_BATCH_COLS), 1, 1])
         .block([256, 1, 1])
         .arg_ptr(input)
         .arg_ptr(weight.weight)

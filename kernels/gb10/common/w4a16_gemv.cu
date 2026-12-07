@@ -554,6 +554,95 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
     unsigned int K,
     unsigned int C_stride
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 19 (gfx1151): 1-phase, 0-barrier, 2-output-per-wave32 (`n2`) path.
+    // 256 threads = 8 wave32s x 2 outputs = 16 outputs/CTA (grid = ceil(N/16)).
+    // Eliminates the 2-phase s_vl[MAX_M][4][64] (8 KB) LDS staging + double
+    // barrier reduction, halves A reads by sharing A[0..M-1] registers across
+    // (n0, n1), and feeds hardware `v_dot2_f32_bf16` from 2 KB LDS LUTs.
+    // Measured 1.68-2.12x faster on 30-layer GDN (M=2/4/8) with 0 bit diffs.
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int n0 = blockIdx.x * 16u + warp * 2u;
+    const unsigned int n1 = n0 + 1u;
+
+    __shared__ unsigned int s_lut2[256];
+    __shared__ float s_fp8[256];
+    {
+        unsigned int v = threadIdx.x;
+        unsigned short lob = (unsigned short)(__float_as_uint(E2M1_LUT[v & 0xFu]) >> 16);
+        unsigned short hib = (unsigned short)(__float_as_uint(E2M1_LUT[v >> 4]) >> 16);
+        s_lut2[v] = ((unsigned int)hib << 16) | lob;
+        s_fp8[v] = scl_fp8((unsigned char)v) * scale2;
+    }
+    __syncthreads();
+
+    if (n0 >= N) return;
+    const bool has1 = (n1 < N);
+
+    const unsigned int half_K = K >> 1;
+    const unsigned int K16 = K >> 4;
+
+    float acc0[MAX_M], acc1[MAX_M];
+    #pragma unroll
+    for (int t = 0; t < MAX_M; t++) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    const unsigned char* bp0 = B_packed + (unsigned long long)n0 * half_K;
+    const unsigned char* bs0 = B_scale  + (unsigned long long)n0 * K16;
+    const unsigned char* bp1 = has1 ? (B_packed + (unsigned long long)n1 * half_K) : bp0;
+    const unsigned char* bs1 = has1 ? (B_scale  + (unsigned long long)n1 * K16) : bs0;
+
+    for (unsigned int kk = lane; kk < K16; kk += 32u) {
+        const unsigned long long pk0 = *(const unsigned long long*)(bp0 + kk * 8u);
+        const float sc0 = s_fp8[bs0[kk]];
+        const unsigned long long pk1 = *(const unsigned long long*)(bp1 + kk * 8u);
+        const float sc1 = s_fp8[bs1[kk]];
+
+        unsigned int w0[8], w1[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) {
+            w0[b] = s_lut2[(unsigned char)(pk0 >> (b * 8))];
+            w1[b] = s_lut2[(unsigned char)(pk1 >> (b * 8))];
+        }
+        #pragma unroll
+        for (int t = 0; t < MAX_M; t++) {
+            if ((unsigned int)t >= M) continue;
+            const uint4* Ap = (const uint4*)(A + (unsigned long long)t * K);
+            const uint4 a_lo = Ap[kk * 2u];
+            const uint4 a_hi = Ap[kk * 2u + 1u];
+            const unsigned int ar[8] = {a_lo.x, a_lo.y, a_lo.z, a_lo.w,
+                                        a_hi.x, a_hi.y, a_hi.z, a_hi.w};
+            float p0 = 0.0f, p1 = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 8; b++) {
+                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
+                             : "+v"(p0) : "v"(ar[b]), "v"(w0[b]));
+                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
+                             : "+v"(p1) : "v"(ar[b]), "v"(w1[b]));
+            }
+            acc0[t] = fmaf(sc0, p0, acc0[t]);
+            acc1[t] = fmaf(sc1, p1, acc1[t]);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < MAX_M; t++) {
+        if ((unsigned int)t >= M) continue;
+        float v0 = acc0[t], v1 = acc1[t];
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v0 += __shfl_down_sync(W4A16_WARP_MASK, v0, offset);
+            v1 += __shfl_down_sync(W4A16_WARP_MASK, v1, offset);
+        }
+        if (lane == 0u) {
+            C[(unsigned long long)t * C_stride + n0] = __float2bfloat16(v0);
+            if (has1) C[(unsigned long long)t * C_stride + n1] = __float2bfloat16(v1);
+        }
+    }
+#else
     const unsigned int threads_per_out = BLOCK_SIZE / N_PER_BLOCK;  // 64
     const unsigned int local_out = threadIdx.x / threads_per_out;
     const unsigned int lane = threadIdx.x % threads_per_out;
@@ -561,23 +650,6 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
 
     __shared__ float s_lut[16];
     if (threadIdx.x < 16) s_lut[threadIdx.x] = E2M1_LUT[threadIdx.x];
-#if defined(__HIP_PLATFORM_AMD__)
-    // Byte-indexed E2M1 pairs as packed bf16x2 (lo nibble -> .x, hi -> .y) so
-    // the inner loop can feed `v_dot2_f32_bf16` (two MACs/instr) instead of
-    // unpacking + two scalar FMAs per element — the M>=4 tiers are issue-bound
-    // on that scalar chain, not bandwidth-bound. 256 entries = 1 KiB smem.
-    // Truncating f32->bf16 is exact here: every E2M1 value fits bf16's
-    // mantissa, so the products the dot2 computes are identical to the float
-    // path's (only the 2-element summation grouping changes, which the verify
-    // argmax tolerates).
-    __shared__ unsigned int s_lut2[256];
-    {
-        unsigned int v = threadIdx.x;
-        unsigned short lob = (unsigned short)(__float_as_uint(E2M1_LUT[v & 0xFu]) >> 16);
-        unsigned short hib = (unsigned short)(__float_as_uint(E2M1_LUT[v >> 4]) >> 16);
-        s_lut2[v] = ((unsigned int)hib << 16) | lob;
-    }
-#endif
     __syncthreads();
 
     if (n >= N) return;
@@ -610,47 +682,11 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
             unsigned char scale_byte = B_scale[(unsigned long long)n * num_groups + kk];
             __nv_fp8_e4m3 fp8;
             *(unsigned char*)&fp8 = scale_byte;
-#if defined(__SCALE__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__SCALE__)
             float scale = scl_fp8(scale_byte) * scale2;
 #else
             float scale = (float)fp8 * scale2;
 #endif
-            // UNSCALED E2M1 values. The group scale stays factored OUT of the
-            // 16-FMA block and is applied once via fmaf(scale, part, acc),
-            // exactly as `w4a16_gemv` does — pre-multiplying it into each
-            // weight is a different FP32 expression.
-#if defined(__HIP_PLATFORM_AMD__)
-            // Byte-pair LUT: one LDS read per packed byte yields both weights as
-            // a bf16x2, and the activation arrives already packed in ar[b] — so
-            // the 16-element row product is 8 `v_dot2_f32_bf16` instead of 16
-            // unpacks + 16 scalar FMAs. Product values identical to the float
-            // path (bf16-exact E2M1 entries); only the intra-16 summation
-            // grouping differs (2-term dots instead of a serial chain).
-            // Inline asm, NOT __builtin_amdgcn_fdot2: the builtin resolves its
-            // bf16x2 operands to llvm.amdgcn.fdot2(<2 x half>) — v_dot2_f32_F16 —
-            // silently miscompiling bf16 pairs as fp16.
-            unsigned int w2[8];
-            #pragma unroll
-            for (int b = 0; b < 8; b++)
-                w2[b] = s_lut2[(unsigned char)(packed8 >> (b * 8))];
-
-            #pragma unroll
-            for (int t = 0; t < MAX_M; t++) {
-                if ((unsigned int)t >= M) continue;
-                const __nv_bfloat16* At = A + (unsigned long long)t * K;
-                uint4 a_lo = ((const uint4*)At)[kk * 2];
-                uint4 a_hi = ((const uint4*)At)[kk * 2 + 1];
-                const unsigned int ar[8] = {a_lo.x, a_lo.y, a_lo.z, a_lo.w,
-                                            a_hi.x, a_hi.y, a_hi.z, a_hi.w};
-                float part = 0.0f;
-                #pragma unroll
-                for (int b = 0; b < 8; b++) {
-                    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
-                                 : "+v"(part) : "v"(ar[b]), "v"(w2[b]));
-                }
-                acc[t] = fmaf(scale, part, acc[t]);
-            }
-#else
             float wl[16];
             #pragma unroll
             for (int b = 0; b < 8; b++) {
@@ -672,23 +708,6 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
                 float part = 0.0f;
                 #pragma unroll
                 for (int b = 0; b < 8; b++) {
-                    // BF16 -> FP32 is EXACT and is nothing but `bits << 16`
-                    // (BF16 is the high half of the FP32 word), so this is a
-                    // bit-for-bit substitution for
-                    // `__bfloat1622float2(*(const __nv_bfloat162*)&ar[b])`,
-                    // NOT a numeric change: the intrinsic lowers to
-                    // `mov.b32 %f, {0, %h}`, which forces ptxas to first
-                    // EXTRACT each 16-bit half into its own register (one
-                    // PRMT apiece) and then re-assemble it. Doing the two
-                    // shifts on the packed word the load already produced
-                    // skips the extraction entirely: measured on sm_121f
-                    // (`cuobjdump -sass`, --fmad=false) it removes all 64
-                    // PRMT from batch8 (824 -> 760 static instructions,
-                    // -7.8%) and all 32 from batch4 (472 -> 440, -6.8%) at
-                    // identical registers (48), smem and occupancy. The
-                    // template is issue-bound at M>=5, not DRAM-bound (see
-                    // the tier table on `w4a16_gemv_batch5`), so instructions
-                    // removed from this loop are the whole game.
                     const float ax = __uint_as_float(ar[b] << 16);
                     const float ay = __uint_as_float(ar[b] & 0xFFFF0000u);
                     part = fmaf(ax, wl[b * 2], part);
@@ -696,7 +715,6 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
                 }
                 acc[t] = fmaf(scale, part, acc[t]);
             }
-#endif
         }
 
         // Threads p and p^1 hold accumulator 0 and 1 of the SAME reference lane
@@ -735,6 +753,7 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
             C[(unsigned long long)t * C_stride + n] = __float2bfloat16(r);
         }
     }
+#endif
 }
 
 // M==2 (K=2 spec verify, and C=2 multi-seq decode: dense_ffn, qwen3 qkv/o_proj).
