@@ -186,6 +186,76 @@ impl Qwen3SsmLayer {
             .then_some(&self.ssm.out_proj),
         };
         if let Some(w) = nvfp4 {
+            if cfg!(atlas_hip)
+                && !ctx.levers.qwen4exp_exact_verify
+                && (3..=8).contains(&rows)
+                && ops::dp4a_enabled()
+                && k.is_multiple_of(16)
+            {
+                let k_q = crate::layers::try_shipped_kernel(
+                    ctx.gpu,
+                    "w4a16_gemv_dp4a",
+                    "quantize_act_int8_g16_batch4_d4",
+                );
+                let g_name = match rows {
+                    4 => "w4a16_gemv_dp4a_batch4_d4",
+                    3 => "w4a16_gemv_dp4a_batch4_d4_dyn",
+                    8 => "w4a16_gemv_dp4a_batch8_d4",
+                    _ => "w4a16_gemv_dp4a_batch8_d4_dyn",
+                };
+                let k_g = crate::layers::try_shipped_kernel(ctx.gpu, "w4a16_gemv_dp4a", g_name);
+                let q_bytes = (rows * k).next_multiple_of(256);
+                let s_bytes = rows * (k / 16) * 4;
+                let scratch = if !ctx.buffers.ffn_act_a().is_null()
+                    && !ctx.buffers.ffn_act_scale().is_null()
+                    && ctx.buffers.sizes().ffn_act_a >= rows * k
+                    && ctx.buffers.sizes().ffn_act_scale >= s_bytes
+                {
+                    Some((ctx.buffers.ffn_act_a(), ctx.buffers.ffn_act_scale()))
+                } else if !ctx.buffers.expert_gate_out().is_null()
+                    && ctx.buffers.sizes().expert_gate_out >= q_bytes + s_bytes
+                {
+                    let base = ctx.buffers.expert_gate_out();
+                    Some((base, base.offset(q_bytes)))
+                } else {
+                    None
+                };
+                if k_q.0 != 0
+                    && k_g.0 != 0
+                    && let Some((a_q, a_scale)) = scratch
+                {
+                    static LOGGED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            "strix-hip: GDN batched NVFP4 DP4A (v_dot4) active (rows=3..=8)"
+                        );
+                    }
+                    ops::quantize_act_int8_batch4(
+                        ctx.gpu,
+                        k_q,
+                        input,
+                        a_q,
+                        a_scale,
+                        rows as u32,
+                        k as u32,
+                        stream,
+                    )?;
+                    ops::w4a16_gemv_dp4a_batch4(
+                        ctx.gpu,
+                        k_g,
+                        a_q,
+                        a_scale,
+                        w,
+                        output,
+                        rows as u32,
+                        n as u32,
+                        k as u32,
+                        stream,
+                    )?;
+                    return Ok(true);
+                }
+            }
             if !self.w4a16_batchm.has_base() {
                 return Ok(false);
             }
