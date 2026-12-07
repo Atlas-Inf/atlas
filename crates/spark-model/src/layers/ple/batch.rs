@@ -69,31 +69,60 @@ impl PleLayer {
     /// the whole highway.
     pub(super) fn project(&self, n: usize, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
         let c = self.hc_mult * self.hidden;
-        let h = self.hidden as u32;
-        ops::dense_gemm_bf16_pipelined(
-            gpu,
-            self.gemm_k,
-            self.emb,
-            &self.key_proj,
-            self.key,
-            n as u32,
-            c as u32,
-            h,
-            stream,
-        )
-        .context("PLE key_proj")?;
-        ops::dense_gemm_bf16_pipelined(
-            gpu,
-            self.gemm_k,
-            self.emb,
+        self.project_one(&self.key_proj, self.key, n as u32, c as u32, gpu, stream)
+            .context("PLE key_proj")?;
+        self.project_one(
             &self.value_proj,
             self.value,
             n as u32,
-            h,
-            h,
+            self.hidden as u32,
+            gpu,
             stream,
         )
         .context("PLE value_proj")
+    }
+
+    /// `out[n, out_dim] = emb[n, h] @ weight[out_dim, h]^T` on cuBLASLt at
+    /// prefill widths (~31% faster on 16K PLE passes than the hand-rolled
+    /// pipelined kernel), on the row-invariant chain when a `ROWINV` pass is
+    /// running, else the pipelined kernel as before.
+    fn project_one(
+        &self,
+        weight: &crate::weight_map::DenseWeight,
+        out: DevicePtr,
+        n: u32,
+        out_dim: u32,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        let h = self.hidden as u32;
+        if n >= 64 && !cfg!(atlas_hip) && spark_runtime::cublaslt::available() {
+            if ops::qwen4exp_rowinv::try_bf16_gemm(
+                self.emb,
+                weight.weight.0,
+                out,
+                [n, out_dim, h],
+                stream,
+            )? {
+                return Ok(());
+            }
+            if ops::cublas_bf16_proj_dense(self.emb, weight.weight, out, n, out_dim, h, stream)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        ops::dense_gemm_bf16_pipelined(
+            gpu,
+            self.gemm_k,
+            self.emb,
+            weight,
+            out,
+            n,
+            out_dim,
+            h,
+            stream,
+        )
     }
 
     /// Gate, conv and highway add for `n` rows of ONE sequence: projections at
