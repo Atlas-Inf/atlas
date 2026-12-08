@@ -36,7 +36,7 @@ param(
     [ValidateSet('mtp', 'dflash2')]
     [string]$Spec = 'mtp',
     [string]$SeqLen = '40960',
-    [string]$PrefillTokens = '2048',
+    [string]$PrefillTokens = '4096',
     [string]$MaxBatch = '8',
     [string]$Util = '0.75',
     [string]$SsmSlots = '8',

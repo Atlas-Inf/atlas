@@ -82,6 +82,7 @@ if ($Model -eq 'qwen4-35b-a3b') {
     if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
     if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
     if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_MAX_PREFILL_TOKENS) { $recipeArgs.PrefillTokens = $env:ATLAS_MAX_PREFILL_TOKENS }
     if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
     if ($env:MAX_BATCH) { $recipeArgs.MaxBatch = $env:MAX_BATCH }
     if ($env:DRAFT_MODEL) { $recipeArgs.DraftDir = $env:DRAFT_MODEL }
