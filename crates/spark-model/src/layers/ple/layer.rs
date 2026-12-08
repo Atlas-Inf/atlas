@@ -77,6 +77,7 @@ pub struct PleLayer {
     /// `batched_embed_nvfp4`.
     nvfp4: Option<ngram_nvfp4::NgramNvfp4>,
     gemm_k: KernelHandle,
+    gemv_batchm_k: KernelHandle,
     gate_k: KernelHandle,
     conv_k: KernelHandle,
     add_k: KernelHandle,
@@ -228,6 +229,11 @@ impl PleLayer {
             table: std::sync::Arc::new(std::sync::Mutex::new(table)),
             embed_k: gpu.kernel("embed_from_argmax", "batched_embed")?,
             gemm_k: projection_gemm(gpu)?,
+            gemv_batchm_k: crate::layers::try_kernel(
+                gpu,
+                "dense_gemv_bf16_batchm",
+                "dense_gemv_bf16_batchm",
+            ),
             gate_k: gpu.kernel("ple", "ple_gate")?,
             conv_k: gpu.kernel("ple", "ple_conv")?,
             add_k: gpu.kernel("ple", "ple_add_highway")?,

@@ -11,11 +11,92 @@
 
 #include <cuda_bf16.h>
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void argmax_hip_scan(
+    const __nv_bfloat16* __restrict__ logits,
+    unsigned int* __restrict__ out,
+    unsigned int n
+) {
+    const unsigned int tid = threadIdx.x;
+    const unsigned int stride = blockDim.x;
+    float local_max = -1e30f;
+    unsigned int local_idx = 0u;
+
+    if ((((unsigned long long)logits) & 15ull) == 0ull) {
+        const unsigned int n8 = n & ~7u;
+        const uint4* __restrict__ p4 = reinterpret_cast<const uint4*>(logits);
+        for (unsigned int i = tid * 8u; i < n8; i += stride * 8u) {
+            const uint4 v4 = p4[i >> 3];
+            const unsigned int words[4] = {v4.x, v4.y, v4.z, v4.w};
+            #pragma unroll
+            for (unsigned int w = 0u; w < 4u; ++w) {
+                __nv_bfloat16 lo, hi;
+                *(unsigned short*)&lo = (unsigned short)(words[w] & 0xFFFFu);
+                *(unsigned short*)&hi = (unsigned short)(words[w] >> 16);
+                const float v0 = __bfloat162float(lo);
+                const float v1 = __bfloat162float(hi);
+                if (v0 > local_max) { local_max = v0; local_idx = i + w * 2u; }
+                if (v1 > local_max) { local_max = v1; local_idx = i + w * 2u + 1u; }
+            }
+        }
+        for (unsigned int i = n8 + tid; i < n; i += stride) {
+            const float v = __bfloat162float(logits[i]);
+            if (v > local_max) { local_max = v; local_idx = i; }
+        }
+    } else {
+        for (unsigned int i = tid; i < n; i += stride) {
+            const float v = __bfloat162float(logits[i]);
+            if (v > local_max) { local_max = v; local_idx = i; }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, local_max, off);
+        const unsigned int oi = __shfl_xor_sync(0xFFFFFFFFu, local_idx, off);
+        if (ov > local_max || (ov == local_max && oi < local_idx)) {
+            local_max = ov;
+            local_idx = oi;
+        }
+    }
+
+    __shared__ float s_val[32];
+    __shared__ unsigned int s_idx[32];
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int nwarps = (stride + 31u) >> 5;
+    if (lane == 0u) {
+        s_val[warp] = local_max;
+        s_idx[warp] = local_idx;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        float wv = (lane < nwarps) ? s_val[lane] : -1e30f;
+        unsigned int wi = (lane < nwarps) ? s_idx[lane] : 0xFFFFFFFFu;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const unsigned int oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0u) out[0] = wi;
+    }
+}
+#endif
+
 extern "C" __global__ void argmax_bf16(
     const __nv_bfloat16* __restrict__ logits,
     unsigned int* __restrict__ out,
     unsigned int n
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    argmax_hip_scan(logits, out, n);
+    return;
+#endif
     __shared__ float s_val[1024];
     __shared__ unsigned int s_idx[1024];
 
@@ -86,6 +167,15 @@ extern "C" __global__ void argmax_bf16_batch(
     unsigned int n,
     unsigned int row_stride
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const unsigned int row = blockIdx.x;
+    argmax_hip_scan(
+        logits + (unsigned long long)row * (unsigned long long)row_stride,
+        out + row,
+        n
+    );
+    return;
+#endif
     __shared__ float s_val[1024];
     __shared__ unsigned int s_idx[1024];
 
