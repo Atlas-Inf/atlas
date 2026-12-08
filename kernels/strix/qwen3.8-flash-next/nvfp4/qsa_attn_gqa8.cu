@@ -1,0 +1,1 @@
+../../../gb10/qwen4-35b-a3b/nvfp4/qsa_attn_gqa8.cu

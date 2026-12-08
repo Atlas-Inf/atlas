@@ -1,0 +1,1 @@
+../../../gb10/qwen4-35b-a3b/nvfp4/hc_post_stage_inject.cu

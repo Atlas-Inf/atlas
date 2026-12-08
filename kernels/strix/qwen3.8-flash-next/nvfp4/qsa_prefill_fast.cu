@@ -1,0 +1,1 @@
+../../../gb10/qwen4-35b-a3b/nvfp4/qsa_prefill_fast.cu
