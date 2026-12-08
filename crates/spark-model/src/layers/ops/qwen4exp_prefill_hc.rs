@@ -119,8 +119,11 @@ pub(super) struct HcFastKernels {
 
 impl HcFastKernels {
     /// Whether the slabs read `up_wt`, the `[hc*H, rank]` copy of `up_w`.
+    /// On `cfg!(atlas_hip)`, `hc_up_mix_bf16_nt` loads untransposed `up_w`
+    /// directly via coalesced 128-bit loads along `d` (deleting all
+    /// `hc_transpose_bf16` launches, 0 extra VRAM).
     pub(super) fn reads_up_wt(&self) -> bool {
-        self.up_mix.is_some()
+        !cfg!(atlas_hip) && self.up_mix.is_some()
     }
 
     /// Whether every slab can write `y`'s MXFP8 image too.
@@ -337,7 +340,7 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         .grid([c.hidden / HUM_BD, ts.div_ceil(HUM_BM), 1])
         .block([256, 1, 1])
         .arg_ptr(c.low)
-        .arg_ptr(c.up_wt)
+        .arg_ptr(if cfg!(atlas_hip) { c.w.up_w } else { c.up_wt })
         .arg_ptr(c.normed)
         .arg_ptr(if c.inject && !fused_inject {
             c.inj_pre

@@ -114,14 +114,16 @@ impl PleLayer {
                 stream,
             );
         }
-        if n >= 64 && !cfg!(atlas_hip) && spark_runtime::cublaslt::available() {
-            if ops::qwen4exp_rowinv::try_bf16_gemm(
-                self.emb,
-                weight.weight.0,
-                out,
-                [n, out_dim, h],
-                stream,
-            )? {
+        if n >= 64 && spark_runtime::cublaslt::available() {
+            if !cfg!(atlas_hip)
+                && ops::qwen4exp_rowinv::try_bf16_gemm(
+                    self.emb,
+                    weight.weight.0,
+                    out,
+                    [n, out_dim, h],
+                    stream,
+                )?
+            {
                 return Ok(());
             }
             if ops::cublas_bf16_proj_dense(self.emb, weight.weight, out, n, out_dim, h, stream)

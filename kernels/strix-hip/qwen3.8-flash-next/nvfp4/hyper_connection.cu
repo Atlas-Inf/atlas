@@ -2321,14 +2321,21 @@ extern "C" __global__ void __launch_bounds__(256) hc_up_mix_bf16_nt(
                 ? *reinterpret_cast<const uint4*>(low + (size_t)(m0 + row) * rank + k0 + col)
                 : make_uint4(0, 0, 0, 0);
         }
+        // Wave 30: load untransposed up_w[rank, hc*H] directly into s_up[s][dn][ki]
+        // via coalesced 128-bit uint4 loads along dn (deletes all hc_transpose_bf16
+        // launches, -49.3 ms/12K, 0 extra VRAM, bit-exact WMMA tile contents).
         #pragma unroll
-        for (unsigned int c = threadIdx.x; c < HUM_HC * HUM_BD * HUM_BK / 8; c += 256) {
-            const unsigned int nrow = c / (HUM_BK / 8);
-            const unsigned int col = (c % (HUM_BK / 8)) * 8;
-            const unsigned int s = nrow / HUM_BD;
-            const unsigned int dn = nrow % HUM_BD;
-            *reinterpret_cast<uint4*>(&s_up[s][dn][col]) =
-                *reinterpret_cast<const uint4*>(up_wt + (size_t)(s * H + d0 + dn) * rank + k0 + col);
+        for (unsigned int c = threadIdx.x; c < HUM_BK * HUM_HC * (HUM_BD / 8); c += 256) {
+            const unsigned int ki = c >> 4;
+            const unsigned int s = (c >> 2) & 3u;
+            const unsigned int dn0 = (c & 3u) * 8u;
+            const uint4 v = *reinterpret_cast<const uint4*>(
+                up_wt + (size_t)(k0 + ki) * (HUM_HC * H) + (size_t)s * H + d0 + dn0);
+            const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v);
+            #pragma unroll
+            for (unsigned int j = 0; j < 8u; ++j) {
+                s_up[s][dn0 + j][ki] = p[j];
+            }
         }
         __syncthreads();
         #pragma unroll

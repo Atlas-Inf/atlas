@@ -207,6 +207,51 @@ extern "C" __global__ void ple_conv(
     if (c >= channels) return;
     const unsigned int state_len = (k_size - 1) * dilation;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 30 (gfx1151): register-ring-buffered fast path for k_size=4, dilation=3
+    // (state_len=9). 128 CTAs (block=64) saturate all 40 CUs with 1 NT read of x
+    // per token in exact left-to-right IEEE FP32 order; bit-identical to fallback.
+    if (k_size == 4u && dilation == 3u) {
+        const float w0 = (float)weight[(size_t)c * 4u + 0u];
+        const float w1 = (float)weight[(size_t)c * 4u + 1u];
+        const float w2 = (float)weight[(size_t)c * 4u + 2u];
+        const float w3 = (float)weight[(size_t)c * 4u + 3u];
+        float r0 = state[(size_t)0u * channels + c];
+        float r1 = state[(size_t)1u * channels + c];
+        float r2 = state[(size_t)2u * channels + c];
+        float r3 = state[(size_t)3u * channels + c];
+        float r4 = state[(size_t)4u * channels + c];
+        float r5 = state[(size_t)5u * channels + c];
+        float r6 = state[(size_t)6u * channels + c];
+        float r7 = state[(size_t)7u * channels + c];
+        float r8 = state[(size_t)8u * channels + c];
+
+        for (unsigned int t = 0; t < num_tokens; ++t) {
+            const size_t idx = (size_t)t * channels + c;
+            const float cur = __builtin_nontemporal_load(&x[idx]);
+            float acc = 0.0f;
+            acc += r0 * w0;
+            acc += r3 * w1;
+            acc += r6 * w2;
+            acc += cur * w3;
+            const float base = gated[idx];
+            out[idx] = base + ple_silu(acc);
+            r0 = r1; r1 = r2; r2 = r3; r3 = r4;
+            r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
+        }
+        state[(size_t)0u * channels + c] = r0;
+        state[(size_t)1u * channels + c] = r1;
+        state[(size_t)2u * channels + c] = r2;
+        state[(size_t)3u * channels + c] = r3;
+        state[(size_t)4u * channels + c] = r4;
+        state[(size_t)5u * channels + c] = r5;
+        state[(size_t)6u * channels + c] = r6;
+        state[(size_t)7u * channels + c] = r7;
+        state[(size_t)8u * channels + c] = r8;
+        return;
+    }
+#endif
+
     for (unsigned int t = 0; t < num_tokens; ++t) {
         float acc = 0.0f;
         for (unsigned int j = 0; j < k_size; ++j) {
@@ -254,6 +299,18 @@ extern "C" __global__ void ple_add_highway(
     float* __restrict__ hidden,                // [T, C] FP32 highway, in/out
     const unsigned int n
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((n & 3u) == 0u && gridDim.x * blockDim.x < n) {
+        const unsigned int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 < (n >> 2)) {
+            const float4 p = reinterpret_cast<const float4*>(ple_out)[i4];
+            float4 h = reinterpret_cast<float4*>(hidden)[i4];
+            h.x += p.x; h.y += p.y; h.z += p.z; h.w += p.w;
+            reinterpret_cast<float4*>(hidden)[i4] = h;
+        }
+        return;
+    }
+#endif
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) hidden[i] += ple_out[i];
 }
