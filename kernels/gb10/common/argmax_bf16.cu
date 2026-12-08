@@ -95,8 +95,7 @@ extern "C" __global__ void argmax_bf16(
 ) {
 #if defined(__HIP_PLATFORM_AMD__)
     argmax_hip_scan(logits, out, n);
-    return;
-#endif
+#else
     __shared__ float s_val[1024];
     __shared__ unsigned int s_idx[1024];
 
@@ -144,6 +143,7 @@ extern "C" __global__ void argmax_bf16(
     if (tid == 0) {
         out[0] = s_idx[0];
     }
+#endif
 }
 
 // BATCHED argmax over BF16 logits — ONE BLOCK PER ROW.
@@ -174,8 +174,7 @@ extern "C" __global__ void argmax_bf16_batch(
         out + row,
         n
     );
-    return;
-#endif
+#else
     __shared__ float s_val[1024];
     __shared__ unsigned int s_idx[1024];
 
@@ -223,6 +222,7 @@ extern "C" __global__ void argmax_bf16_batch(
     if (tid == 0) {
         out[row] = s_idx[0];
     }
+#endif
 }
 
 // BATCHED argmax + top-1 LOG-PROBABILITY over BF16 logits — one block per row.
