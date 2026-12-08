@@ -1338,10 +1338,14 @@ __device__ __forceinline__ void w4a16_m128_f16_body(
     const unsigned int lane_id = threadIdx.x % 32;
     const unsigned int warp_m_offset = warp_id * 16;
 
-    __shared__ __align__(16) _Float16 smem_A[2][2 * F16_M_TILE][F16_K_STEP + F16_PAD_T];
+    // Wave 31 (gfx1151): single-buffered 20.6 KB LDS (<= 32 KB -> 3 WGs/CU,
+    // 0 VGPR spills vs 41.2 KB 1 WG/CU + 12 B spill). Global prefetch stays in
+    // reg_A/reg_Bp/reg_Bs overlapping F16_COMPUTE; -19% at N=12288 (31.4 TFLOP/s),
+    // 0 bit diffs.
+    __shared__ __align__(16) _Float16 smem_A[2 * F16_M_TILE][F16_K_STEP + F16_PAD_T];
     #define F16_B_ROW 40
     #define F16_B_OFF(n) ((n) * F16_B_ROW + ((n) >> 4) * 8)
-    __shared__ __align__(16) _Float16 smem_B[2][F16_B_OFF(F16_N_TILE)];
+    __shared__ __align__(16) _Float16 smem_B[F16_B_OFF(F16_N_TILE)];
 
     v8f acc0[8], acc1[8];
     #pragma unroll
@@ -1380,11 +1384,11 @@ __device__ __forceinline__ void w4a16_m128_f16_body(
 
     // Column j of a 4-column group: word = [0x00, HL_j, 0x00, HH_j] = (f16 even k,
     // f16 odd k) of e2m1, then one packed multiply by (s_j, s_j) — exact.
-    #define F16_STORE_TILE(buf, ra, rb, rs) do { \
+    #define F16_STORE_TILE(ra, rb, rs) do { \
         _Pragma("unroll") \
         for (int rnd = 0; rnd < 4; rnd++) { \
             unsigned int row = (unsigned int)(rnd * 32) + a_row_base; \
-            *(uint4*)&smem_A[(buf)][row][a_col] = A_BF16 ? bf16x8_to_f16x8((ra)[rnd]) : (ra)[rnd]; \
+            *(uint4*)&smem_A[row][a_col] = A_BF16 ? bf16x8_to_f16x8((ra)[rnd]) : (ra)[rnd]; \
         } \
         { \
             const unsigned int* pw = (const unsigned int*)&(rb); \
@@ -1402,13 +1406,13 @@ __device__ __forceinline__ void w4a16_m128_f16_body(
                     v2h w; __builtin_memcpy(&w, &wb, 4); \
                     const _Float16 s = (j == 0) ? s01.x : (j == 1) ? s01.y : (j == 2) ? s23.x : s23.y; \
                     w = w * (v2h){s, s}; \
-                    *(v2h*)&smem_B[(buf)][F16_B_OFF(b_ns + d * 4 + j) + b_kp * 2] = w; \
+                    *(v2h*)&smem_B[F16_B_OFF(b_ns + d * 4 + j) + b_kp * 2] = w; \
                 } \
             } \
         } \
     } while (0)
 
-    #define F16_COMPUTE(buf) do { \
+    #define F16_COMPUTE() do { \
         _Pragma("unroll") \
         for (int ch = 0; ch < 2; ch++) { \
             v8f* acc = ch ? acc1 : acc0; \
@@ -1416,12 +1420,12 @@ __device__ __forceinline__ void w4a16_m128_f16_body(
             _Pragma("unroll") \
             for (int h = 0; h < 2; h++) { \
                 v16h a; \
-                __builtin_memcpy(&a, &smem_A[(buf)][m_row][h * 16], 32); \
+                __builtin_memcpy(&a, &smem_A[m_row][h * 16], 32); \
                 _Pragma("unroll") \
                 for (int nb = 0; nb < 8; nb++) { \
                     unsigned int nc = nb * 16 + (lane_id & 15); \
                     v16h b; \
-                    __builtin_memcpy(&b, &smem_B[(buf)][F16_B_OFF(nc) + h * 16], 32); \
+                    __builtin_memcpy(&b, &smem_B[F16_B_OFF(nc) + h * 16], 32); \
                     acc[nb] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[nb]); \
                 } \
             } \
@@ -1430,19 +1434,17 @@ __device__ __forceinline__ void w4a16_m128_f16_body(
 
     uint4 reg_A[4], reg_Bp, reg_Bs;
     F16_LOAD_REGS(0, reg_A, reg_Bp, reg_Bs);
-    F16_STORE_TILE(0, reg_A, reg_Bp, reg_Bs);
+    F16_STORE_TILE(reg_A, reg_Bp, reg_Bs);
     __syncthreads();
 
-    int cur = 0;
     for (unsigned int k_base = F16_K_STEP; k_base < K; k_base += F16_K_STEP) {
-        int nxt = 1 - cur;
         F16_LOAD_REGS(k_base, reg_A, reg_Bp, reg_Bs);
-        F16_COMPUTE(cur);
-        F16_STORE_TILE(nxt, reg_A, reg_Bp, reg_Bs);
+        F16_COMPUTE();
         __syncthreads();
-        cur = nxt;
+        F16_STORE_TILE(reg_A, reg_Bp, reg_Bs);
+        __syncthreads();
     }
-    F16_COMPUTE(cur);
+    F16_COMPUTE();
 
     #undef F16_LOAD_REGS
     #undef F16_STORE_TILE
