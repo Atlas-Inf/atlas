@@ -96,6 +96,24 @@ impl PleLayer {
         stream: u64,
     ) -> Result<()> {
         let h = self.hidden as u32;
+        if cfg!(atlas_hip)
+            && (1..=ops::DENSE_GEMV_BATCHM_MAX_M).contains(&n)
+            && self.gemv_batchm_k.0 != 0
+            && h.is_multiple_of(8)
+        {
+            return ops::dense_gemv_batchm(
+                gpu,
+                self.gemv_batchm_k,
+                self.emb,
+                weight,
+                out,
+                n,
+                out_dim,
+                h,
+                out_dim,
+                stream,
+            );
+        }
         if n >= 64 && !cfg!(atlas_hip) && spark_runtime::cublaslt::available() {
             if ops::qwen4exp_rowinv::try_bf16_gemm(
                 self.emb,

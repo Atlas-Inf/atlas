@@ -424,20 +424,14 @@ __device__ __forceinline__ void hc_q8_mix_body(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r4(
-    const uint4* __restrict__ fn_q8_u4, const __half* __restrict__ fn_sc,
-    unsigned int M, const float* __restrict__ H, float* __restrict__ scratch, int R
-) {
-    hc_q8_dots_body<4>(fn_q8_u4, fn_sc, M, H, scratch, R);
-}
-
-extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r8(
-    const uint4* __restrict__ fn_q8_u4, const __half* __restrict__ fn_sc,
-    unsigned int M, const float* __restrict__ H, float* __restrict__ scratch, int R
-) {
 #if defined(__HIP_PLATFORM_AMD__)
-    // Wave 23: hardware v_dot4 (`__builtin_amdgcn_sudot4`) for R=5..8 (1.40x
-    // faster on cold 80-site weights, 4 KB vs 16 KB LDS -> higher occupancy).
+template <int R_MAX>
+__device__ __forceinline__ void hc_q8_dots_dp4a_body(
+    const uint4* __restrict__ fn_q8_u4, const __half* __restrict__ fn_sc,
+    unsigned int M, const float* __restrict__ H, float* __restrict__ scratch, int R
+) {
+    // Wave 23/28: hardware v_dot4 (`__builtin_amdgcn_sudot4`) for R=1..4 & R=5..8
+    // (1.40x faster on cold 80-site weights, 2/4 KB vs 8/16 KB LDS -> higher occupancy).
     float* pss  = scratch;
     float* part = scratch + 128;
     const unsigned int tile = blockIdx.x, s = blockIdx.y & 3u, kc = blockIdx.y >> 2;
@@ -446,12 +440,12 @@ extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r8(
 
     __shared__ union {
         struct {
-            unsigned int hq[8][8][16];
-            float hsc[8][8];
+            unsigned int hq[R_MAX][8][16];
+            float hsc[R_MAX][8];
         } q;
-        float partial[4][16][8];
+        float partial[4][16][R_MAX];
     } smem;
-    __shared__ float w_sq[4][8];
+    __shared__ float w_sq[4][R_MAX];
 
     const unsigned int j_pair_base = s * 64u + kc * 16u + w * 4u;
     const uint4* qp = fn_q8_u4 + ((size_t)tile * 256u + j_pair_base) * 32u;
@@ -493,14 +487,14 @@ extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r8(
             (w_sq[0][t] + w_sq[1][t]) + (w_sq[2][t] + w_sq[3][t]);
     }
 
-    float acc[8];
+    float acc[R_MAX];
     #pragma unroll
-    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.0f;
     auto accum_pair = [&](uint4 qa, uint4 qb, float sc, int pair_idx) {
         const unsigned int g = w * 2u + (unsigned int)pair_idx;
         const unsigned int o0 = half * 4u, o1 = (2u + half) * 4u;
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < R_MAX; ++r) {
             if (r >= R) break;
             const unsigned int* hp = smem.q.hq[r][g];
             int id = 0;
@@ -519,58 +513,44 @@ extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r8(
     accum_pair(q2, q3, s1, 1);
 
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
+    for (int r = 0; r < R_MAX; ++r) {
         if (r >= R) break;
         acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], 16);
     }
     __syncthreads();
     if (half == 0u) {
         #pragma unroll
-        for (int r = 0; r < 8; ++r) { if (r >= R) break; smem.partial[w][row][r] = acc[r]; }
+        for (int r = 0; r < R_MAX; ++r) { if (r >= R) break; smem.partial[w][row][r] = acc[r]; }
     }
     __syncthreads();
     if (w == 0u && half == 0u && m < M) {
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < R_MAX; ++r) {
             if (r >= R) break;
             part[((size_t)(kc * HCQ8_STREAMS + s) * HCQ8_R_STRIDE + (size_t)r) * HCQ8_MPAD_MAX + m] =
                 (smem.partial[0][row][r] + smem.partial[1][row][r]) +
                 (smem.partial[2][row][r] + smem.partial[3][row][r]);
         }
     }
-#else
-    hc_q8_dots_body<8>(fn_q8_u4, fn_sc, M, H, scratch, R);
-#endif
 }
 
-extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r4(
+template <int R_MAX>
+__device__ __forceinline__ void hc_q8_mix_dp4a_body(
     const uint4* __restrict__ up_q8_u4, const __half* __restrict__ up_sc,
     const float* __restrict__ norm_w, const float* __restrict__ scratch,
     const float* __restrict__ H, __nv_bfloat16* __restrict__ y_out,
     float* __restrict__ inj_out, float eps, int R
 ) {
-    hc_q8_mix_body<4>(up_q8_u4, up_sc, norm_w, scratch, H, y_out, inj_out, eps, R);
-}
-
-extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r8(
-    const uint4* __restrict__ up_q8_u4, const __half* __restrict__ up_sc,
-    const float* __restrict__ norm_w, const float* __restrict__ scratch,
-    const float* __restrict__ H, __nv_bfloat16* __restrict__ y_out,
-    float* __restrict__ inj_out, float eps, int R
-) {
-#if defined(__HIP_PLATFORM_AMD__)
-    // Wave 23: hardware v_dot4 (`__builtin_amdgcn_sudot4`) for R=5..8.
-    // Quantizes ts[r][256] per 32-elem wave group -> 2 KB LDS vs 8 KB float.
     const float* pss  = scratch;
     const float* part = scratch + 128;
     const unsigned int b = blockIdx.x, t = threadIdx.x, wave = t >> 5, lane = t & 31u;
     const unsigned int s = wave & 3u, kh = wave >> 2, half = lane >> 4, row = lane & 15u;
     const unsigned int ut = s * (HCQ8_H / 16u) + b;
 
-    __shared__ float inv[8][HCQ8_STREAMS];
-    __shared__ unsigned int tq[8][8][8]; // [r][grp32 0..7][u32 0..7] = 2 KB!
-    __shared__ float tsc[8][8];
-    __shared__ float g_part[2][HCQ8_STREAMS][16][8];
+    __shared__ float inv[R_MAX][HCQ8_STREAMS];
+    __shared__ unsigned int tq[R_MAX][8][8];
+    __shared__ float tsc[R_MAX][8];
+    __shared__ float g_part[2][HCQ8_STREAMS][16][R_MAX];
 
     const uint4* qp = up_q8_u4 + ((size_t)ut * 8u + kh * 4u) * 32u;
     const uint4 q0 = hcq8_ld_nt(qp + 0u * 32u + lane);
@@ -630,14 +610,14 @@ extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r8(
     }
     __syncthreads();
 
-    float acc[8];
+    float acc[R_MAX];
     #pragma unroll
-    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.0f;
     auto accum_up = [&](uint4 qv, float sc, int p) {
         const unsigned int g = kh * 4u + (unsigned int)p;
         const unsigned int o = half * 4u;
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < R_MAX; ++r) {
             if (r >= R) break;
             const unsigned int* tp = tq[r][g] + o;
             int id = 0;
@@ -654,7 +634,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r8(
     accum_up(q3, s3, 3);
 
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
+    for (int r = 0; r < R_MAX; ++r) {
         if (r >= R) break;
         acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], 16);
         if (half == 0u) g_part[kh][s][row][r] = acc[r];
@@ -666,7 +646,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r8(
         const float wn[4] = {1.0f + norm_w[0u * HCQ8_H + d], 1.0f + norm_w[1u * HCQ8_H + d],
                              1.0f + norm_w[2u * HCQ8_H + d], 1.0f + norm_w[3u * HCQ8_H + d]};
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < R_MAX; ++r) {
             if (r >= R) break;
             float sum = 0.0f;
             #pragma unroll
@@ -678,6 +658,52 @@ extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r8(
             y_out[(size_t)r * HCQ8_H + d] = __float2bfloat16(sum * 0.25f);
         }
     }
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r4(
+    const uint4* __restrict__ fn_q8_u4, const __half* __restrict__ fn_sc,
+    unsigned int M, const float* __restrict__ H, float* __restrict__ scratch, int R
+) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hc_q8_dots_dp4a_body<4>(fn_q8_u4, fn_sc, M, H, scratch, R);
+#else
+    hc_q8_dots_body<4>(fn_q8_u4, fn_sc, M, H, scratch, R);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128) hc_q8_dots_r8(
+    const uint4* __restrict__ fn_q8_u4, const __half* __restrict__ fn_sc,
+    unsigned int M, const float* __restrict__ H, float* __restrict__ scratch, int R
+) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hc_q8_dots_dp4a_body<8>(fn_q8_u4, fn_sc, M, H, scratch, R);
+#else
+    hc_q8_dots_body<8>(fn_q8_u4, fn_sc, M, H, scratch, R);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r4(
+    const uint4* __restrict__ up_q8_u4, const __half* __restrict__ up_sc,
+    const float* __restrict__ norm_w, const float* __restrict__ scratch,
+    const float* __restrict__ H, __nv_bfloat16* __restrict__ y_out,
+    float* __restrict__ inj_out, float eps, int R
+) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hc_q8_mix_dp4a_body<4>(up_q8_u4, up_sc, norm_w, scratch, H, y_out, inj_out, eps, R);
+#else
+    hc_q8_mix_body<4>(up_q8_u4, up_sc, norm_w, scratch, H, y_out, inj_out, eps, R);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256) hc_q8_mix_r8(
+    const uint4* __restrict__ up_q8_u4, const __half* __restrict__ up_sc,
+    const float* __restrict__ norm_w, const float* __restrict__ scratch,
+    const float* __restrict__ H, __nv_bfloat16* __restrict__ y_out,
+    float* __restrict__ inj_out, float eps, int R
+) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hc_q8_mix_dp4a_body<8>(up_q8_u4, up_sc, norm_w, scratch, H, y_out, inj_out, eps, R);
 #else
     hc_q8_mix_body<8>(up_q8_u4, up_sc, norm_w, scratch, H, y_out, inj_out, eps, R);
 #endif

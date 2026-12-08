@@ -101,22 +101,22 @@ __device__ __forceinline__ float qdf_recur(float* __restrict__ H_global,
                                            const unsigned int head_dim) {
     float g = fminf(fmaxf(gate, 1e-6f), 1.0f - 1e-6f);
 
-    float H_lo[QDF_D / 2];
+    float H_lo[QDF_D / 4];
     #pragma unroll
-    for (int j = 0; j < QDF_D / 2; j++) {
+    for (int j = 0; j < QDF_D / 4; j++) {
         H_lo[j] = H_global[j * QDF_D + col];
     }
 
     float hk0 = 0.0f, hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
     #pragma unroll
-    for (int j = 0; j < QDF_D / 2; j += 4) {
+    for (int j = 0; j < QDF_D / 4; j += 4) {
         hk0 += H_lo[j]     * smem_k[j];
         hk1 += H_lo[j + 1] * smem_k[j + 1];
         hk2 += H_lo[j + 2] * smem_k[j + 2];
         hk3 += H_lo[j + 3] * smem_k[j + 3];
     }
     #pragma unroll
-    for (int j = QDF_D / 2; j < QDF_D; j += 4) {
+    for (int j = QDF_D / 4; j < QDF_D; j += 4) {
         hk0 += H_global[j * QDF_D + col]       * smem_k[j];
         hk1 += H_global[(j + 1) * QDF_D + col] * smem_k[j + 1];
         hk2 += H_global[(j + 2) * QDF_D + col] * smem_k[j + 2];
@@ -128,7 +128,7 @@ __device__ __forceinline__ float qdf_recur(float* __restrict__ H_global,
 
     float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f;
     #pragma unroll
-    for (int j = 0; j < QDF_D / 2; j += 4) {
+    for (int j = 0; j < QDF_D / 4; j += 4) {
         float h0 = g * H_lo[j]     + smem_k[j]     * v_new;
         float h1 = g * H_lo[j + 1] + smem_k[j + 1] * v_new;
         float h2 = g * H_lo[j + 2] + smem_k[j + 2] * v_new;
@@ -143,7 +143,7 @@ __device__ __forceinline__ float qdf_recur(float* __restrict__ H_global,
         qd3 += h3 * smem_q[j + 3];
     }
     #pragma unroll
-    for (int j = QDF_D / 2; j < QDF_D; j += 4) {
+    for (int j = QDF_D / 4; j < QDF_D; j += 4) {
         float h0 = g * H_global[j * QDF_D + col]       + smem_k[j]     * v_new;
         float h1 = g * H_global[(j + 1) * QDF_D + col] + smem_k[j + 1] * v_new;
         float h2 = g * H_global[(j + 2) * QDF_D + col] + smem_k[j + 2] * v_new;
@@ -506,6 +506,147 @@ qwen4exp_gdn_decode_fused_rows_r2(
                      g + num_v_heads, qkv + conv_dim, norm_w,
                      out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads,
                      num_v_heads, ba_k, head_dim, l2_eps, eps);
+}
+
+// ── qwen4exp_gdn_verify_fused_rows{_r2} (Wave 28: unlocks K=5..8 & EXACT_VERIFY) ──
+#define QDF_VERIFY_KMAX 8
+
+struct QdfVerifySeq {
+    float* h;                                // [nv, 128, 128] FP32
+    float* conv;                             // [conv_dim, 4] FP32
+    float* h_snap[QDF_VERIFY_KMAX - 1];      // after token t, t < k - 1
+    float* conv_snap[QDF_VERIFY_KMAX - 1];
+    unsigned int row0;                       // first row of the step
+    unsigned int k;                          // tokens, 1..QDF_VERIFY_KMAX
+};
+
+struct QdfVerifyRows {
+    QdfVerifySeq seq[QDF_ROWS_MAX];
+};
+
+template<int REP>
+__device__ __forceinline__ void qdf_verify_fused_rows_block(
+    const QdfVerifyRows& rows,
+    const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    const QdfVerifySeq& sq = rows.seq[blockIdx.y];
+    const unsigned int s = threadIdx.x / QDF_D;
+    const unsigned int tid = threadIdx.x % QDF_D;
+    const unsigned int kh = blockIdx.x;
+    const unsigned int vh = kh * (unsigned int)REP + s;
+    const unsigned int key_dim = num_k_heads * QDF_D;
+    const unsigned long long conv_dim = 2ull * key_dim + num_v_heads * QDF_D;
+    const unsigned long long head = (unsigned long long)vh * QDF_D * QDF_D;
+    const bool lead = (s == 0u);
+
+    const unsigned int cq = kh * QDF_D + tid;
+    const unsigned int ck = key_dim + kh * QDF_D + tid;
+    const unsigned int cv = 2u * key_dim + vh * QDF_D + tid;
+    float wq[QDF_DCONV], wk[QDF_DCONV], wv[QDF_DCONV];
+    qdf_load_window(sq.conv + (unsigned long long)cq * QDF_DCONV, wq);
+    qdf_load_window(sq.conv + (unsigned long long)ck * QDF_DCONV, wk);
+    qdf_load_window(sq.conv + (unsigned long long)cv * QDF_DCONV, wv);
+
+    __shared__ float smem_q[REP][QDF_D];
+    __shared__ float smem_k[REP][QDF_D];
+    __shared__ float ws[REP][4];
+    __shared__ float x_cache[REP][QDF_D];
+    __shared__ float warp_sums[REP][4];
+
+    for (unsigned int t = 0; t < sq.k; t++) {
+        const unsigned long long row = sq.row0 + t;
+        const __nv_bfloat16* qkv = qkvz + row * qkvz_stride;
+        const float v_i = qdf_conv_step(
+            wq, wk, wv, qkv, cq, ck, cv, conv_w,
+            smem_q[s], smem_k[s], ws[s], tid, l2_eps
+        );
+        __syncthreads();
+        const bool snap = t + 1u < sq.k;
+        if (snap) {
+            if (lead) {
+                qdf_store_window(sq.conv_snap[t] + (unsigned long long)cq * QDF_DCONV, wq);
+                qdf_store_window(sq.conv_snap[t] + (unsigned long long)ck * QDF_DCONV, wk);
+            }
+            qdf_store_window(sq.conv_snap[t] + (unsigned long long)cv * QDF_DCONV, wv);
+        }
+        const float* g = gates + row * 2u * num_v_heads;
+        const float x = qdf_recur(
+            sq.h + head, tid, smem_k[s], smem_q[s],
+            g[vh], g[num_v_heads + vh], v_i, head_dim
+        );
+        if (snap) {
+            float* dst = sq.h_snap[t] + head;
+            const float* src = sq.h + head;
+            #pragma unroll 4
+            for (int j = 0; j < QDF_D; j++) {
+                dst[j * QDF_D + tid] = src[j * QDF_D + tid];
+            }
+        }
+        qdf_gated_norm(
+            x, qkv + conv_dim + vh * QDF_D, norm_w,
+            out + row * num_v_heads * QDF_D + vh * QDF_D,
+            head_dim, eps, tid, x_cache[s], warp_sums[s]
+        );
+        __syncthreads();
+    }
+
+    if (lead) {
+        qdf_store_window(sq.conv + (unsigned long long)cq * QDF_DCONV, wq);
+        qdf_store_window(sq.conv + (unsigned long long)ck * QDF_DCONV, wk);
+    }
+    qdf_store_window(sq.conv + (unsigned long long)cv * QDF_DCONV, wv);
+}
+
+extern "C" __global__ void __launch_bounds__(QDF_REPEAT * QDF_D, 1)
+qwen4exp_gdn_verify_fused_rows(
+    const QdfVerifyRows rows,
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ gates,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_verify_fused_rows_block<QDF_REPEAT>(
+        rows, qkvz, conv_w, gates, norm_w, out,
+        num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps
+    );
+}
+
+extern "C" __global__ void __launch_bounds__(2 * QDF_D, 1)
+qwen4exp_gdn_verify_fused_rows_r2(
+    const QdfVerifyRows rows,
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ gates,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_verify_fused_rows_block<2>(
+        rows, qkvz, conv_w, gates, norm_w, out,
+        num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps
+    );
 }
 
 // ── moe_blend_hc_post ──
