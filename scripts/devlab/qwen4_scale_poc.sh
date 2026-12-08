@@ -176,7 +176,7 @@ PYB
   # Arm 1: SCALE 1.8.0 (pure CUDA -> gfx1151, 1207 MTP K=4)
   serve_and_bench "scale-1.8-1207-k4" "$WORK/target-scale/release/spark" \
     "$CUDA_PATH/lib:/opt/rocm/lib:${LD_LIBRARY_PATH:-}" \
-    "ATLAS_TARGET_HW=strix SCALE_HOME=$SCALE_HOME ATLAS_W4A16_VARIANT=v1 ATLAS_NO_FP8_PREDEQUANT=1" \
+    "ATLAS_TARGET_HW=strix SCALE_HOME=$SCALE_HOME ATLAS_W4A16_VARIANT=v1 ATLAS_NO_FP8_PREDEQUANT=1 ATLAS_NO_CUBLASLT=1" \
     "--dangerously-allow-unresolved-kernel-lookups"
 
   # Arm 2: Native strix-hip (Wave 29 3b09a9b06, 1207 MTP K=4, EXACT SAME BOX!)

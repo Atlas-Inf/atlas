@@ -220,6 +220,9 @@ unsafe impl Sync for Ctx {}
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
 fn ctx() -> Result<&'static Ctx> {
+    if std::env::var("ATLAS_NO_CUBLASLT").as_deref() == Ok("1") {
+        bail!("cuBLASLt disabled by ATLAS_NO_CUBLASLT=1");
+    }
     if let Some(c) = CTX.get() {
         return Ok(c);
     }
