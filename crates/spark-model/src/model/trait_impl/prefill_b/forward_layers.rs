@@ -365,7 +365,7 @@ impl TransformerModel {
                     .map_err(|e| anyhow::anyhow!("Prefill-as-decode layer {i} failed: {e}"))?;
             } else {
                 let _crop = crate::layers::qwen3_attention::last_layer_crop::enter(
-                    cfg!(atlas_hip)
+                    (cfg!(atlas_hip) || self.config.model_type == "qwen4_exp")
                         && i + 1 == self.layers.len()
                         && proc_count > 1
                         && seq.collect_prompt_logprobs.is_none()
