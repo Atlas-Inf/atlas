@@ -117,6 +117,7 @@ const DFLASH: &[Lever] = &[
     ("ATLAS_DFLASH_ASYNC_UPLOADS", "1"),
     ("ATLAS_DFLASH_BATCH_DEPTH", "2:5,4:3,8:3,16:2,32:2,48:1"),
     ("ATLAS_DFLASH_CONF_NO_K2_PENALTY", "1"),
+    ("ATLAS_DFLASH_CONF_TAU", "0.15"),
     ("ATLAS_DFLASH_CONF_WIDTH", "1"),
     ("ATLAS_DFLASH_CONV_TWIN", "nvfp4"),
     ("ATLAS_DFLASH_CTX_ASYNC_POS", "1"),
@@ -127,6 +128,7 @@ const DFLASH: &[Lever] = &[
     ("ATLAS_DFLASH_NVFP4_TC", "1"),
     ("ATLAS_DFLASH_SKINNY_MAX_M", "64"),
     ("ATLAS_DFLASH_SPEC_THINK", "1"),
+    ("ATLAS_MTP_GATE_FORCE", "1"),
 ];
 
 const MTP: &[Lever] = &[
