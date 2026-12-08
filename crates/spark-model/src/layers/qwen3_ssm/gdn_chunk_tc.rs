@@ -10,20 +10,22 @@ use spark_runtime::kernel_args::KernelLaunch;
 
 use super::*;
 
-/// Kernel module and entry points: the scan, and the multi-stream conv1d a
-/// score pass runs ahead of it.
+/// Kernel module and entry points: the scan, the multi-stream conv1d a
+/// score pass runs ahead of it, and the scan's checkpoint-capture twin.
 const MODULE: &str = "gdn_chunk_tc";
 const FUNC: &str = "gdn_chunk_tc_prefill";
 const FUNC_CONV: &str = "gdn_chunk_tc_conv1d_varlen";
+const FUNC_CAPN: &str = "gdn_chunk_tc_prefill_capn";
 /// `gdn_chunk_tc::SMEM` in the kernel.
 const SMEM: u32 = 99_328;
 /// Value columns per CTA (`gdn_chunk_tc::DV`).
 const DV: u32 = 64;
 
-/// `[scan, conv1d]` when the lever is set and the target ships them.
-pub(super) fn load(gpu: &dyn GpuBackend) -> [KernelHandle; 2] {
+/// `[scan, conv1d, scan_capn]` when the lever is set and the target ships
+/// them.
+pub(super) fn load(gpu: &dyn GpuBackend) -> [KernelHandle; 3] {
     let on = std::env::var("ATLAS_GDN_CHUNK_TC").as_deref() == Ok("1");
-    [FUNC, FUNC_CONV].map(|f| super::super::try_kernel_gated(on, gpu, MODULE, f))
+    [FUNC, FUNC_CONV, FUNC_CAPN].map(|f| super::super::try_kernel_gated(on, gpu, MODULE, f))
 }
 
 /// One GDN scan's operands: the packed buffers, `batch` streams of
@@ -66,9 +68,41 @@ impl Qwen3SsmLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<bool> {
+        self.try_gdn_chunk_tc_caps(gdn_bufs, scan, &[], ctx, stream)
+    }
+
+    /// [`Self::try_gdn_chunk_tc`] that also stores each `(chunk, dst)` of
+    /// `caps` -- chunk `chunk`'s FP32 entry state, laid out as the state --
+    /// through the `_capn` twin (one stream, contiguous state, from
+    /// [`Self::chunk_tc_caps`]). Empty `caps`: the plain kernel.
+    pub(super) fn try_gdn_chunk_tc_caps(
+        &self,
+        gdn_bufs: &GdnPrefillBuffers,
+        scan: ChunkTcScan,
+        caps: &[(u32, DevicePtr)],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
         if !self.gdn_chunk_tc_serves(ctx) {
             return Ok(false);
         }
+        let words = if caps.is_empty() {
+            None
+        } else {
+            anyhow::ensure!(
+                self.gdn_chunk_tc_k[2].0 != 0
+                    && scan.batch == 1
+                    && !scan.h_state_is_table
+                    && scan.cu_seqlens.is_none(),
+                "gdn_chunk_tc capture needs the _capn twin and one contiguous stream"
+            );
+            Some(
+                crate::layers::qwen4exp_ckpt::capn_words(caps).ok_or_else(|| {
+                    anyhow::anyhow!("gdn_chunk_tc capture: {} points", caps.len())
+                })?,
+            )
+        };
+        let kernel = self.gdn_chunk_tc_k[if words.is_some() { 2 } else { 0 }];
         let c = ctx.config;
         let (nk, kd) = (c.linear_num_key_heads, c.linear_key_head_dim);
         let (nv, vd) = (c.linear_num_value_heads, c.linear_value_head_dim);
@@ -78,7 +112,7 @@ impl Qwen3SsmLayer {
         let key_dim = nk * kd;
         let conv_dim = (key_dim * 2 + nv * vd) as u32;
         let (bf16, fp32) = (2usize, 4usize);
-        KernelLaunch::new(ctx.gpu, self.gdn_chunk_tc_k[0])
+        let launch = KernelLaunch::new(ctx.gpu, kernel)
             .grid([vd as u32 / DV, nv as u32, scan.batch])
             .block([256, 1, 1])
             .shared_mem(SMEM)
@@ -99,8 +133,14 @@ impl Qwen3SsmLayer {
             .arg_u32(scan.h_state_is_table as u32)
             .arg_ptr(scan.cu_seqlens.unwrap_or(DevicePtr::NULL))
             .arg_u32(scan.cu_seqlens.is_some() as u32)
-            .arg_ptr(scan.h_init)
-            .launch(stream)?;
+            .arg_ptr(scan.h_init);
+        match words {
+            Some(w) => {
+                launch.arg_words(&w).launch(stream)?;
+                crate::layers::qwen4exp_ckpt::h_captured();
+            }
+            None => launch.launch(stream)?,
+        }
         Ok(true)
     }
 
@@ -113,9 +153,13 @@ impl Qwen3SsmLayer {
         gate_beta: DevicePtr,
         output: DevicePtr,
         num_tokens: usize,
+        midcap_idx: Option<usize>,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        let caps = self
+            .chunk_tc_caps(ctx, midcap_idx, num_tokens)
+            .ok_or_else(|| anyhow::anyhow!("gdn_chunk_tc: checkpoint not capturable"))?;
         let gdn_bufs = crate::layer::GdnPrefillBuffers {
             qkv,
             gate_beta,
@@ -132,7 +176,7 @@ impl Qwen3SsmLayer {
             cu_seqlens: None,
             h_init: DevicePtr::NULL,
         };
-        self.try_gdn_chunk_tc(&gdn_bufs, scan, ctx, stream)?;
+        self.try_gdn_chunk_tc_caps(&gdn_bufs, scan, &caps, ctx, stream)?;
         Ok(())
     }
 

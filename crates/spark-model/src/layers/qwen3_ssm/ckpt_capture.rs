@@ -24,17 +24,36 @@ impl Qwen3SsmLayer {
             && self.gdn_prefill_fla_chunk_fwd_o_k.0 != 0
     }
 
-    /// Whether this pass needs a mid-chunk recurrent checkpoint capture.
-    pub(super) fn midchunk_ckpt_needed(
+    /// The `gdn_chunk_tc` single-stream scan's checkpoint captures for this
+    /// pass: empty when none is needed; `(chunk, dst)` per point when every
+    /// point is a 64-token chunk boundary inside the pass and the `_capn`
+    /// twin is loaded (the scan stores those entry states itself); `None`
+    /// when a capture is needed that the scan cannot take, which keeps the
+    /// pass on the FLA / token-sequential route below.
+    pub(super) fn chunk_tc_caps(
         &self,
         ctx: &ForwardContext,
         midcap_idx: Option<usize>,
         rows: usize,
-    ) -> bool {
-        let Some((cap, idx)) = ctx.midchunk_capture.as_ref().zip(midcap_idx) else {
-            return false;
+    ) -> Option<Vec<(u32, DevicePtr)>> {
+        let (Some(cap), Some(idx)) = (ctx.midchunk_capture.as_ref(), midcap_idx) else {
+            return Some(Vec::new());
         };
-        ckpt::active() && !cap.points(idx, rows).is_empty()
+        let points = cap.points(idx, rows);
+        if !ckpt::active() || points.is_empty() {
+            return Some(Vec::new());
+        }
+        let capturable = self.gdn_chunk_tc_k[2].0 != 0
+            && points.len() <= ckpt::MAX_POINTS
+            && points
+                .iter()
+                .all(|(cl, _)| cl.is_multiple_of(ckpt::CHUNK) && *cl < rows);
+        capturable.then(|| {
+            points
+                .iter()
+                .map(|&(cl, (h, _))| ((cl / ckpt::CHUNK) as u32, h))
+                .collect()
+        })
     }
 
     /// Capture this layer's recurrent state at the checkpoint rows, when a
