@@ -51,6 +51,7 @@ if [ "$IS_QWEN4_35B" = 1 ]; then
     NUM_DRAFTS="${NUM_DRAFTS:-$MTP_DEPTH}"
   fi
   NUM_DRAFTS="${NUM_DRAFTS:-1}"
+  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-4096}"
   # Optional SPEED=1 preset: FP8 lm_head + NVFP4 GDN decode (BF16 QSA kept for
   # full prefill) — BFCL ST-995 85.03 / 83.13 (run 47634113928), 70.5 code /
   # 66.2 think-on MTP / 92.0 think-on DFlash2 / 2,183 tok/s prefill.

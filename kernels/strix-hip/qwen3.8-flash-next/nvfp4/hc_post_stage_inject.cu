@@ -11,6 +11,18 @@
 
 #include <cuda_bf16.h>
 
+#if defined(__HIP_PLATFORM_AMD__)
+typedef unsigned int qhpi_u2_nt __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ void qhpi_st_nt_u2(void* p, uint2 v) {
+    const qhpi_u2_nt nv = {v.x, v.y};
+    __builtin_nontemporal_store(nv, reinterpret_cast<qhpi_u2_nt*>(p));
+}
+#else
+__device__ __forceinline__ void qhpi_st_nt_u2(void* p, uint2 v) {
+    *reinterpret_cast<uint2*>(p) = v;
+}
+#endif
+
 __device__ __forceinline__ float qhpi_sigmoid(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
@@ -106,7 +118,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
             uint2 packed;
             packed.x = *reinterpret_cast<const unsigned int*>(&o0);
             packed.y = *reinterpret_cast<const unsigned int*>(&o1);
-            *reinterpret_cast<uint2*>(out + i) = packed;
+            qhpi_st_nt_u2(out + i, packed);
 
             const float2 n0 = __bfloat1622float2(o0);
             const float2 n1 = __bfloat1622float2(o1);
