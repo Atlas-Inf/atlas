@@ -571,11 +571,13 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
     // path's (only the 2-element summation grouping changes, which the verify
     // argmax tolerates).
     __shared__ unsigned int s_lut2[256];
+    __shared__ float s_fp8_lut[256];
     {
         unsigned int v = threadIdx.x;
         unsigned short lob = (unsigned short)(__float_as_uint(E2M1_LUT[v & 0xFu]) >> 16);
         unsigned short hib = (unsigned short)(__float_as_uint(E2M1_LUT[v >> 4]) >> 16);
         s_lut2[v] = ((unsigned int)hib << 16) | lob;
+        s_fp8_lut[v] = scl_fp8((unsigned char)v) * scale2;
     }
 #endif
     __syncthreads();
@@ -605,15 +607,21 @@ __device__ __forceinline__ void w4a16_gemv_batchm_impl(
             // 8 packed weight bytes (16 FP4) + 1 group scale → read and
             // unpacked ONCE for all M rows. This is the weight-DRAM saving
             // the tier exists for; it is independent of the FP order below.
+#if defined(__HIP_PLATFORM_AMD__)
+            unsigned long long packed8 = __builtin_nontemporal_load(
+                (const unsigned long long*)(B_packed + (unsigned long long)n * half_K + kk * 8));
+            float scale = s_fp8_lut[B_scale[(unsigned long long)n * num_groups + kk]];
+#else
             unsigned long long packed8 =
                 *(const unsigned long long*)(B_packed + (unsigned long long)n * half_K + kk * 8);
             unsigned char scale_byte = B_scale[(unsigned long long)n * num_groups + kk];
             __nv_fp8_e4m3 fp8;
             *(unsigned char*)&fp8 = scale_byte;
-#if defined(__SCALE__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__SCALE__)
             float scale = scl_fp8(scale_byte) * scale2;
 #else
             float scale = (float)fp8 * scale2;
+#endif
 #endif
             // UNSCALED E2M1 values. The group scale stays factored OUT of the
             // 16-FMA block and is applied once via fmaf(scale, part, acc),
@@ -1635,12 +1643,52 @@ extern "C" __global__ void w4a16_gemv_qg_batch4(
     __shared__ float s_lut[16];
     __shared__ float smem[N_PER_BLOCK * 2 * M];
     if (threadIdx.x < 16) s_lut[threadIdx.x] = E2M1_LUT[threadIdx.x];
+#if defined(__HIP_PLATFORM_AMD__)
+    // Wave 31 (gfx1151): K16 nontemporal B_packed + s_fp8_lut[256] + v_dot2_f32_bf16
+    // (halves weight/scale reads and replaces 32 scalar FMAs with 8 v_dot2 per group).
+    __shared__ unsigned int s_lut2[256];
+    __shared__ float s_fp8_lut[256];
+    {
+        unsigned int v = threadIdx.x;
+        unsigned short lob = (unsigned short)(__float_as_uint(E2M1_LUT[v & 0xFu]) >> 16);
+        unsigned short hib = (unsigned short)(__float_as_uint(E2M1_LUT[v >> 4]) >> 16);
+        s_lut2[v] = ((unsigned int)hib << 16) | lob;
+        s_fp8_lut[v] = scl_fp8((unsigned char)v) * scale2;
+    }
+#endif
     __syncthreads();
 
     float acc[M];
     #pragma unroll
     for (int r = 0; r < M; r++) acc[r] = 0.0f;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    const unsigned int K16 = K / 16;
+    for (unsigned int kk = lane; kk < K16; kk += threads_per_out) {
+        const unsigned long long packed8 = __builtin_nontemporal_load(
+            (const unsigned long long*)(B_packed + (unsigned long long)n * half_K + kk * 8));
+        const float scale = s_fp8_lut[B_scale[(unsigned long long)n * num_groups + kk]];
+        unsigned int w2[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++)
+            w2[b] = s_lut2[(unsigned char)(packed8 >> (b * 8))];
+        #pragma unroll
+        for (int r = 0; r < M; r++) {
+            const __nv_bfloat16* Ar = A + (size_t)r * K;
+            const uint4 a_lo = ((const uint4*)Ar)[kk * 2];
+            const uint4 a_hi = ((const uint4*)Ar)[kk * 2 + 1];
+            const unsigned int ar[8] = {a_lo.x, a_lo.y, a_lo.z, a_lo.w,
+                                        a_hi.x, a_hi.y, a_hi.z, a_hi.w};
+            float part = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 8; b++) {
+                asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0"
+                             : "+v"(part) : "v"(ar[b]), "v"(w2[b]));
+            }
+            acc[r] = fmaf(scale, part, acc[r]);
+        }
+    }
+#else
     for (unsigned int k8 = lane; k8 < K8; k8 += threads_per_out) {
         const unsigned int base_k = k8 * 8;
         unsigned int a_raw[M][4];
@@ -1658,7 +1706,7 @@ extern "C" __global__ void w4a16_gemv_qg_batch4(
         unsigned char scale_byte = B_scale[(unsigned long long)n * num_groups + scale_group];
         __nv_fp8_e4m3 fp8;
         *(unsigned char*)&fp8 = scale_byte;
-#if defined(__SCALE__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__SCALE__)
         float scale = scl_fp8(scale_byte) * scale2;
 #else
         float scale = (float)fp8 * scale2;
@@ -1679,6 +1727,7 @@ extern "C" __global__ void w4a16_gemv_qg_batch4(
             }
         }
     }
+#endif
 
     const unsigned int warp_lane = threadIdx.x % WARP_SIZE;
     #pragma unroll
