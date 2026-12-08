@@ -71,7 +71,7 @@ pub fn ple_conv(
     dilation: u32,
     stream: u64,
 ) -> Result<()> {
-    let threads = 256u32;
+    let threads = if cfg!(atlas_hip) { 64u32 } else { 256u32 };
     KernelLaunch::new(gpu, kernel)
         .grid([channels.div_ceil(threads), 1, 1])
         .block([threads, 1, 1])
@@ -98,8 +98,18 @@ pub fn ple_add_highway(
     stream: u64,
 ) -> Result<()> {
     let threads = 256u32;
+    let elems = if cfg!(atlas_hip)
+        && n > threads
+        && n.is_multiple_of(4)
+        && ple_out.0.is_multiple_of(16)
+        && hidden.0.is_multiple_of(16)
+    {
+        n / 4
+    } else {
+        n
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid([n.div_ceil(threads), 1, 1])
+        .grid([elems.div_ceil(threads), 1, 1])
         .block([threads, 1, 1])
         .arg_ptr(ple_out)
         .arg_ptr(hidden)
