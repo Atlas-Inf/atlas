@@ -88,7 +88,7 @@ const COMMON: &[Lever] = &[
     ("ATLAS_PREFILL_SRPT", "0"),
     ("ATLAS_DECODE_TIME_SHARE", "0.05"),
     ("ATLAS_DECODE_SHARE_MAX_CHUNK", "10240"),
-    ("ATLAS_GLM_PREFILL_YIELD_MS", "200"),
+    ("ATLAS_GLM_PREFILL_YIELD_MS", "1200"),
     ("ATLAS_MARCONI_PREFILL_ONLY", "1"),
     ("ATLAS_GLM_PC_BRANCH", "1"),
     ("ATLAS_GLM_PC_BRANCH_MIN", "512"),
@@ -117,6 +117,7 @@ const DFLASH: &[Lever] = &[
     ("ATLAS_DFLASH_ASYNC_UPLOADS", "1"),
     ("ATLAS_DFLASH_BATCH_DEPTH", "2:5,4:3,8:3,16:2,32:2,48:1"),
     ("ATLAS_DFLASH_CONF_NO_K2_PENALTY", "1"),
+    ("ATLAS_DFLASH_CONF_TAU", "0.15"),
     ("ATLAS_DFLASH_CONF_WIDTH", "1"),
     ("ATLAS_DFLASH_CONV_TWIN", "nvfp4"),
     ("ATLAS_DFLASH_CTX_ASYNC_POS", "1"),
@@ -127,6 +128,7 @@ const DFLASH: &[Lever] = &[
     ("ATLAS_DFLASH_NVFP4_TC", "1"),
     ("ATLAS_DFLASH_SKINNY_MAX_M", "64"),
     ("ATLAS_DFLASH_SPEC_THINK", "1"),
+    ("ATLAS_MTP_GATE_FORCE", "1"),
 ];
 
 const MTP: &[Lever] = &[
@@ -285,7 +287,10 @@ mod tests {
         assert!(names.contains(&"ATLAS_QWEN4EXP_BF16_TO_MXFP8"));
         assert!(names.contains(&"ATLAS_QWEN4EXP_HC_FP8"));
         assert!(names.contains(&"ATLAS_DFLASH_HOT_VOCAB"));
-        assert!(!names.contains(&"ATLAS_MTP_GATE_FORCE"));
+        assert!(names.contains(&"ATLAS_DFLASH_CONF_TAU"));
+        // The DFLASH table forces the gate itself; the MTP table stays out.
+        assert!(names.contains(&"ATLAS_MTP_GATE_FORCE"));
+        assert!(!names.contains(&"ATLAS_MTP_SPEC_THINK"));
     }
 
     #[test]
