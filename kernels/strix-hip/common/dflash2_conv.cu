@@ -37,6 +37,15 @@ extern "C" __global__ void dflash2_grouped_dynamic_causal_conv(
     unsigned int num_groups,
     unsigned int taps
 ) {
+    // grid.y carries the batch index: block b convolves its own [K, hidden]
+    // slice of x and its own dynamic deltas; single-sequence callers keep
+    // grid.y = 1 so this adds no cost there.
+    const unsigned int b = blockIdx.y;
+    const unsigned long long x_base = (unsigned long long)b * K * hidden_size;
+    const unsigned long long d_base = (unsigned long long)b * K * (2u * taps * num_groups);
+    y += x_base;
+    x += x_base;
+    delta_kernel += d_base;
     const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int total = K * hidden_size;
     if (idx >= total) return;
