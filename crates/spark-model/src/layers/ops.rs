@@ -333,11 +333,11 @@ mod ssm_gdn_batched;
 mod ssm_gdn_defer_tests;
 #[path = "ops/ssm_gdn_snap.rs"]
 mod ssm_gdn_snap;
-#[path = "ops/ssm_h_bf16.rs"]
-mod ssm_h_bf16;
 #[cfg(all(test, feature = "cuda"))]
 #[path = "ops/ssm_gdn_wyn_table_tests.rs"]
 mod ssm_gdn_wyn_table_tests;
+#[path = "ops/ssm_h_bf16.rs"]
+mod ssm_h_bf16;
 #[path = "ops/ssm_mamba.rs"]
 mod ssm_mamba;
 #[path = "ops/ssm_mamba_snap.rs"]
