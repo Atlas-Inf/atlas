@@ -233,7 +233,10 @@ impl BlockDiffusionDraftHead {
             // Generic DFlash2 has no attention sinks and uses the same
             // per-sequence indirect attention kernel as the serial Option-B
             // path; the Lightning product keeps the batched-sink kernel.
-            let (serial_tables, serial_args) = if native_authoritative {
+            let use_batched_attn = native_authoritative
+                || (self.attn_causal()
+                    && self.kernels.prefill_attn_dflash_bf16_batched_sink.0 != 0);
+            let (serial_tables, serial_args) = if use_batched_attn {
                 (None, None)
             } else {
                 (

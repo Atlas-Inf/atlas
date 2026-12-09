@@ -129,6 +129,34 @@ impl Dflash2Conv {
         gamma: u32,
         stream: u64,
     ) -> Result<DevicePtr> {
+        self.apply_input_batched(
+            gpu,
+            conv_kernel,
+            input_buf,
+            delta_buf,
+            out_buf,
+            gamma,
+            1,
+            stream,
+        )
+    }
+
+    /// [`Self::apply_input`] over `batch_size` contiguous `gamma`-row blocks:
+    /// `blockIdx.y` selects the block, so the per-block launch is the same
+    /// kernel with `grid.y = batch_size` and each block reads its own slice
+    /// of `input_buf` / `delta_buf` and writes its own `out_buf` slice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_input_batched(
+        &self,
+        gpu: &dyn GpuBackend,
+        conv_kernel: Option<KernelHandle>,
+        input_buf: DevicePtr,
+        delta_buf: DevicePtr,
+        out_buf: DevicePtr,
+        gamma: u32,
+        batch_size: u32,
+        stream: u64,
+    ) -> Result<DevicePtr> {
         let h = self.hidden_size as u32;
         let input_base_kernel = self.base_kernel.weight;
         let input_delta = delta_buf;
@@ -138,7 +166,7 @@ impl Dflash2Conv {
             let block_size = 256u32;
             let grid_size = total_elems.div_ceil(block_size);
             KernelLaunch::new(gpu, k)
-                .grid([grid_size, 1, 1])
+                .grid([grid_size, batch_size, 1])
                 .block([block_size, 1, 1])
                 .arg_ptr(out_buf)
                 .arg_ptr(input_buf)
@@ -167,6 +195,34 @@ impl Dflash2Conv {
         gamma: u32,
         stream: u64,
     ) -> Result<()> {
+        self.finish_batched(
+            gpu,
+            conv_kernel,
+            sublayer_out,
+            output_delta,
+            out_buf,
+            gamma,
+            1,
+            stream,
+        )
+    }
+
+    /// [`Self::finish`] over `batch_size` contiguous `gamma`-row blocks;
+    /// `output_delta` already points at block 0's output-side coefficients;
+    /// each block's sit `blockIdx.y * K * (2 * taps * num_groups)` elements
+    /// later.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_batched(
+        &self,
+        gpu: &dyn GpuBackend,
+        conv_kernel: Option<KernelHandle>,
+        sublayer_out: DevicePtr,
+        output_delta: DevicePtr,
+        out_buf: DevicePtr,
+        gamma: u32,
+        batch_size: u32,
+        stream: u64,
+    ) -> Result<()> {
         let h = self.hidden_size as u32;
         // base_kernel [2, kernel_size, hidden]: the output side is row 1.
         let output_base_kernel = self
@@ -179,7 +235,7 @@ impl Dflash2Conv {
             let block_size = 256u32;
             let grid_size = total_elems.div_ceil(block_size);
             KernelLaunch::new(gpu, k)
-                .grid([grid_size, 1, 1])
+                .grid([grid_size, batch_size, 1])
                 .block([block_size, 1, 1])
                 .arg_ptr(out_buf)
                 .arg_ptr(sublayer_out)
