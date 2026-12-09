@@ -36,6 +36,66 @@ pub struct QsaAttnSlab {
     pub inv_sqrt_d: f32,
 }
 
+/// Wave 33: dense causal prefill via `qsa_prefill_attn_gqa8` (`lists = NULL`,
+/// `block_table = NULL`) on `cfg!(atlas_hip)` for `hd = 256, GQA = 8` sequences
+/// up to `2056 * 4 = 8224` tokens, replacing scalar `inferspark_prefill_64`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_dense_prefill_attn_gqa8(
+    gpu: &dyn GpuBackend,
+    q: DevicePtr,
+    k: DevicePtr,
+    v: DevicePtr,
+    out: DevicePtr,
+    seq_len: u32,
+    batch: u32,
+    nq: u32,
+    nkv: u32,
+    hd: u32,
+    inv_sqrt_d: f32,
+    sliding_window: u32,
+    stream: u64,
+) -> Result<bool> {
+    if !cfg!(atlas_hip)
+        || batch != 1
+        || sliding_window != 0
+        || hd != 256
+        || nkv == 0
+        || nq != nkv * 8
+        || seq_len == 0
+        || seq_len.div_ceil(4) > 2056
+        || std::env::var("ATLAS_QWEN4EXP_PREFILL_QSA_LEAN")
+            .ok()
+            .as_deref()
+            == Some("0")
+    {
+        return Ok(false);
+    }
+    let kern = crate::layers::try_shipped_kernel(gpu, "qsa_attn_gqa8", "qsa_prefill_attn_gqa8");
+    if kern.0 == 0 {
+        return Ok(false);
+    }
+    KernelLaunch::new(gpu, kern)
+        .grid([seq_len.div_ceil(4), nkv, 1])
+        .block([256, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(k)
+        .arg_ptr(v)
+        .arg_ptr(out)
+        .arg_ptr(DevicePtr::NULL)
+        .arg_ptr(DevicePtr::NULL)
+        .arg_u32(0)
+        .arg_u32(0)
+        .arg_u32(4)
+        .arg_u32(0)
+        .arg_u32(nq)
+        .arg_u32(nkv)
+        .arg_u32(hd)
+        .arg_f32(inv_sqrt_d)
+        .arg_u32(seq_len)
+        .launch(stream)?;
+    Ok(true)
+}
+
 /// Run the slab on a lean tensor-core arm when one is requested and serves
 /// this geometry; `Ok(false)` leaves it to the caller's usual arms.
 ///

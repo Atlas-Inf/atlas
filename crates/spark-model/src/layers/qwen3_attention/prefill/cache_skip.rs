@@ -718,9 +718,8 @@ impl Qwen3AttentionLayer {
                 );
             }
             let tp2 = std::time::Instant::now();
-            ops::prefill_attention_64(
+            if !ops::qwen4exp_qsa_lean::try_dense_prefill_attn_gqa8(
                 ctx.gpu,
-                self.prefill_attn_64_k,
                 q_contiguous,
                 k_contiguous,
                 v_contiguous,
@@ -731,13 +730,30 @@ impl Qwen3AttentionLayer {
                 nkv,
                 hd,
                 inv_sqrt_d,
-                true,
                 self.sliding_window.unwrap_or(0),
                 stream,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("flash_attn_64 failed: n={n} nq={nq} nkv={nkv} hd={hd}: {e}")
-            })?;
+            )? {
+                ops::prefill_attention_64(
+                    ctx.gpu,
+                    self.prefill_attn_64_k,
+                    q_contiguous,
+                    k_contiguous,
+                    v_contiguous,
+                    attn_out,
+                    dense_seq_len,
+                    flash_batch,
+                    nq,
+                    nkv,
+                    hd,
+                    inv_sqrt_d,
+                    true,
+                    self.sliding_window.unwrap_or(0),
+                    stream,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!("flash_attn_64 failed: n={n} nq={nq} nkv={nkv} hd={hd}: {e}")
+                })?;
+            }
             crate::layers::qwen3_attention::add_attn_phase_us(2, tp2.elapsed().as_micros() as u64);
         }
 

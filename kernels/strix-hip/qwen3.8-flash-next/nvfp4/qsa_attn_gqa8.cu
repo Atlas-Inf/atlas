@@ -70,7 +70,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
     const unsigned int max_pos = first_pos + q0 + live_q - 1u;
     const unsigned int n_blocks_tot = (max_pos + 4u) >> 2;
     const unsigned int n_words = (n_blocks_tot + 31u) >> 5;
-    if (n_words > QG8_MASK_WORDS_MAX) return;
+    if (lists != nullptr && n_words > QG8_MASK_WORDS_MAX) return;
+    if (lists == nullptr && n_blocks_tot > QG8_ULIST_CAP) return;
 
     // Total LDS: 12,288 + 8,224 + 8,192 + 1,536 + 768 = 31,008 B (< 32 KB -> 2 CTAs/CU).
     __shared__ union {
@@ -90,81 +91,92 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
     __shared__ unsigned int smem_nblk;
 
     // ── Step 1: Build compact 4-query union block list in LDS ──
-    for (unsigned int i = tid; i < QG8_QROWS * n_words; i += 256u) {
-        const unsigned int qr = i / n_words;
-        s_buf.mask[qr][i - qr * n_words] = 0u;
-    }
-    __syncthreads();
-
-    const unsigned int total_list_entries = live_q * topk;
-    for (unsigned int i = tid; i < total_list_entries; i += 256u) {
-        const unsigned int qr = i / topk;
-        const unsigned int blk = (unsigned int)lists[(size_t)(q0 + qr) * topk + (i - qr * topk)];
-        if (blk < n_blocks_tot) {
-            atomicOr(&s_buf.mask[qr][blk >> 5], 1u << (blk & 31u));
+    if (lists == nullptr) {
+        // Wave 33: dense causal mode (first_pos == 0, contiguous K/V or paged).
+        // Every 4-token block 0..n_blocks_tot is live for all 4 queries; exact
+        // causal masking (`smem_tok <= pos_q`) runs in Step 3's softmax loop.
+        for (unsigned int b = tid; b < n_blocks_tot; b += 256u) {
+            u_list[b] = b | (0xFu << 24);
         }
-    }
-    if (tid < live_q) {
-        const unsigned int pos_q = first_pos + q0 + tid;
-        const unsigned int comp_q = (pos_q + 1u) >> 2;
-        if (((pos_q + 1u) & 3u) > 0u && comp_q < n_blocks_tot) {
-            atomicOr(&s_buf.mask[tid][comp_q >> 5], 1u << (comp_q & 31u));
+        if (tid == 0u) smem_nblk = n_blocks_tot;
+    } else {
+        for (unsigned int i = tid; i < QG8_QROWS * n_words; i += 256u) {
+            const unsigned int qr = i / n_words;
+            s_buf.mask[qr][i - qr * n_words] = 0u;
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    const unsigned int wpt = (n_words + 255u) >> 8;
-    unsigned int lw[2] = {0u, 0u};
-    unsigned int rw[2][4] = {{0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}};
-    unsigned int my_cnt = 0u;
-    #pragma unroll
-    for (unsigned int j = 0u; j < 2u; ++j) {
-        const unsigned int w = tid * wpt + j;
-        if (j < wpt && w < n_words) {
-            const unsigned int m0 = s_buf.mask[0][w];
-            const unsigned int m1 = s_buf.mask[1][w];
-            const unsigned int m2 = s_buf.mask[2][w];
-            const unsigned int m3 = s_buf.mask[3][w];
-            rw[j][0] = m0; rw[j][1] = m1; rw[j][2] = m2; rw[j][3] = m3;
-            const unsigned int u = m0 | m1 | m2 | m3;
-            lw[j] = u;
-            my_cnt += __popc(u);
-        }
-    }
-    unsigned int scan = my_cnt;
-    #pragma unroll
-    for (unsigned int off = 1u; off < 32u; off <<= 1) {
-        const unsigned int prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
-        if (lane_id >= off) scan += prev;
-    }
-    if (lane_id == 31u) smem_wave[wave_id] = scan;
-    __syncthreads();
-    unsigned int prefix = scan - my_cnt;
-    unsigned int total_u = 0u;
-    #pragma unroll
-    for (unsigned int w = 0u; w < 8u; ++w) {
-        if (w < wave_id) prefix += smem_wave[w];
-        total_u += smem_wave[w];
-    }
-    if (tid == 0u) smem_nblk = min(total_u, QG8_ULIST_CAP);
-
-    unsigned int out_idx = prefix;
-    #pragma unroll
-    for (unsigned int j = 0u; j < 2u; ++j) {
-        const unsigned int w = tid * wpt + j;
-        unsigned int bits = lw[j];
-        while (bits != 0u) {
-            const unsigned int bit = (unsigned int)__ffs((int)bits) - 1u;
-            const unsigned int mem4 =
-                ((rw[j][0] >> bit) & 1u) |
-                (((rw[j][1] >> bit) & 1u) << 1) |
-                (((rw[j][2] >> bit) & 1u) << 2) |
-                (((rw[j][3] >> bit) & 1u) << 3);
-            if (out_idx < QG8_ULIST_CAP) {
-                u_list[out_idx] = (w * 32u + bit) | (mem4 << 24);
+        const unsigned int total_list_entries = live_q * topk;
+        for (unsigned int i = tid; i < total_list_entries; i += 256u) {
+            const unsigned int qr = i / topk;
+            const unsigned int pos_q_blks = (first_pos + q0 + qr + 4u) >> 2;
+            const unsigned int blk = (unsigned int)lists[(size_t)(q0 + qr) * topk + (i - qr * topk)];
+            if (blk < pos_q_blks) {
+                atomicOr(&s_buf.mask[qr][blk >> 5], 1u << (blk & 31u));
             }
-            ++out_idx;
-            bits &= bits - 1u;
+        }
+        if (tid < live_q) {
+            const unsigned int pos_q = first_pos + q0 + tid;
+            const unsigned int comp_q = (pos_q + 1u) >> 2;
+            if (((pos_q + 1u) & 3u) > 0u && comp_q < n_blocks_tot) {
+                atomicOr(&s_buf.mask[tid][comp_q >> 5], 1u << (comp_q & 31u));
+            }
+        }
+        __syncthreads();
+
+        const unsigned int wpt = (n_words + 255u) >> 8;
+        unsigned int lw[2] = {0u, 0u};
+        unsigned int rw[2][4] = {{0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}};
+        unsigned int my_cnt = 0u;
+        #pragma unroll
+        for (unsigned int j = 0u; j < 2u; ++j) {
+            const unsigned int w = tid * wpt + j;
+            if (j < wpt && w < n_words) {
+                const unsigned int m0 = s_buf.mask[0][w];
+                const unsigned int m1 = s_buf.mask[1][w];
+                const unsigned int m2 = s_buf.mask[2][w];
+                const unsigned int m3 = s_buf.mask[3][w];
+                rw[j][0] = m0; rw[j][1] = m1; rw[j][2] = m2; rw[j][3] = m3;
+                const unsigned int u = m0 | m1 | m2 | m3;
+                lw[j] = u;
+                my_cnt += __popc(u);
+            }
+        }
+        unsigned int scan = my_cnt;
+        #pragma unroll
+        for (unsigned int off = 1u; off < 32u; off <<= 1) {
+            const unsigned int prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
+            if (lane_id >= off) scan += prev;
+        }
+        if (lane_id == 31u) smem_wave[wave_id] = scan;
+        __syncthreads();
+        unsigned int prefix = scan - my_cnt;
+        unsigned int total_u = 0u;
+        #pragma unroll
+        for (unsigned int w = 0u; w < 8u; ++w) {
+            if (w < wave_id) prefix += smem_wave[w];
+            total_u += smem_wave[w];
+        }
+        if (tid == 0u) smem_nblk = min(total_u, QG8_ULIST_CAP);
+
+        unsigned int out_idx = prefix;
+        #pragma unroll
+        for (unsigned int j = 0u; j < 2u; ++j) {
+            const unsigned int w = tid * wpt + j;
+            unsigned int bits = lw[j];
+            while (bits != 0u) {
+                const unsigned int bit = (unsigned int)__ffs((int)bits) - 1u;
+                const unsigned int mem4 =
+                    ((rw[j][0] >> bit) & 1u) |
+                    (((rw[j][1] >> bit) & 1u) << 1) |
+                    (((rw[j][2] >> bit) & 1u) << 2) |
+                    (((rw[j][3] >> bit) & 1u) << 3);
+                if (out_idx < QG8_ULIST_CAP) {
+                    u_list[out_idx] = (w * 32u + bit) | (mem4 << 24);
+                }
+                ++out_idx;
+                bits &= bits - 1u;
+            }
         }
     }
     if (tid < QG8_BR) {
@@ -225,11 +237,15 @@ extern "C" __global__ void __launch_bounds__(256, 2) qsa_prefill_attn_gqa8(
             if (lo == 0u) smem_mem[slot][bi] = entry >> 24;
             smem_tok[slot][lane16] = tok;
             if (tok <= max_pos) {
-                const unsigned int pg = bs_p2 ? (tok >> bs_sh) : (tok / block_size);
-                const unsigned int inb = bs_p2 ? (tok & bs_mask) : (tok % block_size);
-                smem_off[slot][lane16] =
-                    (unsigned long long)(unsigned int)block_table[pg] * page_stride
-                    + (unsigned long long)inb * row_elems + kvh_off;
+                if (block_table == nullptr) {
+                    smem_off[slot][lane16] = (unsigned long long)tok * row_elems + kvh_off;
+                } else {
+                    const unsigned int pg = bs_p2 ? (tok >> bs_sh) : (tok / block_size);
+                    const unsigned int inb = bs_p2 ? (tok & bs_mask) : (tok % block_size);
+                    smem_off[slot][lane16] =
+                        (unsigned long long)(unsigned int)block_table[pg] * page_stride
+                        + (unsigned long long)inb * row_elems + kvh_off;
+                }
             } else {
                 smem_off[slot][lane16] = 0ull;
             }
