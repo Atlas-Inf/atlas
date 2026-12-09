@@ -26,7 +26,7 @@ ATLAS_HIPCC_WORKERS=3 CARGO_BUILD_JOBS=3 ./build-amd.sh
 NUM_DRAFTS=1 ./serve-amd.sh /path/to/Qwen3.8-27B-NVFP4
 ```
 
-The server listens on port 8081 by default. Override it with `PORT=9000`.
+The server listens on 127.0.0.1:8081 by default. Override the port with `PORT=9000`, and set `HOST=0.0.0.0` to serve off-box.
 
 ## The target compiles no kernels of its own
 
