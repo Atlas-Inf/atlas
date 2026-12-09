@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Qwen3.8-Flash-Next NVFP4 on a GB10, from nothing to a validated server.
+# Qwen3.8-Flash-Next NVFP4 (qwen4_exp architecture), not Qwen4-35B-A3B, on a
+# GB10, from nothing to a validated server. For Qwen4-35B-A3B run
+# `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` (README, "Qwen4-35B-A3B").
 #
 #   ./scripts/dev/qwen4exp_quickstart.sh /path/to/RadixArk-Qwen3.8-Flash-Next-NVFP4
 #
@@ -18,11 +20,16 @@
 # WHY EACH NON-OBVIOUS FLAG IS THERE — all four were learned the hard way on
 # the first real run, and two of them fail SILENTLY if omitted:
 #
-#   (KV dtype is no longer a flag — MODEL.toml owns it via default_kv_dtype)
-#   --gpu-memory-utilization   BF16 KV needs 0.90; at 0.80 the model loads and
-#                              then dies with "No memory left for KV cache"
-#   ATLAS_PLE_MAX_TOKENS       the engine now derives the PLE scratch floor
-#                              from --max-num-batched-tokens; this is only an
+#   (no --kv-cache-dtype: MODEL.toml's default_kv_dtype = "bf16" applies
+#    when the flag is omitted; passing the flag still overrides it)
+#   --gpu-memory-utilization   0.90 here, for the RadixArk checkpoint (78.2 GB
+#                              resident). serve_qwen4exp_tui.sh defaults to
+#                              0.80 for the smaller Inferact one (74.9 GB). If
+#                              boot fails with "No memory left for KV cache",
+#                              raise it (GPU_UTIL=0.90)
+#   ATLAS_PLE_MAX_TOKENS       the engine derives the PLE scratch floor from
+#                              the per-step token budget (--max-prefill-tokens,
+#                              capped at --max-seq-len); this is only an
 #                              override to trade PLE headroom for KV memory
 #   --kernel-target            selects the 177 kernels this architecture needs;
 #                              the startup audit fails closed without it

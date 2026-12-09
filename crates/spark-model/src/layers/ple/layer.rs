@@ -293,7 +293,7 @@ impl PleLayer {
             "PLE: {num_tokens} tokens exceeds the {}-token forward width. \
              Raise ATLAS_PLE_MAX_TOKENS (the scratch stays bounded by \
              ATLAS_PLE_CHUNK — {} tokens here) or lower \
-             --max-num-batched-tokens.",
+             --max-prefill-tokens.",
             self.max_tokens,
             self.scratch_tokens
         );

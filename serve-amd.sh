@@ -9,6 +9,9 @@
 #   SSM_CKPT_INTERVAL=128 ./serve-amd.sh   # coarser SSM snapshots for long ctx
 #   THINKING=off ./serve-amd.sh            # engine thinking kill switch
 #   THINKING=on  ./serve-amd.sh            # thinking on by server default (per-request still wins)
+#   ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4   # Qwen4-35B-A3B: the engine applies its tested profile
+#
+# Binds 127.0.0.1:8081 by default; HOST=0.0.0.0 exposes the server off-box.
 #
 # DFLASH=1 swaps MTP for the DFlash2 drafter: it appends --dflash
 # --draft-model (DRAFT_MODEL, default incoai/Qwen3.8-27B-DFlash2) and forces
@@ -33,77 +36,62 @@ ROCM_HOME="${ATLAS_ROCM_HOME:-/opt/rocm}"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 BIN="${ATLAS_BIN:-$TARGET_DIR/release/spark}"
 
-# ── Qwen4-35B-A3B out-of-the-box defaults ────────────────────────────────────
-# Native MTP at K=2 (NUM_DRAFTS=1) beats K=4 on Strix; the fused GDN r2
-# kernels, vectorized mHC, decode graphs and a PLE page cache are the
-# measured gfx1151 profile for this model. GPU_UTIL 0.75 leaves ~18 GB of KV
-# under unified memory alongside the 1 GB PLE cache + DFlash2 drafter, and
-# SSM_CKPT_INTERVAL 2048 (32768-token blocks) keeps the Marconi slot pool
-# from exhausting on 32K-40K prefills while prompt-tail snapshots land.
-# Every value is a :- default, so an explicit env always wins.
+# ── Qwen4-35B-A3B: the engine owns the recipe ──────────────────────────────
+# A strix-hip binary recognizes Qwen4-35B-A3B NVFP4 and applies its tested
+# gfx1151 profile itself (crates/spark-server/src/main_modules/serve_phases/
+# qwen4_defaults/strix.rs): MTP K=2, util 0.75, 40960 context, 4096 prefill,
+# batch 8, 8 SSM slots at interval 2048, prefix caching, no request timeout,
+# BF16 KV + lm_head, the ATLAS_* decode levers, and the UNIFIED MoE layout on
+# <96 GiB hosts. The boot log prints every value it applied. So for this model
+# the script forwards only what YOU set (MAX_SEQ_LEN, MAX_PREFILL_TOKENS,
+# GPU_UTIL, MAX_BATCH, SSM_SLOTS, SSM_CKPT_INTERVAL, KV_DTYPE, LM_HEAD,
+# NUM_DRAFTS [0 = --no-spec], MTP_DEPTH, DFLASH, DRAFT_MODEL, DFLASH_GAMMA,
+# THINKING, WEIGHT_OVERLAY, SPEED); anything else unset takes the engine value,
+# and an explicit flag after the model always wins.
 IS_QWEN4_35B=0
 case "$MODEL:${MODEL_NAME:-}" in
   *Qwen4-35B*|*qwen4-35b*|*Qwen4_35B*|*qwen4_35b*) IS_QWEN4_35B=1 ;;
 esac
+Q4_ARGS=()
 if [ "$IS_QWEN4_35B" = 1 ]; then
   if [ -n "${MTP_DEPTH:-}" ]; then
     export ATLAS_QWEN4EXP_MTP_DEPTH="${ATLAS_QWEN4EXP_MTP_DEPTH:-$MTP_DEPTH}"
     NUM_DRAFTS="${NUM_DRAFTS:-$MTP_DEPTH}"
   fi
-  NUM_DRAFTS="${NUM_DRAFTS:-1}"
-  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-4096}"
   # Optional SPEED=1 preset: FP8 lm_head + NVFP4 GDN decode (BF16 QSA kept for
   # full prefill) — BFCL ST-995 85.03 / 83.13 (run 47634113928), 70.5 code /
-  # 66.2 think-on MTP / 92.0 think-on DFlash2 / 2,183 tok/s prefill.
+  # 66.2 think-on MTP / 92.0 think-on DFlash2 / 2,183 tok/s prefill. The
+  # default (no SPEED) is the engine's ultra-quality recipe: BF16 lm_head + FP8
+  # GDN + INT8 Q8 mHC decode (BFCL ST-995 85.53 / 84.56 [run 47634131978],
+  # KL 0.00195 [run 47631400726]).
   if [ "${SPEED:-0}" = 1 ]; then
     LM_HEAD="${LM_HEAD:-fp8}"
     export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-0}"
     export ATLAS_QWEN4EXP_BF16_GDN="${ATLAS_QWEN4EXP_BF16_GDN:-0}"
     export ATLAS_QWEN4EXP_NVFP4_GDN_DECODE="${ATLAS_QWEN4EXP_NVFP4_GDN_DECODE:-1}"
-  else
-    # Default ultra-quality recipe: BF16 lm_head + FP8 GDN + INT8 Q8 mHC decode
-    # (BFCL ST-995 85.53 / 84.56 [run 47634131978], KL 0.00195 [run 47631400726]).
-    LM_HEAD="${LM_HEAD:-bf16}"
-    export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
   fi
-  export ATLAS_QWEN4EXP_FP8_MHC="${ATLAS_QWEN4EXP_FP8_MHC:-1}"
-  export ATLAS_QWEN4EXP_BATCH_FAST="${ATLAS_QWEN4EXP_BATCH_FAST:-1}"
-  export ATLAS_MTP_SPEC_THINK="${ATLAS_MTP_SPEC_THINK:-1}"
-  export ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4="${ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4:-1}"
-  export ATLAS_QWEN4EXP_HC_FAST="${ATLAS_QWEN4EXP_HC_FAST:-1}"
-  export ATLAS_QWEN4EXP_DECODE_GRAPH="${ATLAS_QWEN4EXP_DECODE_GRAPH:-1}"
-  export ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE="${ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE:-1}"
-  export ATLAS_QWEN4EXP_DECODE_FUSE="${ATLAS_QWEN4EXP_DECODE_FUSE:-1}"
-  export ATLAS_QWEN4EXP_DECODE_FUSE_MASK="${ATLAS_QWEN4EXP_DECODE_FUSE_MASK:-5}"
-  export ATLAS_GEMV_VL2="${ATLAS_GEMV_VL2:-0}"
-  export ATLAS_PLE_FAULT_POOL="${ATLAS_PLE_FAULT_POOL:-1}"
-  export ATLAS_PLE_CACHE_GB="${ATLAS_PLE_CACHE_GB:-1}"
-  # Lossless mHC prefill (hipBLASLt + WMMA hc_up_mix): bit-identical, -174 ms/chunk.
-  export ATLAS_QWEN4EXP_PREFILL_HC="${ATLAS_QWEN4EXP_PREFILL_HC:-1}"
-  # Below 32 tokens the grouped-gemm MoE loses to the split kernels; the cut
-  # halves short-prompt TTFT (325 -> 149 ms, +5 tok/s C4/C8).
-  export ATLAS_HIP_MOE_GROUPED_MIN_TOKENS="${ATLAS_HIP_MOE_GROUPED_MIN_TOKENS:-32}"
-  # 64 GB Strix Halo hosts (~60 GB GTT): keeping both original and transposed
-  # MoE copies (+16.9 GB) pushes pre-KV commit to ~52.5 GB (> 45 GB at 0.75).
-  # Raising the transpose safety floor triggers the memory-neutral UNIFIED
-  # layout (originals freed -> ~35.6 GB committed, ~24 GB free for KV+DFlash2).
-  if [ -z "${ATLAS_MOE_TRANSPOSE_SAFETY_MB:-}" ] && [ -r /proc/meminfo ]; then
-    _mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
-    if [ "${_mem_kb:-0}" -gt 0 ] && [ "$_mem_kb" -lt 100663296 ]; then
-      export ATLAS_MOE_TRANSPOSE_SAFETY_MB=20480
-    fi
-  fi
-  SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-2048}"
-  MAX_SEQ_LEN="${MAX_SEQ_LEN:-40960}"
-  GPU_UTIL="${GPU_UTIL:-0.75}"
+  # Captured here, before the general defaults below fill these variables in.
+  [ -n "${MAX_SEQ_LEN:-}" ] && Q4_ARGS+=(--max-seq-len "$MAX_SEQ_LEN")
+  [ -n "${MAX_PREFILL_TOKENS:-}" ] && Q4_ARGS+=(--max-prefill-tokens "$MAX_PREFILL_TOKENS")
+  [ -n "${GPU_UTIL:-}" ] && Q4_ARGS+=(--gpu-memory-utilization "$GPU_UTIL")
+  [ -n "${KV_DTYPE:-}" ] && Q4_ARGS+=(--kv-cache-dtype "$KV_DTYPE")
+  [ -n "${LM_HEAD:-}" ] && Q4_ARGS+=(--lm-head-dtype "$LM_HEAD")
+  [ -n "${MAX_BATCH:-}" ] && Q4_ARGS+=(--max-batch-size "$MAX_BATCH")
+  [ -n "${SSM_SLOTS:-}" ] && Q4_ARGS+=(--ssm-cache-slots "$SSM_SLOTS")
+  [ -n "${SSM_CKPT_INTERVAL:-}" ] && Q4_ARGS+=(--ssm-checkpoint-interval "$SSM_CKPT_INTERVAL")
 fi
 
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
+# Qwen4-35B-A3B skips the exports in this section and the next two: its engine
+# profile sets ATLAS_FFN_SMALLM=0, ATLAS_MTP_GATE_REPROBE=64 and
+# ATLAS_KV_EXTERNAL_RESERVE_GB=0 itself, and the other three equal the engine
+# defaults (W4A16 v1, DP4A on, mid-chunk SSM tail on).
 # Small-M FFN GEMMs (M <= 64: DFlash / MTP verify blocks) take the m128 dispatch, which on
 # gfx1151 uses the zero-spill AMD-WMMA m128 kernel (and its bit-identical m32 / m64 `_f16a`
 # twins on strix-hip, #354/#359/#367) instead of the GB10-tuned BF16 w4a16_gemm_t / _k64
 # small-M arm. DevLab runner, 27B DFlash2 C4: 26.1 -> 30.7 tok/s (runs 43649011843 /
 # 43649009330). Explicit ATLAS_FFN_SMALLM=1 restores the small-M arm.
+if [ "$IS_QWEN4_35B" = 0 ]; then
 export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-0}"
 export ATLAS_W4A16_VARIANT=v1     # BF16-MMA NVFP4 GEMM (SCALE device FP8 encode is broken on gfx1151)
 # ATLAS_W4A16_DP4A is ON BY DEFAULT in current source (the int8-DP4A decode
@@ -111,6 +99,7 @@ export ATLAS_W4A16_VARIANT=v1     # BF16-MMA NVFP4 GEMM (SCALE device FP8 encode
 # M=1 argmax match vs float). The :- default export keeps the arm on for
 # binaries built before the default flip while preserving =0 as the opt-out.
 export ATLAS_W4A16_DP4A="${ATLAS_W4A16_DP4A:-1}"
+fi
 #
 # NOT set, though every earlier Strix doc lists it: ATLAS_FORCE_GLOBAL_GDN=1.
 # It has ZERO readers in crates/ on current main (only docs/ still mention it).
@@ -126,8 +115,10 @@ export ATLAS_W4A16_DP4A="${ATLAS_W4A16_DP4A:-1}"
 # Carried forward verbatim: these are what the 3.6 submission was measured
 # under, and keeping them identical is what makes the 3.6-vs-3.8 comparison in
 # ../40-bench/RESULTS.md apples-to-apples.
+if [ "$IS_QWEN4_35B" = 0 ]; then
 export ATLAS_SSM_TAIL_MIDCHUNK=1  # capture the mid-chunk SSM tail state
 export ATLAS_MTP_GATE_REPROBE=64  # re-probe the MTP accept gate every 64 tokens
+fi
 #
 # Three more from the 3.6 recipe are deliberately dropped — all three are
 # no-ops on current main, and two of them make the server print a warning:
@@ -172,7 +163,7 @@ MAX_SEQ_LEN="${MAX_SEQ_LEN:-4096}"
 MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-2048}"
 # 0 selects self-relative accounting (baseline free minus Atlas allocations),
 # which measured the unified-memory pool correctly on both Linux and Windows.
-export ATLAS_KV_EXTERNAL_RESERVE_GB="${ATLAS_KV_EXTERNAL_RESERVE_GB:-0}"
+[ "$IS_QWEN4_35B" = 1 ] || export ATLAS_KV_EXTERNAL_RESERVE_GB="${ATLAS_KV_EXTERNAL_RESERVE_GB:-0}"
 
 # ── per-row FP8 preservation (required ONLY for the unsloth checkpoint) ──────
 # The unsloth checkpoint stores attention, GDN, lm_head and the final eight FFN
@@ -242,8 +233,18 @@ NAME_ARG=(); [ -n "${MODEL_NAME:-}" ] && NAME_ARG=(--model-name "$MODEL_NAME")
 # default_num_drafts; we pass it explicitly so NUM_DRAFTS stays a knob.
 # NUM_DRAFTS=0 reproduces the frozen non-spec accuracy recipe. mtp-quantization
 # bf16 and mtp-vocab 100000 are the engine defaults already.
+# Qwen4-35B-A3B: the engine turns on MTP itself (num_drafts 1 from its
+# MODEL.toml), so only an explicit NUM_DRAFTS is forwarded; 0 is --no-spec.
 SPEC_ARGS=()
-if [ "${NUM_DRAFTS:-3}" -gt 0 ]; then
+if [ "$IS_QWEN4_35B" = 1 ]; then
+  if [ -n "${NUM_DRAFTS:-}" ]; then
+    if [ "$NUM_DRAFTS" -gt 0 ]; then
+      SPEC_ARGS=(--speculative --num-drafts "$NUM_DRAFTS")
+    else
+      SPEC_ARGS=(--no-spec)
+    fi
+  fi
+elif [ "${NUM_DRAFTS:-3}" -gt 0 ]; then
   SPEC_ARGS=(--speculative --num-drafts "${NUM_DRAFTS:-3}")
 fi
 # THINKING=off pins the engine kill switch (--disable-thinking) for every
@@ -265,16 +266,10 @@ if [ "${DFLASH:-0}" = "1" ]; then
   DFLASH_ARGS=(--dflash)
   if [ "$IS_QWEN4_35B" = 1 ]; then
     # MODEL.toml [dflash] auto-resolves the drafter
-    # (RadixArk/Qwen4-35B-A3B-Dflash2), gamma and window_size — pass
-    # --draft-model only for an explicit DRAFT_MODEL override.
+    # (RadixArk/Qwen4-35B-A3B-Dflash2), gamma and window_size, and the
+    # engine profile sets the DFlash2 ATLAS_DFLASH_* levers (Option B
+    # included) — pass --draft-model only for an explicit DRAFT_MODEL.
     [ -n "${DRAFT_MODEL:-}" ] && DFLASH_ARGS+=(--draft-model "$DRAFT_MODEL")
-    export ATLAS_DFLASH_SPEC_THINK="${ATLAS_DFLASH_SPEC_THINK:-1}"
-    export ATLAS_DFLASH_CTX_ASYNC_POS="${ATLAS_DFLASH_CTX_ASYNC_POS:-1}"
-    export ATLAS_DFLASH_ASYNC_UPLOADS="${ATLAS_DFLASH_ASYNC_UPLOADS:-1}"
-    export ATLAS_DFLASH_NVFP4_HEAD="${ATLAS_DFLASH_NVFP4_HEAD:-1}"
-    export ATLAS_DFLASH_CTX_NVFP4="${ATLAS_DFLASH_CTX_NVFP4:-1}"
-    export ATLAS_DFLASH_CONV_TWIN="${ATLAS_DFLASH_CONV_TWIN:-nvfp4}"
-    export ATLAS_DFLASH_BATCH_DEPTH="${ATLAS_DFLASH_BATCH_DEPTH:-1:7,2:0}"
   else
     DFLASH_ARGS+=(--draft-model "${DRAFT_MODEL:-incoai/Qwen3.8-27B-DFlash2}")
   fi
@@ -284,7 +279,7 @@ if [ "${DFLASH:-0}" = "1" ]; then
   # propose at gamma=8 on gfx1151, dflash-h128-20260915T1546Z); Option B is
   # incremental, and head_dim-aware sink kernels make its acceptance match
   # legacy. ATLAS_DFLASH_OPTION_B=0 restores the legacy path.
-  export ATLAS_DFLASH_OPTION_B="${ATLAS_DFLASH_OPTION_B:-1}"
+  [ "$IS_QWEN4_35B" = 1 ] || export ATLAS_DFLASH_OPTION_B="${ATLAS_DFLASH_OPTION_B:-1}"
 fi
 # GPU_UTIL default: 0.88 plain / 0.80 under DFlash. The KV budget is computed
 # before the ~5 GB drafter (weights + KV pool + scratch) allocates, so at 0.88
@@ -299,17 +294,20 @@ echo "serving $MODEL on ${GFX:-AMD} via $HW"
 # (engine default) and thinking stays requestable — MODEL.toml's
 # thinking_default is unset (off), and a per-request enable_thinking still
 # wins. The 2.55h soak ran a 52%-thinking mix clean.
-# --lm-head-dtype nvfp4 is the NVIDIA checkpoint's measured decode lever
-# (+~35% on the vocab projection; its head is NVFP4-packed — `default` would
-# resolve to the same thing, kept explicit so LM_HEAD stays a knob). For the
-# unsloth checkpoint use LM_HEAD=bf16 — its lm_head ships per-row FP8 and the
-# frozen accuracy recipe preserves it to BF16.
+# --lm-head-dtype nvfp4 (every model except Qwen4-35B-A3B) is the NVIDIA
+# Qwen3.8-27B checkpoint's measured decode lever (+~35% on the vocab
+# projection; its head is NVFP4-packed — `default` would resolve to the same
+# thing, kept explicit so LM_HEAD stays a knob). For the unsloth checkpoint use
+# LM_HEAD=bf16 — its lm_head ships per-row FP8 and the frozen accuracy recipe
+# preserves it to BF16. Qwen4-35B-A3B gets BF16 from the engine profile (fp8
+# with SPEED=1), and the flag is passed only when LM_HEAD is set.
 # Flash-Next's FP8 GDN decode copy (the gfx1151 default since #275) costs
 # ~1.9 GB on top of the BF16 projections kept for prefill. At MAX_BATCH 1 that
 # is +17% decode for nothing; at MAX_BATCH 8 it left 0.1 GB of KV on a 96 GB
 # GPU and C4/C8 requests ran one at a time (framework f114). So above batch 1
 # the recipe keeps BF16 unless ATLAS_QWEN4EXP_FP8_GDN is set explicitly.
-if [ "${MAX_BATCH:-1}" -gt 1 ]; then
+# (Qwen4-35B-A3B: the engine profile sets its own batch levers.)
+if [ "$IS_QWEN4_35B" = 0 ] && [ "${MAX_BATCH:-1}" -gt 1 ]; then
   export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-0}"
   # The qwen4_exp exact batching lane is what batches a Flash-Next multi-sequence
   # decode step on gfx1151 (without it the mHC multi-seq paths run the MoE a row at
@@ -331,13 +329,22 @@ SSM_BATCH_ARGS=()
 case "$MODEL" in *27B*|*27b*) [ "${MAX_BATCH:-1}" -gt 1 ] && SSM_BATCH_ARGS=(--ssm-batched-recurrent) ;; esac
 OVERLAY_ARGS=()
 [ -n "${WEIGHT_OVERLAY:-}" ] && OVERLAY_ARGS=(--weight-overlay "$WEIGHT_OVERLAY")
+# Qwen4-35B-A3B passes only the sizing flags the user set (Q4_ARGS); every
+# other model passes the full set with the defaults resolved above.
+if [ "$IS_QWEN4_35B" = 1 ]; then
+  SIZE_ARGS=(${Q4_ARGS[@]+"${Q4_ARGS[@]}"})
+  SSM_ARGS=()
+else
+  SIZE_ARGS=(--max-seq-len "$MAX_SEQ_LEN"
+    --max-prefill-tokens "$MAX_PREFILL_TOKENS"
+    --gpu-memory-utilization "$GPU_UTIL"
+    --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}")
+  SSM_ARGS=(--ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL")
+fi
 exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
-  --host "${HOST:-0.0.0.0}" --port "${PORT:-8081}" \
-  --max-seq-len "$MAX_SEQ_LEN" \
-  --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
-  --gpu-memory-utilization "$GPU_UTIL" \
-  --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
+  --host "${HOST:-127.0.0.1}" --port "${PORT:-8081}" \
+  ${SIZE_ARGS[@]+"${SIZE_ARGS[@]}"} \
   "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" "${OVERLAY_ARGS[@]}" \
-  --ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL" \
+  ${SSM_ARGS[@]+"${SSM_ARGS[@]}"} \
   ${ALLOW_FALLBACKS[@]+"${ALLOW_FALLBACKS[@]}"} \
   "$@"

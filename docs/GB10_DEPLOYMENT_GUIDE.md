@@ -166,8 +166,8 @@ these plus `turbo2` and nine asymmetric K/V pairings (`bf16k_turbo3v`,
 
 | `--kv-cache-dtype` | Bits/elem | Notes |
 |--------------------|-----------|-------|
-| `bf16` | 16 | Reference precision; most KV memory. Bring-up default for new models. |
-| `fp8` | 8 | The workhorse. Pair with `--kv-high-precision-layers auto` to keep the sensitive layers in bf16. Flagship uses this at 64K. |
+| `bf16` | 16 | Reference precision; most KV memory. Bring-up default for new models, and the MODEL.toml `default_kv_dtype` for Qwen4-35B-A3B and Qwen3.8-Flash-Next (applied when the flag is omitted). |
+| `fp8` | 8 | The workhorse. Pair with `--kv-high-precision-layers auto` to keep the sensitive layers in bf16. |
 | `turbo8` | 8 | FP8 variant with a different scale layout. |
 | `nvfp4` | 4 | Half the memory of fp8 — the throughput recipes (35B) use this. |
 | `turbo4` / `turbo3` | 4 / ~3 | Aggressive low-bit KV; most context per GB, most fidelity risk. |

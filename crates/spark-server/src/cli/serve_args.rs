@@ -600,6 +600,15 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = false, conflicts_with = "speculative")]
     pub dflash: bool,
 
+    /// Disable the model's default speculative decoding.
+    /// Some model profiles (Qwen4-35B-A3B NVFP4 on GB10 and strix-hip) turn on their tested
+    /// speculative mode when no speculation flag is passed; this serves
+    /// without speculation instead.
+    #[arg(long, default_value_t = false,
+        conflicts_with_all = ["speculative", "self_speculative", "ngram_speculative",
+            "dfly_speculative", "dflash"])]
+    pub no_spec: bool,
+
     /// HuggingFace id (or local path) of the DFlash drafter checkpoint.
     /// When `--dflash` is set without `--draft-model`, the value falls
     /// through from the target's MODEL.toml `[dflash].draft_model` field.

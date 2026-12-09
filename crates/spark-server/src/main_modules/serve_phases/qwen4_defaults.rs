@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Single-GPU GB10 auto-profile for Qwen4-35B-A3B.
+//! Single-GPU auto-profile for Qwen4-35B-A3B on GB10 and strix-hip
+//! (Linux and Windows) builds.
 //!
 //! Applied from `main` strictly BEFORE the Tokio runtime is built, while the
 //! process is still single-threaded, so the `set_var` calls cannot race a
 //! concurrent `getenv`. Every entry is installed via `set_if_unset`: an
 //! explicit user `ATLAS_*` (including `=0`) always wins.
 //!
-//! Activation is deliberately narrow: CUDA only, single rank, the model
-//! resolved locally as Qwen4-35B-A3B (`qwen4_exp` / hidden 2048 / 256
+//! Activation is deliberately narrow: a GB10 or strix-hip build, single
+//! rank, the model resolved locally as Qwen4-35B-A3B (`qwen4_exp` / hidden 2048 / 256
 //! experts, or `--kernel-target qwen4-35b-a3b`), and
 //! `ATLAS_QWEN4EXP_SERVING_MODE` unset. Anything else — other models,
 //! TP/EP > 1, `--check-kernels` — leaves the environment untouched.
+//!
+//! The same activation also fills unset serve flags with the tested
+//! recipe values and defaults the speculative mode (`cli`). GB10 takes the
+//! sparkrun recipes; strix-hip the `serve-amd.sh` / Windows ps1 recipe
+//! (`strix`, NVFP4 only).
+
+mod cli;
+#[cfg(test)]
+mod cli_tests;
+mod strix;
+#[cfg(test)]
+mod strix_tests;
 
 use crate::cli::{Cli, Command, ServeArgs};
 use crate::main_modules::serve_phases::{
@@ -232,45 +245,137 @@ fn detect_quant(args: &ServeArgs) -> Option<Quant> {
     None
 }
 
-/// Apply the auto-profile for a single-node GB10 Qwen4-35B-A3B serve.
-/// Returns a one-line summary to log once tracing is up; `None` when the
-/// launch does not match the profile (or the user opted out).
-pub(crate) fn maybe_apply(cli: &Cli) -> Option<String> {
-    // GB10/CUDA binaries only: on HIP/Strix builds the resolved kernel
-    // targets are strix-hip/*, and none of these levers exist there.
-    if !atlas_kernels::TARGETS_RESOLVED
-        .split(',')
-        .any(|t| t.starts_with("gb10/"))
-    {
-        return None;
-    }
-    let Command::Serve(args) = &cli.command else {
-        return None;
+/// Apply the auto-profile for a single-node GB10 or strix-hip Qwen4-35B-A3B serve:
+/// first the CLI recipe defaults (into `cli`), then the `ATLAS_*` env
+/// levers, selected from the FINAL args so `--speculative` alone still gets
+/// the MTP table. Returns the boot-log lines (empty when the launch does
+/// not match the profile or the user opted out).
+pub(crate) fn maybe_apply(cli: &mut Cli, matches: &clap::ArgMatches) -> Vec<String> {
+    let host = Host {
+        targets_resolved: atlas_kernels::TARGETS_RESOLVED,
+        serving_mode_set: std::env::var_os("ATLAS_QWEN4EXP_SERVING_MODE").is_some(),
+        windows: cfg!(windows),
+        host_mem_kb: strix::host_mem_total_kb(),
     };
-    if args.tp_size != 1 || args.ep_size != 1 || args.world_size != 1 || args.check_kernels {
-        return None;
-    }
-    if std::env::var_os("ATLAS_QWEN4EXP_SERVING_MODE").is_some() {
-        return None;
-    }
-    let quant = detect_quant(args)?;
-    let vars = tables(quant, args.dflash, args.speculative);
-    let (set_n, kept_n) = apply(
-        &vars,
+    profile(
+        cli,
+        &cli::user_set_in(matches),
+        &host,
+        detect_quant,
         |k| std::env::var_os(k),
         // SAFETY: called from `main` before the Tokio runtime exists — the
         // process is single-threaded, so no concurrent `getenv` can race.
         |k, v| unsafe { std::env::set_var(k, v) },
-    );
+    )
+}
+
+/// The process facts the profile depends on, injected so tests never touch
+/// the real environment, host, or depend on which kernel targets were built.
+struct Host<'a> {
+    /// `atlas_kernels::TARGETS_RESOLVED` (`hw/model/quant,...`).
+    targets_resolved: &'a str,
+    /// `ATLAS_QWEN4EXP_SERVING_MODE` is set (opts out of the profile).
+    serving_mode_set: bool,
+    /// A Windows build (`cfg!(windows)`).
+    windows: bool,
+    /// Host `MemTotal` in kB (Linux), for the strix small-host lever.
+    host_mem_kb: Option<u64>,
+}
+
+/// Which profile a binary gets, from the kernel targets it was built with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Platform {
+    Gb10,
+    StrixHip,
+}
+
+fn platform(targets_resolved: &str) -> Option<Platform> {
+    let has = |hw: &str| targets_resolved.split(',').any(|t| t.starts_with(hw));
+    if has("gb10/") {
+        Some(Platform::Gb10)
+    } else if has("strix-hip/") {
+        Some(Platform::StrixHip)
+    } else {
+        None
+    }
+}
+
+/// `maybe_apply` with every process input injected.
+fn profile(
+    cli: &mut Cli,
+    user_set: &dyn Fn(&str) -> bool,
+    host: &Host,
+    detect: impl Fn(&ServeArgs) -> Option<Quant>,
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    set: impl FnMut(&str, &str),
+) -> Vec<String> {
+    // GB10 and strix-hip builds only: any other backend (SCALE strix,
+    // Metal, ...) has neither lever set.
+    let Some(platform) = platform(host.targets_resolved) else {
+        return Vec::new();
+    };
+    let Command::Serve(args) = &mut cli.command else {
+        return Vec::new();
+    };
+    if args.tp_size != 1 || args.ep_size != 1 || args.world_size != 1 || args.check_kernels {
+        return Vec::new();
+    }
+    if host.serving_mode_set {
+        return Vec::new();
+    }
+    let Some(quant) = detect(args) else {
+        return Vec::new();
+    };
+    if platform == Platform::StrixHip {
+        return strix_profile(args, quant, user_set, host, get, set);
+    }
+    let recipe = cli::gb10_recipe(quant);
+    let cli_report = cli::apply(args, recipe, user_set);
+    let vars = tables(quant, args.dflash, args.speculative);
+    let (set_n, kept_n) = apply(&vars, get, set);
     let mode = match quant {
         Quant::Nvfp4 => "nvfp4",
         Quant::Fp8 => "fp8",
         Quant::Unknown => "bf16",
     };
-    Some(format!(
-        "Qwen4-35B-A3B GB10 defaults applied (mode={mode}, dflash={}, {set_n} defaults set, {kept_n} user overrides preserved)",
-        args.dflash
-    ))
+    vec![
+        format!(
+            "Qwen4-35B-A3B GB10 defaults applied (mode={mode}, dflash={}, {set_n} defaults set, {kept_n} user overrides preserved)",
+            args.dflash
+        ),
+        cli_report.line("GB10", recipe),
+    ]
+}
+
+/// The strix-hip half of `profile`: NVFP4 only, since both AMD scripts
+/// serve only that checkpoint; anything else is left untouched.
+fn strix_profile(
+    args: &mut ServeArgs,
+    quant: Quant,
+    user_set: &dyn Fn(&str) -> bool,
+    host: &Host,
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    set: impl FnMut(&str, &str),
+) -> Vec<String> {
+    let Some(recipe) = strix::recipe(quant, host.windows) else {
+        return Vec::new();
+    };
+    let cli_report = cli::apply(args, Some(recipe), user_set);
+    let vars = strix::tables(args, host.windows, host.host_mem_kb);
+    let (set_n, kept_n) = apply(&vars, get, set);
+    let spec = if args.dflash {
+        "dflash"
+    } else if args.speculative {
+        "mtp"
+    } else {
+        "off"
+    };
+    vec![
+        format!(
+            "Qwen4-35B-A3B strix-hip defaults applied (mode=nvfp4, spec={spec}, {set_n} defaults set, {kept_n} user overrides preserved)"
+        ),
+        cli_report.line("strix-hip", Some(recipe)),
+    ]
 }
 
 #[cfg(test)]

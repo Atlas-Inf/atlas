@@ -96,9 +96,50 @@ And this is only the beginning. The plug-and-play design has already carried AMD
 
 ## 🚀 Quick Start
 
+<a id="qwen4-35b-a3b"></a>
+
+### Qwen4-35B-A3B: one command, no flags
+
+Atlas recognizes Qwen4-35B-A3B from its `config.json` and applies the tested recipe for the platform itself, so the bare command is the production setup:
+
+```bash
+spark serve RadixArk/Qwen4-35B-A3B-NVFP4             # GB10 (or Qwen/Qwen4-35B-A3B-FP8; or via sparkrun, below)
+./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # Strix Halo Linux (script adds only the ROCm/shim env + port 8081)
+.\serve-amd.ps1 -Model qwen4-35b-a3b                  # Strix Halo Windows (port 8097)
+```
+
+What the engine picks when you pass nothing (`serve_phases/qwen4_defaults/cli.rs` and `strix.rs`; "engine" = the generic default):
+
+| Setting | GB10 NVFP4 | GB10 FP8 | Strix Linux (NVFP4) | Strix Windows (NVFP4) |
+|---|---|---|---|---|
+| speculation | DFlash2 (drafter, γ=8, window 2048 from MODEL.toml) | off | MTP, 1 draft (K=2) | MTP, 1 draft (K=2) |
+| `--gpu-memory-utilization` | 0.85 | 0.85 | 0.75 | 0.75 |
+| `--max-seq-len` | 131072 | 65536 | 40960 | 40960 |
+| `--max-prefill-tokens` | 16384 | engine (8192) | 4096 | 4096 |
+| `--max-num-seqs` / `--max-batch-size` | 32 / 32 | 32 / engine (8) | engine (128) / 8 | engine (128) / 8 |
+| `--kv-cache-dtype` / `--lm-head-dtype` | bf16 / fp8 | bf16 / engine | bf16 / bf16 | bf16 / bf16 |
+| `--ssm-cache-slots` / `--ssm-checkpoint-interval` | 32 / engine (256) | 128 / 32 | 8 / 2048 | 8 / 2048 |
+| `--enable-prefix-caching` | on | on | on | on |
+| `--request-timeout` | 3600 | 3600 | 0 (none) | 0 (none) |
+| other | `--oom-guard-mb 4096`, `--fast-load-prefetch-shards` | | | `--no-fast-load` |
+| `ATLAS_*` levers | ~90 (`qwen4_defaults.rs`) | the lossless ~60 | ~20 (`strix.rs`), plus DFlash2 and <96 GiB-host sets | ~20, Windows set |
+
+The Strix profile covers the NVFP4 checkpoint only. TP/EP > 1 and `ATLAS_QWEN4EXP_SERVING_MODE` turn the profile off.
+
+**Overriding.** Any flag or `ATLAS_*` variable you set wins, and the rest keep their defaults: `spark serve RadixArk/Qwen4-35B-A3B-NVFP4 --max-seq-len 65536`. `--no-spec` serves without speculation; `--speculative` or `--dflash` picks the other mode. The AMD scripts forward their knobs only when you set them (`MAX_SEQ_LEN`, `GPU_UTIL`, `MAX_BATCH`, `NUM_DRAFTS=0` → `--no-spec`, `DFLASH=1`, `SPEED=1`, …; on Windows `-SeqLen`, `-Util`, `-MaxBatch`, `-Spec dflash2`, …).
+
+**Seeing what was applied.** The boot log prints two lines, for example:
+
+```text
+Qwen4-35B-A3B strix-hip defaults applied (mode=nvfp4, spec=mtp, 19 defaults set, 0 user overrides preserved)
+Qwen4-35B-A3B strix-hip CLI defaults (recipe=nvfp4-mtp): applied [gpu-memory-utilization=0.75 ... speculative=true]; user overrides kept [none]
+```
+
+(`GB10` in place of `strix-hip` on DGX Spark.) If the lines are missing, the profile did not match this launch.
+
 ### 1. NVIDIA GB10 (DGX Spark), one command to serve
 
-Install `sparkrun` once (`uvx sparkrun setup install`, or `curl -fsSL https://atlasinference.dev/quickstart.sh | sh`) and launch **Qwen4-35B-A3B** or any verified recipe:
+Install `sparkrun` once (`uvx sparkrun setup install`, or `curl -fsSL https://atlasinference.dev/quickstart.sh | sh`) and launch **Qwen4-35B-A3B** or any verified recipe (with a local build, `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` alone gives the same Qwen4 setup, [above](#qwen4-35b-a3b)):
 
 ```bash
 # Qwen4-35B-A3B flagships (port 8888, ghcr.io/atlas-inf/atlas-gb10:latest)
@@ -116,7 +157,7 @@ sparkrun run @atlas/inkling-2-mini-spark --hosts localhost            # 61 prose
 
 ### 2. AMD Strix Halo (gfx1151) on Linux and Windows
 
-Native HIP binary built against ROCm with no container. Works out of the box on both **128 GB** and **64 GB** Strix Halo systems (on `<96 GiB` hosts, launchers auto-switch MoE weights to `UNIFIED` so Qwen4-35B-A3B fits inside 60 GB GTT with ~24 GB free for KV cache and DFlash2).
+Native HIP binary built against ROCm with no container. Works out of the box on both **128 GB** and **64 GB** Strix Halo systems (on `<96 GiB` hosts, Atlas auto-switches MoE weights to `UNIFIED` so Qwen4-35B-A3B fits inside 60 GB GTT with ~24 GB free for KV cache and DFlash2).
 
 **Linux** (Ubuntu 24.04, ROCm 7.13 / 10):
 
@@ -126,7 +167,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && sourc
 sudo apt install rocm-hip-dev
 
 ./build-amd.sh                                       # strix-hip backend, all targets
-./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # Ultra-Quality OOTB (BFCL 85.53, KL 0.00195)
+./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # engine defaults, Ultra-Quality (BFCL 85.53, KL 0.00195)
 SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4  # Speed preset (BFCL 85.03, 70.5 code, +45.4% AA-AgentPerf)
 DFLASH=1 SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4 # DFlash2 γ=8 (92.0 tok/s think-on)
 ```
@@ -141,7 +182,7 @@ winget install Rustlang.Rustup   # plus MSVC Desktop C++ and ROCm SDK (HIP_PATH)
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4"
 
 .\build-amd.ps1                                              # run from PowerShell, not Git Bash
-.\serve-amd.ps1 -Model qwen4-35b-a3b                         # Ultra-Quality OOTB (port 8097)
+.\serve-amd.ps1 -Model qwen4-35b-a3b                         # engine defaults, Ultra-Quality (port 8097)
 $env:SPEED='1'; .\serve-amd.ps1 -Model qwen4-35b-a3b         # Speed preset (67.5 dec avg / 74.5 code)
 .\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2           # DFlash2 γ=8
 ```
