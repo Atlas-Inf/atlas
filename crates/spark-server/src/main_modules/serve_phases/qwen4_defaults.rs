@@ -287,7 +287,10 @@ mod tests {
         assert!(names.contains(&"ATLAS_QWEN4EXP_BF16_TO_MXFP8"));
         assert!(names.contains(&"ATLAS_QWEN4EXP_HC_FP8"));
         assert!(names.contains(&"ATLAS_DFLASH_HOT_VOCAB"));
-        assert!(!names.contains(&"ATLAS_MTP_GATE_FORCE"));
+        assert!(names.contains(&"ATLAS_DFLASH_CONF_TAU"));
+        // The DFLASH table forces the gate itself; the MTP table stays out.
+        assert!(names.contains(&"ATLAS_MTP_GATE_FORCE"));
+        assert!(!names.contains(&"ATLAS_MTP_SPEC_THINK"));
     }
 
     #[test]
