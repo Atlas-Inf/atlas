@@ -104,6 +104,12 @@ pub(super) fn exact_row(
     }
 }
 
+/// Fail-closed: every kernel in this file reads the h slot as FP32.
+fn ensure_h_fp32(s: &SsmLayerState) -> Result<()> {
+    anyhow::ensure!(!s.h_is_bf16, "BF16 h-state reached an FP32-only GDN kernel");
+    Ok(())
+}
+
 impl Qwen3SsmLayer {
     /// The sequential-decode-exact conv+GDN+norm chain over `num_tokens`
     /// verify positions of ONE sequence. Bitwise contract: after this call,
@@ -283,10 +289,7 @@ impl Qwen3SsmLayer {
                     } else {
                         DevicePtr::NULL
                     };
-                    anyhow::ensure!(
-                        !ssm_state.h_is_bf16,
-                        "BF16 h-state reached an FP32-only GDN kernel"
-                    );
+                    ensure_h_fp32(ssm_state)?;
                     ops::gdn_decode_f32_norm_snap(
                         ctx.gpu,
                         self.gdn_f32_norm_snap_k,
@@ -309,10 +312,7 @@ impl Qwen3SsmLayer {
                         stream,
                     )?;
                 } else {
-                    anyhow::ensure!(
-                        !ssm_state.h_is_bf16,
-                        "BF16 h-state reached an FP32-only GDN kernel"
-                    );
+                    ensure_h_fp32(ssm_state)?;
                     ops::gdn_decode_f32_norm(
                         ctx.gpu,
                         self.gdn_f32_norm_k,
@@ -358,10 +358,7 @@ impl Qwen3SsmLayer {
                         gdn_out_buf.offset(t * value_dim * bf16),
                     )
                 };
-                anyhow::ensure!(
-                    !ssm_state.h_is_bf16,
-                    "BF16 h-state reached an FP32-only GDN kernel"
-                );
+                ensure_h_fp32(ssm_state)?;
                 ops::gdn_decode(
                     ctx.gpu,
                     gdn_kernel,

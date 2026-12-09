@@ -1089,23 +1089,6 @@ qwen4exp_gdn_commit_layers_r2(
     qdf_commit_layers_body<false>(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
 }
 
-// ── moe_blend_hc_post ──
-//
-// Under EP the MoE adds its gated shared expert after the expert all-reduce
-// (`moe_batched_blend`, common/moe_permute.cu), and the layer then injects
-// the MoE output into the highway (`hc_post_vec`, hyper_connection.cu). This
-// kernel does both: each block recomputes the token's shared-expert gate
-// exactly as `moe_batched_blend`'s one block does (256 threads, i += 256,
-// shfl_down tree, the eight warp partials summed in order, sigmoid via
-// __expf), blends its slice of the MoE output and stores it (the buffer holds
-// what the blend leaves), then injects that stored BF16 value into every
-// stream with `hc_post_vec`'s expression. Bit-identical (--fmad=false).
-//
-// Grid: (T, ceil(H / (4 * 256))), block 256 (the gate reduction is only
-// bit-identical at that width). `streams` in place.
-// Host checks: H % 4 == 0, 16-byte aligned highway.
-#define QDF_BLEND_BLOCK 256
-
 extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
 qwen4exp_gdn_commit_layers_r2_bf16(
     const __grid_constant__ QdfCommitLayers layers,
