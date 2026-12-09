@@ -601,7 +601,7 @@ pub struct ServeArgs {
     pub dflash: bool,
 
     /// Disable the model's default speculative decoding.
-    /// Some model profiles (Qwen4-35B-A3B NVFP4 on GB10) turn on their tested
+    /// Some model profiles (Qwen4-35B-A3B NVFP4 on GB10 and strix-hip) turn on their tested
     /// speculative mode when no speculation flag is passed; this serves
     /// without speculation instead.
     #[arg(long, default_value_t = false,

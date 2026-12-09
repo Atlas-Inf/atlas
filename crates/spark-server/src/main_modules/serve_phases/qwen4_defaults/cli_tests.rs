@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Tests for the CLI half of the Qwen4-35B-A3B GB10 profile. Every case
+//! Tests for the CLI half of the Qwen4-35B-A3B GB10 profile (strix-hip:
+//! `strix_tests`). Every case
 //! goes through real clap parsing (so `ValueSource` is the real one) and
 //! the real `profile` entry point, with the process env and the built
 //! kernel targets injected.
@@ -11,19 +12,33 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 const GB10: &str = "gb10/qwen4-35b-a3b/nvfp4";
-const NVFP4_ID: &str = "RadixArk/Qwen4-35B-A3B-NVFP4";
-const FP8_ID: &str = "Qwen/Qwen4-35B-A3B-FP8";
+pub(super) const NVFP4_ID: &str = "RadixArk/Qwen4-35B-A3B-NVFP4";
+pub(super) const FP8_ID: &str = "Qwen/Qwen4-35B-A3B-FP8";
 /// Keeps `detect_quant` off the box's real HF cache: the model id then
 /// classifies by name, exactly as on a box that has not downloaded it.
 const NO_CACHE: &[&str] = &["--cache-dir", "/nonexistent/qwen4-zero-flag-test-cache"];
 
-struct Run {
-    args: ServeArgs,
-    lines: Vec<String>,
-    env: HashMap<String, String>,
+pub(super) struct Run {
+    pub args: ServeArgs,
+    pub lines: Vec<String>,
+    pub env: HashMap<String, String>,
 }
 
-fn run_on(targets: &str, model: &str, extra: &[&str]) -> Run {
+pub(super) fn run_on(targets: &str, model: &str, extra: &[&str]) -> Run {
+    run_host(
+        &Host {
+            targets_resolved: targets,
+            serving_mode_set: false,
+            windows: false,
+            host_mem_kb: None,
+        },
+        model,
+        extra,
+    )
+}
+
+/// `run_on` with the whole host injected (Windows / host RAM cases).
+pub(super) fn run_host(host: &Host, model: &str, extra: &[&str]) -> Run {
     let mut argv = vec!["spark", "serve", model];
     argv.extend_from_slice(NO_CACHE);
     argv.extend_from_slice(extra);
@@ -35,8 +50,7 @@ fn run_on(targets: &str, model: &str, extra: &[&str]) -> Run {
     let lines = profile(
         &mut cli,
         &cli::user_set_in(&matches),
-        targets,
-        false,
+        host,
         detect_quant,
         |k| env.borrow().get(k).map(|v: &String| v.clone().into()),
         |k, v| {
@@ -58,7 +72,7 @@ fn run(model: &str, extra: &[&str]) -> Run {
 }
 
 /// The argv with no flags at all, for "untouched" comparisons.
-fn bare_parse(model: &str) -> ServeArgs {
+pub(super) fn bare_parse(model: &str) -> ServeArgs {
     let mut argv = vec!["spark", model];
     argv.extend_from_slice(NO_CACHE);
     ServeArgs::parse_from(argv)
@@ -336,11 +350,13 @@ fn unknown_quant_gets_env_profile_but_no_cli_defaults() {
 }
 
 #[test]
-fn hip_target_is_unchanged() {
-    // PR-B owns the strix-hip profile; a HIP build must not move.
-    let r = run_on("strix-hip/qwen4-35b-a3b/nvfp4", NVFP4_ID, &[]);
-    assert_eq!(r.args, bare_parse(NVFP4_ID));
-    assert!(r.lines.is_empty() && r.env.is_empty());
+fn other_backends_are_unchanged() {
+    // Neither a GB10 nor a strix-hip target (e.g. a SCALE strix build).
+    for targets in ["strix/qwen4-35b-a3b/nvfp4", ""] {
+        let r = run_on(targets, NVFP4_ID, &[]);
+        assert_eq!(r.args, bare_parse(NVFP4_ID), "{targets}");
+        assert!(r.lines.is_empty() && r.env.is_empty(), "{targets}");
+    }
 }
 
 #[test]
@@ -349,11 +365,16 @@ fn serving_mode_env_opts_out() {
         .try_get_matches_from(["spark", "serve", NVFP4_ID])
         .unwrap();
     let mut cli = Cli::from_arg_matches(&matches).unwrap();
+    let host = Host {
+        targets_resolved: GB10,
+        serving_mode_set: true,
+        windows: false,
+        host_mem_kb: None,
+    };
     let lines = profile(
         &mut cli,
         &cli::user_set_in(&matches),
-        GB10,
-        true,
+        &host,
         |_| Some(Quant::Nvfp4),
         |_| None,
         |_, _| panic!("no env write when opted out"),

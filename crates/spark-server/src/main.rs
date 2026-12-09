@@ -84,14 +84,14 @@ pub(crate) use crate::main_modules::AppState;
 pub type ModelBehavior = atlas_kernels::ModelBehavior;
 
 fn main() -> Result<()> {
-    // `Cli::parse()`, split in two so the matches survive: the GB10
+    // `Cli::parse()`, split in two so the matches survive: the Qwen4
     // auto-profile needs each flag's `ValueSource` to tell a user-set value
     // from a clap default. Errors, `--help` and `--version` exit exactly as
     // `Cli::parse()` would.
     let matches = Cli::command().get_matches();
     let mut cli =
         Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut Cli::command()).exit());
-    // The GB10 auto-profile fills unset serve flags and writes `ATLAS_*`
+    // The Qwen4 auto-profile (GB10, strix-hip) fills unset serve flags and writes `ATLAS_*`
     // defaults into the environment; it must run before anything reads the
     // args and while the process is still single-threaded, so it happens
     // strictly before the multi-thread runtime is built below.

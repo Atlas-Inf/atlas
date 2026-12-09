@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! CLI half of the Qwen4-35B-A3B GB10 profile: fills the serve flags the
-//! user did not pass with the tested sparkrun recipe values, so a bare
+//! CLI half of the Qwen4-35B-A3B profile: fills the serve flags the user
+//! did not pass with the tested recipe values, so a bare
 //! `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` serves the production config.
+//! The GB10 recipes live here; the strix-hip one in `strix`.
 //!
 //! A field counts as user-set when clap reports its `ValueSource` as the
 //! command line or an environment variable; such a field is never touched.
@@ -91,20 +92,51 @@ pub(crate) const SPEC_FLAGS: &[&str] = &[
     "no_spec",
 ];
 
-/// The recipe table for this checkpoint; `None` when no recipe exists
-/// (no quant config and no name hint), so nothing is defaulted.
-pub(crate) fn table(quant: Quant) -> Option<&'static [CliDefault]> {
-    match quant {
-        Quant::Nvfp4 => Some(NVFP4),
-        Quant::Fp8 => Some(FP8),
-        Quant::Unknown => None,
-    }
+/// The speculative mode a recipe turns on when no speculation flag is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpecDefault {
+    /// Serve without speculation.
+    Off,
+    /// `--dflash` (drafter, gamma and window from MODEL.toml `[dflash]`).
+    Dflash,
+    /// `--speculative` (native MTP; `num_drafts` from MODEL.toml).
+    Mtp,
+}
+
+/// One tested serve recipe: its flag table and its speculative mode.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Recipe {
+    /// Recipe name for the boot log.
+    pub name: &'static str,
+    pub table: &'static [CliDefault],
+    /// Platform-only additions (e.g. Windows), applied after `table`.
+    pub extra: &'static [CliDefault],
+    pub spec: SpecDefault,
 }
 
 /// `--dflash` is the tested mode for NVFP4 only; the FP8 recipe serves
 /// without speculation.
-fn default_dflash(quant: Quant) -> bool {
-    quant == Quant::Nvfp4
+const GB10_NVFP4: Recipe = Recipe {
+    name: "nvfp4-dflash2",
+    table: NVFP4,
+    extra: &[],
+    spec: SpecDefault::Dflash,
+};
+const GB10_FP8: Recipe = Recipe {
+    name: "fp8",
+    table: FP8,
+    extra: &[],
+    spec: SpecDefault::Off,
+};
+
+/// The GB10 recipe for this checkpoint; `None` when no recipe exists (no
+/// quant config and no name hint), so nothing is defaulted.
+pub(crate) fn gb10_recipe(quant: Quant) -> Option<&'static Recipe> {
+    match quant {
+        Quant::Nvfp4 => Some(&GB10_NVFP4),
+        Quant::Fp8 => Some(&GB10_FP8),
+        Quant::Unknown => None,
+    }
 }
 
 fn assign(args: &mut ServeArgs, id: &str, v: Val) {
@@ -121,6 +153,7 @@ fn assign(args: &mut ServeArgs, id: &str, v: Val) {
         ("ssm_checkpoint_interval", Val::Usize(x)) => args.ssm_checkpoint_interval = x,
         ("enable_prefix_caching", Val::Bool(x)) => args.enable_prefix_caching = x,
         ("fast_load_prefetch_shards", Val::Bool(x)) => args.fast_load_prefetch_shards = x,
+        ("no_fast_load", Val::Bool(x)) => args.no_fast_load = x,
         ("request_timeout", Val::U32(x)) => args.request_timeout = x,
         _ => unreachable!("qwen4 CLI default {id}={v:?} has no setter"),
     }
@@ -141,6 +174,7 @@ fn current(args: &ServeArgs, id: &str) -> String {
         "ssm_checkpoint_interval" => args.ssm_checkpoint_interval.to_string(),
         "enable_prefix_caching" => args.enable_prefix_caching.to_string(),
         "fast_load_prefetch_shards" => args.fast_load_prefetch_shards.to_string(),
+        "no_fast_load" => args.no_fast_load.to_string(),
         "request_timeout" => args.request_timeout.to_string(),
         "speculative" => args.speculative.to_string(),
         "dflash" => args.dflash.to_string(),
@@ -173,7 +207,8 @@ pub(crate) struct CliReport {
 }
 
 impl CliReport {
-    pub(crate) fn line(&self, quant: Quant) -> String {
+    /// `platform` is the boot-log label ("GB10", "strix-hip").
+    pub(crate) fn line(&self, platform: &str, recipe: Option<&Recipe>) -> String {
         let none = |v: &Vec<String>| {
             if v.is_empty() {
                 "none".to_string()
@@ -181,13 +216,9 @@ impl CliReport {
                 v.join(" ")
             }
         };
-        let recipe = match quant {
-            Quant::Nvfp4 => "nvfp4-dflash2",
-            Quant::Fp8 => "fp8",
-            Quant::Unknown => "none",
-        };
+        let recipe = recipe.map_or("none", |r| r.name);
         format!(
-            "Qwen4-35B-A3B GB10 CLI defaults (recipe={recipe}): applied [{}]; user overrides kept [{}]",
+            "Qwen4-35B-A3B {platform} CLI defaults (recipe={recipe}): applied [{}]; user overrides kept [{}]",
             none(&self.applied),
             none(&self.kept)
         )
@@ -202,14 +233,14 @@ fn flag(id: &str) -> String {
 /// speculative mode. Must run before anything reads `args`.
 pub(crate) fn apply(
     args: &mut ServeArgs,
-    quant: Quant,
+    recipe: Option<&Recipe>,
     user_set: &dyn Fn(&str) -> bool,
 ) -> CliReport {
     let mut report = CliReport::default();
-    let Some(defaults) = table(quant) else {
+    let Some(recipe) = recipe else {
         return report;
     };
-    for &(id, v) in defaults {
+    for &(id, v) in recipe.table.iter().chain(recipe.extra) {
         if user_set(id) {
             report
                 .kept
@@ -229,13 +260,26 @@ pub(crate) fn apply(
             .kept
             .push(format!("{}={}", flag(id), current(args, id)));
     }
-    // DFlash verifies on a WY family with no FP16 h-state twin, so the
-    // validator rejects `--dflash` with `--ssm-h-dtype f16`: an explicit
-    // f16 h-state means the default mode cannot apply.
-    let h_f16 = spark_model::layers::qwen3_ssm::ssm_h_dtype_bits(args.ssm_h_dtype.as_deref()).0;
-    if spec_user.is_empty() && default_dflash(quant) && !h_f16 {
-        args.dflash = true;
-        report.applied.push("dflash=true".to_string());
+    if !spec_user.is_empty() {
+        return report;
+    }
+    match recipe.spec {
+        SpecDefault::Off => {}
+        SpecDefault::Dflash => {
+            // DFlash verifies on a WY family with no FP16 h-state twin, so
+            // the validator rejects `--dflash` with `--ssm-h-dtype f16`: an
+            // explicit f16 h-state means the default mode cannot apply.
+            let h_f16 =
+                spark_model::layers::qwen3_ssm::ssm_h_dtype_bits(args.ssm_h_dtype.as_deref()).0;
+            if !h_f16 {
+                args.dflash = true;
+                report.applied.push("dflash=true".to_string());
+            }
+        }
+        SpecDefault::Mtp => {
+            args.speculative = true;
+            report.applied.push("speculative=true".to_string());
+        }
     }
     report
 }
