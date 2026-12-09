@@ -11,7 +11,7 @@ use super::selection_io::CopyFailurePolicy;
 use crate::scheduler::cancel_test_model::TestModel;
 use crate::scheduler::logit_processors::LogitsContext;
 use crate::scheduler::sched_ctx::SchedCtx;
-use crate::scheduler::test_support::{THINK_END, THINK_START, test_seq};
+use crate::scheduler::test_support::{GRAMMAR_EOS, THINK_END, THINK_START, test_seq};
 use crate::scheduler::types::ActiveSeq;
 
 const EOS_TOK: u32 = 151645;
@@ -238,4 +238,108 @@ fn fast_still_serves_outside_think() {
     )
     .unwrap();
     assert_eq!(picks.as_deref(), Some(&ids[..]));
+}
+
+/// A thinking sequence that also carries a compiled response-format grammar.
+fn thinking_seq_with_grammar() -> ActiveSeq {
+    use crate::api::GrammarSpec;
+    use crate::scheduler::emit_step::compile_grammar_state;
+    use crate::scheduler::test_support::grammar_engine;
+    use crate::scheduler::types::ResponseSink;
+    let mut a = thinking_seq();
+    a.grammar_state = compile_grammar_state(
+        &mut Some(grammar_engine()),
+        &Some(GrammarSpec::JsonObject),
+        &[GRAMMAR_EOS],
+        true,
+        None,
+        Some(TOOL_START),
+        &mut ResponseSink::Blocking(None),
+    )
+    .unwrap();
+    a
+}
+
+/// The grammar arm inside `<think>`: the span is served by the GPU fast path
+/// and the matcher is never touched (no bitmask fill, no speculative
+/// `accept_token` advance).
+#[test]
+fn fast_serves_grammar_think_span_without_touching_matcher() {
+    let s = SchedCtx::for_test();
+    let model = TestModel {
+        tokens: Vec::new(),
+        host_logits: false,
+        cancel_after_sampling: None,
+        cancel_after_row_commit: None,
+        verify: None,
+    };
+    let mut a = thinking_seq_with_grammar();
+    assert!(a.grammar_state.is_some());
+    let before = a.grammar_state.as_ref().map(|gs| gs.num_history_steps());
+    let mut c = quiet_ctx(&s);
+    c.sampling.fast_greedy_grammar = true;
+    let ids = [b'h' as u32, b'm' as u32, b'm' as u32];
+    let picks = fast(
+        &model,
+        &ids,
+        &mut a,
+        &c,
+        0,
+        CopyFailurePolicy::LegacyFallback,
+    )
+    .unwrap();
+    assert_eq!(picks.as_deref(), Some(&ids[..]));
+    assert_eq!(
+        before,
+        a.grammar_state.as_ref().map(|gs| gs.num_history_steps()),
+        "the matcher must not advance inside <think>"
+    );
+}
+
+/// Same arm stands down on a structural id in the span and on a live
+/// watchdog — either one keeps the span on the slow path.
+#[test]
+fn grammar_arm_stands_down_on_think_end_or_live_watchdogs() {
+    let s = SchedCtx::for_test();
+    let model = TestModel {
+        tokens: Vec::new(),
+        host_logits: false,
+        cancel_after_sampling: None,
+        cancel_after_row_commit: None,
+        verify: None,
+    };
+    // THINK_END in the span: `raw_pick_masked` sends the row to the host.
+    let mut a = thinking_seq_with_grammar();
+    let mut c = quiet_ctx(&s);
+    c.sampling.fast_greedy_grammar = true;
+    let ids = [100u32, THINK_END];
+    assert!(
+        fast(
+            &model,
+            &ids,
+            &mut a,
+            &c,
+            0,
+            CopyFailurePolicy::LegacyFallback
+        )
+        .unwrap()
+        .is_none()
+    );
+    // Live watchdogs (defaults) gate `thinking_rows_raw` — slow path.
+    let mut a = thinking_seq_with_grammar();
+    let mut c = ctx(&s);
+    c.sampling.fast_greedy_grammar = true;
+    let ids = [100u32, 200];
+    assert!(
+        fast(
+            &model,
+            &ids,
+            &mut a,
+            &c,
+            0,
+            CopyFailurePolicy::LegacyFallback
+        )
+        .unwrap()
+        .is_none()
+    );
 }
