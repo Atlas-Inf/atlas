@@ -198,6 +198,7 @@ pub(super) fn actual_kda_rows() {
                             gdn_commit_pending: false,
                             gdn_fuse_n: DevicePtr::NULL,
                             h_is_f16: false,
+                            h_is_bf16: false,
                             h_state_checkpoint: None,
                             conv_state_checkpoint: None,
                             h_state_intermediates: vec![],

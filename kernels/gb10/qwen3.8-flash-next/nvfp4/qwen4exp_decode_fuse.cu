@@ -246,6 +246,26 @@ __device__ __forceinline__ void qdf_gated_norm(const float x,
 // body of `qwen4exp_gdn_decode_fused` and, a token per blockIdx.y, of
 // `qwen4exp_gdn_decode_fused_rows`. The caller is a (QDF_REPEAT, 1, 1)
 // cluster of QDF_D-thread blocks.
+// h-state storage dtype: with H_BF16 the [nv, 128, 128] state is held as
+// BF16 while the register recurrence stays FP32 — decode/verify/commit move
+// half the bytes per step, at the price of one round-to-nearest on store.
+template <bool H_BF16>
+__device__ __forceinline__ float qdf_h_load(const float* p, unsigned long long i) {
+    if constexpr (H_BF16) {
+        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p)[i]);
+    }
+    return p[i];
+}
+template <bool H_BF16>
+__device__ __forceinline__ void qdf_h_store(float* p, unsigned long long i, float v) {
+    if constexpr (H_BF16) {
+        reinterpret_cast<__nv_bfloat16*>(p)[i] = __float2bfloat16_rn(v);
+    } else {
+        p[i] = v;
+    }
+}
+
+template <bool H_BF16>
 __device__ __forceinline__ void qdf_gdn_block(
     float* __restrict__ h_state,               // [nv, 128, 128] FP32
     float* __restrict__ conv_state,            // [conv_dim, 4] FP32
@@ -282,7 +302,7 @@ __device__ __forceinline__ void qdf_gdn_block(
     float H_reg[QDF_D];
     #pragma unroll
     for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = H_global[j * QDF_D + tid];
+        H_reg[j] = qdf_h_load<H_BF16>(H_global, (unsigned long long)j * QDF_D + tid);
     }
 
     // ── BA gates: half 0 the beta row, half 1 the alpha row of v-head vh ──
@@ -367,7 +387,7 @@ __device__ __forceinline__ void qdf_gdn_block(
 
     #pragma unroll
     for (int j = 0; j < QDF_D; j++) {
-        H_global[j * QDF_D + tid] = H_reg[j];
+        qdf_h_store<H_BF16>(H_global, (unsigned long long)j * QDF_D + tid, H_reg[j]);
     }
 }
 
@@ -395,7 +415,7 @@ qwen4exp_gdn_decode_fused(
     const float eps
 ) {
     atlas_pdl_enter();
-    qdf_gdn_block(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias, gate_out,
+    qdf_gdn_block<false>(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias, gate_out,
                   beta_out, z_gate, norm_w, out, num_k_heads, num_v_heads, ba_k, head_dim,
                   l2_eps, eps);
 }
@@ -425,7 +445,50 @@ qwen4exp_gdn_decode_fused_r2(
     const float eps
 ) {
     atlas_pdl_enter();
-    qdf_gdn_block(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias, gate_out,
+    qdf_gdn_block<false>(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias, gate_out,
+                  beta_out, z_gate, norm_w, out, num_k_heads, num_v_heads, ba_k, head_dim,
+                  l2_eps, eps);
+}
+
+// ── qwen4exp_gdn_decode_fused_rows (ATLAS_QWEN4EXP_BATCH_SMALL) ──
+//
+// The fused step for up to QDF_ROWS_MAX independent sequences in one launch,
+// one token each (a batched decode step): block (vh, r) is block vh of
+// `qwen4exp_gdn_decode_fused` on sequence r, against that sequence's own
+// recurrence and conv state (`states`, by value: graph-stable, no table to
+// upload). Every byte is what a launch per sequence writes, which is what the
+// four-kernel chain writes per sequence (see the head of this file).
+//
+// Rows: qkvz `qkvz_stride` BF16 apart (Q|K|V then the Z gate at conv_dim),
+// ba_in `ba_k` apart, gates `2 * nv` FP32 apart (gate | beta), out
+// `nv * 128` apart. A cluster is three heads of one sequence, so the conv
+// window handoff is the single-sequence one.
+//
+// Grid: (num_v_heads, rows, 1) with clusters of QDF_REPEAT; block QDF_D.
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_decode_fused_r2_bf16(
+    float* __restrict__ h_state,
+    float* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ ba_in,
+    const __nv_bfloat16* __restrict__ ba_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gate_out,
+    float* __restrict__ beta_out,
+    const __nv_bfloat16* __restrict__ z_gate,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int ba_k,
+    const unsigned int head_dim,
+    const float l2_eps,
+    const float eps
+) {
+    atlas_pdl_enter();
+    qdf_gdn_block<true>(h_state, conv_state, qkv, conv_w, ba_in, ba_w, a_log, dt_bias, gate_out,
                   beta_out, z_gate, norm_w, out, num_k_heads, num_v_heads, ba_k, head_dim,
                   l2_eps, eps);
 }
@@ -476,7 +539,7 @@ qwen4exp_gdn_decode_fused_rows(
     const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
     const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
     float* g = gates + 2ull * r * num_v_heads;
-    qdf_gdn_block(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
+    qdf_gdn_block<false>(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
                   ba_w, a_log, dt_bias, g, g + num_v_heads, qkv + conv_dim, norm_w,
                   out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads, num_v_heads,
                   ba_k, head_dim, l2_eps, eps);
@@ -506,7 +569,62 @@ qwen4exp_gdn_decode_fused_rows_r2(
     const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
     const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
     float* g = gates + 2ull * r * num_v_heads;
-    qdf_gdn_block(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
+    qdf_gdn_block<false>(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
+                  ba_w, a_log, dt_bias, g, g + num_v_heads, qkv + conv_dim, norm_w,
+                  out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads, num_v_heads,
+                  ba_k, head_dim, l2_eps, eps);
+}
+
+// ── qwen4exp_gdn_verify_fused_rows (ATLAS_QWEN4EXP_BATCH_SMALL) ──
+//
+// The exact MTP verify's GDN chain for up to QDF_ROWS_MAX sequences, each
+// with its own `k` <= QDF_VERIFY_KMAX consecutive tokens (rows row0..row0+k-1
+// of the step), in one launch. Per token the exact arm
+// (trait_decode_batched_conv_gdn_exact.rs) runs causal_conv1d_update_l2norm_f32,
+// a copy of the conv state to its rollback slot, gated_delta_rule_decode_f32,
+// gated_rms_norm_f32_input_sigmoid and a copy of the recurrence state to its
+// slot (the copies for tokens 0..k-2). Block (vh, s) does all of that for
+// value head vh of sequence s with H and the conv windows in registers across
+// the tokens: each token is the same IEEE operations in the same order (H
+// stored and reloaded in FP32 is the same float), the rollback slots get the
+// bytes the copies give, and the final state is the k-th token's. Gates and
+// betas come from the step's gate rows, as the exact arm reads them.
+//
+// The q/k windows of a key head are evolved redundantly by its three blocks
+// (the same values); the cluster's first block stores them, once every block
+// has loaded the old ones.
+//
+// Grid: (num_v_heads, sequences, 1) with clusters of QDF_REPEAT; block QDF_D.
+// 8 = the exact lane's deepest verify window (7 drafts, verify_rows.rs). The
+// token loop runs to the sequence's own k, so a k <= 4 sequence executes the
+// same instructions it did under KMAX 4; only the by-value table grows
+// (8 x 136 B).
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_decode_fused_rows_r2_bf16(
+    const __grid_constant__ QdfRowStates states,
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ ba_in,
+    const __nv_bfloat16* __restrict__ ba_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gates,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int ba_k,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    const unsigned int r = blockIdx.y;
+    const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
+    const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
+    float* g = gates + 2ull * r * num_v_heads;
+    qdf_gdn_block<true>(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
                   ba_w, a_log, dt_bias, g, g + num_v_heads, qkv + conv_dim, norm_w,
                   out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads, num_v_heads,
                   ba_k, head_dim, l2_eps, eps);
@@ -714,8 +832,9 @@ struct QdfDeferRows {
     QdfDeferSeq seq[QDF_ROWS_MAX];
 };
 
-__device__ __forceinline__ void qdf_verify_defer_rows_body(
-    const QdfDeferRows& rows,
+template <bool H_BF16>
+__device__ __forceinline__ void qdf_defer_seq_body(
+    const QdfDeferSeq& sq,
     const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
     const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
     const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
@@ -729,7 +848,6 @@ __device__ __forceinline__ void qdf_verify_defer_rows_body(
     const float eps
 ) {
     namespace cg = cooperative_groups;
-    const QdfDeferSeq& sq = rows.seq[blockIdx.y];
     const unsigned int vh = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     const unsigned int kh = vh / (num_v_heads / num_k_heads);
@@ -741,7 +859,7 @@ __device__ __forceinline__ void qdf_verify_defer_rows_body(
     float H_reg[QDF_D];
     #pragma unroll
     for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = sq.h[head + j * QDF_D + tid];
+        H_reg[j] = qdf_h_load<H_BF16>(sq.h, head + (unsigned long long)j * QDF_D + tid);
     }
     const unsigned int cq = kh * QDF_D + tid;
     const unsigned int ck = key_dim + kh * QDF_D + tid;
@@ -773,7 +891,7 @@ __device__ __forceinline__ void qdf_verify_defer_rows_body(
         qdf_store_window(sq.conv + (unsigned long long)cv * QDF_DCONV, wv);
         #pragma unroll
         for (int j = 0; j < QDF_D; j++) {
-            sq.h[head + j * QDF_D + tid] = H_reg[j];
+            qdf_h_store<H_BF16>(sq.h, head + (unsigned long long)j * QDF_D + tid, H_reg[j]);
         }
     }
     for (unsigned int t = 0; t < sq.k; t++) {
@@ -801,6 +919,25 @@ __device__ __forceinline__ void qdf_verify_defer_rows_body(
     }
 }
 
+template <bool H_BF16>
+__device__ __forceinline__ void qdf_verify_defer_rows_body(
+    const QdfDeferRows& rows,
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ gates,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_defer_seq_body<H_BF16>(rows.seq[blockIdx.y], qkvz, conv_w, gates, norm_w, out,
+                               num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
+}
+
 extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
 qwen4exp_gdn_verify_defer_rows(
     const __grid_constant__ QdfDeferRows rows,
@@ -816,7 +953,7 @@ qwen4exp_gdn_verify_defer_rows(
     const float l2_eps,
     const float eps
 ) {
-    qdf_verify_defer_rows_body(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
+    qdf_verify_defer_rows_body<false>(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
 }
 
 extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
@@ -834,7 +971,7 @@ qwen4exp_gdn_verify_defer_rows_r2(
     const float l2_eps,
     const float eps
 ) {
-    qdf_verify_defer_rows_body(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
+    qdf_verify_defer_rows_body<false>(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
 }
 
 // One GDN layer of one sequence for the commit: its live state (H0 and the
@@ -854,6 +991,7 @@ struct QdfCommitLayers {
 };
 
 // Grid: (num_v_heads, layers, 1) with clusters of QDF_REPEAT; block QDF_D.
+template <bool H_BF16>
 __device__ __forceinline__ void qdf_commit_layers_body(
     const QdfCommitLayers& layers,
     const unsigned int n_tokens,               // the accepted prefix, 1..k
@@ -875,7 +1013,7 @@ __device__ __forceinline__ void qdf_commit_layers_body(
     float H_reg[QDF_D];
     #pragma unroll
     for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = L.h[head + j * QDF_D + tid];
+        H_reg[j] = qdf_h_load<H_BF16>(L.h, head + (unsigned long long)j * QDF_D + tid);
     }
     const unsigned int cq = kh * QDF_D + tid;
     const unsigned int ck = key_dim + kh * QDF_D + tid;
@@ -905,8 +1043,26 @@ __device__ __forceinline__ void qdf_commit_layers_body(
     qdf_store_window(L.conv + (unsigned long long)cv * QDF_DCONV, wv);
     #pragma unroll
     for (int j = 0; j < QDF_D; j++) {
-        L.h[head + j * QDF_D + tid] = H_reg[j];
+        qdf_h_store<H_BF16>(L.h, head + (unsigned long long)j * QDF_D + tid, H_reg[j]);
     }
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_verify_defer_rows_r2_bf16(
+    const __grid_constant__ QdfDeferRows rows,
+    const __nv_bfloat16* __restrict__ qkvz,    // [rows, qkvz_stride]: Q|K|V|Z
+    const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
+    const float* __restrict__ gates,           // [rows, 2 * nv]: gate | beta
+    const __nv_bfloat16* __restrict__ norm_w,  // [128]
+    __nv_bfloat16* __restrict__ out,           // [rows, nv * 128]
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_verify_defer_rows_body<true>(rows, qkvz, conv_w, gates, norm_w, out, num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
 }
 
 extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
@@ -918,7 +1074,7 @@ qwen4exp_gdn_commit_layers(
     const unsigned int head_dim,
     const float l2_eps
 ) {
-    qdf_commit_layers_body(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
+    qdf_commit_layers_body<false>(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
 }
 
 extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
@@ -930,7 +1086,36 @@ qwen4exp_gdn_commit_layers_r2(
     const unsigned int head_dim,
     const float l2_eps
 ) {
-    qdf_commit_layers_body(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
+    qdf_commit_layers_body<false>(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
+}
+
+// ── moe_blend_hc_post ──
+//
+// Under EP the MoE adds its gated shared expert after the expert all-reduce
+// (`moe_batched_blend`, common/moe_permute.cu), and the layer then injects
+// the MoE output into the highway (`hc_post_vec`, hyper_connection.cu). This
+// kernel does both: each block recomputes the token's shared-expert gate
+// exactly as `moe_batched_blend`'s one block does (256 threads, i += 256,
+// shfl_down tree, the eight warp partials summed in order, sigmoid via
+// __expf), blends its slice of the MoE output and stores it (the buffer holds
+// what the blend leaves), then injects that stored BF16 value into every
+// stream with `hc_post_vec`'s expression. Bit-identical (--fmad=false).
+//
+// Grid: (T, ceil(H / (4 * 256))), block 256 (the gate reduction is only
+// bit-identical at that width). `streams` in place.
+// Host checks: H % 4 == 0, 16-byte aligned highway.
+#define QDF_BLEND_BLOCK 256
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_commit_layers_r2_bf16(
+    const __grid_constant__ QdfCommitLayers layers,
+    const unsigned int n_tokens,               // the accepted prefix, 1..k
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const float l2_eps
+) {
+    qdf_commit_layers_body<true>(layers, n_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
 }
 
 // ── moe_blend_hc_post ──

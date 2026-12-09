@@ -450,6 +450,7 @@ impl TransformerLayer for Glm5KdaLayer {
             kda_records: spark_runtime::gpu::DevicePtr::NULL,
             conv_state_intermediates: Vec::new(),
             h_is_f16: false,
+            h_is_bf16: false,
             h_prefill_stage: None,
             ple: None,
         }))

@@ -57,6 +57,7 @@ impl TransformerModel {
         // ATLAS_SSM_H_FP16: narrow this sequence's SSM h-state to FP16 exactly
         // once, HERE — outside the CUDA-graph region. No-op without the flag.
         self.ssm_h_to_f16_dispatch(seq)?;
+        self.ssm_h_to_bf16_dispatch(seq)?;
         let hidden = self.buffers.hidden_states();
         let residual = self.buffers.residual();
 

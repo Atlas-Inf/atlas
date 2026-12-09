@@ -122,6 +122,54 @@ pub fn ssm_h_state_f16_to_f32(
         .launch(stream)
 }
 
+/// One-shot FP32 -> BF16 narrowing of one layer's SSM h-state
+/// (qwen4_exp `h_is_bf16`). `n` is the FP32 ELEMENT count of the source.
+///
+/// Kernel: `ssm_h_state_f32_to_bf16(src, dst, n)`. Grid-stride; `src` and
+/// `dst` must not alias.
+pub fn ssm_h_state_f32_to_bf16(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    src: DevicePtr,
+    dst: DevicePtr,
+    n: u64,
+    stream: u64,
+) -> Result<()> {
+    const BLOCK: u32 = 256;
+    let blocks = div_ceil(n as u32, BLOCK).clamp(1, 4096);
+    KernelLaunch::new(gpu, kernel)
+        .grid([blocks, 1, 1])
+        .block([BLOCK, 1, 1])
+        .arg_ptr(src)
+        .arg_ptr(dst)
+        .arg_u64(n)
+        .launch(stream)
+}
+
+/// One-shot BF16 -> FP32 widening of one layer's SSM h-state
+/// (qwen4_exp `h_is_bf16`). `n` is the FP32 ELEMENT count of the destination.
+///
+/// Kernel: `ssm_h_state_bf16_to_f32(src, dst, n)`. Grid-stride; `src` and
+/// `dst` must not alias.
+pub fn ssm_h_state_bf16_to_f32(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    src: DevicePtr,
+    dst: DevicePtr,
+    n: u64,
+    stream: u64,
+) -> Result<()> {
+    const BLOCK: u32 = 256;
+    let blocks = div_ceil(n as u32, BLOCK).clamp(1, 4096);
+    KernelLaunch::new(gpu, kernel)
+        .grid([blocks, 1, 1])
+        .block([BLOCK, 1, 1])
+        .arg_ptr(src)
+        .arg_ptr(dst)
+        .arg_u64(n)
+        .launch(stream)
+}
+
 /// Gated delta rule decode (recurrent SSM update, supports batched sequences).
 ///
 /// Kernel: `gated_delta_rule_decode(h_state, query, key, value,

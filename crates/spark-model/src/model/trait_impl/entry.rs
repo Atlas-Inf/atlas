@@ -35,6 +35,9 @@ impl TransformerModel {
         seq: &mut SequenceState,
     ) -> Result<DevicePtr> {
         // Full prefill computes on default; its eager consumer must follow it.
+        // qwen4_exp BF16 h-state: a sequence resuming prefill after decoding
+        // holds BF16 in its slots; widen back to FP32 before any FP32 kernel.
+        self.ssm_h_bf16_to_f32_dispatch(seq)?;
         let stream = self.gpu.default_stream();
         // Window-bounded KV lends one forward's rows at a time (`kv_window`),
         // so a whole prompt (a preempted request's resume) runs as chunks.

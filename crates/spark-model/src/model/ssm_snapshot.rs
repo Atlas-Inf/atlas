@@ -114,6 +114,9 @@ pub(crate) struct SsmSnapshotPool {
     /// uniformly FP32, so restore, spill, fault-in, the tier fingerprint and
     /// the swap file all stay dtype-agnostic. Zero when the module is absent.
     pub(super) h_f16_to_f32_k: KernelHandle,
+    /// `ssm_h_state_bf16_to_f32`, for widening a decode-produced BF16 source
+    /// slot into the always-FP32 snapshot (qwen4_exp `h_is_bf16`).
+    pub(super) h_bf16_to_f32_k: KernelHandle,
     /// FP32 -> FP16 h-state narrower, the restore-side twin: under the
     /// stage-3 f16-SIZED pool (not serveable yet, no CLI surface) a
     /// Marconi restore must narrow the FP32 snapshot into the 2-byte slot
@@ -173,6 +176,7 @@ impl SsmSnapshotPool {
                 hidden_bytes,
                 slot_has_hidden: Mutex::new(std::collections::HashSet::new()),
                 h_f16_to_f32_k: KernelHandle(0),
+                h_bf16_to_f32_k: KernelHandle(0),
                 h_f32_to_f16_k: KernelHandle(0),
                 spill_staging: Default::default(),
             });
@@ -267,6 +271,11 @@ impl SsmSnapshotPool {
             hidden_bytes,
             slot_has_hidden: Mutex::new(std::collections::HashSet::new()),
             h_f16_to_f32_k: crate::layers::try_kernel(gpu, "ssm_h_dtype", "ssm_h_state_f16_to_f32"),
+            h_bf16_to_f32_k: crate::layers::try_kernel(
+                gpu,
+                "ssm_h_dtype",
+                "ssm_h_state_bf16_to_f32",
+            ),
             h_f32_to_f16_k: crate::layers::try_kernel(gpu, "ssm_h_dtype", "ssm_h_state_f32_to_f16"),
             spill_staging: Default::default(),
         })
@@ -379,6 +388,7 @@ impl SsmSnapshotPool {
         ssm_slot: usize,
         session_hash: u64,
         h_is_f16: bool,
+        h_is_bf16: bool,
         main_pool: &SsmStatePool,
         gpu: &dyn GpuBackend,
         stream: u64,
@@ -398,6 +408,11 @@ impl SsmSnapshotPool {
                 "ATLAS_SSM_H_FP16: cannot widen a decode-produced snapshot —                  ssm_h_dtype::ssm_h_state_f16_to_f32 did not resolve"
             );
         }
+        if h_is_bf16 && self.h_bf16_to_f32_k.0 == 0 {
+            bail!(
+                "qwen4_exp BF16 h-state: cannot widen a decode-produced snapshot —                  ssm_h_dtype::ssm_h_state_bf16_to_f32 did not resolve"
+            );
+        }
         let snap_slot = match self.free_slots.lock().pop() {
             Some(s) => s,
             None => return Ok(None),
@@ -406,7 +421,16 @@ impl SsmSnapshotPool {
         // caller re-populates it via `save_hidden` for leaf snapshots only.
         self.slot_has_hidden.lock().remove(&snap_slot);
         for i in 0..self.num_ssm_layers {
-            if h_is_f16 {
+            if h_is_bf16 {
+                crate::layers::ops::ssm_h_state_bf16_to_f32(
+                    gpu,
+                    self.h_bf16_to_f32_k,
+                    main_pool.h_state(i, ssm_slot),
+                    self.h_snapshots[i].offset(snap_slot * self.h_bytes),
+                    (self.h_bytes / 4) as u64,
+                    stream,
+                )?;
+            } else if h_is_f16 {
                 crate::layers::ops::ssm_h_state_f16_to_f32(
                     gpu,
                     self.h_f16_to_f32_k,
