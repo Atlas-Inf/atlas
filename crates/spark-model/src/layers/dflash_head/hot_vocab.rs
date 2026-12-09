@@ -28,6 +28,10 @@ pub struct HotVocabHead {
     pub hot_vocab: u32,
     pub hot_split: u32,
     pub tail_offset: u32,
+    /// Local-index → global token-id table for the frequency-ranked 49K
+    /// layout (`NULL` on the prefix+tail layout, where the selectors use
+    /// `hot_split`/`tail_offset` instead).
+    pub hot_ids_dev: DevicePtr,
     pub k_single_conf: KernelHandle,
     pub k_batched_conf: KernelHandle,
 }
@@ -84,6 +88,69 @@ impl BlockDiffusionDraftHead {
             return Ok(false);
         }
         let (vocab, h) = (self.vocab_size, self.hidden_size);
+        // Frequency-ranked 49,152-row table (Alssndr0 hot49152_mix): a full
+        // gather gives every request's draft the core-token ordering a
+        // fixed prefix cannot, so it serves every batch width — C=1 included.
+        if hot_n == super::hot_vocab_table::QWEN4_HOT49K_LEN
+            && let Some(ids) = super::hot_vocab_table::decode_qwen4_hot49k(vocab)?
+        {
+            let stream = gpu.default_stream();
+            let hot_ids_dev = gpu.alloc(hot_n * 4)?;
+            let id_bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let res = (|| -> Result<QuantizedWeight> {
+                gpu.copy_h2d(&id_bytes, hot_ids_dev)?;
+                let tmp_bf16 = gpu.alloc(hot_n * h * 2)?;
+                let gather = ops::batched_embed(
+                    gpu,
+                    self.kernels.batched_embed,
+                    hot_ids_dev,
+                    self.lm_head_shared,
+                    tmp_bf16,
+                    hot_n as u32,
+                    h as u32,
+                    stream,
+                );
+                let q4 = gather.and_then(|_| {
+                    crate::weight_map::quantize_to_nvfp4(
+                        &DenseWeight { weight: tmp_bf16 },
+                        hot_n,
+                        h,
+                        gpu,
+                        gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?,
+                        gpu.kernel(
+                            "quantize_nvfp4",
+                            crate::weight_loader::glm5_mode::weight_quantizer()?,
+                        )?,
+                        stream,
+                    )
+                });
+                let sync = gpu.synchronize(stream);
+                let _ = gpu.free(tmp_bf16);
+                sync?;
+                q4
+            })();
+            let q4 = match res {
+                Ok(q4) => q4,
+                Err(e) => {
+                    let _ = gpu.free(hot_ids_dev);
+                    return Err(e);
+                }
+            };
+            tracing::info!(
+                "DFlash hot-vocab NVFP4 head active: {hot_n}/{vocab} frequency-ranked rows (Alssndr0 hot49152_mix, Apache-2.0), batched_kernel={}",
+                k_batched.0 != 0
+            );
+            self.twins.lm_head_hot = Some(HotVocabHead {
+                q4,
+                hot_vocab: hot_n as u32,
+                hot_split: 0,
+                tail_offset: 0,
+                hot_ids_dev,
+                k_single_conf: k_single,
+                k_batched_conf: k_batched,
+            });
+            return Ok(true);
+        }
         let hot_split = hot_n - HOT_TAIL_ROWS;
         let tail_start = vocab - HOT_TAIL_ROWS;
         let tail_offset = vocab - hot_n;
@@ -124,6 +191,7 @@ impl BlockDiffusionDraftHead {
             hot_vocab: hot_n as u32,
             hot_split: hot_split as u32,
             tail_offset: tail_offset as u32,
+            hot_ids_dev: DevicePtr::NULL,
             k_single_conf: k_single,
             k_batched_conf: k_batched,
         });
@@ -149,7 +217,12 @@ impl BlockDiffusionDraftHead {
         let Some(selector) = self.candidate_selector.as_ref() else {
             return Ok(false);
         };
-        if self.lm_head_nvfp4.is_some() || self.twins.lm_head_q4.is_some() {
+        // The prefix+tail head stays batch-gated to C>=4 (the D3 ablation's
+        // C=1 loss); the frequency-ranked 49K table covers the tokens a
+        // prefix cannot, so it serves C=1 against the full-vocab twins too.
+        if hot.hot_ids_dev.0 == 0
+            && (self.lm_head_nvfp4.is_some() || self.twins.lm_head_q4.is_some())
+        {
             return Ok(false);
         }
         if has_grammar
@@ -162,7 +235,7 @@ impl BlockDiffusionDraftHead {
         }
         let gamma = self.gamma as u32;
         let h = self.hidden_size as u32;
-        if !self.nvfp4_tc_rows(
+        if !self.nvfp4_rows(
             gpu,
             &hot.q4,
             norm_noise,
@@ -196,6 +269,7 @@ impl BlockDiffusionDraftHead {
             .arg_u32(hot.hot_vocab)
             .arg_u32(hot.hot_split)
             .arg_u32(hot.tail_offset)
+            .arg_ptr(hot.hot_ids_dev)
             .arg_u32(selector.rank as u32)
             .arg_u32(selector.top_k as u32);
         for id in anchor.end_ids {
@@ -227,8 +301,10 @@ impl BlockDiffusionDraftHead {
             return Ok(false);
         };
         // Batch gate (`D3` ablation): below `HOT_VOCAB_MIN_BATCH` sequences
-        // the full-vocab head is faster AND drafts at full acceptance.
-        if !hot_vocab_serves_batch(batch_size) {
+        // the full-vocab head is faster AND drafts at full acceptance — but
+        // only for the prefix+tail layout; the frequency-ranked 49K table
+        // serves C=2..3 too.
+        if hot.hot_ids_dev.0 == 0 && !hot_vocab_serves_batch(batch_size) {
             return Ok(false);
         }
         if !self.startup.diagnostics.draft_conf
@@ -318,6 +394,7 @@ impl BlockDiffusionDraftHead {
                 .arg_u32(hot.hot_vocab)
                 .arg_u32(hot.hot_split)
                 .arg_u32(hot.tail_offset)
+                .arg_ptr(hot.hot_ids_dev)
                 .arg_u32(rank)
                 .arg_u32(selector.top_k as u32)
                 .launch(stream)?;
@@ -348,6 +425,7 @@ impl BlockDiffusionDraftHead {
                 .arg_u32(hot.hot_vocab)
                 .arg_u32(hot.hot_split)
                 .arg_u32(hot.tail_offset)
+                .arg_ptr(hot.hot_ids_dev)
                 .arg_u32(rank)
                 .arg_u32(selector.top_k as u32);
             for id in end_ids {

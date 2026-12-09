@@ -183,7 +183,7 @@ pub(super) fn fast(
     let fast_penalty_gate = if raw_arms_ok
         && ctx.sampling.fast_greedy_grammar
         && a.grammar_state.is_some()
-        && !a.inside_thinking
+        && (!a.inside_thinking || thinking_rows_raw(a, ctx, argmax_ids))
         && (a.temperature == 0.0 || ctx.sampling.force_temp_zero)
     {
         // Per row, not once at block start: `penalty_params_for` reads
@@ -217,6 +217,10 @@ pub(super) fn fast(
         // rollback re-borrows `a.grammar_state`. let-else (not `.expect()`)
         // keeps clippy happy — `is_some()` is gated in the `if` condition above.
         {
+            // Inside `<think>` the grammar stages are no-ops anyway (bitmask
+            // applies nothing, forced-token and shadow stand down), so skip
+            // the speculative matcher advance entirely.
+            let skip_grammar = a.inside_thinking;
             let Some(gs) = a.grammar_state.as_mut() else {
                 unreachable!("grammar_state present (gated by is_some above)")
             };
@@ -237,7 +241,7 @@ pub(super) fn fast(
                     all_allowed = false;
                     break;
                 }
-                let allowed = if gs.is_terminated() {
+                let allowed = if skip_grammar || gs.is_terminated() {
                     true // no further constraint past grammar completion
                 } else {
                     gs.fill_bitmask();
@@ -250,7 +254,7 @@ pub(super) fn fast(
                 fast.push(tok);
                 // Speculatively advance so position i+1's bitmask reflects the
                 // post-emit state (mirrors the slow path). Skip after the last.
-                if i + 1 < k && !gs.is_terminated() {
+                if !skip_grammar && i + 1 < k && !gs.is_terminated() {
                     let _ = gs.accept_token(tok);
                 }
             }
