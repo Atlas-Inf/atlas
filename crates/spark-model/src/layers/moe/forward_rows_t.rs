@@ -23,10 +23,18 @@ impl MoeLayer {
     /// Chunk size for splitting `rem >= 2` rows into `2..=8`-row
     /// [`Self::forward_rows_t`] launches (never leaving a 1-row tail).
     pub(super) fn t_rows_chunk_size(rem: usize) -> usize {
-        if rem > 8 && rem - 8 == 1 {
-            5
+        Self::t_rows_chunk_size_for(rem, 8)
+    }
+
+    pub(super) fn t_rows_max_chunk(&self) -> usize {
+        if self.t_rows_r16.is_some() { 16 } else { 8 }
+    }
+
+    pub(super) fn t_rows_chunk_size_for(rem: usize, max_chunk: usize) -> usize {
+        if rem > max_chunk && rem - max_chunk == 1 {
+            if max_chunk >= 16 { 9 } else { 5 }
         } else {
-            rem.min(8)
+            rem.min(max_chunk)
         }
     }
 
@@ -59,7 +67,16 @@ impl MoeLayer {
     /// router or norm hook the per-row arm would interpose, all three dedup
     /// kernels resolved, and the bisect bit off.
     pub(super) fn t_rows_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
-        (2..=8).contains(&rows)
+        let handles_ok = if (2..=8).contains(&rows) {
+            self.moe_expert_union_t_k.0 != 0
+                && self.moe_expert_gate_up_shared_t_rows_k[rows].0 != 0
+                && self.moe_expert_silu_down_shared_t_rows_k[rows].0 != 0
+        } else if (9..=16).contains(&rows) {
+            self.t_rows_r16.is_some()
+        } else {
+            false
+        };
+        handles_ok
             && self.t_rows_layout_ready(
                 cfg!(atlas_hip),
                 ctx.levers.qwen4exp_exact_verify
@@ -69,9 +86,6 @@ impl MoeLayer {
             && !self.qwen4exp_fast_t()
             && self.experts_scale_kind == crate::weight_map::WeightQuantFormat::Nvfp4
             && self.shared_experts_scale_kind == crate::weight_map::WeightQuantFormat::Nvfp4
-            && self.moe_expert_union_t_k.0 != 0
-            && self.moe_expert_gate_up_shared_t_rows_k[rows].0 != 0
-            && self.moe_expert_silu_down_shared_t_rows_k[rows].0 != 0
             && !ctx.levers.batch_bisect(ops::BISECT_MOE_T_ROWS)
             && self.bf16_gate_weight_ptrs.is_none()
             && self.fp8_gate_weight_ptrs.is_none()
@@ -84,15 +98,16 @@ impl MoeLayer {
             && self.router_logits_n as usize == ctx.config.num_experts
     }
 
-    /// Whether `rows >= 2` can be served by one or more `2..=8`-row
+    /// Whether `rows >= 2` can be served by one or more `2..=max_chunk`-row
     /// [`Self::forward_rows_t`] chunks (every chunk size eligible).
     pub(super) fn t_rows_chunks_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
         if rows < 2 {
             return false;
         }
+        let max_chunk = self.t_rows_max_chunk();
         let mut rem = rows;
         while rem > 0 {
-            let chunk = Self::t_rows_chunk_size(rem);
+            let chunk = Self::t_rows_chunk_size_for(rem, max_chunk);
             if !self.t_rows_eligible(chunk, ctx) {
                 return false;
             }
@@ -134,17 +149,27 @@ impl MoeLayer {
         let slots = rows * top_k as usize;
 
         // Scratch layout: indices | weights | u_experts | u_rowmask |
-        // u_rowslot (8 B per slot) | u_count. 28 B/slot + 4 B; the per-row
-        // arm's indices/weights land in the same place it writes them.
+        // u_rowslot (rowslot_stride B per slot) | u_count.
+        let (union_k, gu_k, sd_k, rowslot_stride) = if rows > 8 {
+            let (u, g, s) = self.t_rows_r16.expect("r16 handles checked by t_rows_eligible");
+            (u, g, s, 16usize)
+        } else {
+            (
+                self.moe_expert_union_t_k,
+                self.moe_expert_gate_up_shared_t_rows_k[rows],
+                self.moe_expert_silu_down_shared_t_rows_k[rows],
+                8usize,
+            )
+        };
         let scratch = ctx.buffers.scratch();
         let indices = scratch;
         let weights = scratch.offset(slots * 4);
         let u_experts = scratch.offset(2 * slots * 4);
         let u_rowmask = scratch.offset(3 * slots * 4);
         let u_rowslot = scratch.offset(4 * slots * 4);
-        let u_count = scratch.offset(4 * slots * 4 + 8 * slots);
+        let u_count = scratch.offset(4 * slots * 4 + rowslot_stride * slots);
         anyhow::ensure!(
-            4 * slots * 4 + 8 * slots + 4 <= 32 * 1024,
+            4 * slots * 4 + rowslot_stride * slots + 4 <= 32 * 1024,
             "MoE t_rows: {slots} slots overrun the routing scratch"
         );
 
@@ -169,24 +194,29 @@ impl MoeLayer {
                 )?;
                 true
             }
-            // BF16 gate (Qwen4-35B-A3B leaves the router unquantized): one
-            // weight pass for all rows, same per-row arithmetic as dense_gemv.
+            // BF16 gate (Qwen4-35B-A3B leaves the router unquantized): 1 pass
+            // for rows <= 8, 2 passes (8 + rem) for 9..=16.
             None if self.dense_gemv_batchm.0 != 0
                 && self.weights.router_pre_norm.is_none()
-                && (1..=8).contains(&rows) =>
+                && (1..=16).contains(&rows) =>
             {
-                ops::dense_gemv_batchm(
-                    ctx.gpu,
-                    self.dense_gemv_batchm,
-                    input,
-                    &self.weights.gate,
-                    gate_logits,
-                    rows as u32,
-                    router_n,
-                    h,
-                    router_n,
-                    stream,
-                )?;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = (rows - r0).min(8);
+                    ops::dense_gemv_batchm(
+                        ctx.gpu,
+                        self.dense_gemv_batchm,
+                        input.offset(r0 * h as usize * bf16),
+                        &self.weights.gate,
+                        gate_logits.offset(r0 * router_n as usize * bf16),
+                        take as u32,
+                        router_n,
+                        h,
+                        router_n,
+                        stream,
+                    )?;
+                    r0 += take;
+                }
                 true
             }
             _ => false,
@@ -249,7 +279,7 @@ impl MoeLayer {
 
         ops::moe_expert_union_t(
             ctx.gpu,
-            self.moe_expert_union_t_k,
+            union_k,
             indices,
             u_experts,
             u_rowmask,
@@ -277,7 +307,7 @@ impl MoeLayer {
 
         ops::moe_expert_gate_up_shared_t_rows(
             ctx.gpu,
-            self.moe_expert_gate_up_shared_t_rows_k[rows],
+            gu_k,
             input,
             gate_t.packed_ptrs,
             gate_t.scale_ptrs,
@@ -306,7 +336,7 @@ impl MoeLayer {
         )?;
         ops::moe_expert_silu_down_shared_t_rows(
             ctx.gpu,
-            self.moe_expert_silu_down_shared_t_rows_k[rows],
+            sd_k,
             expert_gate_out,
             expert_up_out,
             down_t.packed_ptrs,
