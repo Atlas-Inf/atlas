@@ -24,6 +24,7 @@ fn test_ssm_layer_state_downcast() {
         gdn_commit_pending: false,
         gdn_fuse_n: DevicePtr::NULL,
         h_is_f16: false,
+        h_is_bf16: false,
         h_prefill_stage: None,
         ple: None,
     });
@@ -47,6 +48,7 @@ fn test_ssm_layer_state_mut() {
         gdn_commit_pending: false,
         gdn_fuse_n: DevicePtr::NULL,
         h_is_f16: false,
+        h_is_bf16: false,
         h_prefill_stage: None,
         ple: None,
     });

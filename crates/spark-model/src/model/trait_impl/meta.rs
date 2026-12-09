@@ -157,6 +157,9 @@ impl TransformerModel {
         Ok(())
     }
 
+    // The `h_is_bf16` edges (`seq_ssm_h_is_bf16`, `ssm_h_to_bf16_dispatch`,
+    // `ssm_h_bf16_to_f32_dispatch`) live in `ssm_h_bf16.rs`.
+
     pub(super) fn normalize_ssm_states_dispatch(
         &self,
         seq: &SequenceState,
@@ -299,6 +302,7 @@ impl TransformerModel {
                     // pool prefill writes FP32 in place and FP32 is the truth
                     // until the mixer converts.
                     h_is_f16: stage.is_some(),
+                    h_is_bf16: false,
                     h_prefill_stage: stage,
                     ple: None,
                 };

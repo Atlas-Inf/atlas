@@ -18,6 +18,7 @@ fn state(pending: bool) -> SsmLayerState {
         gdn_commit_pending: pending,
         gdn_fuse_n: DevicePtr::NULL,
         h_is_f16: false,
+        h_is_bf16: false,
         h_prefill_stage: None,
         ple: None,
     }

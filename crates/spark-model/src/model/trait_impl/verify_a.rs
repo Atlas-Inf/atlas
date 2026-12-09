@@ -486,8 +486,9 @@ impl TransformerModel {
         // pre-validation pass above already guarantees no bail can happen
         // here, and building the plan first makes that structural rather
         // than argued: a partially-rewound MIXED state is unrepresentable.
+        let h_bf16 = self.seq_ssm_h_is_bf16(seq);
         if !exact_layers.is_empty() {
-            self.commit_gdn_exact(&exact_layers, num_accepted, stream)?;
+            self.commit_gdn_exact(&exact_layers, num_accepted, h_bf16, stream)?;
         }
         run_ssm_state_copies(self.gpu.as_ref(), &h_plan, &conv_plan, stream)?;
         // No synchronize needed: rollback copies and subsequent operations

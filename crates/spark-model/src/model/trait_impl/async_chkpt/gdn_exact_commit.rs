@@ -35,10 +35,11 @@ impl TransformerModel {
         &self,
         layers: &[GdnCommitLayer],
         num_accepted: usize,
+        h_bf16: bool,
         stream: u64,
     ) -> Result<()> {
         let rows: Vec<usize> = (0..num_accepted).collect();
-        self.commit_gdn_exact_rows(layers, &rows, stream)
+        self.commit_gdn_exact_rows(layers, &rows, h_bf16, stream)
     }
 
     /// Replay the staged verify rows `rows` (a prefix, or on qwen3_5 also a
@@ -49,6 +50,7 @@ impl TransformerModel {
         &self,
         layers: &[GdnCommitLayer],
         rows: &[usize],
+        h_bf16: bool,
         stream: u64,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -92,6 +94,7 @@ impl TransformerModel {
             c.linear_value_head_dim as u32,
             c.linear_conv_kernel_dim as u32,
             1e-6,
+            h_bf16,
             stream,
         )
     }

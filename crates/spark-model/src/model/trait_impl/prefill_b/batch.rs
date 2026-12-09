@@ -84,6 +84,11 @@ impl TransformerModel {
         stream: u64,
         row_base: usize,
     ) -> Result<Vec<DevicePtr>> {
+        // qwen4_exp BF16 h-state: widen any BF16-flagged slot back to FP32
+        // before the FP32 prefill kernels run (decode -> prefill edge).
+        for it in streams.iter_mut() {
+            self.ssm_h_bf16_to_f32_dispatch(it.seq)?;
+        }
         let n = streams.len();
         // Never write past the logits arena: it holds `min(m, 32)` rows and
         // a shifted window needs `row_base + n`. Overflowing would corrupt

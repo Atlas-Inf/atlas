@@ -61,19 +61,36 @@ pub fn gdn_decode_rows(
     ba_k: u32,
     l2_eps: f32,
     eps: f32,
+    h_bf16: bool,
     stream: u64,
 ) -> Result<bool> {
     let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
         return Ok(false);
     };
+    if h_bf16 {
+        // Fail-closed: the caller's fallback chain is FP32-only and would
+        // read a BF16 state as FP32.
+        anyhow::ensure!(
+            repeat == 2,
+            "BF16 h-state reached an FP32-only GDN geometry"
+        );
+    }
     static K3: OnceLock<KernelHandle> = OnceLock::new();
     static K2: OnceLock<KernelHandle> = OnceLock::new();
-    let (slot, name) = if repeat == 3 {
+    static K2B: OnceLock<KernelHandle> = OnceLock::new();
+    let (slot, name) = if h_bf16 {
+        (&K2B, "qwen4exp_gdn_decode_fused_rows_r2_bf16")
+    } else if repeat == 3 {
         (&K3, "qwen4exp_gdn_decode_fused_rows")
     } else {
         (&K2, "qwen4exp_gdn_decode_fused_rows_r2")
     };
     let k = *slot.get_or_init(|| crate::layers::try_kernel(gpu, "qwen4exp_decode_fuse", name));
+    if h_bf16 && k.0 == 0 {
+        anyhow::bail!(
+            "BF16 h-state: {name} did not resolve — refusing to read a BF16 state as FP32"
+        );
+    }
     let conv_dim = 2 * nk * kd + nv * vd;
     let fits = k.0 != 0
         && !b.states.is_empty()
@@ -93,13 +110,23 @@ pub fn gdn_decode_rows(
     if b.states.len() > GDN_ROWS_MAX {
         const GDN_ROWS_WIDE: usize = 48;
         static K48: OnceLock<KernelHandle> = OnceLock::new();
-        let k48 = *K48.get_or_init(|| {
+        static K48B: OnceLock<KernelHandle> = OnceLock::new();
+        let k48 = *(if h_bf16 { &K48B } else { &K48 }).get_or_init(|| {
             crate::layers::try_shipped_kernel(
                 gpu,
                 "qwen4_gdn_rows48",
-                "qwen4exp_gdn_decode_fused_rows48",
+                if h_bf16 {
+                    "qwen4exp_gdn_decode_fused_rows48_bf16"
+                } else {
+                    "qwen4exp_gdn_decode_fused_rows48"
+                },
             )
         });
+        if h_bf16 && k48.0 == 0 {
+            anyhow::bail!(
+                "BF16 h-state: qwen4exp_gdn_decode_fused_rows48_bf16 did not resolve —                  refusing to read a BF16 state as FP32"
+            );
+        }
         if k48.0 != 0 {
             let (grid_x, block) = super::qwen4exp_decode_fuse::gdn_grid_x_block(nv, repeat);
             for (chunk, states) in b.states.chunks(GDN_ROWS_WIDE).enumerate() {

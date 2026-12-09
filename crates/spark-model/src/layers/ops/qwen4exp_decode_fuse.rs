@@ -161,6 +161,7 @@ pub fn gdn_decode(
     ba_k: u32,
     l2_eps: f32,
     eps: f32,
+    h_bf16: bool,
     stream: u64,
 ) -> Result<bool> {
     if !on(GDN)? {
@@ -171,7 +172,21 @@ pub fn gdn_decode(
     };
     static K3: OnceLock<KernelHandle> = OnceLock::new();
     static K2: OnceLock<KernelHandle> = OnceLock::new();
-    let k = if repeat == GDN_REPEAT {
+    static K2B: OnceLock<KernelHandle> = OnceLock::new();
+    let k = if h_bf16 {
+        // BF16 h-state exists only for the repeat-2 geometry; anything else
+        // is a bug in the caller's dispatch, not a fallback case.
+        anyhow::ensure!(
+            repeat != GDN_REPEAT,
+            "BF16 h-state reached an FP32-only GDN geometry (repeat=3)"
+        );
+        let k = kernel(&K2B, gpu, "qwen4exp_gdn_decode_fused_r2_bf16");
+        anyhow::ensure!(
+            k.0 != 0,
+            "BF16 h-state: qwen4exp_gdn_decode_fused_r2_bf16 did not resolve —              refusing to read a BF16 state as FP32"
+        );
+        k
+    } else if repeat == GDN_REPEAT {
         kernel(&K3, gpu, "qwen4exp_gdn_decode_fused")
     } else {
         kernel(&K2, gpu, "qwen4exp_gdn_decode_fused_r2")

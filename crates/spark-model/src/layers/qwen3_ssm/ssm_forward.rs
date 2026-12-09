@@ -356,6 +356,10 @@ impl Qwen3SsmLayer {
             }
         }
         if fused_gdn_norm {
+            anyhow::ensure!(
+                !state.h_is_bf16,
+                "BF16 h-state reached an FP32-only GDN kernel"
+            );
             ops::gdn_decode_f32_norm(
                 ctx.gpu,
                 if h_f16 {
@@ -386,6 +390,10 @@ impl Qwen3SsmLayer {
                 })?;
             }
         } else {
+            anyhow::ensure!(
+                !state.h_is_bf16,
+                "BF16 h-state reached an FP32-only GDN kernel"
+            );
             ops::gdn_decode(
                 ctx.gpu,
                 gdn_kernel,
