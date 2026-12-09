@@ -22,6 +22,7 @@ use super::*;
 impl MoeLayer {
     /// Chunk size for splitting `rem >= 2` rows into `2..=8`-row
     /// [`Self::forward_rows_t`] launches (never leaving a 1-row tail).
+    #[cfg(test)]
     pub(super) fn t_rows_chunk_size(rem: usize) -> usize {
         Self::t_rows_chunk_size_for(rem, 8)
     }
@@ -151,7 +152,9 @@ impl MoeLayer {
         // Scratch layout: indices | weights | u_experts | u_rowmask |
         // u_rowslot (rowslot_stride B per slot) | u_count.
         let (union_k, gu_k, sd_k, rowslot_stride) = if rows > 8 {
-            let (u, g, s) = self.t_rows_r16.expect("r16 handles checked by t_rows_eligible");
+            let (u, g, s) = self
+                .t_rows_r16
+                .expect("r16 handles checked by t_rows_eligible");
             (u, g, s, 16usize)
         } else {
             (
