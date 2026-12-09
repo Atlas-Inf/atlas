@@ -239,7 +239,7 @@ impl BlockDiffusionDraftHead {
         }
         let total_rows = batch_size * gamma;
         let hidden = self.hidden_size as u32;
-        if !self.nvfp4_tc_rows(
+        if !self.nvfp4_rows(
             ctx.gpu,
             &hot.q4,
             norm_in,
