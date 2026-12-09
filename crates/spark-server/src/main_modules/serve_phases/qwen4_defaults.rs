@@ -12,6 +12,13 @@
 //! experts, or `--kernel-target qwen4-35b-a3b`), and
 //! `ATLAS_QWEN4EXP_SERVING_MODE` unset. Anything else — other models,
 //! TP/EP > 1, `--check-kernels` — leaves the environment untouched.
+//!
+//! The same activation also fills unset serve flags with the tested
+//! sparkrun recipe values and defaults the speculative mode (`cli`).
+
+mod cli;
+#[cfg(test)]
+mod cli_tests;
 
 use crate::cli::{Cli, Command, ServeArgs};
 use crate::main_modules::serve_phases::{
@@ -232,45 +239,68 @@ fn detect_quant(args: &ServeArgs) -> Option<Quant> {
     None
 }
 
-/// Apply the auto-profile for a single-node GB10 Qwen4-35B-A3B serve.
-/// Returns a one-line summary to log once tracing is up; `None` when the
-/// launch does not match the profile (or the user opted out).
-pub(crate) fn maybe_apply(cli: &Cli) -> Option<String> {
-    // GB10/CUDA binaries only: on HIP/Strix builds the resolved kernel
-    // targets are strix-hip/*, and none of these levers exist there.
-    if !atlas_kernels::TARGETS_RESOLVED
-        .split(',')
-        .any(|t| t.starts_with("gb10/"))
-    {
-        return None;
-    }
-    let Command::Serve(args) = &cli.command else {
-        return None;
-    };
-    if args.tp_size != 1 || args.ep_size != 1 || args.world_size != 1 || args.check_kernels {
-        return None;
-    }
-    if std::env::var_os("ATLAS_QWEN4EXP_SERVING_MODE").is_some() {
-        return None;
-    }
-    let quant = detect_quant(args)?;
-    let vars = tables(quant, args.dflash, args.speculative);
-    let (set_n, kept_n) = apply(
-        &vars,
+/// Apply the auto-profile for a single-node GB10 Qwen4-35B-A3B serve:
+/// first the CLI recipe defaults (into `cli`), then the `ATLAS_*` env
+/// levers, selected from the FINAL args so `--speculative` alone still gets
+/// the MTP table. Returns the boot-log lines (empty when the launch does
+/// not match the profile or the user opted out).
+pub(crate) fn maybe_apply(cli: &mut Cli, matches: &clap::ArgMatches) -> Vec<String> {
+    profile(
+        cli,
+        &cli::user_set_in(matches),
+        atlas_kernels::TARGETS_RESOLVED,
+        std::env::var_os("ATLAS_QWEN4EXP_SERVING_MODE").is_some(),
+        detect_quant,
         |k| std::env::var_os(k),
         // SAFETY: called from `main` before the Tokio runtime exists — the
         // process is single-threaded, so no concurrent `getenv` can race.
         |k, v| unsafe { std::env::set_var(k, v) },
-    );
+    )
+}
+
+/// `maybe_apply` with every process input injected, so tests never touch
+/// the real environment or depend on which kernel targets were built.
+fn profile(
+    cli: &mut Cli,
+    user_set: &dyn Fn(&str) -> bool,
+    targets_resolved: &str,
+    serving_mode_set: bool,
+    detect: impl Fn(&ServeArgs) -> Option<Quant>,
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    set: impl FnMut(&str, &str),
+) -> Vec<String> {
+    // GB10/CUDA binaries only: on HIP/Strix builds the resolved kernel
+    // targets are strix-hip/*, and none of these levers exist there.
+    if !targets_resolved.split(',').any(|t| t.starts_with("gb10/")) {
+        return Vec::new();
+    }
+    let Command::Serve(args) = &mut cli.command else {
+        return Vec::new();
+    };
+    if args.tp_size != 1 || args.ep_size != 1 || args.world_size != 1 || args.check_kernels {
+        return Vec::new();
+    }
+    if serving_mode_set {
+        return Vec::new();
+    }
+    let Some(quant) = detect(args) else {
+        return Vec::new();
+    };
+    let cli_report = cli::apply(args, quant, user_set);
+    let vars = tables(quant, args.dflash, args.speculative);
+    let (set_n, kept_n) = apply(&vars, get, set);
     let mode = match quant {
         Quant::Nvfp4 => "nvfp4",
         Quant::Fp8 => "fp8",
         Quant::Unknown => "bf16",
     };
-    Some(format!(
-        "Qwen4-35B-A3B GB10 defaults applied (mode={mode}, dflash={}, {set_n} defaults set, {kept_n} user overrides preserved)",
-        args.dflash
-    ))
+    vec![
+        format!(
+            "Qwen4-35B-A3B GB10 defaults applied (mode={mode}, dflash={}, {set_n} defaults set, {kept_n} user overrides preserved)",
+            args.dflash
+        ),
+        cli_report.line(quant),
+    ]
 }
 
 #[cfg(test)]
