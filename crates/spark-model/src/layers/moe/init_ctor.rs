@@ -271,6 +271,7 @@ impl MoeLayer {
             moe_expert_union_t_k: t_rows.moe_expert_union_t_k,
             moe_expert_gate_up_shared_t_rows_k: t_rows.moe_expert_gate_up_shared_t_rows_k,
             moe_expert_silu_down_shared_t_rows_k: t_rows.moe_expert_silu_down_shared_t_rows_k,
+            t_rows_r16: t_rows.t_rows_r16,
             // sqrtsoftplus kernels: lazy-loaded via try_kernel so models that
             // don't register them (all except DeepSeek-V4) start fine.
             moe_topk_sqrtsoftplus_k: super::super::try_kernel(
