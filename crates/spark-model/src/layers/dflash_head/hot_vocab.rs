@@ -98,7 +98,7 @@ impl BlockDiffusionDraftHead {
             let hot_ids_dev = gpu.alloc(hot_n * 4)?;
             let id_bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
             let res = (|| -> Result<QuantizedWeight> {
-                gpu.copy_h2d_async_retained(&id_bytes, hot_ids_dev, stream)?;
+                gpu.copy_h2d(&id_bytes, hot_ids_dev)?;
                 let tmp_bf16 = gpu.alloc(hot_n * h * 2)?;
                 let gather = ops::batched_embed(
                     gpu,
@@ -124,8 +124,9 @@ impl BlockDiffusionDraftHead {
                         stream,
                     )
                 });
+                let sync = gpu.synchronize(stream);
                 let _ = gpu.free(tmp_bf16);
-                gpu.synchronize(stream)?;
+                sync?;
                 q4
             })();
             let q4 = match res {
