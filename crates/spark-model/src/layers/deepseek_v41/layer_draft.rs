@@ -13,7 +13,7 @@ use super::super::draft_seq::{self, DraftSeq};
 
 /// Which of the layers the head reads this is, and of how many, for a head
 /// of `stages` stages.
-pub(super) struct Target {
+pub(in super::super) struct Target {
     pub(super) index: usize,
     pub(super) of: usize,
     pub(super) stages: usize,
@@ -63,5 +63,63 @@ impl Target {
         seq.lock().expect("draft sequence").take(
             gpu, self.mean, self.index, streams, rows, position, hidden, copies, stream,
         )
+    }
+
+    /// Multi-sequence variant of [`Self::take`]: records each active sequence's
+    /// target-layer stream mean into its own `DraftSeq`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn take_multi(
+        &self,
+        gpu: &dyn GpuBackend,
+        shape: &Shape,
+        streams: DevicePtr,
+        states: &[&mut SeqState],
+        positions: &[usize],
+        stream: u64,
+    ) -> Result<()> {
+        let tap = draft_seq::tap();
+        let (hidden, copies) = (shape.hidden, shape.hc.copies);
+        let stride = copies * hidden * 2;
+        if self.index == 0 {
+            let mut batch = Vec::with_capacity(states.len());
+            for (i, st) in states.iter().enumerate() {
+                let seq = st
+                    .draft
+                    .as_ref()
+                    .context("deepseek_v41: multi_seq draft state missing on first target layer")?
+                    .clone();
+                seq.lock().expect("draft sequence").take(
+                    gpu,
+                    self.mean,
+                    self.index,
+                    streams.offset(i * stride),
+                    1,
+                    positions[i],
+                    hidden,
+                    copies,
+                    stream,
+                )?;
+                batch.push(seq);
+            }
+            tap.set_batch(batch);
+        } else {
+            for (i, &pos) in positions.iter().enumerate() {
+                let seq = tap
+                    .batch_at(i)
+                    .context("deepseek_v41: multi_seq draft tap missing sequence")?;
+                seq.lock().expect("draft sequence").take(
+                    gpu,
+                    self.mean,
+                    self.index,
+                    streams.offset(i * stride),
+                    1,
+                    pos,
+                    hidden,
+                    copies,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
     }
 }

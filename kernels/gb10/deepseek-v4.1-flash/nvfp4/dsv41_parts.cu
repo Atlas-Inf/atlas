@@ -22,10 +22,8 @@
 #include "dsv41_common.cuh"
 
 // Value d of row `first` + r of out = BF16(sum over parts of parts[part, r,
-// d]). A part is [rows, n] FP32 and the next starts `stride` values on. out
-// is as the ranks leave a projection cut by rows, which is how a site reads
-// a sublayer's output (`dsv41_hc_gathered`): four parts, each a quarter of
-// the n values of every row, with room for `out_rows` rows.
+// d]). Vectorized 4-wide (`float4` loads -> `uint2` BF16 store, bit-exact
+// `(((p0 + p1) + p2) + p3)` sum order; requires `n % 16 == 0` & `stride % 4 == 0`).
 extern "C" __global__ void dsv41_parts_round(
     const float* __restrict__ parts,
     __nv_bfloat16* __restrict__ out,
@@ -35,34 +33,79 @@ extern "C" __global__ void dsv41_parts_round(
     unsigned int first,
     unsigned int out_rows) {
     atlas_pdl_enter();
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * n) return;
-    const unsigned int r = i / n, d = i % n, quarter = n / DSV41_PARTS;
-    out[((size_t)(d / quarter) * out_rows + first + r) * quarter + d % quarter] =
-        __float2bfloat16(dsv41_parts_sum(parts, stride, i));
+    const unsigned int n4 = n >> 2;
+    const unsigned int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= rows * n4) return;
+    const unsigned int r = v / n4, d4 = v % n4, q4 = n4 / DSV41_PARTS;
+    const size_t s4 = stride >> 2;
+    const float4* p4 = reinterpret_cast<const float4*>(parts);
+    float4 acc = p4[v];
+    #pragma unroll
+    for (unsigned int part = 1; part < DSV41_PARTS; ++part) {
+        const float4 x = p4[(size_t)part * s4 + v];
+        acc.x += x.x;
+        acc.y += x.y;
+        acc.z += x.z;
+        acc.w += x.w;
+    }
+    uint2 packed;
+    packed.x = dsv41_pack2(acc.x, acc.y);
+    packed.y = dsv41_pack2(acc.z, acc.w);
+    reinterpret_cast<uint2*>(out)[((size_t)(d4 / q4) * out_rows + first + r) * q4 + d4 % q4] =
+        packed;
 }
 
 // The MoE's output from its experts': y[row, d] = BF16(sum over slots of
 // out[row, slot, d]), added in FP32 in slot order (the chosen experts in
 // expert order, then the shared expert). out [rows, slots, n] BF16. With
-// `shared` ([rows, n] BF16), the last slot is read from there.
+// `shared` ([rows, shared_stride] BF16), the last slot is read from
+// shared[row * shared_stride + shared_col + d]. With `accumulate`, adds onto y.
 extern "C" __global__ void dsv41_slots_sum(
     const __nv_bfloat16* __restrict__ out,
     __nv_bfloat16* __restrict__ y,
     unsigned int slots,
     unsigned int n,
     unsigned int rows,
-    const __nv_bfloat16* __restrict__ shared) {
+    const __nv_bfloat16* __restrict__ shared,
+    unsigned int shared_stride,
+    unsigned int shared_col,
+    unsigned int accumulate) {
     atlas_pdl_enter();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * n) return;
     const size_t row = i / n, d = i % n;
     const unsigned int own = shared ? slots - 1u : slots;
-    float total = 0.0f;
+    float total = accumulate ? __bfloat162float(y[i]) : 0.0f;
     for (unsigned int slot = 0; slot < own; ++slot)
         total += __bfloat162float(out[(row * slots + slot) * n + d]);
-    if (shared) total += __bfloat162float(shared[i]);
+    if (shared) total += __bfloat162float(shared[row * shared_stride + shared_col + d]);
     y[i] = __float2bfloat16(total);
+}
+
+// FP32 partial sum across slots for column-split w2 (4-wide vectorized float4):
+// y[row, d] = sum_{slot=0..slots-1} out[(row * slots + slot) * n + d].
+extern "C" __global__ void dsv41_slots_sum_f32(
+    const float* __restrict__ out,
+    float* __restrict__ y,
+    unsigned int slots,
+    unsigned int n,
+    unsigned int rows) {
+    atlas_pdl_enter();
+    const unsigned int n4 = n >> 2;
+    const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= (size_t)rows * n4) return;
+    const size_t row = v / n4;
+    const size_t d4 = v % n4;
+    const float4* out4 = reinterpret_cast<const float4*>(out);
+    float4 total = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (unsigned int slot = 0; slot < slots; ++slot) {
+        const float4 x = out4[(row * slots + slot) * n4 + d4];
+        total.x += x.x;
+        total.y += x.y;
+        total.z += x.z;
+        total.w += x.w;
+    }
+    reinterpret_cast<float4*>(y)[v] = total;
 }
 
 // dst[row, 0..width) = src[row, first..first + width), bytes: one part's

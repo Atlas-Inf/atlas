@@ -229,6 +229,43 @@ impl Block {
         own: Option<Owned>,
         stream: u64,
     ) -> Result<(DevicePtr, Chosen)> {
+        self.compressed_rows_impl(gpu, row, 0, rows, true, state, position, comm, own, stream)
+    }
+
+    /// Like [`Self::compressed_rows`], reading queries/normed activations from
+    /// scratch rows starting at `src_row` (non-zero in multi-sequence decode).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compressed_rows_at(
+        &self,
+        gpu: &dyn GpuBackend,
+        row: usize,
+        src_row: usize,
+        rows: usize,
+        state: &SeqState,
+        position: usize,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        stream: u64,
+    ) -> Result<(DevicePtr, Chosen)> {
+        self.compressed_rows_impl(
+            gpu, row, src_row, rows, false, state, position, comm, own, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compressed_rows_impl(
+        &self,
+        gpu: &dyn GpuBackend,
+        row: usize,
+        src_row: usize,
+        rows: usize,
+        single_seq: bool,
+        state: &SeqState,
+        position: usize,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        stream: u64,
+    ) -> Result<(DevicePtr, Chosen)> {
         let (s, k, sc) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -268,14 +305,15 @@ impl Block {
                 })
             }
         };
-        let batch = &mut handoff.rows[row..row + rows];
         if let Some(held) = &state.compressed {
-            for mine in batch.iter_mut() {
+            let start = if single_seq { 0 } else { row };
+            for mine in &mut handoff.rows[start..row + rows] {
                 mine.compressed = held.keys;
                 mine.index_keys = held.index_keys;
             }
         }
-        let (keys, index_keys) = (batch[0].compressed, batch[0].index_keys);
+        let batch = &mut handoff.rows[row..row + rows];
+        let (keys, index_keys) = (batch[rows - 1].compressed, batch[rows - 1].index_keys);
         ensure!(
             !keys.is_null(),
             "layer {}: no source layer has run for row {row}",
@@ -311,7 +349,7 @@ impl Block {
             mine.chosen = match scored {
                 0 => {
                     let (mut scores, _) =
-                        self.index_scores(gpu, w, index_keys, 0, 1, position, stream)?;
+                        self.index_scores(gpu, w, index_keys, src_row, 1, position, stream)?;
                     self.choose(&mut scores, &mut mine.candidates)?
                 }
                 _ => {
@@ -355,7 +393,8 @@ impl Block {
         };
         for first in mine.clone().step_by(sc.score_rows) {
             let count = (mine.end - first).min(sc.score_rows);
-            let queries = self.index_queries(gpu, w, first, count, position + first, stream)?;
+            let queries =
+                self.index_queries(gpu, w, src_row + first, count, position + first, stream)?;
             index::score_rows_tc(
                 gpu,
                 k.index.score_tc,

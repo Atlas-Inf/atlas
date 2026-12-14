@@ -104,7 +104,7 @@ impl HeadPick {
         let of = |name: &str| gpu.kernel("dsv41_head", name);
         Ok(Self {
             kernels: HeadKernels {
-                coarse: PartKernels::load(gpu)?.fp8_f32,
+                coarse: PartKernels::load(gpu)?.fp8_f32_staged,
                 low: of("dsv41_head_low")?,
                 keep: of("dsv41_head_keep")?,
                 exact: of("dsv41_head_exact")?,

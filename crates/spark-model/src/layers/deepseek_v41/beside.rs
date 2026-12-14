@@ -17,7 +17,7 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::GpuBackend;
 
 /// The sends one batch may have in flight or unread at a time.
-pub const SENDS: usize = 2;
+pub const SENDS: usize = 4;
 
 pub struct Beside {
     stream: u64,
@@ -28,6 +28,8 @@ pub struct Beside {
     /// Recorded on the batch's stream where the host reads what it has made
     /// so far ([`Beside::made`]).
     made: u64,
+    /// Recorded on this stream once host-planned buffers have finished H2D copy.
+    uploaded: u64,
 }
 
 impl Beside {
@@ -47,12 +49,25 @@ impl Beside {
             ready: events()?,
             done: events()?,
             made: gpu.create_event()?,
+            uploaded: gpu.create_event()?,
         })
+    }
+
+    /// The auxiliary high-priority stream for overlapped collectives and copies.
+    pub fn stream(&self) -> u64 {
+        self.stream
+    }
+
+    /// Order `stream` after H2D copies queued on [`Self::stream`].
+    pub fn uploaded(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        gpu.record_event(self.uploaded, self.stream)?;
+        gpu.stream_wait_event(stream, self.uploaded)
     }
 
     /// Send `at`: what `stream` has queued so far leaves bytes to gather.
     /// `gathers` queues their gathers on the stream it is given, and they run
     /// beside what `stream` queues next.
+    #[allow(dead_code)]
     pub fn send(
         &self,
         gpu: &dyn GpuBackend,
@@ -85,6 +100,7 @@ impl Beside {
     }
 
     /// What `stream` queues next reads what send `at` brought.
+    #[allow(dead_code)]
     pub fn brought(&self, gpu: &dyn GpuBackend, at: usize, stream: u64) -> Result<()> {
         ensure!(
             at < SENDS,

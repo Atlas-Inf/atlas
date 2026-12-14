@@ -98,11 +98,14 @@ extern "C" __global__ void __launch_bounds__(DSV41_SIDE_THREADS) dsv41_engram_ga
     __nv_bfloat16* __restrict__ stream,
     const __nv_bfloat16* __restrict__ kv,
     const float* __restrict__ weight,
+    const unsigned int* __restrict__ token_ids,
+    unsigned int image_token_id,
     unsigned int H,
     unsigned int hc,
     float eps) {
     atlas_pdl_enter();
     const unsigned int t = blockIdx.x, j = blockIdx.y, tid = threadIdx.x;
+    if (token_ids != nullptr && image_token_id != 0u && token_ids[t] == image_token_id) return;
     __nv_bfloat16* h = stream + ((size_t)t * hc + j) * H;
     // Value e of this token's projection.
     const unsigned int part = (hc + 1) * H / DSV41_PARTS;

@@ -79,5 +79,6 @@ pub(crate) fn parse_inkling2_vision(
         min_pixels: None,
         video_pixels: None,
         omni: None,
+        deepseek_v41: None,
     }))
 }

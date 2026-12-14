@@ -25,8 +25,11 @@
 
 use anyhow::{Context, Result, ensure};
 
-use super::super::ModelConfig;
+use super::super::{DeepseekV41VisionConfig, ModelConfig, VisionConfig, VisionTokenBudgets};
 use super::deepseek_v4::parse_deepseek_family;
+
+/// Default raw token ID of `<｜deepseek_image｜>` in DeepSeek-V4.1 checkpoints.
+const DEFAULT_IMAGE_TOKEN_ID: u32 = 129_264;
 
 pub fn parse_deepseek_v41(raw: &serde_json::Value) -> Result<ModelConfig> {
     let mut flat = raw
@@ -45,6 +48,7 @@ pub fn parse_deepseek_v41(raw: &serde_json::Value) -> Result<ModelConfig> {
     let json = serde_json::Value::Object(flat).to_string();
     let mut config = parse_deepseek_family(&json, "deepseek_v41")?;
     config.window_rope_theta = window_theta.context("deepseek_v41 config missing rope_theta")?;
+    config.vision = parse_deepseek_v41_vision(raw, config.hidden_size)?;
     validate_shared_attention(&config)?;
     // The pad id needs the tokenizer; the table geometry does not.
     config.deepseek_v41_engram(0)?;
@@ -179,6 +183,96 @@ impl ModelConfig {
             .find(|&&s| s <= layer)
             .copied()
     }
+}
+
+fn parse_deepseek_v41_vision(
+    raw: &serde_json::Value,
+    text_hidden: usize,
+) -> Result<Option<VisionConfig>> {
+    let Some(vc) = raw
+        .get("vision_config")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(None);
+    };
+    let u = |key: &str, default: usize| -> usize {
+        vc.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(default)
+    };
+    let depth = u("num_hidden_layers", 0);
+    if depth == 0 {
+        return Ok(None);
+    }
+    let hidden = u("hidden_size", 1024);
+    let heads = u("num_attention_heads", 16);
+    let patch_size = u("patch_size", 14);
+    let downsample_ratio = u("downsample_ratio", 3);
+    let intermediate_size = u("intermediate_size", 2816);
+    let max_image_tokens = u("max_image_tokens", 1024);
+    let min_pixels = u("min_pixels", 544 * 544);
+    let max_wh_ratio = vc
+        .get("max_wh_ratio")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as usize);
+    let rope_theta = vc
+        .get("rope_theta")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(10_000.0);
+    ensure!(
+        heads > 0 && hidden.is_multiple_of(heads) && (hidden / heads).is_multiple_of(4),
+        "deepseek_v41 vision head width {hidden}/{heads} must be a multiple of 4 (2D RoPE)"
+    );
+    ensure!(
+        patch_size > 0 && downsample_ratio > 0 && max_image_tokens >= 4,
+        "deepseek_v41 vision geometry patch={patch_size} downsample={downsample_ratio} max_tokens={max_image_tokens}"
+    );
+    let image_token_id = raw
+        .get("image_token_id")
+        .or_else(|| raw.get("text_config").and_then(|t| t.get("image_token_id")))
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as u32)
+        .unwrap_or(DEFAULT_IMAGE_TOKEN_ID);
+    Ok(Some(VisionConfig {
+        is_bailing_vl: false,
+        is_glm5_next: false,
+        is_qwen3vl_video: false,
+        is_inkling2: false,
+        in_channels: 3,
+        depth,
+        hidden_size: hidden,
+        num_heads: heads,
+        patch_size,
+        temporal_patch_size: 1,
+        spatial_merge_size: downsample_ratio,
+        intermediate_size,
+        out_hidden_size: text_hidden,
+        projection_intermediate_size: text_hidden,
+        rms_norm_eps: 1e-6,
+        swiglu_limit: 0.0,
+        deepstack_visual_indexes: Vec::new(),
+        image_pad_token_id: image_token_id,
+        video_pad_token_id: 0,
+        image_start_token_id: 0,
+        image_end_token_id: 0,
+        video_start_token_id: 0,
+        video_end_token_id: 0,
+        max_pixels: None,
+        token_budgets: VisionTokenBudgets {
+            image: (1, max_image_tokens),
+            video: (0, 0),
+        },
+        min_pixels: Some(min_pixels),
+        video_pixels: None,
+        omni: None,
+        deepseek_v41: Some(DeepseekV41VisionConfig {
+            rope_theta,
+            max_image_tokens,
+            min_pixels,
+            max_wh_ratio,
+        }),
+    }))
 }
 
 #[cfg(test)]

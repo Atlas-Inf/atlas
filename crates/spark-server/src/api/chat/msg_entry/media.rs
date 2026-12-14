@@ -106,10 +106,10 @@ pub(super) fn preprocess_media(
             MediaKind::Image => {
                 let probed =
                     probe_image(&input.uri, vcfg, vision_max_pixels).map_err(image_error)?;
-                admission.note(probed.pad_count(sms))?;
+                admission.note(probed.pad_count_for(vcfg))?;
                 Sized::Still(probed)
             }
-            MediaKind::Video if vcfg.is_inkling2 => {
+            MediaKind::Video if vcfg.is_inkling2 || vcfg.is_deepseek_v41() => {
                 return Err(openai_error_response(
                     StatusCode::BAD_REQUEST,
                     "this model takes images, not video".to_string(),
@@ -190,7 +190,7 @@ pub(super) fn preprocess_media(
             Sized::Still(probed) => {
                 let (pixels, grid_h, grid_w) = probed.preprocess(vcfg).map_err(image_error)?;
                 let item = admitted.attach(VisionItem::image(pixels, grid_h, grid_w));
-                pad_counts[idx] = item.pad_count(sms);
+                pad_counts[idx] = item.pad_count_for(vcfg);
                 if vcfg.is_glm5_next {
                     placeholders.push(glm5_vision::placeholder(
                         input.kind,
@@ -199,8 +199,8 @@ pub(super) fn preprocess_media(
                         Vec::new(),
                         false, // GLM path: qwen3vl=false
                     )?);
-                } else if !vcfg.is_inkling2 {
-                    // Inkling's template writes one image token per image;
+                } else if !vcfg.is_inkling2 && !vcfg.is_deepseek_v41() {
+                    // Inkling and DeepSeek-V4.1 emit one image token per image;
                     // `expand_vision_pads` repeats it (no start/end markers).
                     qwen_placeholders.push(QwenVisionPlaceholder {
                         kind: QwenVisionKind::Image,

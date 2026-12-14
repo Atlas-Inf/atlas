@@ -129,38 +129,29 @@ __device__ __forceinline__ void dsv41_hc_coefficients(
         for (unsigned int k = 0; k < hc; ++k) comb[lane * hc + k] = row[k] / sum + hc_eps;
     }
     __syncwarp();
-    // Columns once, then `sinkhorn_iters - 1` rounds of rows and columns,
-    // each dividing by (sum + eps). A lane owns one entry: it adds its row's
-    // (or its column's) entries in their order and divides its own. A
-    // division is some 80 ns here, and with a lane a row (four of them one
-    // after another in each of forty passes) they were most of this
-    // launch's 20 us, which a decode step makes eighty times.
+    // Columns once, then `sinkhorn_iters - 1` rounds of rows and columns in
+    // registers via warp shuffles (zero shared-memory traffic or __syncwarp
+    // inside the Sinkhorn loop; bit-exact left-to-right FP32 order).
     const unsigned int mine_row = lane / hc, mine_col = lane % hc;
     const bool mine = lane < hc * hc;
+    float val = mine ? comb[lane] : 0.0f;
     for (unsigned int round = 0; round < sinkhorn_iters; ++round) {
         if (round > 0) {
-            float next = 0.0f;
-            if (mine) {
-                float sum = 0.0f;
-                for (unsigned int k = 0; k < hc; ++k) sum += comb[mine_row * hc + k];
-                next = comb[lane] / (sum + hc_eps);
-            }
-            // Every lane has read the pass's entries before one is replaced.
-            __syncwarp();
-            if (mine) comb[lane] = next;
-            __syncwarp();
-        }
-        float next = 0.0f;
-        if (mine) {
             float sum = 0.0f;
-            for (unsigned int j = 0; j < hc; ++j) sum += comb[j * hc + mine_col];
-            next = comb[lane] / (sum + hc_eps);
+            for (unsigned int k = 0; k < hc; ++k) {
+                const float v = __shfl_sync(0xffffffffu, val, mine ? mine_row * hc + k : 0u);
+                if (mine) sum += v;
+            }
+            if (mine) val /= (sum + hc_eps);
         }
-        __syncwarp();
-        if (mine) comb[lane] = next;
-        __syncwarp();
+        float sum = 0.0f;
+        for (unsigned int j = 0; j < hc; ++j) {
+            const float v = __shfl_sync(0xffffffffu, val, mine ? j * hc + mine_col : 0u);
+            if (mine) sum += v;
+        }
+        if (mine) val /= (sum + hc_eps);
     }
-    if (lane < hc * hc) comb_out[lane] = comb[lane];
+    if (mine) comb_out[lane] = val;
 }
 
 // The mix of streams [T, hc, H] BF16, first launch: every block's share of
@@ -384,13 +375,18 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
     normed += (size_t)t * H;
     quantized += (size_t)t * H;
 
-    // The norm of the collapsed vector, two values a word.
+    // The norm of the collapsed vector, two values a word; cache up to 4
+    // iterations in registers (H <= 8192) to avoid re-reading collapsed.
     const unsigned int half = H / 2;
     const unsigned int* y32 = (const unsigned int*)collapsed;
+    unsigned int y_reg[4];
     float sum_sq = 0.0f;
-    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS) {
+    unsigned int iter = 0;
+    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS, ++iter) {
+        const unsigned int w = y32[i];
+        if (iter < 4u) y_reg[iter] = w;
         float v0, v1;
-        dsv41_unpack2(y32[i], v0, v1);
+        dsv41_unpack2(w, v0, v1);
         sum_sq += v0 * v0 + v1 * v1;
     }
     #pragma unroll
@@ -410,9 +406,10 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
     unsigned int* q32 = (unsigned int*)quantized;
     // Every thread of a warp takes as many turns: 1,024 divides the pairs
     // by whole warps.
-    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS) {
+    iter = 0;
+    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS, ++iter) {
         float xv0, xv1, wv0, wv1;
-        dsv41_unpack2(y32[i], xv0, xv1);
+        dsv41_unpack2(iter < 4u ? y_reg[iter] : y32[i], xv0, xv1);
         dsv41_unpack2(w32[i], wv0, wv1);
         const unsigned int pair = dsv41_pack2(xv0 * rms * wv0, xv1 * rms * wv1);
         n32[i] = pair;
@@ -474,9 +471,12 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
     comb += (size_t)t * hc * hc;
     const float* pre = pre_in + (size_t)t * hc;
     unsigned int* y32 = (unsigned int*)(collapsed + (size_t)t * H);
-    // Of the collapsed vector, and of the stream.
+    // Of the collapsed vector, and of the stream; cache collapsed pairs in
+    // registers (up to 4 iters -> H <= 8192) to skip global readback below.
+    unsigned int y_reg[4];
     float sum_sq = 0.0f, stream_sq = 0.0f;
-    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS) {
+    unsigned int iter = 0;
+    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS, ++iter) {
         float v0[DSV41_HC_MAX], v1[DSV41_HC_MAX];
         for (unsigned int j = 0; j < hc; ++j) dsv41_unpack2(s32[(size_t)j * half + i], v0[j], v1[j]);
         if (x_parts) {
@@ -499,6 +499,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
         }
         const unsigned int pair = dsv41_pack2(a0, a1);
         y32[i] = pair;
+        if (iter < 4u) y_reg[iter] = pair;
         float c0, c1;
         dsv41_unpack2(pair, c0, c1);
         sum_sq += c0 * c0 + c1 * c1;
@@ -530,9 +531,10 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
     const unsigned int* w32 = (const unsigned int*)norm_weight;
     unsigned int* n32 = (unsigned int*)(normed + (size_t)t * H);
     unsigned int* q32 = (unsigned int*)(quantized + (size_t)t * H);
-    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS) {
+    iter = 0;
+    for (unsigned int i = tid; i < half; i += DSV41_FINISH_THREADS, ++iter) {
         float xv0, xv1, wv0, wv1;
-        dsv41_unpack2(y32[i], xv0, xv1);
+        dsv41_unpack2(iter < 4u ? y_reg[iter] : y32[i], xv0, xv1);
         dsv41_unpack2(w32[i], wv0, wv1);
         const unsigned int pair = dsv41_pack2(xv0 * rms * wv0, xv1 * rms * wv1);
         n32[i] = pair;

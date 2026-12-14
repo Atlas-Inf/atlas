@@ -156,13 +156,15 @@ pub struct MoeWeights {
     pub gate: DevicePtr,
     /// `[experts]` FP32.
     pub bias: DevicePtr,
+    /// `[experts]` FP32 routing bias for image-span tokens (`noaux_tc_for_vl`).
+    pub bias_vl: Option<DevicePtr>,
     /// Every routed expert, a part at a time.
     pub experts: [Option<ExpertSlab>; PARTS],
-    /// The shared expert: a part is a quarter of each projection's rows,
-    /// and a rank has the rows of the parts it holds.
+    /// The shared expert: w1/w3 are row-split, w2 is column-split to match
+    /// each rank's local intermediate slice (eliminating the MoE inner gather).
     pub shared_w1: Fp8Proj,
     pub shared_w3: Fp8Proj,
-    pub shared_w2: Fp8Proj,
+    pub shared_w2: Parted,
 }
 
 pub struct BlockWeights {
@@ -280,6 +282,7 @@ impl BlockWeights {
     /// columns. The rest belongs to the store it was loaded from.
     pub fn free_parts(&self, gpu: &dyn GpuBackend) -> Result<()> {
         free_columns(gpu, &self.attn.wo_b_columns)?;
+        free_columns(gpu, &self.moe.shared_w2)?;
         for slab in self.moe.experts.iter().flatten() {
             gpu.free(slab.base)?;
         }
@@ -390,6 +393,14 @@ impl BlockWeights {
             norm: bf16("ffn_norm.weight")?,
             gate: bf16("ffn.gate.weight")?,
             bias: tensor(store, &format!("{layer}.ffn.gate.bias"), WeightDtype::FP32)?,
+            bias_vl: {
+                let name = format!("{layer}.ffn.gate.bias_vl");
+                if store.contains(&name) {
+                    Some(tensor(store, &name, WeightDtype::FP32)?)
+                } else {
+                    None
+                }
+            },
             experts: {
                 let mut slabs = [None; PARTS];
                 for part in held.range().filter(|_| experts) {
@@ -407,7 +418,12 @@ impl BlockWeights {
             },
             shared_w1: fp8_held(store, gpu, &format!("{layer}.ffn.shared_experts.w1"), held)?,
             shared_w3: fp8_held(store, gpu, &format!("{layer}.ffn.shared_experts.w3"), held)?,
-            shared_w2: fp8_held(store, gpu, &format!("{layer}.ffn.shared_experts.w2"), held)?,
+            shared_w2: {
+                let name = format!("{layer}.ffn.shared_experts.w2");
+                let cols = fp8_columns(store, gpu, kernels, &name, held, stream)?;
+                store.reclaim(gpu, &format!("{name}.weight"))?;
+                cols
+            },
         };
         Ok(Self {
             hc_attn: hc_site(store, layer, "attn")?,

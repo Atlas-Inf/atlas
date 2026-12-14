@@ -163,10 +163,21 @@ impl TransformerModel {
     /// Derive the per-item post-merge grids and hashes of `images` into `seq`.
     /// Shared by every staging path: the key, MRoPE and the worker's command
     /// need them before any encode runs.
-    fn stage_vision_grids(seq: &mut SequenceState, images: &[VisionItem], sms: usize) {
+    fn stage_vision_grids(
+        seq: &mut SequenceState,
+        images: &[VisionItem],
+        vcfg: Option<&atlas_core::config::VisionConfig>,
+    ) {
+        let sms = vcfg.map_or(1, |v| v.spatial_merge_size.max(1));
         seq.vision.grids = images
             .iter()
-            .map(|it| (it.t_len(), it.grid_h / sms, it.grid_w / sms))
+            .map(|it| {
+                if let Some(v) = vcfg.filter(|v| v.is_deepseek_v41()) {
+                    (it.t_len(), 1, v.token_count(it.grid_h, it.grid_w))
+                } else {
+                    (it.t_len(), it.grid_h / sms, it.grid_w / sms)
+                }
+            })
             .collect();
         seq.vision.hashes = images.iter().map(|it| it.content_hash).collect();
     }
@@ -178,12 +189,7 @@ impl TransformerModel {
         seq: &mut SequenceState,
         images: &[VisionItem],
     ) {
-        let sms = self
-            .config
-            .vision
-            .as_ref()
-            .map_or(1, |v| v.spatial_merge_size.max(1));
-        Self::stage_vision_grids(seq, images, sms);
+        Self::stage_vision_grids(seq, images, self.config.vision.as_ref());
     }
 
     /// Head, chunked path: stage `images` into `seq` for the encode the
@@ -203,16 +209,11 @@ impl TransformerModel {
         if self.vision_encoder.is_none() {
             return self.prepare_vision_embed_dispatch(seq, images);
         }
-        let sms = self
-            .config
-            .vision
-            .as_ref()
-            .map_or(1, |v| v.spatial_merge_size.max(1));
         seq.vision.rows_encoded = 0;
         seq.vision.rows_base = 0;
         seq.vision.skip_rows = 0;
         seq.vision.computed_from = 0;
-        Self::stage_vision_grids(seq, &images, sms);
+        Self::stage_vision_grids(seq, &images, self.config.vision.as_ref());
         // Moved, not copied: the request's only copy of the pixels.
         seq.vision.items = images;
         seq.vision.deferred = true;

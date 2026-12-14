@@ -130,7 +130,7 @@ fn blocks_replay_the_reference_token_by_token() -> Result<()> {
                 gpu,
                 &attention[position * hidden * 2..(position + 1) * hidden * 2],
             )?;
-            block.finish(gpu, 1, streams, pre, None, None, stream)?;
+            block.finish(gpu, 1, streams, pre, None, None, None, stream)?;
             got.extend(download(gpu, streams, copies * hidden)?);
             let mut out = vec![0u8; copies * 4];
             gpu.copy_d2h(pre, &mut out)?;

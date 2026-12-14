@@ -194,8 +194,43 @@ impl Engram {
         row_slots: DevicePtr,
         scale_slots: DevicePtr,
         streams: DevicePtr,
+        token_ids: Option<DevicePtr>,
         tokens: usize,
         comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<()> {
+        self.apply_with_event(
+            gpu,
+            scratch,
+            rows,
+            scales,
+            row_slots,
+            scale_slots,
+            streams,
+            token_ids,
+            tokens,
+            comm,
+            None,
+            stream,
+        )
+    }
+
+    /// Like [`Self::apply`], optionally recording `after_rows` on `stream`
+    /// immediately after `engram_rows` finishes reading the pinned cache slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_event(
+        &self,
+        gpu: &dyn GpuBackend,
+        scratch: &GemmScratch,
+        rows: DevicePtr,
+        scales: DevicePtr,
+        row_slots: DevicePtr,
+        scale_slots: DevicePtr,
+        streams: DevicePtr,
+        token_ids: Option<DevicePtr>,
+        tokens: usize,
+        comm: Option<&dyn CommBackend>,
+        after_rows: Option<u64>,
         stream: u64,
     ) -> Result<()> {
         let (k, w, s) = (&self.kernels, &self.weights, &self.shape);
@@ -217,6 +252,9 @@ impl Engram {
                 tokens * per,
                 stream,
             )?;
+        }
+        if let Some(ev) = after_rows {
+            gpu.record_event(ev, stream)?;
         }
         let values = tokens * width * 2;
         parts::gather(
@@ -277,6 +315,8 @@ impl Engram {
             streams,
             self.kv,
             w.weight,
+            token_ids.unwrap_or(DevicePtr::NULL),
+            s.image_token_id,
             tokens,
             s.hidden,
             s.hc.copies,

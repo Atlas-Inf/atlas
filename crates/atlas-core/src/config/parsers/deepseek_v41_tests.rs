@@ -86,6 +86,27 @@ fn the_published_config_parses_as_its_own_family() {
         [32, 32],
         "V4.1 FP8 blocks are 32x32, not V4's 128"
     );
+    let v = c.vision.as_ref().expect("deepseek_v41 vision_config");
+    assert!(v.is_deepseek_v41());
+    assert_eq!(
+        (
+            v.depth,
+            v.hidden_size,
+            v.num_heads,
+            v.intermediate_size,
+            v.patch_size,
+            v.spatial_merge_size,
+            v.out_hidden_size,
+            v.image_pad_token_id,
+        ),
+        (32, 1024, 16, 2816, 14, 3, 5120, 129_264)
+    );
+    let dv = v.deepseek_v41.as_ref().unwrap();
+    assert_eq!(
+        (dv.max_image_tokens, dv.min_pixels, dv.max_wh_ratio),
+        (1024, 295_936, None)
+    );
+    assert_eq!(v.token_count(4, 5), 2 * (2 + 1) + 2);
 }
 
 #[test]

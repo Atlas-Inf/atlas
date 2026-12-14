@@ -148,6 +148,8 @@ pub fn engram_gate(
     stream_buf: DevicePtr,
     kv: DevicePtr,
     weight: DevicePtr,
+    token_ids: DevicePtr,
+    image_token_id: u32,
     tokens: usize,
     hidden: usize,
     copies: usize,
@@ -161,6 +163,8 @@ pub fn engram_gate(
         .arg_ptr(stream_buf)
         .arg_ptr(kv)
         .arg_ptr(weight)
+        .arg_ptr(token_ids)
+        .arg_u32(image_token_id)
         .arg_u32(hidden as u32)
         .arg_u32(copies as u32)
         .arg_f32(eps)

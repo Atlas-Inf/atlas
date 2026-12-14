@@ -29,6 +29,18 @@ impl Block {
         rows: usize,
         stream: u64,
     ) -> Result<()> {
+        self.compress_from(gpu, state, 0, position, rows, stream)
+    }
+
+    pub(super) fn compress_from(
+        &self,
+        gpu: &dyn GpuBackend,
+        state: &mut SeqState,
+        row_base: usize,
+        position: usize,
+        rows: usize,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -65,7 +77,7 @@ impl Block {
             }
             self.project_f32(
                 gpu,
-                sc.normed,
+                sc.normed.offset(row_base * s.hidden * 2),
                 weights,
                 pool.offset(carried * token),
                 rows,
@@ -109,21 +121,39 @@ impl Block {
         }
         let keys = held.keys.offset(first * HEAD_DIM * 2);
         self.norm(gpu, sc.pooled, w.norm, keys, groups, HEAD_DIM, stream)?;
-        // A group is turned to its first token's position.
-        let at: Vec<u8> = (first..first + groups)
-            .flat_map(|group| (group_position(group, ratio) as u32).to_le_bytes())
-            .collect();
-        gpu.copy_h2d_async(&at, sc.group_positions, stream)?;
+        // A group is turned to its first token's position (`group * ratio`).
+        // Avoid per-step pageable H2D copies by indexing precomputed tables.
+        let group_positions = if ratio == 1 && first + groups <= sc.max_positions {
+            sc.positions.offset(first * 4)
+        } else if ratio == 2 && groups == 1 && first * 2 < sc.max_positions {
+            sc.positions.offset(first * 2 * 4)
+        } else if ratio == 2 && (first + groups) * 2 <= sc.max_positions + 1 {
+            sc.even_positions.offset(first * 4)
+        } else {
+            let at: Vec<u8> = (first..first + groups)
+                .flat_map(|group| (group_position(group, ratio) as u32).to_le_bytes())
+                .collect();
+            gpu.copy_h2d_async(&at, sc.group_positions, stream)?;
+            sc.group_positions
+        };
         // The index key comes from the key as it is before its rotation.
         if let Some(index) = self.weights.indexer.as_ref().and_then(|i| i.key.as_ref()) {
             let index_keys = held.index_keys.offset(first * INDEX_DIM * 2);
-            self.index_keys(gpu, index, keys, index_keys, groups, stream)?;
+            self.index_keys(
+                gpu,
+                index,
+                keys,
+                index_keys,
+                group_positions,
+                groups,
+                stream,
+            )?;
         }
         ops::rotate(
             gpu,
             k.cache.rotate,
             keys,
-            sc.group_positions,
+            group_positions,
             self.freqs,
             groups,
             1,
@@ -144,13 +174,15 @@ impl Block {
 
     /// `keys` (`[groups, 128]` BF16) = the index keys of the groups whose
     /// compressed keys, normed and not yet rotated, are `latents`. Their
-    /// positions are in `scratch.group_positions`.
+    /// positions are in `group_positions`.
+    #[allow(clippy::too_many_arguments)]
     fn index_keys(
         &self,
         gpu: &dyn GpuBackend,
         w: &IndexKeyWeights,
         latents: DevicePtr,
         keys: DevicePtr,
+        group_positions: DevicePtr,
         groups: usize,
         stream: u64,
     ) -> Result<()> {
@@ -182,7 +214,7 @@ impl Block {
             gpu,
             k.cache.rotate,
             keys,
-            sc.group_positions,
+            group_positions,
             self.freqs,
             groups,
             1,

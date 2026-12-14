@@ -9,7 +9,7 @@ use spark_runtime::gpu::DevicePtr;
 
 use super::super::block::SeqState;
 use super::super::engram::ENGRAM_ROWS;
-use super::super::engram_table::EngramTable;
+use super::super::engram_table::{ENGRAM_DEAD, EngramTable};
 use super::super::profile;
 use super::{Ahead, Layer, Lookup};
 use crate::layer::ForwardContext;
@@ -64,7 +64,12 @@ impl Layer {
             "deepseek_v41: Engram at position {position} of a sequence it has seen {} tokens of",
             state.history.len()
         );
+        let image_token_id = self.block.shared.shape.image_token_id;
         for token in tokens {
+            if image_token_id != 0 && token == image_token_id {
+                state.history.push(ENGRAM_DEAD);
+                continue;
+            }
             let compressed = *token_map
                 .get(token as usize)
                 .with_context(|| format!("token {token} is outside the Engram token map"))?;
@@ -131,8 +136,10 @@ impl Layer {
             let found = profile::stage(ctx.gpu, stream, "engram rows", || {
                 lookup.table.find(ctx.gpu, &ids, held.clone(), per, stream)
             })?;
+            let chunk_token_ids = ctx.token_ids.map(|p| p.offset((row + first) * 4));
+            let ev = lookup.table.read_done_event();
             profile::stage(ctx.gpu, stream, "engram", || {
-                lookup.engram.apply(
+                lookup.engram.apply_with_event(
                     ctx.gpu,
                     &self.block.shared.scratch.gemm,
                     found.rows,
@@ -140,15 +147,114 @@ impl Layer {
                     found.row_slots,
                     found.scale_slots,
                     streams.offset(first * shape.hc.copies * shape.hidden * 2),
+                    chunk_token_ids,
                     tokens,
                     comm,
+                    Some(ev),
                     stream,
-                )?;
-                // The rows stay in memory until the kernels have read them.
-                ctx.gpu.synchronize(stream)
+                )
             })?;
-            lookup.table.done();
+            lookup.table.defer_done();
         }
+        Ok(())
+    }
+
+    /// Multi-sequence batched Engram look-ahead: remember 1 token per active
+    /// sequence and prefetch all active sequences' table rows together.
+    pub(super) fn look_ahead_multi(
+        &self,
+        ahead: &Ahead,
+        states: &mut [&mut SeqState],
+        positions: &[usize],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let tokens = self.tokens(0, states.len(), ctx, stream)?;
+        for (i, state) in states.iter_mut().enumerate() {
+            let pos = positions[i];
+            state.history.truncate(pos);
+            ensure!(
+                state.history.len() == pos,
+                "deepseek_v41: Engram multi at pos {pos} vs history {}",
+                state.history.len()
+            );
+            let c = *ahead
+                .token_map
+                .get(tokens[i] as usize)
+                .with_context(|| format!("token {} outside Engram token map", tokens[i]))?;
+            state.history.push(c);
+        }
+        for table in &ahead.tables {
+            let ids = states
+                .iter()
+                .enumerate()
+                .flat_map(|(i, st)| {
+                    Self::ids(table, st, positions[i])[ahead.columns.clone()].to_vec()
+                })
+                .collect();
+            ahead.prefetcher.ask(table, ids);
+        }
+        Ok(())
+    }
+
+    /// Multi-sequence batched Engram lookup: resolves all active sequences'
+    /// rows and runs ONE batched `engram.apply` (one weight read, one gather).
+    pub(super) fn look_up_multi(
+        &self,
+        lookup: &Lookup,
+        streams: DevicePtr,
+        states: &mut [&mut SeqState],
+        positions: &[usize],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        if self.ahead.is_none() {
+            let tokens = self.tokens(0, states.len(), ctx, stream)?;
+            for (i, state) in states.iter_mut().enumerate() {
+                let pos = positions[i];
+                state.history.truncate(pos);
+                ensure!(
+                    state.history.len() == pos,
+                    "deepseek_v41: Engram multi at pos {pos} vs history {}",
+                    state.history.len()
+                );
+                let c = *lookup
+                    .token_map
+                    .get(tokens[i] as usize)
+                    .with_context(|| format!("token {} outside Engram token map", tokens[i]))?;
+                state.history.push(c);
+            }
+        }
+        let n = states.len();
+        ensure!(n <= ENGRAM_ROWS, "Engram multi: {n} > {ENGRAM_ROWS}");
+        let (held, per) = (lookup.engram.columns(), lookup.engram.per_part());
+        let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
+        let ids: Vec<Vec<u64>> = states
+            .iter()
+            .enumerate()
+            .map(|(i, st)| Self::ids(&lookup.table, st, positions[i]))
+            .collect();
+        let found = profile::stage(ctx.gpu, stream, "engram rows", || {
+            lookup.table.find(ctx.gpu, &ids, held, per, stream)
+        })?;
+        let ev = lookup.table.read_done_event();
+        profile::stage(ctx.gpu, stream, "engram", || {
+            lookup.engram.apply_with_event(
+                ctx.gpu,
+                &self.block.shared.scratch.gemm,
+                found.rows,
+                found.scales,
+                found.row_slots,
+                found.scale_slots,
+                streams,
+                None,
+                n,
+                comm,
+                Some(ev),
+                stream,
+            )
+        })?;
+        lookup.table.defer_done();
         Ok(())
     }
 }

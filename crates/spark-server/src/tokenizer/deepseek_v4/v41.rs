@@ -10,7 +10,54 @@ use super::preprocess::role;
 
 /// One image in the prompt. The vision path replaces it with the image's
 /// tokens; text may not spell it.
-const IMAGE: &str = "<｜deepseek_image｜>";
+pub(super) const IMAGE: &str = "<｜deepseek_image｜>";
+
+/// Internal tag placed on image-placeholder blocks created by
+/// [`replace_image_blocks`] so the segment renderer emits `IMAGE` as a
+/// special control span (matching DeepSeek-V4.1-Flash-1214 `encoding.py`).
+pub(super) const IMAGE_BLOCK_MARKER: &str = "_v41_image";
+
+/// Grounding markers that the assistant may generate and pass back in
+/// assistant content, reasoning, and tool-call parameters (1214 `encoding.py`).
+const GROUNDING_TOKENS: &[&str] = &[
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
+/// Push assistant-authored text into segments, isolating the eight V4.1-1214
+/// grounding markers as `allow_special = true` spans while keeping all other
+/// text literal (`allow_special = false`).
+pub(super) fn push_assistant_content(
+    segs: &mut Vec<crate::tokenizer::qwen4::EncodeSegment>,
+    text: &str,
+) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next = GROUNDING_TOKENS
+            .iter()
+            .filter_map(|&tok| rest.find(tok).map(|pos| (pos, tok)))
+            .min_by_key(|&(pos, tok)| (pos, std::cmp::Reverse(tok.len())));
+        match next {
+            Some((pos, tok)) => {
+                if pos > 0 {
+                    super::render::push_data(segs, &rest[..pos]);
+                }
+                super::render::push_special(segs, tok);
+                rest = &rest[pos + tok.len()..];
+            }
+            None => {
+                super::render::push_data(segs, rest);
+                break;
+            }
+        }
+    }
+}
 
 /// Before any merging: refuse text that spells the image token, and lower
 /// OpenAI's `developer` role to the system message V4.1 accepts anywhere.
@@ -92,7 +139,7 @@ fn replace_image_blocks(blocks: &mut [Value]) -> Result<()> {
                 if !has_source {
                     bail!("DeepSeek-V4.1 image block does not contain a valid source");
                 }
-                *block = json!({"type": "text", "text": IMAGE});
+                *block = json!({"type": "text", "text": IMAGE, IMAGE_BLOCK_MARKER: true});
             }
             Some("tool_result") => {
                 if let Some(nested) = block.get_mut("content").and_then(Value::as_array_mut) {

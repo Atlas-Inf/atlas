@@ -466,8 +466,9 @@ pub(crate) fn load_model(
     // tower to text-only; image inputs are unsupported until the target is
     // rebuilt with vision.
     let missing_vision_module = config.vision.as_ref().and_then(|vision| {
-        let required = required_vision_module(vision.is_glm5_next);
-        (!target_has_required_vision_module(vision.is_glm5_next, &ptx_set.modules))
+        let is_dsv41 = vision.is_deepseek_v41();
+        let required = required_vision_module(vision.is_glm5_next, is_dsv41);
+        (!target_has_required_vision_module(vision.is_glm5_next, is_dsv41, &ptx_set.modules))
             .then_some(required)
     });
     if let Some(required_vision) = missing_vision_module {

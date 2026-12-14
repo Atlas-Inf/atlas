@@ -45,6 +45,13 @@ impl ProbedImage {
         image_pad_count(self.grid_h, self.grid_w, spatial_merge_size)
     }
 
+    /// Vision tokens the image will occupy under `vcfg` (handles towers such
+    /// as DeepSeek-V4.1 whose token span includes row-newline and boundary
+    /// delimiter rows).
+    pub fn pad_count_for(&self, vcfg: &VisionConfig) -> usize {
+        vcfg.token_count(self.grid_h, self.grid_w)
+    }
+
     /// Patches the encoder will see.
     pub fn patches(&self) -> usize {
         self.grid_h * self.grid_w

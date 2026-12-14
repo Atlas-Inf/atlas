@@ -81,7 +81,7 @@ fn the_moe_leaves_the_bytes_of_one_launch_at_a_time() -> Result<()> {
             s.hidden,
             stream,
         )?;
-        block.moe(gpu, 1, None, None, stream)?;
+        block.moe(gpu, 1, None, None, None, stream)?;
         let fused = read(sc.moe_out, PARTS * n * 2)?;
         let chosen: Vec<usize> = read(sc.chosen, s.top_k * 4)?
             .chunks_exact(4)
@@ -110,7 +110,11 @@ fn the_moe_leaves_the_bytes_of_one_launch_at_a_time() -> Result<()> {
                 }
                 false => (
                     k.parts.fp8,
-                    [&w.shared_w1, &w.shared_w3, &w.shared_w2].map(|whole| row_part(whole, part)),
+                    [
+                        row_part(&w.shared_w1, part),
+                        row_part(&w.shared_w3, part),
+                        w.shared_w2[part].expect("shared_w2 column part"),
+                    ],
                     1.0,
                 ),
             })
@@ -140,39 +144,62 @@ fn the_moe_leaves_the_bytes_of_one_launch_at_a_time() -> Result<()> {
                 ops::fp8_quant_dequant(gpu, k.cache.fp8_quant_dequant, at, at, rows, stream)?;
             }
         }
+        let partial = gpu.alloc(PARTS * s.hidden * 4)?;
+        let slot_f32 = gpu.alloc(slots * s.hidden * 4)?;
         for part in 0..PARTS {
             for slot in 0..slots {
-                let (kernel, [_, _, w2], _) = expert(part, slot)?;
-                parts::project(
+                let (is_fp4, [_, _, w2], _) = (slot < s.top_k, expert(part, slot)?.1, ());
+                let kernel = if is_fp4 {
+                    k.parts.fp4_f32
+                } else {
+                    k.parts.fp8_f32
+                };
+                parts::project_rows(
                     gpu,
                     kernel,
-                    inner.offset(slot * s.inter * 2),
+                    inner.offset((slot * s.inter + part * rows) * 2),
                     w2.data,
                     w2.scales,
-                    slot_out.offset(slot * n * 2),
-                    n,
-                    s.inter,
+                    slot_f32.offset(slot * s.hidden * 4),
+                    4,
+                    s.hidden,
+                    1,
+                    s.hidden,
+                    rows,
                     stream,
                 )?;
             }
-            parts::slots_sum(
+            parts::slots_sum_f32(
                 gpu,
-                k.parts.slots_sum,
-                slot_out,
-                spark_runtime::gpu::DevicePtr::NULL,
-                one,
+                k.parts.slots_sum_f32,
+                slot_f32,
+                partial.offset(part * s.hidden * 4),
                 1,
                 slots,
-                n,
+                s.hidden,
                 stream,
             )?;
-            let at = part * n * 2;
-            assert!(
-                read(one, n * 2)? == fused[at..at + n * 2],
-                "token {token}, part {part}: the block's MoE differs"
-            );
-            compared += n;
         }
+        let rounded = gpu.alloc(s.hidden * 2)?;
+        parts::round(
+            gpu,
+            k.parts.round,
+            partial,
+            rounded,
+            s.hidden,
+            1,
+            s.hidden,
+            0,
+            1,
+            stream,
+        )?;
+        let want = read(rounded, s.hidden * 2)?;
+        assert!(want == fused, "token {token}: the block's MoE differs");
+        compared += s.hidden;
+        gpu.free(partial)?;
+        gpu.free(slot_f32)?;
+        gpu.free(rounded)?;
+        let _ = (slot_out, one, n);
     }
     println!(
         "layer {LAYER}: {compared} values of the MoE's output on {} tokens equal, the block against a launch a projection",
@@ -229,7 +256,7 @@ fn a_batchs_moe_from_gathered_codes_is_its_moe() -> Result<()> {
     let moe = |block: &crate::layers::deepseek_v41::block::Block,
                own: Option<Owned>|
      -> Result<Vec<u16>> {
-        block.moe(gpu, rows, None, own, stream)?;
+        block.moe(gpu, rows, None, None, own, stream)?;
         gpu.synchronize(stream)?;
         download(gpu, block.shared.scratch.moe_out, values)
     };

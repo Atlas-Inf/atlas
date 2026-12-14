@@ -190,6 +190,9 @@ extern "C" __global__ void dsv41_moe_soften(float* __restrict__ score, unsigned 
 extern "C" __global__ void __launch_bounds__(DSV41_MAX_EXPERTS) dsv41_moe_pick(
     const float* __restrict__ score,
     const float* __restrict__ bias,
+    const float* __restrict__ bias_vl,
+    const unsigned int* __restrict__ token_ids,
+    unsigned int image_token_id,
     unsigned int* __restrict__ chosen,
     float* __restrict__ weights,
     unsigned int experts,
@@ -201,7 +204,10 @@ extern "C" __global__ void __launch_bounds__(DSV41_MAX_EXPERTS) dsv41_moe_pick(
     __shared__ float value[DSV41_MAX_EXPERTS];
     __shared__ unsigned int pick[DSV41_MAX_TOPK];
     const float* s = score + (size_t)t * experts;
-    if (tid < experts) value[tid] = s[tid] + bias[tid];
+    const bool use_vl = (bias_vl != nullptr && token_ids != nullptr && image_token_id != 0u
+                         && token_ids[t] == image_token_id);
+    const float* b = use_vl ? bias_vl : bias;
+    if (tid < experts) value[tid] = s[tid] + b[tid];
     __syncthreads();
     if (tid < experts) {
         const float mine = value[tid];

@@ -40,6 +40,7 @@ impl Block {
         &self,
         gpu: &dyn GpuBackend,
         rows: usize,
+        token_ids: Option<DevicePtr>,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
         stream: u64,
@@ -57,6 +58,8 @@ impl Block {
         // input in FP8, which every rank's part of the experts reads.
         let (at, kept) = own.map_or((0, rows), |own| (own.first, own.count));
         let routed = at * s.top_k * 4;
+        let bias_vl = w.bias_vl.unwrap_or(DevicePtr::NULL);
+        let row_token_ids = token_ids.map_or(DevicePtr::NULL, |p| p.offset(at * 4));
         profile::stage(gpu, stream, "route", || {
             if kept == 0 {
                 return Ok(());
@@ -67,6 +70,9 @@ impl Block {
                 sc.normed.offset(at * s.hidden * 2),
                 w.gate,
                 w.bias,
+                bias_vl,
+                row_token_ids,
+                s.image_token_id,
                 sc.route_scores,
                 sc.chosen.offset(routed),
                 sc.weights.offset(routed),
@@ -115,18 +121,21 @@ impl Block {
         let part_rows = s.inter / PARTS;
         // More than one row: the rows that chose an expert share its weights.
         // A few rows' pairs are sorted by expert on the device, a batch's on
-        // the host.
+        // the host — overlapped on `sc.beside` while `stream` gathers inputs.
+        let mut runs = None;
         let plan = match rows {
             0..=moe_grouped::DEVICE_ROWS => None,
             _ => {
+                let beside = sc.beside.stream();
                 match own {
                     Some(_) => sc.beside.read(gpu)?,
                     None => gpu.synchronize(stream)?,
                 }
                 let mut chosen = vec![0u8; rows * s.top_k * 4];
                 let mut weights = vec![0u8; rows * s.top_k * 4];
-                gpu.copy_d2h(sc.chosen, &mut chosen)?;
-                gpu.copy_d2h(sc.weights, &mut weights)?;
+                gpu.copy_d2h_async(sc.chosen, &mut chosen, beside)?;
+                gpu.copy_d2h_async(sc.weights, &mut weights, beside)?;
+                gpu.synchronize(beside)?;
                 let word = |c: &[u8]| [c[0], c[1], c[2], c[3]];
                 let chosen: Vec<u32> = chosen
                     .chunks_exact(4)
@@ -137,7 +146,14 @@ impl Block {
                     .map(|c| f32::from_le_bytes(word(c)))
                     .collect();
                 let plan = Plan::new(&chosen, &weights, s.top_k, slots, s.experts);
-                sc.grouped.upload(gpu, &plan)?;
+                sc.grouped
+                    .upload_async(gpu, &plan, coded.is_some(), beside)?;
+                if let Some(big) = coded {
+                    let r = Runs::new(&plan, rows, s.top_k, slots);
+                    big.upload_async(gpu, &r, beside)?;
+                    runs = Some(r);
+                }
+                sc.beside.uploaded(gpu, stream)?;
                 Some(plan)
             }
         };
@@ -159,15 +175,12 @@ impl Block {
             )?),
         };
         // The tensor cores take an expert's pairs in tiles.
-        if let (Some(plan), Some(big)) = (&plan, coded) {
-            let runs = Runs::new(plan, rows, s.top_k, slots);
-            big.upload(gpu, &runs)?;
-            self.experts_big(gpu, big, &runs, rows, comm, stream)?;
-            return self.moe_home(gpu, rows, comm, own, stream);
+        if let (Some(runs), Some(big)) = (runs.as_ref(), coded) {
+            return self.experts_big(gpu, big, runs, rows, comm, own, stream);
         }
-        // The way in: a part of every slot's hidden activation. A token
-        // alone has a slot an expert; a batch has its pairs in expert order
-        // and then every row's shared expert.
+        // Column-split w2 and shared_w2: each rank computes its local
+        // intermediate slice and projects directly to full output width,
+        // eliminating the inter-rank inner_parts gather completely.
         let (part_n, room) = (s.hidden / PARTS, rows * slots * part_rows);
         let gemm = self.gemm.as_ref().filter(|_| rows >= GEMM_ROWS);
         let part_of = |part: usize| -> Result<ExpertPart> {
@@ -176,11 +189,10 @@ impl Block {
                 shared: [
                     row_part(&w.shared_w1, part),
                     row_part(&w.shared_w3, part),
-                    row_part(&w.shared_w2, part),
+                    w.shared_w2[part].context("a held part of shared_w2 columns")?,
                 ],
             })
         };
-        // A part of the hidden activations as the ranks gather it.
         let part_bytes = room * 2;
         for part in held.range() {
             let of = part_of(part)?;
@@ -222,7 +234,6 @@ impl Block {
             }
             // The shared expert, every row through the same weights.
             let gate_up = match gemm.and_then(|g| g.shared[part].as_ref()) {
-                // Every row's gate values, then every row's up values.
                 Some([w1, w3, _]) => {
                     let x = Input::rows(sc.quantized, s.hidden);
                     let act = sc.gemm.quantize(gpu, x, rows, s.hidden, stream)?;
@@ -235,7 +246,6 @@ impl Block {
                         row_stride: part_rows,
                     }
                 }
-                // A row's gate and up values side by side.
                 None => {
                     let [w1, w3, _] = of.shared;
                     for (weights, at) in [(w1, 0), (w3, part_rows)] {
@@ -270,134 +280,149 @@ impl Block {
             )?;
         }
         profile::end(gpu, stream, "experts in", began)?;
-        profile::stage(gpu, stream, "gather", || {
-            parts::gather(
-                gpu,
-                comm,
-                held,
-                sc.inner_parts,
-                sc.gather_recv,
-                part_bytes,
-                part_bytes,
-                stream,
-            )
-        })?;
-        // The way out: a part of every slot's output from the whole of its
-        // hidden activation, and the slots added.
-        let began = profile::begin(gpu, stream)?;
-        for part in held.range() {
-            let of = part_of(part)?;
-            let mut shared_out = DevicePtr::NULL;
-            match grouped {
-                None => moe::experts_out(
-                    gpu,
-                    &k.moe,
-                    &of,
-                    sc.chosen,
-                    sc.inner_parts,
-                    room,
-                    sc.slot_out,
-                    s.top_k,
-                    part_rows,
-                    part_n,
-                    stream,
-                )?,
-                Some(grouped) => {
-                    moe_grouped::experts_out(
+
+        // Way out (decode / verify / multi-seq: rows <= DEVICE_ROWS):
+        // FP32 partials [PARTS, rows, hidden] -> ONE gather + deterministic round.
+        if plan.is_none() {
+            let partial_bytes = rows * s.hidden * 4;
+            let began = profile::begin(gpu, stream)?;
+            for part in held.range() {
+                let of = part_of(part)?;
+                let inner = sc.inner_parts.offset(part * part_bytes);
+                match grouped {
+                    None => moe::experts_out(
+                        gpu,
+                        &k.moe,
+                        &of,
+                        sc.chosen,
+                        inner,
+                        sc.slot_out,
+                        s.top_k,
+                        part_rows,
+                        s.hidden,
+                        stream,
+                    )?,
+                    Some(grouped) => moe_grouped::experts_out_f32(
                         gpu,
                         &k.moe,
                         &of.slab,
                         grouped,
                         &sc.grouped,
-                        sc.inner_parts,
-                        room,
+                        inner,
                         sc.slot_out,
                         part_rows,
-                        part_n,
-                        fused.then_some((of.shared[2], rows)),
+                        s.hidden,
+                        Some((of.shared[2], rows)),
                         stream,
-                    )?;
-                    // The shared expert's, where it did not ride those
-                    // launches: its rows of the hidden activations come
-                    // after the pairs'.
-                    if !fused {
-                        let x = sc.inner_parts.offset(grouped.pairs * part_rows * 2);
-                        match gemm.and_then(|g| g.shared[part].as_ref()) {
-                            Some([_, _, w2]) => {
-                                let x = Input {
-                                    x,
-                                    stride: part_rows,
-                                    piece: part_rows,
-                                    piece_stride: part_bytes / 2,
-                                };
-                                sc.gemm.project(gpu, x, w2, sc.shared_out, rows, stream)?;
-                                shared_out = sc.shared_out;
-                            }
-                            // Into each row's last slot.
-                            None => parts::project_pieces(
-                                gpu,
-                                k.parts.fp8_pieces,
-                                x,
-                                of.shared[2],
-                                sc.slot_out.offset(s.top_k * part_n * 2),
-                                slots * part_n,
-                                rows,
-                                part_n,
-                                s.inter,
-                                part_rows,
-                                room,
-                                stream,
-                            )?,
-                        }
-                    }
+                    )?,
                 }
+                parts::slots_sum_f32(
+                    gpu,
+                    k.parts.slots_sum_f32,
+                    sc.slot_out,
+                    sc.attn_partial.offset(part * partial_bytes),
+                    rows,
+                    slots,
+                    s.hidden,
+                    stream,
+                )?;
             }
-            let y = sc.moe_out.offset(part * rows * part_n * 2);
-            parts::slots_sum(
-                gpu,
-                k.parts.slots_sum,
-                sc.slot_out,
-                shared_out,
-                y,
-                rows,
-                slots,
-                part_n,
-                stream,
-            )?;
-        }
-        profile::end(gpu, stream, "experts out", began)?;
-        self.moe_home(gpu, rows, comm, own, stream)
-    }
-
-    /// The MoE's output, a part on each rank, to where it is read: every
-    /// rank, or with `own` the rank that keeps a row.
-    fn moe_home(
-        &self,
-        gpu: &dyn GpuBackend,
-        rows: usize,
-        comm: Option<&dyn CommBackend>,
-        own: Option<Owned>,
-        stream: u64,
-    ) -> Result<()> {
-        let (s, sc, held) = (&self.shared.shape, &self.shared.scratch, self.shared.held);
-        profile::stage(gpu, stream, "gather", || {
-            let (recv, bytes) = (sc.gather_recv, s.hidden / PARTS * 2);
-            match own {
-                // Only the rank that keeps a row reads its output.
-                Some(own) => {
-                    owned::to_owners(gpu, comm, held, own, sc.moe_out, recv, rows, bytes, stream)
-                }
-                None => parts::gather(
+            profile::end(gpu, stream, "experts out", began)?;
+            profile::stage(gpu, stream, "gather", || {
+                parts::gather(
                     gpu,
                     comm,
                     held,
-                    sc.moe_out,
-                    recv,
-                    rows * bytes,
-                    rows * bytes,
+                    sc.attn_partial,
+                    sc.gather_recv,
+                    partial_bytes,
+                    partial_bytes,
                     stream,
-                ),
+                )
+            })?;
+            return parts::round(
+                gpu,
+                k.parts.round,
+                sc.attn_partial,
+                sc.moe_out,
+                rows * s.hidden,
+                rows,
+                s.hidden,
+                0,
+                rows,
+                stream,
+            );
+        }
+
+        // Way out (medium batch: DEVICE_ROWS < rows < expert_gemm_rows):
+        // Striped BF16 output across 4 output stripes + ONE BF16 AllReduce.
+        let grouped = grouped.context("medium batch requires grouped plan")?;
+        let began = profile::begin(gpu, stream)?;
+        for part in held.range() {
+            let of = part_of(part)?;
+            let inner = sc.inner_parts.offset(part * part_bytes);
+            let shared_x = inner.offset(grouped.pairs * part_rows * 2);
+            match gemm.and_then(|g| g.shared[part].as_ref()) {
+                Some([_, _, w2]) => {
+                    sc.gemm.project(
+                        gpu,
+                        Input::rows(shared_x, part_rows),
+                        w2,
+                        sc.shared_out,
+                        rows,
+                        stream,
+                    )?;
+                }
+                None => parts::project_rows(
+                    gpu,
+                    k.parts.fp8,
+                    shared_x,
+                    of.shared[2].data,
+                    of.shared[2].scales,
+                    sc.shared_out,
+                    2,
+                    s.hidden,
+                    rows,
+                    s.hidden,
+                    part_rows,
+                    stream,
+                )?,
             }
+            let accumulate = part > held.first;
+            for stripe in 0..PARTS {
+                moe_grouped::experts_out(
+                    gpu,
+                    &k.moe,
+                    &of.slab,
+                    grouped,
+                    &sc.grouped,
+                    inner,
+                    sc.slot_out,
+                    part_rows,
+                    part_n,
+                    stripe * part_n,
+                    stream,
+                )?;
+                let y = sc.moe_out.offset(stripe * rows * part_n * 2);
+                parts::slots_sum(
+                    gpu,
+                    k.parts.slots_sum,
+                    sc.slot_out,
+                    sc.shared_out,
+                    s.hidden,
+                    stripe * part_n,
+                    y,
+                    rows,
+                    slots,
+                    part_n,
+                    accumulate,
+                    stream,
+                )?;
+            }
+        }
+        profile::end(gpu, stream, "experts out", began)?;
+        profile::stage(gpu, stream, "allreduce", || {
+            parts::all_reduce_bf16(comm, held, sc.moe_out, rows * s.hidden * 2, stream)
         })
     }
 }

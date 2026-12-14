@@ -35,6 +35,7 @@ pub(crate) const SHAPE: Shape = Shape {
     index_heads: 32,
     candidate_blocks: 2048,
     candidate_block_size: 8,
+    image_token_id: 0,
     hc: HcShape {
         hidden: 5120,
         copies: 4,

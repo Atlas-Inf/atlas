@@ -84,6 +84,9 @@ pub struct SeqState {
     /// ([`SeqState::restore_window`]): its first position, the rows
     /// accepted, and its rows.
     pub(super) taken_back: Option<(usize, usize, usize)>,
+    /// Number of tokens processed into this layer's state so far (used by
+    /// Marconi prefix-cache snapshots to serialize only live compressed keys).
+    pub len: usize,
     /// On an Engram layer: the compressed id of the token at every position
     /// so far, which the n-grams ending at the next ones are hashed from.
     pub history: Vec<u32>,
@@ -121,6 +124,7 @@ impl SeqState {
             kept_window: gpu.alloc(KEPT_ROWS * HEAD_DIM * 2)?,
             kept: None,
             taken_back: None,
+            len: 0,
             history: Vec::new(),
             draft: None,
         })
@@ -166,6 +170,7 @@ impl SeqState {
             }
         }
         self.history.truncate(end);
+        self.len = end;
         self.kept = None;
         Ok(())
     }
@@ -269,9 +274,10 @@ pub struct Handoff {
     /// compressed positions the candidate source left to choose from.
     flags: DevicePtr,
     flag_rows: usize,
-    /// Whether the pass reads every row of the last layer, as rank 0 said at
-    /// its first layer (`tail.rs`).
+    /// Whether the pass reads every row of the last layer, and how many prompt
+    /// tokens follow this chunk, as rank 0 said at its first layer (`tail.rs`).
     pub(super) whole: bool,
+    pub(super) after: usize,
 }
 
 impl Default for Handoff {
@@ -283,6 +289,7 @@ impl Default for Handoff {
             flags: DevicePtr::NULL,
             flag_rows: 0,
             whole: true,
+            after: 0,
         }
     }
 }

@@ -371,6 +371,8 @@ extern "C" __global__ void dsv41_attn_index(
                          : (int)(first + j + DSV41_WINDOW - position);
     } else if (chosen) {
         entry = chosen[(size_t)r * topk + (j - DSV41_WINDOW)];
+    } else {
+        entry = (int)(j - DSV41_WINDOW);
     }
     idx[i] = entry;
 }

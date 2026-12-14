@@ -8,6 +8,7 @@
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
+use crate::deepseek_v41_vision::DeepseekV41VisionTower;
 use crate::inkling2_vision::Inkling2VisionTower;
 use crate::radio_tower::RadioVisionTower;
 
@@ -18,6 +19,7 @@ pub enum VisionTower {
     Ling(Box<LingVisionTower>),
     Radio(Box<RadioVisionTower>),
     Inkling2(Box<Inkling2VisionTower>),
+    DeepseekV41(Box<DeepseekV41VisionTower>),
 }
 
 impl VisionTower {
@@ -28,6 +30,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.out_row(),
             VisionTower::Radio(r) => r.buf_out,
             VisionTower::Inkling2(t) => t.buf_out,
+            VisionTower::DeepseekV41(t) => t.buf_out,
         }
     }
 
@@ -35,7 +38,10 @@ impl VisionTower {
     pub fn lent_scratch_bytes(&self) -> usize {
         match self {
             VisionTower::Qwen(v) => v.lent_scratch_bytes(),
-            VisionTower::Ling(_) | VisionTower::Radio(_) | VisionTower::Inkling2(_) => 0,
+            VisionTower::Ling(_)
+            | VisionTower::Radio(_)
+            | VisionTower::Inkling2(_)
+            | VisionTower::DeepseekV41(_) => 0,
         }
     }
 
@@ -43,7 +49,10 @@ impl VisionTower {
     pub fn attach_lent_scratch(&mut self, base: DevicePtr, borrowed: bool) -> Result<()> {
         match self {
             VisionTower::Qwen(v) => v.attach_lent_scratch(base, borrowed),
-            VisionTower::Ling(_) | VisionTower::Radio(_) | VisionTower::Inkling2(_) => {
+            VisionTower::Ling(_)
+            | VisionTower::Radio(_)
+            | VisionTower::Inkling2(_)
+            | VisionTower::DeepseekV41(_) => {
                 anyhow::bail!("this vision tower takes no lent scratch")
             }
         }
@@ -65,6 +74,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.out_hidden_size(),
             VisionTower::Radio(r) => r.out_hidden_size,
             VisionTower::Inkling2(t) => t.out_hidden_size,
+            VisionTower::DeepseekV41(t) => t.out_hidden_size,
         }
     }
 
@@ -80,7 +90,7 @@ impl VisionTower {
         match self {
             VisionTower::Qwen(v) => v.forward_items(items, gpu, stream),
             VisionTower::Ling(v) => v.forward_items(items, gpu, stream),
-            VisionTower::Radio(_) | VisionTower::Inkling2(_) => {
+            VisionTower::Radio(_) | VisionTower::Inkling2(_) | VisionTower::DeepseekV41(_) => {
                 let mut images = Vec::new();
                 for item in items {
                     for group in item.groups.iter() {
@@ -101,6 +111,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.output_rows(),
             VisionTower::Radio(r) => r.p_max / 4,
             VisionTower::Inkling2(t) => t.output_rows(),
+            VisionTower::DeepseekV41(t) => t.output_rows(),
         }
     }
 
@@ -117,6 +128,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.forward_batched(images, gpu, stream),
             VisionTower::Radio(r) => r.forward_batched(images, gpu, stream),
             VisionTower::Inkling2(t) => t.forward_batched(images, gpu, stream),
+            VisionTower::DeepseekV41(t) => t.forward_batched(images, gpu, stream),
         }
     }
 }

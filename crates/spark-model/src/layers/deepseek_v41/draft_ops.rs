@@ -14,6 +14,7 @@ const MARKOV_THREADS: usize = 256;
 #[derive(Clone, Copy)]
 pub struct DraftKernels {
     parts_rows: KernelHandle,
+    draft_idx: KernelHandle,
     markov: KernelHandle,
 }
 
@@ -21,9 +22,35 @@ impl DraftKernels {
     pub fn load(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             parts_rows: gpu.kernel("dsv41_draft", "dsv41_parts_rows")?,
+            draft_idx: gpu.kernel("dsv41_draft", "dsv41_draft_idx")?,
             markov: gpu.kernel("dsv41_draft", "dsv41_markov_round")?,
         })
     }
+}
+
+/// Populate the draft block's `[rows, window + rows]` attention key index
+/// table on GPU once per pass (eliminates per-stage host Vec + H2D copy).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_draft_idx(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    idx: DevicePtr,
+    rows: usize,
+    seen_start: usize,
+    seen_len: usize,
+    window: usize,
+    stream: u64,
+) -> Result<()> {
+    let total = (rows * (window + rows)) as u32;
+    KernelLaunch::new(gpu, kernels.draft_idx)
+        .grid([div_ceil(total, 256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(idx)
+        .arg_u32(rows as u32)
+        .arg_u32(seen_start as u32)
+        .arg_u32(seen_len as u32)
+        .arg_u32(window as u32)
+        .launch(stream)
 }
 
 /// `out` (`[rows, 4 * part_n]` BF16) = a projection the ranks computed a

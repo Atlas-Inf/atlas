@@ -1,83 +1,56 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A DeepSeek-V4.1 block as the engine's layer, in the plain form: one
-//! token at a time, every step its own kernel.
-//!
-//! The engine hands a layer one row of `[hidden]` BF16 per token. The stream
-//! between blocks is four copies of that, so it lives in the arena's
-//! Hyper-Connection buffers, one row per token of the pass: the first layer
-//! fills a row from the token's embedding, the last collapses it back for
-//! the final norm and head. The mix the next block collapses with rides
-//! beside it.
+//! A DeepSeek-V4.1 block as the engine's `TransformerLayer`.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kv_cache::PagedKvCache;
-use spark_runtime::weights::WeightStore;
 
-use super::block::{Block, BlockKernels, Candidates, Handoff, Scratch, SeqState, Shape, Shared};
-use super::draft_seq;
-use super::engram::{Engram, EngramWeights, held_columns};
-use super::engram_table::{EngramHash, EngramTable, Prefetcher};
-use super::gemm::{GemmWeights, gemms};
+use super::block::{Block, SeqState};
+use super::engram::Engram;
+use super::engram_table::{EngramTable, Prefetcher};
 use super::hc;
 use super::index::INDEX_DIM;
 use super::ops::HEAD_DIM;
-use super::parts::Held;
 use super::profile;
-use super::shape::{batch_rows, ladder};
 use super::state::KEPT_ROWS;
 use super::tail;
-use super::weights::BlockWeights;
 use crate::layer::{ForwardContext, LayerState, TransformerLayer};
 
 /// Positions a new sequence's compressed keys have room for; they grow.
 const FIRST_POSITIONS: usize = 8192;
 
 /// An Engram in front of a block.
-struct Lookup {
-    engram: Engram,
-    table: Arc<EngramTable>,
-    /// The compressed id of every token id.
-    token_map: Arc<Vec<u32>>,
+pub(super) struct Lookup {
+    pub(super) engram: Engram,
+    pub(super) table: Arc<EngramTable>,
+    pub(super) token_map: Arc<Vec<u32>>,
 }
 
-/// What the first layer does for the Engram layers: as soon as a token is
-/// known, the rows they will read for it are fetched in the background. A
-/// row comes off the disk in about the time a layer takes.
-struct Ahead {
-    tables: Vec<Arc<EngramTable>>,
-    prefetcher: Prefetcher,
-    token_map: Arc<Vec<u32>>,
-    /// The columns of a lookup this rank reads.
-    columns: std::ops::Range<usize>,
+/// What the first layer does for the Engram layers: prefetch rows ahead.
+pub(super) struct Ahead {
+    pub(super) tables: Vec<Arc<EngramTable>>,
+    pub(super) prefetcher: Prefetcher,
+    pub(super) token_map: Arc<Vec<u32>>,
+    pub(super) columns: std::ops::Range<usize>,
 }
 
 pub struct Layer {
-    block: Block,
-    lookup: Option<Lookup>,
-    ahead: Option<Ahead>,
-    /// The ratio the layer compresses keys at itself, 0 if it does not.
-    compresses: usize,
-    first: bool,
-    last: bool,
-    /// The rows of a chunk's end a prefill may run alone (`tail.rs`).
-    tail: Option<usize>,
-    /// Whether a rank runs a large batch's mixing for its own rows alone
-    /// ([`Owned`]): a layer of every row, with a layer after it that
-    /// [`Self::replicates`]. And whether this is that layer, the first that
-    /// runs a prompt's last rows alone.
-    owns: bool,
-    replicates: bool,
-    target: Option<Target>,
+    pub(super) block: Block,
+    pub(super) lookup: Option<Lookup>,
+    pub(super) ahead: Option<Ahead>,
+    pub(super) compresses: usize,
+    pub(super) first: bool,
+    pub(super) last: bool,
+    pub(super) tail: Option<usize>,
+    pub(super) owns: bool,
+    pub(super) replicates: bool,
+    pub(super) target: Option<Target>,
 }
 
 impl Layer {
-    /// Which row of the pass `hidden` is: the engine's rows are rows of the
-    /// arena's hidden buffer.
     fn row(&self, hidden: DevicePtr, ctx: &ForwardContext) -> Result<usize> {
         let width = (self.block.shared.shape.hidden * 2) as u64;
         let base = ctx.buffers.hidden_states().0;
@@ -93,11 +66,7 @@ impl Layer {
         );
         Ok(row)
     }
-}
 
-impl Layer {
-    /// The layer on `rows` consecutive tokens of one sequence, from
-    /// `position`: rows of the arena from `hidden`'s.
     fn run(
         &self,
         hidden: DevicePtr,
@@ -118,10 +87,6 @@ impl Layer {
         let pre = ctx.buffers.hc_post().offset(row * copies * 4);
         if self.first {
             profile::pass_begins();
-        }
-        if self.first {
-            // Every copy of the stream starts as the embedding, and the
-            // first block collapses with the identity mix.
             let (kernels, shape) = (&shared.kernels.hc, &shared.shape.hc);
             hc::start(gpu, kernels, shape, hidden, streams, pre, rows, stream)?;
         }
@@ -136,11 +101,12 @@ impl Layer {
         }
         let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
         let own = self.owned(rows, ctx).filter(|_| self.owns);
+        let token_ids = ctx.token_ids.map(|p| p.offset(row * 4));
         self.block.forward_rows(
-            gpu, row, rows, streams, pre, state, position, comm, own, stream,
+            gpu, row, rows, streams, pre, state, position, token_ids, comm, own, stream,
         )?;
+        state.len = position + rows;
         if self.last {
-            // Before the head, the stream collapses with the last mix.
             hc::collapse(
                 gpu,
                 shared.kernels.hc.collapse,
@@ -175,9 +141,6 @@ impl TransformerLayer for Layer {
         self.run(hidden, 1, state, seq_len, ctx, stream)
     }
 
-    /// Several consecutive tokens of a sequence in one pass, for a verify of
-    /// drafted tokens: each row's bytes are a decode step's, for a batch
-    /// this small runs the kernels a row alone runs.
     fn decode_batched(
         &self,
         hidden: DevicePtr,
@@ -199,7 +162,6 @@ impl TransformerLayer for Layer {
         true
     }
 
-    /// A verify runs its drafts and the token before them.
     fn verify_max_drafts(&self) -> Option<usize> {
         Some(KEPT_ROWS - 1)
     }
@@ -219,8 +181,6 @@ impl TransformerLayer for Layer {
         state.roll_back(gpu, self.compresses, num_accepted, k, stream)
     }
 
-    /// A chunk of a prompt, a batch of rows at a time: the bytes of a
-    /// decode step for each row.
     fn prefill(
         &self,
         hidden: DevicePtr,
@@ -241,8 +201,11 @@ impl TransformerLayer for Layer {
         if self.first {
             self.agree_on_rows(ctx, stream)?;
         }
-        let whole = self.block.shared.handoff.lock().expect("handoff").whole;
-        let from = tail::first_row(self.tail, num_tokens, whole);
+        let (whole, after) = {
+            let h = self.block.shared.handoff.lock().expect("handoff");
+            (h.whole, h.after)
+        };
+        let from = tail::first_row_after(self.tail, num_tokens, whole, after);
         if self.replicates && from < num_tokens {
             self.replicate(hidden, num_tokens, from, ctx, stream)?;
         }
@@ -269,216 +232,77 @@ impl TransformerLayer for Layer {
         }
     }
 
-    /// Every token reads back to the host: positions chosen, expert routing,
-    /// table rows.
     fn decode_graph_unsupported(&self) -> bool {
         true
     }
 
-    /// A key source keeps a compressed key and an index key per group, and
-    /// while they grow a buffer of up to their size again.
+    fn has_aux_state(&self) -> bool {
+        true
+    }
+
+    fn snapshot_aux_into(
+        &self,
+        state: &dyn LayerState,
+        buf: &mut Vec<u8>,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<bool> {
+        self.snapshot_aux_inner(state, buf, gpu, stream)
+    }
+
+    fn restore_aux(
+        &self,
+        state: &mut dyn LayerState,
+        blob: &[u8],
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        self.restore_aux_inner(state, blob, gpu, stream)
+    }
+
+    fn decode_multi_seq<'a, 'b: 'a>(
+        &self,
+        hidden: DevicePtr,
+        _residual: DevicePtr,
+        _num_seqs: usize,
+        active_seqs: usize,
+        states: &'a mut [&'b mut (dyn LayerState + 'static)],
+        _kv_cache: &mut PagedKvCache,
+        seq_lens: &[usize],
+        _block_tables: &[Vec<u32>],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        if active_seqs == 0 {
+            return Ok(());
+        }
+        if active_seqs == 1 {
+            return self.run(hidden, 1, states[0], seq_lens[0], ctx, stream);
+        }
+        let max_batch = self.block.shared.scratch.rows;
+        let width = self.block.shared.shape.hidden * 2;
+        if active_seqs <= max_batch {
+            return self.run_multi_seq(hidden, active_seqs, states, seq_lens, ctx, stream);
+        }
+        for i in 0..active_seqs {
+            self.run(
+                hidden.offset(i * width),
+                1,
+                states[i],
+                seq_lens[i],
+                ctx,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     fn aux_bytes_per_token(&self) -> usize {
         match self.compresses {
             0 => 0,
             ratio => 2 * (HEAD_DIM + INDEX_DIM) * 2 / ratio,
         }
     }
-}
-
-/// Every layer of the model, from the release's weights.
-pub fn load_layers(
-    store: &WeightStore,
-    config: &ModelConfig,
-    gpu: &dyn GpuBackend,
-) -> Result<Vec<Box<dyn TransformerLayer>>> {
-    let shape = Shape::from_config(config)?;
-    let layers = config.num_hidden_layers;
-    // The ranks of an expert-parallel world each hold some of the four parts
-    // of every wide projection.
-    let held = Held::of_rank(config.ep_rank, config.ep_world_size.max(1))?;
-    let stream = gpu.default_stream();
-    // A sequence is bounded by what this server was started for, where it
-    // says, which is far below what the model allows.
-    let positions = match config.max_seq_len {
-        0 => config.max_position_embeddings,
-        served => served.min(config.max_position_embeddings),
-    };
-    let shared = Shared {
-        shape,
-        held,
-        kernels: BlockKernels::load(gpu)?,
-        // At ratio 1 a query scores one compressed position a token.
-        scratch: Arc::new(Scratch::alloc_rows(
-            gpu,
-            &shape,
-            positions,
-            batch_rows(),
-            held,
-        )?),
-        handoff: Arc::new(std::sync::Mutex::new(Handoff::default())),
-    };
-    ensure!(
-        config.window_rope_theta > 0.0 && config.rope_theta > 0.0,
-        "deepseek_v41: no rotary bases"
-    );
-    // A layer that attends over its window only is not YaRN-scaled.
-    let window = ladder(gpu, config, shape.rope, 0, config.window_rope_theta)?;
-    let compressed = ladder(
-        gpu,
-        config,
-        shape.rope,
-        config.yarn_original_max_position_embeddings,
-        config.rope_theta,
-    )?;
-    // The layers the draft head reads, when it is served.
-    let targets: &[usize] = match draft_seq::requested() {
-        true => &config.dspark_target_layer_ids,
-        false => &[],
-    };
-    let mean = match targets {
-        [] => None,
-        _ => Some(gpu.kernel("dsv41_draft", "dsv41_stream_mean")?),
-    };
-    let geometry = config.deepseek_v41_engram(config.engram_pad_id)?;
-    tracing::info!(
-        "DeepSeek-V4.1: {layers} layers, parts {:?} of every wide projection, key sources {:?}, index sources {:?}, Engram at {:?}",
-        held.range(),
-        config.kv_source_layer_ids,
-        config.index_source_layer_ids,
-        config.engram_layer_ids
-    );
-    // Every Engram layer's table, so that one can fetch for those after it.
-    let mut tables: Vec<Arc<EngramTable>> = Vec::new();
-    if let Some(geometry) = &geometry {
-        for (index, &layer) in config.engram_layer_ids.iter().enumerate() {
-            tables.push(Arc::new(EngramTable::open(
-                store,
-                gpu,
-                layer,
-                EngramHash::new(geometry, index),
-                geometry.num_embeddings[index],
-            )?));
-        }
-    }
-    let token_map = || {
-        config
-            .engram_token_map
-            .clone()
-            .context("deepseek_v41: the Engram token map was not derived from the tokenizer")
-    };
-    // The layers something reads at every row of a prompt: the ones that
-    // make compressed keys, and the Engram layers, which keep a history.
-    let per_row: Vec<usize> = config
-        .kv_source_layer_ids
-        .iter()
-        .chain(&config.engram_layer_ids)
-        .copied()
-        .collect();
-    let mut out: Vec<Box<dyn TransformerLayer>> = Vec::with_capacity(layers);
-    for layer in 0..layers {
-        let ratio = config.compress_ratios.get(layer).copied().unwrap_or(0);
-        let compresses = match config.kv_source_layer_ids.contains(&layer) {
-            true => ratio,
-            false => 0,
-        };
-        let index_source = config.index_source_layer_ids.contains(&layer);
-        let candidates = match config.candidate_source_layer_id {
-            Some(source) if source == layer => Candidates::Source,
-            Some(source) if index_source && source < layer => Candidates::Reader,
-            _ => Candidates::None,
-        };
-        // A layer that runs every row of a prompt shares a batch's rows
-        // out between the ranks, and there a rank's GEMMs read wo_b whole.
-        let owns = tail::rows_of_layer(layer, layers, &per_row).is_none()
-            && tail::rows_of_layer(layers - 1, layers, &per_row).is_some();
-        let weights = BlockWeights::load(
-            store,
-            gpu,
-            &shared.kernels.parts,
-            &shape,
-            layer,
-            compresses,
-            index_source,
-            held,
-            owns && gemms(),
-            true,
-            stream,
-        )
-        .with_context(|| format!("layer {layer}"))?;
-        let gemm = match gemms() {
-            false => None,
-            true => Some(
-                GemmWeights::load(gpu, &shape, &weights, held, stream)
-                    .with_context(|| format!("layer {layer}: GEMM operands"))?,
-            ),
-        };
-        let block = Block {
-            index: layer,
-            ratio,
-            candidates,
-            freqs: if ratio == 0 { window } else { compressed },
-            weights,
-            tensor_cores: gemm.is_some(),
-            gemm,
-            shared: shared.clone(),
-        };
-        let lookup = match config
-            .engram_layer_ids
-            .iter()
-            .position(|&l| l == layer)
-            .filter(|&index| index < tables.len())
-        {
-            Some(index) => {
-                let weights = EngramWeights::load(store, gpu, layer, &shape, held, stream)?;
-                let table = tables[index].clone();
-                ensure!(
-                    table.hash.columns() == weights.columns,
-                    "layer {layer}: Engram hashes {} rows a token and projects {}",
-                    table.hash.columns(),
-                    weights.columns
-                );
-                Some(Lookup {
-                    engram: Engram::new(gpu, shared.kernels, &shape, held, weights)?,
-                    table,
-                    token_map: token_map()?,
-                })
-            }
-            None => None,
-        };
-        let ahead = match (layer, tables.first()) {
-            (0, Some(table)) => Some(Ahead {
-                columns: held_columns(table.hash.columns(), held),
-                tables: tables.clone(),
-                prefetcher: Prefetcher::start()?,
-                token_map: token_map()?,
-            }),
-            _ => None,
-        };
-        out.push(Box::new(Layer {
-            block,
-            lookup,
-            ahead,
-            compresses,
-            first: layer == 0,
-            last: layer + 1 == layers,
-            tail: tail::rows_of_layer(layer, layers, &per_row),
-            owns,
-            replicates: tail::rows_of_layer(layer, layers, &per_row).is_some()
-                && layer > 0
-                && tail::rows_of_layer(layer - 1, layers, &per_row).is_none(),
-            target: targets
-                .iter()
-                .position(|&l| l == layer)
-                .zip(mean)
-                .map(|(index, mean)| Target {
-                    index,
-                    of: targets.len(),
-                    stages: config.num_mtp_modules,
-                    mean,
-                }),
-        }));
-    }
-    Ok(out)
 }
 
 #[path = "layer_draft.rs"]
@@ -490,3 +314,13 @@ mod rows;
 
 #[path = "layer_lookup.rs"]
 mod lookup;
+
+#[path = "layer_aux.rs"]
+mod aux;
+
+#[path = "layer_multi_seq.rs"]
+mod multi_seq;
+
+#[path = "layer_load.rs"]
+mod load;
+pub use load::load_layers;

@@ -217,6 +217,16 @@ impl ChatTokenizer {
         preserve_thinking: Option<bool>,
     ) -> Result<Vec<u32>> {
         if let ChatEncoding::Deepseek(dialect) = self.chat_encoding {
+            if dialect == super::deepseek_v4::Dialect::V41 {
+                let segs = super::deepseek_v4::encode_segments(
+                    dialect,
+                    messages,
+                    tools,
+                    enable_thinking,
+                    reasoning_effort,
+                )?;
+                return self.encode_segments(&segs);
+            }
             let rendered = super::deepseek_v4::encode_messages(
                 dialect,
                 messages,
@@ -397,11 +407,15 @@ impl ChatTokenizer {
     /// models). Cheap to call repeatedly — the underlying tokenizer caches
     /// single-token encodes.
     pub fn image_pad_token_id(&self) -> Option<u32> {
-        // Qwen's spelling, or Inkling 2's image token.
-        ["<|image_pad|>", atlas_core::config::INKLING2_IMAGE_TOKEN]
-            .into_iter()
-            .find_map(|t| self.encode(t).ok().filter(|ids| ids.len() == 1))
-            .map(|ids| ids[0])
+        // Qwen's spelling, Inkling 2's image token, or DeepSeek-V4.1's image placeholder.
+        [
+            "<|image_pad|>",
+            atlas_core::config::INKLING2_IMAGE_TOKEN,
+            "<｜deepseek_image｜>",
+        ]
+        .into_iter()
+        .find_map(|t| self.encode(t).ok().filter(|ids| ids.len() == 1))
+        .map(|ids| ids[0])
     }
 
     /// `<|video_pad|>`, the temporal sibling. `None` on a tokenizer without

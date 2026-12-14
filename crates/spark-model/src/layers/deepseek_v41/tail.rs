@@ -87,16 +87,26 @@ pub fn whole_here() -> bool {
     WHOLE.with(Cell::get)
 }
 
+/// How many tokens come after the chunk on this thread ([`before`]).
+pub fn after_here() -> usize {
+    AFTER.with(Cell::get)
+}
+
+/// Where in a chunk of `tokens` rows a layer that may run the last `tail`
+/// of a prompt alone starts, in a pass that reads every row (`whole`) or
+/// does not, with `after` tokens still to follow: `tokens` when it runs none.
+pub fn first_row_after(tail: Option<usize>, tokens: usize, whole: bool, after: usize) -> usize {
+    match tail {
+        Some(tail) if !whole => (tokens + after).saturating_sub(tail).min(tokens),
+        _ => 0,
+    }
+}
+
 /// Where in a chunk of `tokens` rows a layer that may run the last `tail`
 /// of a prompt alone starts, in a pass that reads every row (`whole`) or
 /// does not: `tokens` when it runs none of the chunk.
 pub fn first_row(tail: Option<usize>, tokens: usize, whole: bool) -> usize {
-    match tail {
-        Some(tail) if !whole => (tokens + AFTER.with(Cell::get))
-            .saturating_sub(tail)
-            .min(tokens),
-        _ => 0,
-    }
+    first_row_after(tail, tokens, whole, AFTER.with(Cell::get))
 }
 
 #[cfg(test)]

@@ -372,7 +372,29 @@ impl TransformerModel {
             .collect_prompt_logprobs
             .is_some()
             .then(crate::layers::deepseek_v41::tail::whole);
-        let _rest = crate::layers::deepseek_v41::tail::before(total - (chunk_start + chunk_len));
+        // When prefix caching is active for DeepSeek-V4.1, late layers need
+        // their 128-token window populated only on chunks that actually save a
+        // Marconi snapshot (the final chunk, its tail-split boundary, or a
+        // branch checkpoint). Intermediate chunks skip late layers via `tail.rs`.
+        let end_token = chunk_start + chunk_len;
+        let after_chunk = if self.config.model_type == "deepseek_v41"
+            && self.ssm_snapshots.is_enabled()
+            && self.prefix_cache.is_active()
+        {
+            let bs = kv_cache.block_size();
+            let tail_tok = (total.saturating_sub(1) / bs) * bs;
+            let is_prompt_tail =
+                end_token == tail_tok || (tail_tok >= bs && end_token == tail_tok - bs);
+            let is_branch = self.prefill_grid() == 0 && seq.pc_branch_at == Some(end_token);
+            if is_last_chunk || is_prompt_tail || is_branch {
+                0
+            } else {
+                total - end_token
+            }
+        } else {
+            total - end_token
+        };
+        let _rest = crate::layers::deepseek_v41::tail::before(after_chunk);
         if !self.prefill_b_exact_direct(seq, chunk_start + chunk_len, is_last_chunk, proc_count) {
             let stopped = self.prefill_b_forward_layers(
                 seq,

@@ -156,6 +156,8 @@ fn engram_replays_the_reference() -> Result<()> {
         stream_buf,
         kv,
         weight,
+        spark_runtime::gpu::DevicePtr::NULL,
+        0,
         picks.len(),
         HIDDEN,
         4,

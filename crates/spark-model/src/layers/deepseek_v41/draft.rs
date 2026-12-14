@@ -95,7 +95,6 @@ pub struct Draft {
     embed: DevicePtr,
     head: Mxfp8Weight,
     markov: Markov,
-    noise: u32,
     /// Rows of a block.
     pub(super) rows: usize,
     targets: usize,
@@ -154,6 +153,19 @@ impl Draft {
         let Some(comm) = comm.filter(|_| self.held.count < PARTS) else {
             return Ok(said.flatten());
         };
+        if comm.command_words_max() >= 3 {
+            let mut words = [0u32; 3];
+            if let Some(said) = said {
+                words = match said {
+                    Some((token, len)) => [1u32, token, len as u32],
+                    None => [0, 0, 0],
+                };
+                comm.send_command_words(&words)?;
+            } else {
+                comm.recv_command_words(&mut words)?;
+            }
+            return Ok((words[0] != 0).then(|| (words[1], words[2] as usize)));
+        }
         let word = self.buffers.word.at;
         let mut bytes = [0u8; WORD];
         gpu.synchronize(stream)?;
@@ -277,21 +289,24 @@ impl Draft {
             seq.windows.len()
         );
         self.ingest(gpu, comm, seq, plan, stream)?;
-        // The block: the token, then noise.
-        for row in 0..rows {
-            let id = if row == 0 { token } else { self.noise } as usize;
-            let (from, to) = (
-                self.embed.offset(id * hidden * 2),
-                b.embeds.offset(row * hidden * 2),
-            );
-            gpu.copy_d2d_async(from, to, hidden * 2, stream)?;
-        }
+        // The block: row 0 is the chosen token; rows 1..rows hold pre-filled noise.
+        let from = self.embed.offset(token as usize * hidden * 2);
+        gpu.copy_d2d_async(from, b.embeds, hidden * 2, stream)?;
         hc::start(gpu, &k.hc, &s.hc, b.embeds, b.streams, b.pre, rows, stream)?;
-        let seen = plan.slots();
+        // Populate the draft attention key index table on GPU once for all stages.
+        draft_ops::fill_draft_idx(
+            gpu,
+            &self.own,
+            self.stages[0].shared.scratch.idx,
+            rows,
+            plan.seen.start,
+            plan.seen.len(),
+            super::cache_recipe::WINDOW,
+            stream,
+        )?;
         for (stage, window) in self.stages.iter().zip(&seq.windows) {
-            stage.forward_drafts(
-                gpu, rows, b.streams, b.pre, *window, &seen, len, comm, stream,
-            )?;
+            stage
+                .forward_drafts_prepared(gpu, rows, b.streams, b.pre, *window, len, comm, stream)?;
         }
         seq.ran(plan);
         hc::collapse(
@@ -318,7 +333,7 @@ impl Draft {
             let (weights, scales) = (self.head.data.offset(at), self.head.scales.offset(at / 32));
             parts::project_rows(
                 gpu,
-                k.parts.fp8_f32,
+                k.parts.fp8_f32_staged,
                 b.normed,
                 weights,
                 scales,

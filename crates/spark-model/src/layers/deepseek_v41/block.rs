@@ -266,6 +266,7 @@ impl Block {
         rows: usize,
         streams: DevicePtr,
         pre: DevicePtr,
+        token_ids: Option<DevicePtr>,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
         stream: u64,
@@ -288,7 +289,7 @@ impl Block {
             own,
             stream,
         )?;
-        self.moe(gpu, rows, comm, own, stream)?;
+        self.moe(gpu, rows, token_ids, comm, own, stream)?;
         // The MoE's output into the stream: of the rows kept here.
         let (at, kept) = own.map_or((0, rows), |own| (own.first, own.count));
         if kept == 0 {
@@ -331,6 +332,7 @@ impl Block {
         pre: DevicePtr,
         state: &mut SeqState,
         position: usize,
+        token_ids: Option<DevicePtr>,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
         stream: u64,
@@ -338,7 +340,7 @@ impl Block {
         self.attend(
             gpu, row, rows, streams, pre, state, position, comm, own, stream,
         )?;
-        self.finish(gpu, rows, streams, pre, comm, own, stream)
+        self.finish(gpu, rows, streams, pre, token_ids, comm, own, stream)
     }
 }
 

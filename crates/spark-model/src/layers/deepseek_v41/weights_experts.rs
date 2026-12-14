@@ -80,7 +80,9 @@ pub(super) fn expert_slab(
         "deepseek_v41: experts [{inter}, {hidden}] do not split in {PARTS} parts"
     );
     // A part of w1 or w3 is inter / 4 rows of hidden values; a part of w2 is
-    // hidden / 4 rows of inter values. Both are the same number of bytes.
+    // hidden rows of inter / 4 columns (matching w1/w3's local slice, so MoE
+    // never gathers intermediate hidden activations across ranks). Both are
+    // the exact same number of bytes.
     let slab = ExpertSlab {
         base: gpu.alloc(shape.experts * 3 * (inter / PARTS) * (hidden / 2 + hidden / 32))?,
         data: inter / PARTS * hidden / 2,
@@ -91,7 +93,7 @@ pub(super) fn expert_slab(
         for (projection, name, rows, columns, axis) in [
             (0, "w1", inter, hidden, SliceAxis::Rows),
             (1, "w3", inter, hidden, SliceAxis::Rows),
-            (2, "w2", hidden, inter, SliceAxis::Rows),
+            (2, "w2", hidden, inter, SliceAxis::Cols),
         ] {
             let slice = slab.slice(expert, projection);
             for (tensor, row_bytes, dst) in [

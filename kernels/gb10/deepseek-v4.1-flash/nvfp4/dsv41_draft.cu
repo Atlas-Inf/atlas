@@ -89,6 +89,27 @@ __device__ __forceinline__ void dsv41_markov_eight(const __nv_bfloat16* at, floa
     dsv41_unpack2(w.w, v[6], v[7]);
 }
 
+// Populate the draft attention key index table `[rows, window + rows]` on GPU
+// once per draft pass: window slots `seen_start..seen_start + seen_len` mod
+// `window` (padded with -1 to `window`), then `0..rows` for the block's keys.
+extern "C" __global__ void dsv41_draft_idx(
+    int* __restrict__ idx,
+    unsigned int rows,
+    unsigned int seen_start,
+    unsigned int seen_len,
+    unsigned int window) {
+    atlas_pdl_enter();
+    const unsigned int width = window + rows;
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const unsigned int col = i % width;
+    if (col < window) {
+        idx[i] = col < seen_len ? (int)((seen_start + col) % window) : -1;
+    } else {
+        idx[i] = (int)(col - window);
+    }
+}
+
 // One row of a draft block through the Markov head, on a rank's share of the
 // vocabulary (`DSparkBlock.forward_head`): a token's logit gains what the
 // Markov head gives it after the token before, head[v] . embed[before], and

@@ -380,10 +380,11 @@ impl GemmWeights {
             if !a.wo_b_whole {
                 out.wo_b[at] = Some(part(&a.wo_b, at)?);
             }
+            let shared_w2 = w.moe.shared_w2[at].context("a held part of shared_w2 columns")?;
             out.shared[at] = Some([
                 part(&w.moe.shared_w1, at)?,
                 part(&w.moe.shared_w3, at)?,
-                part(&w.moe.shared_w2, at)?,
+                operand(gpu, shared_w2, s.hidden, s.inter / PARTS, stream)?,
             ]);
         }
         if a.wo_b_whole {

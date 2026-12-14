@@ -191,12 +191,31 @@ impl Block {
         }
         // The keys each query reads: its window, then its chosen.
         let keys = match chosen {
-            // A row alone reads the ring.
+            // Sequential host list (0..m, including empty window-only layers):
+            // build the ring + sequential compressed index on GPU with zero H2D copy.
+            Chosen::Host(positions)
+                if positions.iter().enumerate().all(|(i, &p)| p == i as i32) =>
+            {
+                let keys = WINDOW + positions.len();
+                index::attn_index(
+                    gpu,
+                    k.index.attn_index,
+                    DevicePtr::NULL,
+                    sc.idx,
+                    keys,
+                    0,
+                    position,
+                    1,
+                    true,
+                    stream,
+                )?;
+                keys
+            }
+            // Non-sequential host list (tests): upload directly.
             Chosen::Host(positions) => {
                 let mut idx = window_row(position);
                 idx.extend(positions);
                 let bytes: Vec<u8> = idx.iter().flat_map(|i| i.to_le_bytes()).collect();
-                // In stream order, behind the kernels of the batch before.
                 gpu.copy_h2d_async(&bytes, sc.idx, stream)?;
                 idx.len()
             }

@@ -165,6 +165,15 @@ impl Draft {
             drafts: read.at.offset(room),
             read,
         };
+        // Pre-fill noise token embeddings in rows 1..rows once at load.
+        let noise_src = embed.offset(config.dspark_noise_token_id as usize * hidden * 2);
+        for row in 1..rows {
+            gpu.copy_d2d(
+                noise_src,
+                buffers.embeds.offset(row * hidden * 2),
+                hidden * 2,
+            )?;
+        }
         // The confidence head is the host's, where requests are served.
         let host = match config.ep_rank {
             0 => Some(HostHead::load(
@@ -199,7 +208,6 @@ impl Draft {
                 fp8
             },
             markov,
-            noise: config.dspark_noise_token_id,
             rows,
             targets,
             buffers,

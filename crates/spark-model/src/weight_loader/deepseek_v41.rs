@@ -32,16 +32,41 @@ impl ModelWeightLoader for DeepSeekV41WeightLoader {
         crate::layers::deepseek_v41::layer::load_layers(store, config, gpu)
     }
 
-    /// The vision tower is not served yet, the draft stages only where
-    /// asked for (`ATLAS_DSV41_DRAFT`), and a debug cut of the model
-    /// (`ATLAS_DSV41_DEBUG_LAYERS`) reads only its first layers.
+    /// Skip vision weights when the config has no vision tower or on non-zero
+    /// worker ranks (which receive encoded embeddings from rank 0); skip draft
+    /// stages unless requested (`ATLAS_DSV41_DRAFT`); skip layers past a debug
+    /// cut (`ATLAS_DSV41_DEBUG_LAYERS`).
     fn dead_namespaces(&self, config: &ModelConfig) -> Vec<String> {
-        let mut dead: Vec<String> = ["vision.", "aligner.", "image_"].map(String::from).to_vec();
+        let mut dead: Vec<String> = Vec::new();
+        let is_worker = config.ep_rank > 0 || config.tp_rank > 0;
+        if is_worker || config.vision.as_ref().is_none_or(|v| !v.is_deepseek_v41()) {
+            dead.extend(["vision.", "aligner.", "image_"].map(String::from));
+        }
         if !crate::layers::deepseek_v41::draft_seq::requested() {
             dead.push("mtp.".to_string());
         }
         dead.extend((config.num_hidden_layers..128).map(|layer| format!("layers.{layer}.")));
         dead
+    }
+
+    fn load_vision_encoder(
+        &self,
+        store: &WeightStore,
+        config: &ModelConfig,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Option<crate::layers::VisionTower>> {
+        if config.vision.as_ref().is_none_or(|v| !v.is_deepseek_v41()) {
+            return Ok(None);
+        }
+        let is_worker = config.ep_rank > 0 || config.tp_rank > 0;
+        let tower = if is_worker {
+            crate::deepseek_v41_vision::DeepseekV41VisionTower::new_recv_only(config, gpu)?
+        } else {
+            crate::deepseek_v41_vision::DeepseekV41VisionTower::new(store, config, gpu)?
+        };
+        Ok(Some(crate::layers::VisionTower::DeepseekV41(Box::new(
+            tower,
+        ))))
     }
 
     /// The layers keep their attention cache themselves, per sequence

@@ -169,7 +169,7 @@ pub(super) fn preprocess_images(
             )
             .map_err(|e| format!("score: image {index} could not be decoded: {e:#}"))?;
             let item = VisionItem::image(pixels, grid_h, grid_w);
-            validate_pad_count(index, run_pads, item.pad_count(vision.spatial_merge_size))?;
+            validate_pad_count(index, run_pads, item.pad_count_for(vision))?;
             Ok(item)
         })
         .collect()

@@ -86,22 +86,39 @@ impl Layer {
     }
 
     /// At a chunk's first layer: whether the pass reads every row of the
-    /// last layer, which the rank that serves the request knows and the
-    /// others are told, for the layers after this one to go by.
+    /// last layer and how many tokens follow this chunk, which the rank that
+    /// serves the request knows and the others are told, for the layers after
+    /// this one to go by.
     pub(super) fn agree_on_rows(&self, ctx: &ForwardContext, stream: u64) -> Result<()> {
         let shared = &self.block.shared;
         let mut whole = tail::whole_here();
+        let mut after = tail::after_here();
         if let Some(comm) = ctx.comm.filter(|_| ctx.config.ep_world_size > 1) {
-            let word = shared.scratch.word;
-            let mut bytes = [0u8; 16];
-            bytes[0] = u8::from(whole);
-            ctx.gpu.synchronize(stream)?;
-            ctx.gpu.copy_h2d(&bytes, word)?;
-            comm.broadcast(word.0, bytes.len(), 0)?;
-            ctx.gpu.copy_d2h(word, &mut bytes)?;
-            whole = bytes[0] != 0;
+            if comm.command_words_max() >= 2 {
+                let mut words = [u32::from(whole), after as u32];
+                if comm.rank() == 0 {
+                    comm.send_command_words(&words)?;
+                } else {
+                    comm.recv_command_words(&mut words)?;
+                }
+                whole = words[0] != 0;
+                after = words[1] as usize;
+            } else {
+                let word = shared.scratch.word;
+                let mut bytes = [0u8; 16];
+                bytes[0..4].copy_from_slice(&u32::from(whole).to_le_bytes());
+                bytes[4..8].copy_from_slice(&(after as u32).to_le_bytes());
+                ctx.gpu.synchronize(stream)?;
+                ctx.gpu.copy_h2d(&bytes, word)?;
+                comm.broadcast(word.0, bytes.len(), 0)?;
+                ctx.gpu.copy_d2h(word, &mut bytes)?;
+                whole = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0;
+                after = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            }
         }
-        shared.handoff.lock().expect("handoff").whole = whole;
+        let mut handoff = shared.handoff.lock().expect("handoff");
+        handoff.whole = whole;
+        handoff.after = after;
         Ok(())
     }
 }

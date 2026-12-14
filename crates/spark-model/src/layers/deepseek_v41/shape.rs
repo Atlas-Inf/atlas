@@ -39,6 +39,8 @@ pub struct Shape {
     /// positions.
     pub candidate_blocks: usize,
     pub candidate_block_size: usize,
+    /// Raw token ID for `<｜deepseek_image｜>` (0 when vision is absent).
+    pub image_token_id: u32,
     pub hc: HcShape,
 }
 
@@ -95,6 +97,7 @@ impl Shape {
             index_heads: c.index_n_heads,
             candidate_blocks: c.candidate_topk_blocks,
             candidate_block_size: c.candidate_block_size,
+            image_token_id: c.vision.as_ref().map_or(0, |v| v.image_pad_token_id),
             hc: HcShape {
                 hidden: c.hidden_size,
                 copies: c.hc_mult,
@@ -190,6 +193,10 @@ pub struct Scratch {
     /// `[max_positions]` u32, each its own index: the word a rotation reads
     /// for a position, with nothing to upload.
     pub(super) positions: DevicePtr,
+    /// `[max_positions / 2]` u32 (`0, 2, 4, ...`): precomputed group positions
+    /// for `ratio == 2` compressors so `compress_from` never needs H2D copies.
+    pub(super) even_positions: DevicePtr,
+    pub(super) max_positions: usize,
     pub(super) attended: DevicePtr,
     /// What the attention keeps of one part's heads between its launches.
     pub(super) attn_records: DevicePtr,
@@ -290,7 +297,7 @@ impl Scratch {
             grouped: GroupedScratch::alloc(gpu, rows, s.top_k, s.experts, s.inter / PARTS)?,
             shared_gate_up: bf16(rows * 2 * s.inter / PARTS)?,
             gemm: GemmScratch::alloc(gpu, rows, s.hidden.max(s.o_groups * s.o_rank))?,
-            shared_out: bf16(rows * s.hidden / PARTS)?,
+            shared_out: bf16(rows * s.hidden)?,
             expert_gemm: match expert_gemm_rows() {
                 from if from > 0 && rows >= from => Some(ExpertGemm::alloc(gpu, s, rows)?),
                 _ => None,
@@ -313,22 +320,43 @@ impl Scratch {
                 gpu.copy_h2d(&words, table)?;
                 table
             },
+            even_positions: {
+                let count = max_positions.div_ceil(2).max(1);
+                let table = f32s(count)?;
+                let words: Vec<u8> = (0..count as u32)
+                    .flat_map(|g| (g * 2).to_le_bytes())
+                    .collect();
+                gpu.copy_h2d(&words, table)?;
+                table
+            },
+            max_positions,
             attended: bf16(rows * (s.heads / PARTS * held.count * HEAD_DIM))?,
-            attn_records: gpu.alloc(attn_records(rows, s.heads / PARTS))?,
+            attn_records: gpu.alloc(attn_records(rows, s.heads / PARTS * held.count))?,
             o_low: bf16(rows * (s.o_groups * s.o_rank))?,
             gate_up: bf16((s.top_k + 1) * 2 * s.inter / PARTS)?,
             inner_parts: bf16(rows * (s.top_k + 1) * s.inter)?,
-            slot_out: bf16(rows * (s.top_k + 1) * s.hidden / PARTS)?,
+            slot_out: gpu
+                .alloc((rows * (s.top_k + 1) * (s.hidden / PARTS) * 2).max(
+                    rows.min(super::moe_grouped::DEVICE_ROWS) * (s.top_k + 1) * s.hidden * 4,
+                ))?,
             attn_out: bf16(rows * s.hidden)?,
             moe_out: bf16(rows * s.hidden)?,
             attn_partial: f32s(PARTS * rows.min(PARTIAL_ROWS) * s.hidden)?,
             attn_scales: gpu
                 .alloc(held.count * (s.o_groups / PARTS) * Self::attn_scale_bytes(s, rows))?,
             beside: Beside::alloc(gpu)?,
-            gather_recv: bf16(
-                (rows * ((s.top_k + 1) * s.inter).max(s.o_groups * s.o_rank))
-                    .max(rows.min(PARTIAL_ROWS) * PARTS * s.hidden * 2),
-            )?,
+            gather_recv: {
+                let flags = if s.candidate_block_size > 0 {
+                    rows * max_groups.div_ceil(s.candidate_block_size)
+                } else {
+                    0
+                };
+                let bytes = (rows * ((s.top_k + 1) * s.inter).max(s.o_groups * s.o_rank) * 2)
+                    .max(rows.min(PARTIAL_ROWS) * PARTS * s.hidden * 4)
+                    .max(rows * s.index_topk * 4)
+                    .max(flags);
+                gpu.alloc(bytes)?
+            },
             route_scores: f32s(rows * (s.experts))?,
             chosen: f32s(rows * (s.top_k))?,
             weights: f32s(rows * (s.top_k))?,

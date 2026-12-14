@@ -18,12 +18,25 @@ use spark_storage::NgramRowCache;
 
 use super::engram::{ENGRAM_DIM, ENGRAM_ROWS, ENGRAM_SCALE_GROUP};
 
-/// Rows of a table kept in memory: 64 MB of values and 2 MB of scales.
-const CACHED_ROWS: usize = 1 << 18;
+/// Default rows of a table kept in memory: 512 MiB of values and 16 MiB of
+/// scales per Engram layer (override via `ATLAS_DSV41_ENGRAM_CACHE_ROWS`).
+const DEFAULT_CACHED_ROWS: usize = 1 << 21;
+
+fn cached_rows() -> usize {
+    std::env::var("ATLAS_DSV41_ENGRAM_CACHE_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 4096)
+        .unwrap_or(DEFAULT_CACHED_ROWS)
+}
 /// One small read of the table's drive this often, for this long after the
 /// last lookup (`NgramRowCache::start_keepalive`).
 const KEEPALIVE_PERIOD: Duration = Duration::from_millis(10);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(2);
+
+/// Sentinel stored in `SeqState::history` for image-span tokens (`NgramHashState.DEAD`).
+/// Lookback stops at a dead token so n-grams never cross an image span.
+pub const ENGRAM_DEAD: u32 = u32::MAX;
 
 /// How one Engram layer hashes the n-grams ending at a token into table
 /// rows (`NgramHashState` in the release's `inference/engram.py`, and
@@ -66,9 +79,16 @@ impl EngramHash {
         let mut rows = Vec::with_capacity(self.columns());
         let mut recent = tokens.iter().rev();
         let mut rolling = 0u64;
+        let mut blocked = false;
         for (shift, multiplier) in self.multipliers.iter().enumerate() {
-            // Once the sequence has run out, every longer shift is the pad.
-            let token = recent.next().copied().unwrap_or(self.pad);
+            // Stop lookback at sequence start or at any DEAD (image-span) token.
+            let token = match recent.next().copied() {
+                Some(t) if !blocked && t != ENGRAM_DEAD => t,
+                _ => {
+                    blocked = true;
+                    self.pad
+                }
+            };
             let product = u64::from(token) * multiplier;
             if shift == 0 {
                 rolling = product;
@@ -97,6 +117,7 @@ pub struct Found {
 struct Caches {
     rows: NgramRowCache,
     scales: NgramRowCache,
+    pending_done: bool,
 }
 
 pub struct EngramTable {
@@ -105,6 +126,9 @@ pub struct EngramTable {
     /// `[2, ENGRAM_ROWS * columns]` u32: the value rows' slots, then the
     /// scale rows'.
     slots: DevicePtr,
+    /// Event recorded on the compute stream right after `engram_rows` finishes
+    /// reading the pinned cache slots so unpinning overlaps with compute.
+    read_done: u64,
 }
 
 impl EngramTable {
@@ -127,7 +151,7 @@ impl EngramTable {
                 d.dtype,
                 d.shape
             );
-            NgramRowCache::open_at(&d.path, d.offset, None, rows_total, width, CACHED_ROWS)
+            NgramRowCache::open_at(&d.path, d.offset, None, rows_total, width, cached_rows())
                 .with_context(|| name)
         };
         let mut caches = Caches {
@@ -137,6 +161,7 @@ impl EngramTable {
                 WeightDtype::FP8E8M0,
                 ENGRAM_DIM / ENGRAM_SCALE_GROUP,
             )?,
+            pending_done: false,
         };
         // A drive left alone for a token's time answers its next read in
         // half a millisecond more: keep it awake while tokens are arriving.
@@ -146,6 +171,7 @@ impl EngramTable {
             .context("Engram table: NVMe keepalive")?;
         Ok(Self {
             slots: gpu.alloc(2 * ENGRAM_ROWS * hash.columns() * 4)?,
+            read_done: gpu.create_event()?,
             hash,
             caches: Mutex::new(caches),
         })
@@ -175,6 +201,12 @@ impl EngramTable {
             .copied()
             .collect();
         let mut caches = self.caches.lock().expect("engram table");
+        if caches.pending_done {
+            gpu.event_synchronize(self.read_done)?;
+            caches.rows.end_batch();
+            caches.scales.end_batch();
+            caches.pending_done = false;
+        }
         let (mut row_slots, mut scale_slots) = (Vec::new(), Vec::new());
         caches.rows.resolve(&ids, &mut row_slots)?;
         caches.scales.resolve(&ids, &mut scale_slots)?;
@@ -201,11 +233,25 @@ impl EngramTable {
         Ok(())
     }
 
+    /// Event handle recorded right after `engram_rows` consumes `Found`.
+    pub fn read_done_event(&self) -> u64 {
+        self.read_done
+    }
+
+    /// Defer unpinning the last [`Self::find`] until [`Self::read_done_event`]
+    /// has completed (checked at the start of the next [`Self::find`]),
+    /// avoiding a mid-step `gpu.synchronize(stream)` stall.
+    pub fn defer_done(&self) {
+        let mut caches = self.caches.lock().expect("engram table");
+        caches.pending_done = true;
+    }
+
     /// Let the rows of the last [`Self::find`] be evicted again.
     pub fn done(&self) {
         let mut caches = self.caches.lock().expect("engram table");
         caches.rows.end_batch();
         caches.scales.end_batch();
+        caches.pending_done = false;
     }
 }
 

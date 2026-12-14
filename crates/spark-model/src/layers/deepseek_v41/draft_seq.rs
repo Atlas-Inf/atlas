@@ -39,10 +39,11 @@ pub fn tap() -> &'static Tap {
     TAP.get_or_init(Tap::default)
 }
 
-/// The sequence whose target layers ran last.
+/// The sequence(s) whose target layers ran last.
 #[derive(Default)]
 pub struct Tap {
     current: Mutex<Option<Arc<Mutex<DraftSeq>>>>,
+    batch: Mutex<Vec<Arc<Mutex<DraftSeq>>>>,
 }
 
 impl Tap {
@@ -54,12 +55,31 @@ impl Tap {
         self.current.lock().expect("draft tap").clone()
     }
 
+    pub fn set_batch(&self, seqs: Vec<Arc<Mutex<DraftSeq>>>) {
+        if let Some(last) = seqs.last() {
+            *self.current.lock().expect("draft tap") = Some(last.clone());
+        }
+        *self.batch.lock().expect("draft tap batch") = seqs;
+    }
+
+    pub fn batch_at(&self, index: usize) -> Option<Arc<Mutex<DraftSeq>>> {
+        self.batch
+            .lock()
+            .expect("draft tap batch")
+            .get(index)
+            .cloned()
+    }
+
     /// `seq` is ending: no pass may read it again.
     pub fn forget(&self, seq: &Arc<Mutex<DraftSeq>>) {
         let mut current = self.current.lock().expect("draft tap");
         if current.as_ref().is_some_and(|held| Arc::ptr_eq(held, seq)) {
             *current = None;
         }
+        self.batch
+            .lock()
+            .expect("draft tap batch")
+            .retain(|held| !Arc::ptr_eq(held, seq));
     }
 }
 
@@ -218,6 +238,12 @@ impl DraftSeq {
     /// The pass `plan` was for has run.
     pub fn ran(&mut self, plan: &Plan) {
         self.held = plan.seen.clone();
+    }
+
+    /// Clear tracked ranges after restoring a sequence from a Marconi snapshot.
+    pub fn reset(&mut self) {
+        self.written.fill(0..0);
+        self.held = 0..0;
     }
 }
 

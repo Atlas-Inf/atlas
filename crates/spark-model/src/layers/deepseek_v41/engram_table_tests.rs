@@ -43,3 +43,24 @@ fn a_tokens_rows_are_the_ones_the_whole_sequence_hashes_to() {
         }
     }
 }
+
+#[test]
+fn dead_image_tokens_block_lookback_like_reference() {
+    let geometry = geometry();
+    let tokens = vec![10, 20, ENGRAM_DEAD, ENGRAM_DEAD, 30, 40, 50];
+    let whole: Vec<Option<u32>> = tokens
+        .iter()
+        .copied()
+        .map(|t| (t != ENGRAM_DEAD).then_some(t))
+        .collect();
+    for index in 0..2 {
+        let hash = EngramHash::new(&geometry, index);
+        let want = geometry.row_ids(index, &whole);
+        for position in 0..tokens.len() {
+            let from = (position + 1).saturating_sub(hash.reach());
+            let rows = hash.rows(&tokens[from..=position]);
+            let want: Vec<u64> = want[position].iter().map(|&r| u64::from(r)).collect();
+            assert_eq!(rows, want, "layer {index} position {position}");
+        }
+    }
+}

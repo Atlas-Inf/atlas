@@ -43,6 +43,36 @@ pub fn copy(gpu: &dyn GpuBackend, src: DevicePtr, dst: &mut [u8], stream: u64) -
     copy_via(gpu, src, dst, stream, requested())
 }
 
+/// Unconditionally stage `>= MIN_BYTES` D2H readbacks through the thread-local
+/// page-locked buffer (used by `deepseek_v41` Marconi snapshots, where 105 MB
+/// of compressed/window aux state drops from ~211 ms pageable to ~40 ms pinned).
+pub fn copy_pinned(
+    gpu: &dyn GpuBackend,
+    src: DevicePtr,
+    dst: &mut [u8],
+    stream: u64,
+) -> Result<()> {
+    copy_via(gpu, src, dst, stream, true)
+}
+
+/// Unconditionally stage `>= MIN_BYTES` H2D restores through the thread-local
+/// page-locked buffer for fast Marconi aux restore.
+pub fn copy_h2d_pinned(
+    gpu: &dyn GpuBackend,
+    src: &[u8],
+    dst: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    if src.len() < MIN_BYTES {
+        return gpu.copy_h2d_async(src, dst, stream);
+    }
+    let ptr = stage(gpu, src.len())?;
+    let staged = unsafe { std::slice::from_raw_parts_mut(ptr, src.len()) };
+    staged.copy_from_slice(src);
+    gpu.copy_h2d_async_retained(staged, dst, stream)?;
+    gpu.synchronize(stream)
+}
+
 fn copy_via(
     gpu: &dyn GpuBackend,
     src: DevicePtr,

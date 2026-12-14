@@ -93,6 +93,34 @@ impl Block {
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
+        anyhow::ensure!(
+            seen.len() == WINDOW,
+            "draft stage {}: {} window slots",
+            self.index,
+            seen.len()
+        );
+        let row: Vec<i32> = seen.iter().copied().chain(0..rows as i32).collect();
+        let bytes: Vec<u8> = (0..rows)
+            .flat_map(|_| row.iter().flat_map(|i| i.to_le_bytes()))
+            .collect();
+        gpu.copy_h2d_async(&bytes, self.shared.scratch.idx, stream)?;
+        self.forward_drafts_prepared(gpu, rows, streams, pre, window, position, comm, stream)
+    }
+
+    /// Same as [`Self::forward_drafts`] when `scratch.idx` has already been
+    /// populated on GPU for this draft pass (`draft_ops::fill_draft_idx`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_drafts_prepared(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        window: DevicePtr,
+        position: usize,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc, w) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -100,11 +128,10 @@ impl Block {
             &self.weights,
         );
         anyhow::ensure!(
-            (1..=sc.rows).contains(&rows) && seen.len() == WINDOW,
-            "draft stage {}: {rows} rows of at most {}, over {} window slots",
+            (1..=sc.rows).contains(&rows),
+            "draft stage {}: {rows} rows of at most {}",
             self.index,
             sc.rows,
-            seen.len()
         );
         self.site(
             gpu,
@@ -151,13 +178,17 @@ impl Block {
             s.norm_eps,
             stream,
         )?;
-        // Every row reads the same keys: the window's, then the block's.
-        let row: Vec<i32> = seen.iter().copied().chain(0..rows as i32).collect();
-        let bytes: Vec<u8> = (0..rows)
-            .flat_map(|_| row.iter().flat_map(|i| i.to_le_bytes()))
-            .collect();
-        gpu.copy_h2d_async(&bytes, sc.idx, stream)?;
-        self.attend_keys(gpu, rows, window, own, row.len(), turn, comm, None, stream)?;
-        self.finish(gpu, rows, streams, pre, comm, None, stream)
+        self.attend_keys(
+            gpu,
+            rows,
+            window,
+            own,
+            WINDOW + rows,
+            turn,
+            comm,
+            None,
+            stream,
+        )?;
+        self.finish(gpu, rows, streams, pre, None, comm, None, stream)
     }
 }

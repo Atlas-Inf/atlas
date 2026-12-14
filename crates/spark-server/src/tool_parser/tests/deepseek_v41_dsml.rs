@@ -87,3 +87,34 @@ fn the_parser_writes_history_in_its_own_dialect() {
             .starts_with("<｜DSML｜tool_calls>\n<｜DSML｜invoke ")
     );
 }
+
+#[test]
+fn parallel_tool_calls_and_compact_zero_param_invoke() {
+    let parallel = r#"Running four tools in parallel.
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="fs::read">
+<｜DSML｜ parameter name="path" string="true">a.rs</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="fs::read">
+<｜DSML｜ parameter name="path" string="true">b.rs</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="clock::now"></｜DSML｜ invoke>
+<｜DSML｜ invoke name="calc::add">
+<｜DSML｜ parameter name="x" string="false">17</｜DSML｜ parameter>
+<｜DSML｜ parameter name="y" string="false">23</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+    let (content, calls) = parse_tool_calls(parallel);
+    assert_eq!(content.as_deref(), Some("Running four tools in parallel."));
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].function.name, "fs::read");
+    assert_eq!(calls[1].function.name, "fs::read");
+    assert_eq!(calls[2].function.name, "clock::now");
+    assert_eq!(calls[2].function.arguments, "{}");
+    assert_eq!(calls[3].function.name, "calc::add");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&calls[3].function.arguments).unwrap(),
+        serde_json::json!({"x": 17, "y": 23})
+    );
+}
