@@ -293,7 +293,10 @@ pub(super) fn bootstrap_one(
     // Adaptive speculation: a suspended seq skips proposing entirely and
     // stays on this serial bootstrap path until the re-probe fires.
     // (`will_propose` is the single spec_allowed evaluation above.)
-    if will_propose {
+    if will_propose
+        && (_mtp_grammar_mask.is_some()
+            || !crate::scheduler::copy_drafts::skip::propose_dsv41(model, a))
+    {
         match model.run_mtp_propose_multi(
             tok,
             a.seq.seq_len,

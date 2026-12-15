@@ -166,6 +166,7 @@ impl Layer {
                 .push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         st.len = len;
+        st.swa_floor = 0;
         st.kept = None;
         st.taken_back = None;
         if let Some(draft) = &st.draft {

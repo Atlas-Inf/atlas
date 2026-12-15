@@ -117,6 +117,29 @@ extern "C" __global__ void dsv41_window_unroll(
     if (row < rows) ring[slot * DSV41_KEY_QUADS + q] = run[(DSV41_RING + row) * DSV41_KEY_QUADS + q];
 }
 
+// Graph-capturable form of `dsv41_window_unroll`: reads `position` from device memory.
+extern "C" __global__ void dsv41_window_unroll_dev(
+    uint4* __restrict__ ring,
+    uint4* __restrict__ run,
+    uint4* __restrict__ kept,
+    const unsigned int* __restrict__ pos_ptr,
+    unsigned int rows,
+    unsigned int keep) {
+    atlas_pdl_enter();
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= DSV41_RING * DSV41_KEY_QUADS) return;
+    const unsigned int position = *pos_ptr;
+    const unsigned int e = i / DSV41_KEY_QUADS, q = i % DSV41_KEY_QUADS;
+    const unsigned int slot = (position + e) % DSV41_RING;
+    const uint4 old = ring[slot * DSV41_KEY_QUADS + q];
+    run[e * DSV41_KEY_QUADS + q] = old;
+    if (e < keep) kept[e * DSV41_KEY_QUADS + q] = old;
+    const unsigned int first = rows > DSV41_RING ? rows - DSV41_RING : 0u;
+    const unsigned int row =
+        first + (slot + DSV41_RING - (position + first) % DSV41_RING) % DSV41_RING;
+    if (row < rows) ring[slot * DSV41_KEY_QUADS + q] = run[(DSV41_RING + row) * DSV41_KEY_QUADS + q];
+}
+
 // The ring gets back the keys that rows `from`.. of a batch of `rows` from
 // `position` displaced: a verify's refused rows (`kept` as
 // `dsv41_window_unroll` left it). Grid (ceil((rows - from) * 64 / 256)).

@@ -257,4 +257,127 @@ impl Layer {
         lookup.table.defer_done();
         Ok(())
     }
+
+    /// Multi-sequence ragged-row Engram look-ahead (`r_total = sum(ks)`).
+    pub(super) fn look_ahead_multi_rows(
+        &self,
+        ahead: &Ahead,
+        states: &mut [&mut SeqState],
+        ks: &[usize],
+        start_positions: &[usize],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let r_total: usize = ks.iter().sum();
+        let tokens = self.tokens(0, r_total, ctx, stream)?;
+        let image_token_id = self.block.shared.shape.image_token_id;
+        let mut row0 = 0usize;
+        for (i, state) in states.iter_mut().enumerate() {
+            let (pos, k) = (start_positions[i], ks[i]);
+            state.history.truncate(pos);
+            ensure!(
+                state.history.len() == pos,
+                "deepseek_v41: Engram multi_rows at pos {pos} vs history {}",
+                state.history.len()
+            );
+            for &tok in &tokens[row0..row0 + k] {
+                if image_token_id != 0 && tok == image_token_id {
+                    state.history.push(ENGRAM_DEAD);
+                } else {
+                    let c = *ahead
+                        .token_map
+                        .get(tok as usize)
+                        .with_context(|| format!("token {tok} outside Engram token map"))?;
+                    state.history.push(c);
+                }
+            }
+            row0 += k;
+        }
+        for table in &ahead.tables {
+            let mut ids = Vec::with_capacity(r_total * ahead.columns.len());
+            for (i, st) in states.iter().enumerate() {
+                for j in 0..ks[i] {
+                    ids.extend_from_slice(
+                        &Self::ids(table, st, start_positions[i] + j)[ahead.columns.clone()],
+                    );
+                }
+            }
+            ahead.prefetcher.ask(table, ids);
+        }
+        Ok(())
+    }
+
+    /// Multi-sequence ragged-row Engram lookup (`r_total = sum(ks) <= ENGRAM_ROWS`).
+    pub(super) fn look_up_multi_rows(
+        &self,
+        lookup: &Lookup,
+        streams: DevicePtr,
+        states: &mut [&mut SeqState],
+        ks: &[usize],
+        start_positions: &[usize],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let r_total: usize = ks.iter().sum();
+        if self.ahead.is_none() {
+            let tokens = self.tokens(0, r_total, ctx, stream)?;
+            let image_token_id = self.block.shared.shape.image_token_id;
+            let mut row0 = 0usize;
+            for (i, state) in states.iter_mut().enumerate() {
+                let (pos, k) = (start_positions[i], ks[i]);
+                state.history.truncate(pos);
+                ensure!(
+                    state.history.len() == pos,
+                    "deepseek_v41: Engram multi_rows at pos {pos} vs history {}",
+                    state.history.len()
+                );
+                for &tok in &tokens[row0..row0 + k] {
+                    if image_token_id != 0 && tok == image_token_id {
+                        state.history.push(ENGRAM_DEAD);
+                    } else {
+                        let c = *lookup
+                            .token_map
+                            .get(tok as usize)
+                            .with_context(|| format!("token {tok} outside Engram token map"))?;
+                        state.history.push(c);
+                    }
+                }
+                row0 += k;
+            }
+        }
+        ensure!(
+            r_total <= ENGRAM_ROWS,
+            "Engram multi_rows: {r_total} > {ENGRAM_ROWS}"
+        );
+        let (held, per) = (lookup.engram.columns(), lookup.engram.per_part());
+        let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
+        let mut ids = Vec::with_capacity(r_total);
+        for (i, st) in states.iter().enumerate() {
+            for j in 0..ks[i] {
+                ids.push(Self::ids(&lookup.table, st, start_positions[i] + j));
+            }
+        }
+        let found = profile::stage(ctx.gpu, stream, "engram rows", || {
+            lookup.table.find(ctx.gpu, &ids, held, per, stream)
+        })?;
+        let ev = lookup.table.read_done_event();
+        profile::stage(ctx.gpu, stream, "engram", || {
+            lookup.engram.apply_with_event(
+                ctx.gpu,
+                &self.block.shared.scratch.gemm,
+                found.rows,
+                found.scales,
+                found.row_slots,
+                found.scale_slots,
+                streams,
+                None,
+                r_total,
+                comm,
+                Some(ev),
+                stream,
+            )
+        })?;
+        lookup.table.defer_done();
+        Ok(())
+    }
 }

@@ -17,6 +17,7 @@ use spark_runtime::weights::{WeightDtype, WeightStore};
 use spark_storage::NgramRowCache;
 
 use super::engram::{ENGRAM_DIM, ENGRAM_ROWS, ENGRAM_SCALE_GROUP};
+use super::seen::Seen;
 
 /// Default rows of a table kept in memory: 512 MiB of values and 16 MiB of
 /// scales per Engram layer (override via `ATLAS_DSV41_ENGRAM_CACHE_ROWS`).
@@ -123,9 +124,8 @@ struct Caches {
 pub struct EngramTable {
     pub hash: EngramHash,
     caches: Mutex<Caches>,
-    /// `[2, ENGRAM_ROWS * columns]` u32: the value rows' slots, then the
-    /// scale rows'.
-    slots: DevicePtr,
+    /// `[2, ENGRAM_ROWS * columns]` u32 in zero-copy pinned device-mapped memory.
+    slots: Seen,
     /// Event recorded on the compute stream right after `engram_rows` finishes
     /// reading the pinned cache slots so unpinning overlaps with compute.
     read_done: u64,
@@ -170,7 +170,7 @@ impl EngramTable {
             .start_keepalive(KEEPALIVE_PERIOD, KEEPALIVE_IDLE)
             .context("Engram table: NVMe keepalive")?;
         Ok(Self {
-            slots: gpu.alloc(2 * ENGRAM_ROWS * hash.columns() * 4)?,
+            slots: Seen::alloc(gpu, 2 * ENGRAM_ROWS * hash.columns() * 4)?,
             read_done: gpu.create_event()?,
             hash,
             caches: Mutex::new(caches),
@@ -210,17 +210,16 @@ impl EngramTable {
         let (mut row_slots, mut scale_slots) = (Vec::new(), Vec::new());
         caches.rows.resolve(&ids, &mut row_slots)?;
         caches.scales.resolve(&ids, &mut scale_slots)?;
-        // In stream order, behind the last lookup, which reads them.
-        let scale_at = self.slots.offset(ENGRAM_ROWS * self.hash.columns() * 4);
-        for (slots, at) in [(&row_slots, self.slots), (&scale_slots, scale_at)] {
+        let scale_off = ENGRAM_ROWS * self.hash.columns() * 4;
+        for (slots, off) in [(&row_slots, 0usize), (&scale_slots, scale_off)] {
             let bytes: Vec<u8> = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
-            gpu.copy_h2d_async(&bytes, at, stream)?;
+            self.slots.write(gpu, off, &bytes, stream)?;
         }
         Ok(Found {
             rows: DevicePtr(caches.rows.table_dev_va()?),
             scales: DevicePtr(caches.scales.table_dev_va()?),
-            row_slots: self.slots,
-            scale_slots: scale_at,
+            row_slots: self.slots.at,
+            scale_slots: self.slots.at.offset(scale_off),
         })
     }
 

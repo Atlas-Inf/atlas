@@ -355,6 +355,11 @@ pub(crate) struct CopyState {
     offered: usize,
     /// The last settled copy round kept fewer than all of its drafts.
     missed: bool,
+    /// Consecutive full-accept copy rounds (used to ramp wide DeepSeek-V4.1 copies).
+    pub(super) streak: u32,
+    /// Drafted/accepted counts of the last copy round (for DeepSeek-V4.1 partial-hit ramp).
+    pub(super) last_drafted: usize,
+    pub(super) last_accepted: usize,
     /// The copy confidence of the drafts the running MTP verify carries,
     /// `None` when the head drafted them ([`mtp::begin_verify`]).
     verifying: Option<f32>,
@@ -453,6 +458,13 @@ pub(super) fn settle(state: &mut CopyState, conf: &[f32], drafted: usize, accept
     }
     let source = usize::from(conf[0] >= COPY_REPLY_CONF);
     state.missed = accepted < drafted;
+    state.last_drafted = drafted;
+    state.last_accepted = accepted;
+    state.streak = if state.missed {
+        0
+    } else {
+        state.streak.saturating_add(1)
+    };
     state.rounds[source] += 1;
     state.drafted[source] += drafted as u64;
     state.accepted[source] += accepted as u64;

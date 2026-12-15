@@ -16,9 +16,10 @@ use spark_comm::CommBackend;
 use spark_runtime::gpu::GpuBackend;
 
 use super::block::Block;
-use super::gemm::Sent;
-use super::ops;
-use super::owned::Owned;
+use super::gemm::{GemmWeights, Input, Sent};
+use super::l3::{self, GemvOutMode};
+use super::ops::{self, HEAD_DIM};
+use super::owned::{self, Owned};
 use super::parts::{self, PARTIAL_ROWS, PARTS};
 use super::profile;
 
@@ -46,6 +47,86 @@ impl Block {
             w.wo_b.n,
             w.wo_b.k
         );
+        if let Some(l1) = self.l1_for(rows) {
+            let use_bf16_ar = !l3::exact_f32_reduce() && held.count == 1;
+            let began = profile::begin(gpu, stream)?;
+            if use_bf16_ar {
+                let part = held.first;
+                let cols = l1.wo_b_columns[part].context("held L1 wo_b columns")?;
+                l3::fp8_gemv_mx(
+                    gpu,
+                    &k.l3,
+                    sc.l3.o_low_q,
+                    sc.l3.o_low_sf,
+                    cols,
+                    sc.attn_out,
+                    rows,
+                    s.hidden,
+                    width,
+                    s.hidden,
+                    GemvOutMode::Bf16SublayerParts,
+                    stream,
+                )?;
+                profile::end(gpu, stream, "output projections", began)?;
+                return profile::stage(gpu, stream, "allreduce", || {
+                    parts::all_reduce_bf16(comm, held, sc.attn_out, rows * s.hidden * 2, stream)
+                });
+            }
+            let partial = rows * s.hidden * 4;
+            for part in held.range() {
+                let low = sc.o_low.offset(part * rows * width * 2);
+                l3::act_quant_mx(
+                    gpu,
+                    &k.l3,
+                    low,
+                    sc.l3.act_q,
+                    sc.l3.act_sf,
+                    rows,
+                    width,
+                    stream,
+                )?;
+                let cols = l1.wo_b_columns[part].context("held L1 wo_b columns")?;
+                l3::fp8_gemv_mx(
+                    gpu,
+                    &k.l3,
+                    sc.l3.act_q,
+                    sc.l3.act_sf,
+                    cols,
+                    sc.attn_partial.offset(part * partial),
+                    rows,
+                    s.hidden,
+                    width,
+                    s.hidden,
+                    GemvOutMode::F32RowMajor,
+                    stream,
+                )?;
+            }
+            profile::end(gpu, stream, "output projections", began)?;
+            profile::stage(gpu, stream, "gather", || {
+                parts::gather(
+                    gpu,
+                    comm,
+                    held,
+                    sc.attn_partial,
+                    sc.gather_recv,
+                    partial,
+                    partial,
+                    stream,
+                )
+            })?;
+            return parts::round(
+                gpu,
+                k.parts.round,
+                sc.attn_partial,
+                sc.attn_out,
+                rows * s.hidden,
+                rows,
+                s.hidden,
+                0,
+                rows,
+                stream,
+            );
+        }
         for first in (0..rows).step_by(PARTIAL_ROWS) {
             let turn = (rows - first).min(PARTIAL_ROWS);
             let partial = turn * s.hidden * 4;
@@ -145,5 +226,200 @@ impl Block {
             }
         }
         Ok(true)
+    }
+
+    /// Gather low-rank `wo_a` codes and run `wo_b` GEMM (with CED owned-row
+    /// `codes_home` / `owned::to_owners` when applicable).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn output_wide_gemm(
+        &self,
+        gpu: &dyn GpuBackend,
+        g: &GemmWeights,
+        rows: usize,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        stream: u64,
+    ) -> Result<()> {
+        let (s, sc, w, held) = (
+            &self.shared.shape,
+            &self.shared.scratch,
+            &self.weights.attn,
+            self.shared.held,
+        );
+        let groups = s.o_groups / PARTS;
+        let (width, part_n) = (groups * s.o_rank, s.hidden / PARTS);
+        ensure!(
+            w.wo_b.n == s.hidden && w.wo_b.k == PARTS * width,
+            "wo_b [{}, {}]",
+            w.wo_b.n,
+            w.wo_b.k
+        );
+        let sent = Sent::new(rows, groups, s.o_rank);
+        let whole = g.wo_b.iter().all(Option::is_some);
+        if let Some(own) = own.filter(|own| whole && held.count == 1 && own.each * PARTS == rows)
+            && self.codes_home(comm, own, sent, rows, stream)?
+        {
+            let began = profile::begin(gpu, stream)?;
+            let mine = own.first..own.first + own.count;
+            let act = sc
+                .gemm
+                .gathered_rows(gpu, sc.o_low, sent, rows, mine, stream)?;
+            for (part, block) in g.wo_b.iter().flatten().enumerate() {
+                let out = sc.attn_out.offset((part * rows + own.first) * part_n * 2);
+                block.gemm(act, out, own.count, stream)?;
+            }
+            return profile::end(gpu, stream, "output projections", began);
+        }
+        profile::stage(gpu, stream, "gather", || {
+            let recv = sc.gather_recv;
+            parts::gather(
+                gpu, comm, held, sc.o_low, recv, sent.bytes, sent.bytes, stream,
+            )
+        })?;
+        let began = profile::begin(gpu, stream)?;
+        for part in held.range() {
+            let out = sc.attn_out.offset(part * rows * part_n * 2);
+            let act = sc.gemm.gathered(gpu, sc.o_low, sent, rows, stream)?;
+            let block = g.wo_b[part].as_ref().context("a held part of wo_b")?;
+            block.gemm(act, out, rows, stream)?;
+        }
+        profile::end(gpu, stream, "output projections", began)?;
+        profile::stage(gpu, stream, "gather", || {
+            let (recv, bytes) = (sc.gather_recv, part_n * 2);
+            match own {
+                Some(own) => {
+                    owned::to_owners(gpu, comm, held, own, sc.attn_out, recv, rows, bytes, stream)
+                }
+                None => parts::gather(
+                    gpu,
+                    comm,
+                    held,
+                    sc.attn_out,
+                    recv,
+                    rows * bytes,
+                    rows * bytes,
+                    stream,
+                ),
+            }
+        })
+    }
+
+    /// Batched `wo_a` + `wo_b` output projections for ragged multi-seq verify.
+    pub(super) fn output_multi_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        gemm: Option<&GemmWeights>,
+        r_total: usize,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<()> {
+        let (s, k, sc, w, held) = (
+            &self.shared.shape,
+            &self.shared.kernels,
+            &self.shared.scratch,
+            &self.weights,
+            self.shared.held,
+        );
+        let (heads, groups) = (s.heads / PARTS, s.o_groups / PARTS);
+        let group_in = s.heads / s.o_groups * HEAD_DIM;
+        for part in held.range() {
+            let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let attended = sc.attended.offset(of_held);
+            let (low, width) = (part * groups * s.o_rank, groups * s.o_rank);
+            let o_low = sc.o_low.offset(part * r_total * width * 2);
+            match gemm {
+                Some(g) => {
+                    let sent = Sent::new(r_total, groups, s.o_rank);
+                    let (to, values) = (sc.o_low.offset(part * sent.bytes), sc.gather_recv);
+                    for group in 0..groups {
+                        let block = g.wo_a[part * groups + group]
+                            .as_ref()
+                            .context("a held group of wo_a")?;
+                        let x =
+                            Input::rows(attended.offset(group * group_in * 2), groups * group_in);
+                        sc.gemm.project(gpu, x, block, values, r_total, stream)?;
+                        let at = group * r_total * s.o_rank;
+                        let scales = to.offset(sent.scales + at / 32);
+                        sc.gemm.codes(
+                            gpu,
+                            values,
+                            to.offset(at),
+                            scales,
+                            r_total,
+                            s.o_rank,
+                            stream,
+                        )?;
+                    }
+                }
+                None => match self.l1_for(r_total) {
+                    Some(l1) => {
+                        self.project_wo_a_l1(gpu, l1, part, attended, o_low, r_total, stream)?
+                    }
+                    None => {
+                        let quant = k.cache.fp8_quant_dequant;
+                        ops::fp8_quant_dequant(
+                            gpu,
+                            quant,
+                            attended,
+                            attended,
+                            r_total * groups * group_in,
+                            stream,
+                        )?;
+                        parts::project_groups(
+                            gpu,
+                            k.parts.fp8_groups,
+                            attended,
+                            w.attn.wo_a.rows_from(low),
+                            o_low,
+                            r_total,
+                            groups,
+                            s.o_rank,
+                            group_in,
+                            stream,
+                        )?;
+                    }
+                },
+            }
+        }
+        match gemm {
+            Some(g) => {
+                let part_n = s.hidden / PARTS;
+                let sent = Sent::new(r_total, groups, s.o_rank);
+                profile::stage(gpu, stream, "gather", || {
+                    parts::gather(
+                        gpu,
+                        comm,
+                        held,
+                        sc.o_low,
+                        sc.gather_recv,
+                        sent.bytes,
+                        sent.bytes,
+                        stream,
+                    )
+                })?;
+                for part in held.range() {
+                    let out = sc.attn_out.offset(part * r_total * part_n * 2);
+                    let act = sc.gemm.gathered(gpu, sc.o_low, sent, r_total, stream)?;
+                    let block = g.wo_b[part].as_ref().context("a held part of wo_b")?;
+                    block.gemm(act, out, r_total, stream)?;
+                }
+                profile::stage(gpu, stream, "gather", || {
+                    let bytes = r_total * part_n * 2;
+                    parts::gather(
+                        gpu,
+                        comm,
+                        held,
+                        sc.attn_out,
+                        sc.gather_recv,
+                        bytes,
+                        bytes,
+                        stream,
+                    )
+                })
+            }
+            None => profile::stage(gpu, stream, "output_few multi_rows", || {
+                self.output_few(gpu, r_total, comm, stream)
+            }),
+        }
     }
 }

@@ -17,7 +17,7 @@ pub const IDENTITY_PRE: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
 /// A block is this many values of a token, in all its copies.
 const THREADS: u32 = 256;
 /// `dsv41_hc_site_finish` runs a token on one block this wide.
-const FINISH_THREADS: u32 = 1024;
+const FINISH_THREADS: u32 = 256;
 const MAX_COPIES: usize = 4;
 /// The sums a block leaves the mix: its rows, and the sum of squares.
 const MIX_SUMS: usize = (2 + MAX_COPIES) * MAX_COPIES + 1;
@@ -31,8 +31,10 @@ pub struct HcKernels {
     pub expand: KernelHandle,
     pub expand_parts: KernelHandle,
     site_sums: KernelHandle,
+    site_sums_batch: KernelHandle,
+    site_sums_warp: KernelHandle,
+    site_sums_v4: KernelHandle,
     site_finish: KernelHandle,
-    /// A batch's site around a GEMM ([`site_rows`]).
     site_rows: KernelHandle,
     mix_rows: KernelHandle,
 }
@@ -48,6 +50,9 @@ impl HcKernels {
             expand: kernel("dsv41_hc_expand")?,
             expand_parts: kernel("dsv41_hc_expand_parts")?,
             site_sums: kernel("dsv41_hc_site_sums")?,
+            site_sums_batch: kernel("dsv41_hc_site_sums_batch")?,
+            site_sums_warp: kernel("dsv41_hc_site_sums_warp")?,
+            site_sums_v4: kernel("dsv41_hc_site_sums_v4")?,
             site_finish: kernel("dsv41_hc_site_finish")?,
             site_rows: kernel("dsv41_hc_site_rows")?,
             mix_rows: kernel("dsv41_hc_mix_rows")?,
@@ -84,10 +89,10 @@ impl HcShape {
         [self.blocks(), tokens as u32, 1]
     }
 
-    /// Bytes of the scratch the mix of `tokens` tokens leaves its blocks'
-    /// partial sums in.
+    /// Bytes of scratch for mix partial sums (room for 1-warp CTAs up to 16 tokens).
     pub fn partials(&self, tokens: usize) -> usize {
-        tokens * self.blocks() as usize * MIX_SUMS * 4
+        let blocks = (tokens * self.blocks() as usize).max(tokens.min(16) * (self.hidden / 32));
+        blocks * MIX_SUMS * 4
     }
 
     fn check(&self) -> Result<()> {
@@ -242,11 +247,6 @@ pub struct SiteOut {
     pub partials: DevicePtr,
 }
 
-/// A whole site of `tokens` tokens in two launches, with the bytes of the
-/// launches they stand for: [`expand_parts`] of the sublayer before
-/// (`before`, with the `post` and `comb` the site before left), then [`mix`]
-/// (`pre_out`, and `post` and `comb` replaced), [`collapse`] with `pre_in`,
-/// the RMS norm under `norm_weight` and its FP8 rounding.
 #[allow(clippy::too_many_arguments)]
 pub fn site(
     gpu: &dyn GpuBackend,
@@ -264,6 +264,44 @@ pub fn site(
     tokens: usize,
     stream: u64,
 ) -> Result<()> {
+    site_mx(
+        gpu,
+        kernels,
+        shape,
+        weights,
+        before,
+        streams,
+        pre_in,
+        pre_out,
+        post,
+        comb,
+        norm_weight,
+        out,
+        None,
+        tokens,
+        stream,
+    )
+}
+
+/// [`site`] with optional fused MXFP8 E4M3+E8M0 output `(act_q, act_sf)`.
+#[allow(clippy::too_many_arguments)]
+pub fn site_mx(
+    gpu: &dyn GpuBackend,
+    kernels: &HcKernels,
+    shape: &HcShape,
+    weights: &HcSite,
+    before: Option<SublayerParts>,
+    streams: DevicePtr,
+    pre_in: DevicePtr,
+    pre_out: DevicePtr,
+    post: DevicePtr,
+    comb: DevicePtr,
+    norm_weight: DevicePtr,
+    out: SiteOut,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    tokens: usize,
+    stream: u64,
+) -> Result<()> {
     shape.check()?;
     ensure!(
         shape.hidden.is_multiple_of(64),
@@ -274,9 +312,39 @@ pub fn site(
         parts: DevicePtr::NULL,
         rows: 0,
     });
-    KernelLaunch::new(gpu, kernels.site_sums)
-        .grid(shape.grid(tokens))
-        .block([THREADS, 1, 1])
+    let use_v4 = tokens <= 16 && shape.hidden.is_multiple_of(128) && shape.copies == 4;
+    let use_warp = !use_v4 && tokens <= 16;
+    let partial_mode: u32 = if use_v4 {
+        2
+    } else if use_warp {
+        1
+    } else {
+        0
+    };
+    let (kern, grid, blk) = if use_v4 {
+        (
+            kernels.site_sums_v4,
+            [(shape.hidden / 128) as u32, 6, div_ceil(tokens as u32, 8)],
+            128,
+        )
+    } else if use_warp {
+        (
+            kernels.site_sums_warp,
+            [(shape.hidden / 32) as u32, div_ceil(tokens as u32, 8), 1],
+            32,
+        )
+    } else if tokens > 1 {
+        (
+            kernels.site_sums_batch,
+            [shape.blocks(), div_ceil(tokens as u32, 8), 1],
+            THREADS,
+        )
+    } else {
+        (kernels.site_sums, shape.grid(tokens), THREADS)
+    };
+    let mut launch = KernelLaunch::new(gpu, kern)
+        .grid(grid)
+        .block([blk, 1, 1])
         .arg_ptr(before.parts)
         .arg_ptr(streams)
         .arg_ptr(weights.fn_)
@@ -287,9 +355,12 @@ pub fn site(
         .arg_ptr(out.partials)
         .arg_u32(shape.hidden as u32)
         .arg_u32(shape.copies as u32)
-        .arg_u32(before.rows as u32)
-        .launch(stream)?;
-    // The norm and its rounding on one block, the coefficients on another.
+        .arg_u32(before.rows as u32);
+    if use_v4 || use_warp || tokens > 1 {
+        launch = launch.arg_u32(tokens as u32);
+    }
+    launch.launch(stream)?;
+    let (act_q, act_sf) = mx_out.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
     KernelLaunch::new(gpu, kernels.site_finish)
         .grid([2, tokens as u32, 1])
         .block([FINISH_THREADS, 1, 1])
@@ -308,6 +379,9 @@ pub fn site(
         .arg_u32(shape.sinkhorn_iters as u32)
         .arg_f32(shape.norm_eps)
         .arg_f32(shape.hc_eps)
+        .arg_ptr(act_q)
+        .arg_ptr(act_sf)
+        .arg_u32(partial_mode)
         .launch(stream)
 }
 
@@ -417,60 +491,9 @@ pub fn site_rows(
         .launch(stream)
 }
 
-/// Where a pass starts for `rows` tokens: every copy of `streams` (`[rows,
-/// copies, hidden]` BF16) the token's embedding (`tokens`, `[rows, hidden]`
-/// BF16), and `pre` (`[rows, copies]` FP32) [`IDENTITY_PRE`].
-#[allow(clippy::too_many_arguments)]
-pub fn start(
-    gpu: &dyn GpuBackend,
-    kernels: &HcKernels,
-    shape: &HcShape,
-    tokens: DevicePtr,
-    streams: DevicePtr,
-    pre: DevicePtr,
-    rows: usize,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        shape.hidden.is_multiple_of(8) && shape.copies == IDENTITY_PRE.len(),
-        "dsv41_hc_start: {} copies of {}",
-        shape.copies,
-        shape.hidden
-    );
-    KernelLaunch::new(gpu, kernels.start)
-        .grid([div_ceil((rows * shape.hidden / 8) as u32, 256), 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(tokens)
-        .arg_ptr(streams)
-        .arg_ptr(pre)
-        .arg_u32(rows as u32)
-        .arg_u32(shape.hidden as u32)
-        .arg_u32(shape.copies as u32)
-        .launch(stream)
-}
-
-#[cfg(test)]
-mod split_tests {
-    use super::split_fn;
-
-    #[test]
-    fn an_fp32_weight_is_the_sum_of_its_three_bf16_shares() {
-        let widen = |bits: u16| f32::from_bits(u32::from(bits) << 16);
-        // Every mantissa, over the exponents a weight has.
-        let words: Vec<f32> = (0..4096u32)
-            .map(|i| {
-                let bits = i.wrapping_mul(0x9e37_79b9);
-                f32::from_bits((bits & 0x807f_ffff) | ((100 + i % 30) << 23))
-            })
-            .chain([0.0, -0.0, 1.0, -1.5, 3.0e-3])
-            .collect();
-        let shares = split_fn(&words).expect("every value splits");
-        for (i, &w) in words.iter().enumerate() {
-            let [a, b, c] = [0, 1, 2].map(|s| widen(shares[s * words.len() + i]));
-            assert_eq!((a + b) + c, w, "{w:e}");
-        }
-    }
-}
+#[path = "hc_start.rs"]
+mod hc_start;
+pub use hc_start::start;
 
 #[cfg(test)]
 #[path = "hc_test_gpu.rs"]

@@ -56,6 +56,62 @@ impl DraftProposer for Draft {
         self.held.count < PARTS
     }
 
+    fn propose_batch_max(
+        &self,
+        _buffers: &spark_runtime::buffers::BufferArena,
+        _config: &atlas_core::config::ModelConfig,
+    ) -> usize {
+        if self.can_propose_batch() {
+            super::draft::MAX_BATCH
+        } else {
+            1
+        }
+    }
+
+    fn propose_batch_min(&self) -> usize {
+        2
+    }
+
+    fn rank_split_batch_rows(
+        &self,
+        _comm: &dyn CommBackend,
+        n: usize,
+        grammar: bool,
+    ) -> Option<usize> {
+        (!grammar
+            && self.held.count < PARTS
+            && self.can_propose_batch()
+            && (2..=super::draft::MAX_BATCH).contains(&n))
+        .then_some(n * self.rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_batch(
+        &self,
+        last_tokens: &[u32],
+        _target_hiddens: &[DevicePtr],
+        positions: &[usize],
+        num_drafts: usize,
+        _states: &mut [&mut dyn ProposerState],
+        _expected_owners: Option<&[SequenceGeneration]>,
+        ctx: &ForwardContext,
+        stream: u64,
+        out_conf: Option<&mut Vec<Vec<f32>>>,
+        grammar_bitmasks: Option<&[Option<Vec<i32>>]>,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        self.propose_batch_impl(
+            last_tokens,
+            positions,
+            num_drafts,
+            floor(),
+            ctx.gpu,
+            ctx.comm,
+            stream,
+            out_conf,
+            grammar_bitmasks,
+        )
+    }
+
     fn propose(
         &self,
         last_token: u32,
@@ -81,10 +137,11 @@ impl DraftProposer for Draft {
         // every rank can run.
         let drafts = grammar_bitmask.is_none() && self.holds(last_token);
         let seq = tap().current().filter(|_| drafts);
+        let batch_idx = tap().selected_batch_idx();
         let plan = seq
             .as_ref()
             .and_then(|seq| seq.lock().expect("draft sequence").plan(position));
-        let said = plan.as_ref().map(|_| (last_token, position));
+        let said = plan.as_ref().map(|_| (last_token, position, batch_idx));
         self.agree(gpu, comm, Some(said), stream)?;
         let (Some(seq), Some(plan)) = (seq, plan) else {
             return Ok(Vec::new());
@@ -93,14 +150,10 @@ impl DraftProposer for Draft {
             let mut seq = seq.lock().expect("draft sequence");
             self.pass(gpu, comm, last_token, position, &mut seq, &plan, stream)?;
         }
-        let host = self
-            .host
-            .as_ref()
-            .context("deepseek_v41: a draft pass started on a rank that serves no requests")?;
-        let (drafts, x) = self.read(gpu, stream)?;
+        let (drafts, mut confidence) = self.read(gpu, stream)?;
         // A row that found no token ends the drafts.
         let mut drafts: Vec<u32> = drafts.into_iter().take_while(|&t| self.holds(t)).collect();
-        let confidence = host.confidence(last_token, &drafts, &x);
+        confidence.truncate(drafts.len());
         let most = num_drafts.min(self.rows);
         drafts.truncate(worth(&confidence, floor(), most));
         tracing::debug!(
@@ -129,15 +182,20 @@ impl DraftAssist for Draft {
         gpu: &dyn GpuBackend,
         comm: &dyn CommBackend,
         stream: u64,
-        _word: u32,
+        word: u32,
         _extra: Option<u32>,
     ) -> Result<()> {
-        let Some((token, len)) = self.agree(gpu, Some(comm), None, stream)? else {
+        if word > 0 {
+            return self.serve_batch(gpu, comm, stream);
+        }
+        let Some((token, len, batch_idx)) = self.agree(gpu, Some(comm), None, stream)? else {
             return Ok(());
         };
-        let seq = tap()
-            .current()
-            .context("deepseek_v41: a draft pass for a sequence no layer of this rank has run")?;
+        let seq = match batch_idx {
+            Some(idx) => tap().batch_at(idx),
+            None => tap().current(),
+        }
+        .context("deepseek_v41: a draft pass for a sequence no layer of this rank has run")?;
         let mut seq = seq.lock().expect("draft sequence");
         let plan = seq.plan(len).with_context(|| {
             format!("deepseek_v41: a draft pass after {len} tokens, which this rank's layers have not run")

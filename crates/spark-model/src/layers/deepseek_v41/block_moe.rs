@@ -36,6 +36,7 @@ impl Block {
     /// shared one; the ranks gather each other's (`comm`); a rank computes
     /// its quarter of every expert's output from all of them and adds the
     /// experts; and the ranks gather the quarters.
+    #[cfg(test)]
     pub(super) fn moe(
         &self,
         gpu: &dyn GpuBackend,
@@ -43,6 +44,20 @@ impl Block {
         token_ids: Option<DevicePtr>,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
+        stream: u64,
+    ) -> Result<()> {
+        self.moe_with_mx(gpu, rows, token_ids, comm, own, false, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_with_mx(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        token_ids: Option<DevicePtr>,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        pre_quantized: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w) = (
@@ -86,11 +101,24 @@ impl Block {
                 stream,
             )
         })?;
+        // Fast SM121 L3 decode/verify path (1 <= rows <= 16, zero host sync).
+        if own.is_none() && self.can_moe_l3(rows) {
+            return self.moe_l3_decode(gpu, rows, comm, pre_quantized, stream);
+        }
+        // Fast 100% GPU-resident Wide SM121 L3 MoE path (17 <= rows <= 128,
+        // zero host sync, single `all_reduce_bf16`).
+        if own.is_none() && self.can_moe_l3_wide(rows) {
+            return self.moe_l3_wide(gpu, rows, comm, stream);
+        }
         // A large batch's experts go to the block-scaled tensor cores, which
         // read the input in codes: the rows here rounded once, for the routed
-        // experts and the shared one.
+        // experts and the shared one. When slabs are L3-tiled, any batch > 16
+        // rows takes `dsv41_mxg_l3` directly.
+        let has_l3 = held
+            .range()
+            .all(|part| w.experts[part].is_some_and(|slab| slab.l3));
         let coded = sc.expert_gemm.as_ref().filter(|big| {
-            self.gemm.is_some() && rows >= big.from && rows > moe_grouped::DEVICE_ROWS
+            self.gemm.is_some() && rows >= big.from && (has_l3 || rows > moe_grouped::DEVICE_ROWS)
         });
         if let Some(big) = coded {
             let x = sc.quantized.offset(at * s.hidden * 2);
@@ -123,39 +151,38 @@ impl Block {
         // A few rows' pairs are sorted by expert on the device, a batch's on
         // the host — overlapped on `sc.beside` while `stream` gathers inputs.
         let mut runs = None;
-        let plan = match rows {
-            0..=moe_grouped::DEVICE_ROWS => None,
-            _ => {
-                let beside = sc.beside.stream();
-                match own {
-                    Some(_) => sc.beside.read(gpu)?,
-                    None => gpu.synchronize(stream)?,
-                }
-                let mut chosen = vec![0u8; rows * s.top_k * 4];
-                let mut weights = vec![0u8; rows * s.top_k * 4];
-                gpu.copy_d2h_async(sc.chosen, &mut chosen, beside)?;
-                gpu.copy_d2h_async(sc.weights, &mut weights, beside)?;
-                gpu.synchronize(beside)?;
-                let word = |c: &[u8]| [c[0], c[1], c[2], c[3]];
-                let chosen: Vec<u32> = chosen
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(word(c)))
-                    .collect();
-                let weights: Vec<f32> = weights
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(word(c)))
-                    .collect();
-                let plan = Plan::new(&chosen, &weights, s.top_k, slots, s.experts);
-                sc.grouped
-                    .upload_async(gpu, &plan, coded.is_some(), beside)?;
-                if let Some(big) = coded {
-                    let r = Runs::new(&plan, rows, s.top_k, slots);
-                    big.upload_async(gpu, &r, beside)?;
-                    runs = Some(r);
-                }
-                sc.beside.uploaded(gpu, stream)?;
-                Some(plan)
+        let plan = if coded.is_none() && rows <= moe_grouped::DEVICE_ROWS {
+            None
+        } else {
+            let beside = sc.beside.stream();
+            match own {
+                Some(_) => sc.beside.read(gpu)?,
+                None => gpu.synchronize(stream)?,
             }
+            let mut chosen = vec![0u8; rows * s.top_k * 4];
+            let mut weights = vec![0u8; rows * s.top_k * 4];
+            gpu.copy_d2h_async(sc.chosen, &mut chosen, beside)?;
+            gpu.copy_d2h_async(sc.weights, &mut weights, beside)?;
+            gpu.synchronize(beside)?;
+            let word = |c: &[u8]| [c[0], c[1], c[2], c[3]];
+            let chosen: Vec<u32> = chosen
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(word(c)))
+                .collect();
+            let weights: Vec<f32> = weights
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(word(c)))
+                .collect();
+            let plan = Plan::new(&chosen, &weights, s.top_k, slots, s.experts);
+            sc.grouped
+                .upload_async(gpu, &plan, coded.is_some(), beside)?;
+            if let Some(big) = coded {
+                let r = Runs::new(&plan, rows, s.top_k, slots);
+                big.upload_async(gpu, &r, beside)?;
+                runs = Some(r);
+            }
+            sc.beside.uploaded(gpu, stream)?;
+            Some(plan)
         };
         // A few rows take the shared expert in the routed experts' launches.
         let fused = plan.is_none() && rows > 1;

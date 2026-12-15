@@ -18,6 +18,7 @@
 // (`dsv41_common.cuh`). So the bytes are those of the five launches.
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include "dsv41_common.cuh"
 
@@ -74,13 +75,16 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
     const float* __restrict__ freqs,
     unsigned int q_rank,
     unsigned int rope,
-    float eps) {
+    float eps,
+    unsigned char* __restrict__ q_codes,
+    unsigned char* __restrict__ q_scales,
+    unsigned int window_ring) {
     atlas_pdl_enter();
     const unsigned int tid = threadIdx.x, t = blockIdx.x;
     q_low += (size_t)t * q_rank;
     q_normed += (size_t)t * q_rank;
     key += (size_t)t * DSV41_KEY;
-    slot += (size_t)t * DSV41_KEY;
+    slot += (size_t)(window_ring ? (position[t] % window_ring) : t) * DSV41_KEY;
     __shared__ float q_squares[DSV41_FRONT_WARPS];
     __shared__ float key_squares[DSV41_FRONT_WARPS];
     __shared__ float normed[DSV41_KEY];
@@ -96,6 +100,9 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
     const unsigned int* x32 = (const unsigned int*)q_low;
     const unsigned int* w32 = (const unsigned int*)q_weight;
     unsigned int* out32 = (unsigned int*)q_normed;
+    unsigned short* qc16 = q_codes ? reinterpret_cast<unsigned short*>(q_codes + (size_t)t * q_rank) : nullptr;
+    unsigned char* qsf = q_scales ? (q_scales + (size_t)t * (q_rank >> 5)) : nullptr;
+    const unsigned int lane = tid & 31u;
     for (unsigned int i = tid; i < q_rank / 2; i += DSV41_FRONT_THREADS) {
         float x0, x1, w0, w1;
         dsv41_unpack2(x32[i], x0, x1);
@@ -110,6 +117,16 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
         const float scale = dsv41_fp8_scale(amax);
         out32[i] = dsv41_pack2(dsv41_fp8_value(v0, scale), dsv41_fp8_value(v1, scale));
+        if (qc16) {
+            const float s0 = fminf(fmaxf(v0 / scale, -448.0f), 448.0f);
+            const float s1 = fminf(fmaxf(v1 / scale, -448.0f), 448.0f);
+            const unsigned char c0 = (unsigned char)__nv_cvt_float_to_fp8(
+                dsv41_round_e4m3(s0), __NV_SATFINITE, __NV_E4M3);
+            const unsigned char c1 = (unsigned char)__nv_cvt_float_to_fp8(
+                dsv41_round_e4m3(s1), __NV_SATFINITE, __NV_E4M3);
+            qc16[i] = (unsigned short)c0 | ((unsigned short)c1 << 8);
+            if ((lane & 15u) == 0u) qsf[i >> 4] = (unsigned char)(dsv41_exponent(scale) + 127);
+        }
     }
     const float key_rms = rsqrtf(key_squares[0] / (float)DSV41_KEY + eps);
     if (tid < DSV41_KEY / 2) {

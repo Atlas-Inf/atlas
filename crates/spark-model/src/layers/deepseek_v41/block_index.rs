@@ -34,6 +34,7 @@ impl Block {
     /// `first` at `position`, in `scratch.index_q` and
     /// `scratch.index_weights`; and how many compressed positions the last
     /// of them sees.
+    #[allow(clippy::too_many_arguments)]
     fn index_queries(
         &self,
         gpu: &dyn GpuBackend,
@@ -41,6 +42,8 @@ impl Block {
         first: usize,
         count: usize,
         position: usize,
+        comm: Option<&dyn CommBackend>,
+        pre_quantized: bool,
         stream: u64,
     ) -> Result<Queries> {
         let (s, k, sc) = (
@@ -71,20 +74,36 @@ impl Block {
                 let x = Input::rows(q_low, s.q_rank);
                 sc.gemm.project(gpu, x, wq, sc.index_q, count, stream)?
             }
-            None => parts::project_rows(
-                gpu,
-                k.parts.fp8_q,
-                q_low,
-                w.wq_b.w.data,
-                w.wq_b.w.scales,
-                sc.index_q,
-                2,
-                w.wq_b.n,
-                count,
-                w.wq_b.n,
-                w.wq_b.k,
-                stream,
-            )?,
+            None => {
+                let done = match self.l1_for(count) {
+                    Some(l1) => self.project_index_wq_b_l1(
+                        gpu,
+                        l1,
+                        first,
+                        count,
+                        comm,
+                        pre_quantized,
+                        stream,
+                    )?,
+                    None => false,
+                };
+                if !done {
+                    parts::project_rows(
+                        gpu,
+                        k.parts.fp8_q,
+                        q_low,
+                        w.wq_b.w.data,
+                        w.wq_b.w.scales,
+                        sc.index_q,
+                        2,
+                        w.wq_b.n,
+                        count,
+                        w.wq_b.n,
+                        w.wq_b.k,
+                        stream,
+                    )?;
+                }
+            }
         }
         ops::rotate(
             gpu,
@@ -153,7 +172,7 @@ impl Block {
             &self.shared.kernels,
             &self.shared.scratch,
         );
-        let queries = self.index_queries(gpu, w, first, count, position, stream)?;
+        let queries = self.index_queries(gpu, w, first, count, position, None, false, stream)?;
         let stride = queries.stride;
         index::score_rows(
             gpu,
@@ -229,7 +248,20 @@ impl Block {
         own: Option<Owned>,
         stream: u64,
     ) -> Result<(DevicePtr, Chosen)> {
-        self.compressed_rows_impl(gpu, row, 0, rows, true, state, position, comm, own, stream)
+        let q_pre_quantized = own.is_none() && self.l1_for(rows).is_some();
+        self.compressed_rows_impl(
+            gpu,
+            row,
+            0,
+            rows,
+            true,
+            q_pre_quantized,
+            state,
+            position,
+            comm,
+            own,
+            stream,
+        )
     }
 
     /// Like [`Self::compressed_rows`], reading queries/normed activations from
@@ -241,6 +273,7 @@ impl Block {
         row: usize,
         src_row: usize,
         rows: usize,
+        q_pre_quantized: bool,
         state: &SeqState,
         position: usize,
         comm: Option<&dyn CommBackend>,
@@ -248,7 +281,17 @@ impl Block {
         stream: u64,
     ) -> Result<(DevicePtr, Chosen)> {
         self.compressed_rows_impl(
-            gpu, row, src_row, rows, false, state, position, comm, own, stream,
+            gpu,
+            row,
+            src_row,
+            rows,
+            false,
+            q_pre_quantized,
+            state,
+            position,
+            comm,
+            own,
+            stream,
         )
     }
 
@@ -260,6 +303,7 @@ impl Block {
         src_row: usize,
         rows: usize,
         single_seq: bool,
+        q_pre_quantized: bool,
         state: &SeqState,
         position: usize,
         comm: Option<&dyn CommBackend>,
@@ -391,10 +435,19 @@ impl Block {
             Some(own) => own.first.max(scored)..(own.first + own.count).max(scored),
             None => scored..rows,
         };
+        let idx_comm = comm.filter(|_| own.is_none());
         for first in mine.clone().step_by(sc.score_rows) {
             let count = (mine.end - first).min(sc.score_rows);
-            let queries =
-                self.index_queries(gpu, w, src_row + first, count, position + first, stream)?;
+            let queries = self.index_queries(
+                gpu,
+                w,
+                src_row + first,
+                count,
+                position + first,
+                idx_comm,
+                q_pre_quantized,
+                stream,
+            )?;
             index::score_rows_tc(
                 gpu,
                 k.index.score_tc,

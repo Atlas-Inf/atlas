@@ -634,17 +634,49 @@ pub fn build_model(
         None
     };
     // The pick of a step's largest logit (unless `ATLAS_DSV41_HEAD_PICK=0`)
-    // reads the draft head's FP8 copy of this rank's rows of the head, and the
-    // rows: so wherever the draft head is served.
-    let dsv41_head_pick = match &dsv41_draft {
-        Some(draft) if crate::model::head_pick_allowed() => {
-            use crate::layers::deepseek_v41::{head::HeadPick, parts::PARTS};
-            let (held, copy) = draft.head_copy();
-            let (n, hidden) = (config.vocab_size / PARTS, config.hidden_size);
-            let rows = lm_head.weight.offset(held.first * n * hidden * 2);
-            Some(HeadPick::load(gpu.as_ref(), rows, copy, held, n, hidden)?)
-        }
-        _ => None,
+    // reads an FP8 copy of this rank's quarter of the head (reused from the
+    // draft head when served, or quantized once at load for plain decode).
+    let dsv41_head_pick = if config.model_type == "deepseek_v41"
+        && crate::model::head_pick_allowed()
+        && config
+            .vocab_size
+            .is_multiple_of(crate::layers::deepseek_v41::parts::PARTS)
+        && config
+            .hidden_size
+            .is_multiple_of(crate::layers::deepseek_v41::parts::PARTS * 32)
+    {
+        use crate::layers::deepseek_v41::{
+            head::HeadPick,
+            parts::{Held, PARTS},
+        };
+        let (n, hidden) = (config.vocab_size / PARTS, config.hidden_size);
+        let (held, copy) = match &dsv41_draft {
+            Some(draft) => draft.head_copy(),
+            None => {
+                let held = Held::of_rank(config.ep_rank, config.ep_world_size.max(1))?;
+                let rows_h = held.count * n;
+                let bf16_head = lm_head.weight.offset(held.first * n * hidden * 2);
+                let stream = gpu.default_stream();
+                let quantize = gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?;
+                let fp8 = crate::weight_map::Mxfp8Weight::alloc(gpu.as_ref(), rows_h, hidden)?;
+                crate::layers::ops::mxfp8_quantize(
+                    gpu.as_ref(),
+                    quantize,
+                    bf16_head,
+                    fp8.data,
+                    fp8.scales,
+                    rows_h,
+                    hidden,
+                    stream,
+                )?;
+                gpu.synchronize(stream)?;
+                (held, fp8)
+            }
+        };
+        let rows = lm_head.weight.offset(held.first * n * hidden * 2);
+        Some(HeadPick::load(gpu.as_ref(), rows, copy, held, n, hidden)?)
+    } else {
+        None
     };
     // ── Step 3b: Post-load MoE prefill transpose (MiniMax EP=2 TTFT fix) ──
     //

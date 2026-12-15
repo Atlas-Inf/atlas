@@ -18,7 +18,40 @@ use crate::layer::ForwardContext;
 /// gathers that sharing adds cost more than the mixing it saves.
 const OWNED_ROWS: usize = 1024;
 
+/// Split `from..num_tokens` into chunks of at most `batch` rows. When
+/// `align_parts` is set, any chunk of at least [`OWNED_ROWS`] whose row count
+/// is not a multiple of [`PARTS`] is split into `(rows & !(PARTS - 1))` plus
+/// the `1..3` trailing rows so `codes_home`, `owned::to_owners`, and
+/// `reduce_scatter_async` always engage on the bulk chunk.
+pub(super) fn prefill_chunks(
+    from: usize,
+    num_tokens: usize,
+    batch: usize,
+    align_parts: bool,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut first = from;
+    while first < num_tokens {
+        let rows = (num_tokens - first).min(batch);
+        if align_parts && rows >= OWNED_ROWS && !rows.is_multiple_of(PARTS) {
+            let aligned = rows - (rows % PARTS);
+            out.push((first, aligned));
+            first += aligned;
+        } else {
+            out.push((first, rows));
+            first += rows;
+        }
+    }
+    out
+}
+
 impl Layer {
+    /// Whether large prefill chunks in this pass will use [`Owned`] row sharing
+    /// and should align down to a multiple of [`PARTS`].
+    pub(super) fn aligns_owned(&self, ctx: &ForwardContext) -> bool {
+        self.owned(OWNED_ROWS, ctx).is_some()
+    }
+
     /// How the ranks share out a batch of `rows` rows of a pass, when they
     /// do: a batch large enough, of a pass that reads the last layer at its
     /// last row only, on ranks that hold a part each. Every rank answers the
@@ -61,8 +94,8 @@ impl Layer {
             (ctx.buffers.hc_streams(), copies * shared.shape.hidden * 2),
             (ctx.buffers.hc_post(), copies * 4),
         ];
-        for first in (0..tokens).step_by(batch) {
-            let rows = (tokens - first).min(batch);
+        let align = self.aligns_owned(ctx);
+        for (first, rows) in prefill_chunks(0, tokens, batch, align) {
             if self.owned(rows, ctx).is_none() {
                 continue;
             }

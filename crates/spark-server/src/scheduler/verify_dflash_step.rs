@@ -560,11 +560,15 @@ pub(super) fn propose_after_verify(
         // carries COPY_CONF confidences so `settle` books it as a copy
         // round). Unified ctx is required: commit_ctx above keeps the ctx
         // tail fed while proposes are skipped.
-        let copied = dflash_verify_raw_argmax
+        let copied = (dflash_verify_raw_argmax
             && !native_mtp
             && sched.levers.dflash_unified_ctx
             && _mtp_grammar_mask.is_none()
-            && copy_drafts::skip::propose_dflash(a, 15);
+            && copy_drafts::skip::propose_dflash(a, 15))
+            || (!dflash_verify_raw_argmax
+                && !native_mtp
+                && _mtp_grammar_mask.is_none()
+                && copy_drafts::skip::propose_dsv41(model, a));
         let proposal: anyhow::Result<Vec<u32>> = if copied {
             Ok(Vec::new())
         } else if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {

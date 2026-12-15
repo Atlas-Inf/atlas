@@ -42,6 +42,36 @@ impl Seen {
         }
     }
 
+    /// Write `bytes` at `offset` (zero-copy into pinned memory when mapped).
+    pub fn write(
+        &self,
+        gpu: &dyn GpuBackend,
+        offset: usize,
+        bytes: &[u8],
+        stream: u64,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            offset + bytes.len() <= self.bytes,
+            "Seen::write out of bounds ({} + {} > {})",
+            offset,
+            bytes.len(),
+            self.bytes
+        );
+        match self.host {
+            // SAFETY: `host` is page-locked for `self.bytes` bytes and the
+            // caller has synchronized prior GPU reads before overwriting.
+            Some(host) => unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (host + offset) as *mut u8,
+                    bytes.len(),
+                );
+                Ok(())
+            },
+            None => gpu.copy_h2d_async(bytes, self.at.offset(offset), stream),
+        }
+    }
+
     /// The bytes, once everything `stream` was given has run.
     pub fn read(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<Vec<u8>> {
         gpu.synchronize(stream)?;

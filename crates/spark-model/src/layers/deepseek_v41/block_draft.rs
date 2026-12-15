@@ -38,22 +38,54 @@ impl Block {
         normed: DevicePtr,
         stream: u64,
     ) -> Result<()> {
-        let (s, k, w) = (&self.shared.shape, &self.shared.kernels, &self.weights.attn);
-        let wkv = w.wkv.rows_from(0);
-        parts::project_rows(
-            gpu,
-            k.parts.fp8,
-            x,
-            wkv.data,
-            wkv.scales,
-            keys,
-            2,
-            HEAD_DIM,
-            rows,
-            HEAD_DIM,
-            s.hidden,
-            stream,
-        )?;
+        let (s, k, sc, w) = (
+            &self.shared.shape,
+            &self.shared.kernels,
+            &self.shared.scratch,
+            &self.weights.attn,
+        );
+        if let Some(l1) = self.l1_for(rows).filter(|l1| !l1.tp_split) {
+            super::l3::act_quant_mx(
+                gpu,
+                &k.l3,
+                x,
+                sc.l3.act_q,
+                sc.l3.act_sf,
+                rows,
+                s.hidden,
+                stream,
+            )?;
+            super::l3::fp8_gemv_mx(
+                gpu,
+                &k.l3,
+                sc.l3.act_q,
+                sc.l3.act_sf,
+                l1.wkv,
+                keys,
+                rows,
+                HEAD_DIM,
+                s.hidden,
+                HEAD_DIM,
+                super::l3::GemvOutMode::Bf16RowMajor,
+                stream,
+            )?;
+        } else {
+            let wkv = w.wkv.rows_from(0);
+            parts::project_rows(
+                gpu,
+                k.parts.fp8,
+                x,
+                wkv.data,
+                wkv.scales,
+                keys,
+                2,
+                HEAD_DIM,
+                rows,
+                HEAD_DIM,
+                s.hidden,
+                stream,
+            )?;
+        }
         self.norm(gpu, keys, w.kv_norm, normed, rows, HEAD_DIM, stream)?;
         self.at(position + rows - 1)?;
         let positions = self.at(position)?;
@@ -121,6 +153,48 @@ impl Block {
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
+        self.at(position + rows - 1)?;
+        self.forward_drafts_with_positions(
+            gpu,
+            rows,
+            streams,
+            pre,
+            window,
+            self.at(position)?,
+            comm,
+            stream,
+        )
+    }
+
+    /// Graph-capturable form of [`Self::forward_drafts_prepared`]: reads row
+    /// positions from `sc.step_positions`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_drafts_prepared_dev(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        window: DevicePtr,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<()> {
+        let positions = self.shared.scratch.step_positions;
+        self.forward_drafts_with_positions(gpu, rows, streams, pre, window, positions, comm, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_drafts_with_positions(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        window: DevicePtr,
+        positions: DevicePtr,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc, w) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -145,25 +219,32 @@ impl Block {
             None,
             stream,
         )?;
-        parts::project_two(
-            gpu,
-            k.parts.fp8_two,
-            sc.quantized,
-            (w.attn.wq_a.rows_from(0), w.attn.wq_a.n, sc.q_low),
-            (w.attn.wkv.rows_from(0), w.attn.wkv.n, sc.key),
-            s.hidden,
-            rows,
-            stream,
-        )?;
-        self.at(position + rows - 1)?;
+        if let Some(l1) = self.l1_for(rows) {
+            self.project_qk_l1(gpu, l1, rows, comm, true, stream)?;
+        } else {
+            parts::project_two(
+                gpu,
+                k.parts.fp8_two,
+                sc.quantized,
+                (w.attn.wq_a.rows_from(0), w.attn.wq_a.n, sc.q_low),
+                (w.attn.wkv.rows_from(0), w.attn.wkv.n, sc.key),
+                s.hidden,
+                rows,
+                stream,
+            )?;
+        }
         let turn = Turn {
-            positions: self.at(position)?,
+            positions,
             freqs: self.freqs,
             rope: s.rope,
         };
         // The block's own keys, a row each, beside the window.
         let own = sc.chunk_keys;
-        ops::front(
+        let mx_out = self
+            .l1_for(rows)
+            .is_some()
+            .then_some((sc.l3.act_q, sc.l3.act_sf));
+        ops::front_mx(
             gpu,
             k.cache.front,
             sc.q_low,
@@ -176,6 +257,7 @@ impl Block {
             s.q_rank,
             rows,
             s.norm_eps,
+            mx_out,
             stream,
         )?;
         self.attend_keys(

@@ -132,7 +132,7 @@ fn run(layer: usize) -> Result<Report> {
             hidden,
             stream,
         )?;
-        block.attention(gpu, 0, 1, &mut state, position, None, None, stream)?;
+        block.attention(gpu, 0, 1, &mut state, position, None, None, false, stream)?;
         let kind = match step {
             None => 0,
             Some(_) if visible.is_multiple_of(2) => 1,
@@ -338,7 +338,7 @@ fn a_rank_chooses_for_the_rows_it_keeps_as_for_every_row() -> Result<()> {
         gpu.synchronize(stream)?;
         gpu.memset(table, BLANK, rows * topk * 4)?;
         gpu.memset(flags, BLANK, rows * cols)?;
-        block.attention(gpu, 0, rows, &mut state, 0, None, own, stream)?;
+        block.attention(gpu, 0, rows, &mut state, 0, None, own, false, stream)?;
         gpu.synchronize(stream)?;
         let (mut chosen, mut flagged) = (vec![0u8; rows * topk * 4], vec![0u8; rows * cols]);
         gpu.copy_d2h(table, &mut chosen)?;

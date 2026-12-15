@@ -45,6 +45,7 @@ pub struct Layer {
     pub(super) first: bool,
     pub(super) last: bool,
     pub(super) tail: Option<usize>,
+    pub(super) ced_kv: bool,
     pub(super) owns: bool,
     pub(super) replicates: bool,
     pub(super) target: Option<Target>,
@@ -76,6 +77,20 @@ impl Layer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        self.run_with(hidden, rows, state, position, false, ctx, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with(
+        &self,
+        hidden: DevicePtr,
+        rows: usize,
+        state: &mut dyn LayerState,
+        position: usize,
+        skip_compress: bool,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
         let (gpu, shared) = (ctx.gpu, &self.block.shared);
         let (hidden_bytes, copies) = (shared.shape.hidden * 2, shared.shape.hc.copies);
         let state = state
@@ -102,8 +117,19 @@ impl Layer {
         let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
         let own = self.owned(rows, ctx).filter(|_| self.owns);
         let token_ids = ctx.token_ids.map(|p| p.offset(row * 4));
-        self.block.forward_rows(
-            gpu, row, rows, streams, pre, state, position, token_ids, comm, own, stream,
+        self.block.forward_rows_with(
+            gpu,
+            row,
+            rows,
+            streams,
+            pre,
+            state,
+            position,
+            token_ids,
+            comm,
+            own,
+            skip_compress,
+            stream,
         )?;
         state.len = position + rows;
         if self.last {
@@ -178,7 +204,8 @@ impl TransformerLayer for Layer {
             .as_any_mut()
             .downcast_mut::<SeqState>()
             .context("deepseek_v41: a layer state that is not this layer's")?;
-        state.roll_back(gpu, self.compresses, num_accepted, k, stream)
+        state.roll_back(gpu, self.compresses, num_accepted, k, stream)?;
+        state.restore_window(gpu, self.block.shared.kernels.cache.window_restore, stream)
     }
 
     fn prefill(
@@ -206,13 +233,56 @@ impl TransformerLayer for Layer {
             (h.whole, h.after)
         };
         let from = tail::first_row_after(self.tail, num_tokens, whole, after);
+        let align = self.aligns_owned(ctx);
+        if self.ced_kv && from > 0 {
+            let shared = &self.block.shared;
+            let copies = shared.shape.hc.copies;
+            let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
+            let seq_state = state
+                .as_any_mut()
+                .downcast_mut::<SeqState>()
+                .context("deepseek_v41: a layer state that is not this layer's")?;
+            for (first, rows) in rows::prefill_chunks(0, num_tokens, batch, align) {
+                let row = self.row(hidden.offset(first * width), ctx)?;
+                let streams = ctx.buffers.hc_streams().offset(row * copies * width);
+                let pre = ctx.buffers.hc_post().offset(row * copies * 4);
+                let own = self.owned(rows, ctx);
+                self.block.forward_ced_kv_prefix(
+                    ctx.gpu,
+                    rows,
+                    streams,
+                    pre,
+                    seq_state,
+                    seq_len_start + first,
+                    comm,
+                    own,
+                    stream,
+                )?;
+            }
+            seq_state.len = seq_len_start + num_tokens;
+        }
+        if from > 0 {
+            let seq_state = state
+                .as_any_mut()
+                .downcast_mut::<SeqState>()
+                .context("deepseek_v41: a layer state that is not this layer's")?;
+            seq_state.swa_floor = seq_len_start + from;
+        }
         if self.replicates && from < num_tokens {
             self.replicate(hidden, num_tokens, from, ctx, stream)?;
         }
-        for first in (from..num_tokens).step_by(batch) {
-            let rows = (num_tokens - first).min(batch);
+        let skip_compress = self.ced_kv && from > 0;
+        for (first, rows) in rows::prefill_chunks(from, num_tokens, batch, align && self.owns) {
             let at = hidden.offset(first * width);
-            self.run(at, rows, state, seq_len_start + first, ctx, stream)?;
+            self.run_with(
+                at,
+                rows,
+                state,
+                seq_len_start + first,
+                skip_compress,
+                ctx,
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -297,6 +367,34 @@ impl TransformerLayer for Layer {
         Ok(())
     }
 
+    fn decode_multi_seq_rows<'a, 'b: 'a>(
+        &self,
+        hidden: DevicePtr,
+        _residual: DevicePtr,
+        num_rows: usize,
+        seq_states: &'a mut [&'b mut (dyn LayerState + 'static)],
+        row_owner: &[usize],
+        _kv_cache: &mut PagedKvCache,
+        seq_lens: &[usize],
+        _block_tables: &[Vec<u32>],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        if num_rows == 0 || seq_states.is_empty() {
+            return Ok(());
+        }
+        if seq_states.len() == 1 {
+            return self.run(hidden, num_rows, seq_states[0], seq_lens[0], ctx, stream);
+        }
+        self.run_multi_seq_rows(
+            hidden, num_rows, seq_states, row_owner, seq_lens, ctx, stream,
+        )
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn aux_bytes_per_token(&self) -> usize {
         match self.compresses {
             0 => 0,
@@ -320,6 +418,9 @@ mod aux;
 
 #[path = "layer_multi_seq.rs"]
 mod multi_seq;
+
+#[path = "layer_graph.rs"]
+mod graph;
 
 #[path = "layer_load.rs"]
 mod load;

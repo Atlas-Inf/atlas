@@ -372,7 +372,7 @@ pub fn step_mtp(
                 continue;
             }
         }
-        ladder_truncate(a, &mut drafts, ladder_nd);
+        ladder_truncate(a, &mut drafts, &conf, ladder_nd);
         // A window only the batched verify serves (qwen4_exp's exact lane
         // past 4 rows) that lands here (grammar) takes the 4-row verify; so
         // does a grammar sequence's deep window (`ladder_truncate` leaves it
@@ -394,6 +394,7 @@ pub fn step_mtp(
             || glm_repaired_narrow
             || (native_mtp && drafts.len() >= 2)
             || drafts.len() >= 4
+            || crate::scheduler::dflash_conf_width::is_copy(&conf)
         {
             step_verify_dflash(
                 model,

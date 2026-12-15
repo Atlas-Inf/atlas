@@ -21,10 +21,12 @@ use std::ops::Range;
 use anyhow::{Context, Result, ensure};
 use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::cache_recipe::bf16_to_f32;
 use super::gemm::{GEMM_ROWS, GemmScratch, Input, gemms, operand};
+use super::l3::{self, GemvOutMode, L3_DECODE_MAX_M, L3Kernels};
 use super::parts::{self, Held, PARTS};
 use super::shape::{BlockKernels, Shape};
 use super::side;
@@ -35,14 +37,16 @@ use crate::layers::ops::MxW8a8;
 pub const ENGRAM_DIM: usize = 256;
 /// Values of a row under one scale.
 pub const ENGRAM_SCALE_GROUP: usize = 32;
-/// Tokens one lookup takes: their rows are held in memory together.
-pub const ENGRAM_ROWS: usize = 256;
+/// Tokens one lookup takes: their rows are held in memory together (512 fits
+/// inside a single 8 MiB RDMA one-shot gather stripe).
+pub const ENGRAM_ROWS: usize = 512;
 
 /// An Engram layer's weights, apart from its table.
 pub struct EngramWeights {
     /// `[(copies + 1) * hidden, columns * 256]` in four parts by rows: a key
     /// per copy, then the value. And the same as GEMM operands.
     pub wkv: Parted,
+    pub wkv_l1: Parted,
     gemm: [Option<MxW8a8>; PARTS],
     /// Rows of `wkv`, and its columns.
     pub rows: usize,
@@ -75,7 +79,13 @@ impl EngramWeights {
         );
         // A rank keeps the rows of its parts.
         let part_rows = rows / PARTS;
-        let (mut wkv, mut gemm): (Parted, _) = ([None; PARTS], [None; PARTS]);
+        let (mut wkv, mut wkv_l1, mut gemm): (Parted, Parted, _) =
+            ([None; PARTS], [None; PARTS], [None; PARTS]);
+        let l3_k = if l3::enabled() && part_rows.is_multiple_of(8) && k.is_multiple_of(64) {
+            Some(L3Kernels::load(gpu)?)
+        } else {
+            None
+        };
         gpu.synchronize(stream)?;
         for at in held.range() {
             let from = whole.rows_from(at * part_rows);
@@ -86,10 +96,14 @@ impl EngramWeights {
             gpu.copy_d2d(from.data, slice.data, part_rows * k)?;
             gpu.copy_d2d(from.scales, slice.scales, part_rows * k / 32)?;
             wkv[at] = Some(slice);
+            if let Some(lk) = &l3_k {
+                wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, part_rows, k, stream)?);
+            }
             if gemms() {
                 gemm[at] = Some(operand(gpu, slice, part_rows, k, stream)?);
             }
         }
+        gpu.synchronize(stream)?;
         store.reclaim(gpu, &format!("{prefix}.wkv.weight"))?;
         gpu.free(whole.w.scales)?;
         let part = |name: &str| -> Result<Vec<f32>> {
@@ -116,6 +130,7 @@ impl EngramWeights {
         Ok(Self {
             columns: k / ENGRAM_DIM,
             wkv,
+            wkv_l1,
             gemm,
             rows,
             k,
@@ -145,6 +160,9 @@ pub struct Engram {
     pub(super) kv: DevicePtr,
     /// Scratch for a gather that is not in place.
     gather_recv: DevicePtr,
+    /// MXFP8 quantized `[16, w.k]` activations for L1 `wkv_l1` decode GEMV.
+    act_q: DevicePtr,
+    act_sf: DevicePtr,
 }
 
 impl Engram {
@@ -160,6 +178,8 @@ impl Engram {
             values: gpu.alloc(read)?,
             kv: gpu.alloc(ENGRAM_ROWS * weights.rows * 2)?,
             gather_recv: gpu.alloc(read.max(ENGRAM_ROWS * weights.rows * 2))?,
+            act_q: gpu.alloc(L3_DECODE_MAX_M * weights.k)?,
+            act_sf: gpu.alloc(L3_DECODE_MAX_M * (weights.k / 32))?,
             kernels,
             shape: *shape,
             held,
@@ -269,6 +289,21 @@ impl Engram {
         )?;
         // A part of the projection from all of them, which it rounds to FP8
         // on the way in.
+        let use_l1 = (1..=L3_DECODE_MAX_M).contains(&tokens)
+            && self.held.range().all(|p| w.wkv_l1[p].is_some());
+        if use_l1 {
+            let blocks = (tokens * (w.k / 32)) as u32;
+            KernelLaunch::new(gpu, k.l3.act_quant_pieces_mx)
+                .grid([div_ceil(blocks, 8), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(self.values)
+                .arg_ptr(self.act_q)
+                .arg_ptr(self.act_sf)
+                .arg_u32(tokens as u32)
+                .arg_u32(width as u32)
+                .arg_u32(w.k as u32)
+                .launch(stream)?;
+        }
         for part in self.held.range() {
             let out = self.kv.offset(part * tokens * part_n * 2);
             let gemm = w.gemm[part].as_ref().filter(|_| tokens >= GEMM_ROWS);
@@ -281,6 +316,23 @@ impl Engram {
                         piece_stride: tokens * width,
                     };
                     scratch.project(gpu, x, operand, out, tokens, stream)?
+                }
+                None if use_l1 => {
+                    let w_l1 = w.wkv_l1[part].context("held L1 Engram wkv")?;
+                    l3::fp8_gemv_mx(
+                        gpu,
+                        &k.l3,
+                        self.act_q,
+                        self.act_sf,
+                        w_l1,
+                        out,
+                        tokens,
+                        part_n,
+                        w.k,
+                        part_n,
+                        GemvOutMode::Bf16RowMajor,
+                        stream,
+                    )?;
                 }
                 None => parts::project_pieces(
                     gpu,

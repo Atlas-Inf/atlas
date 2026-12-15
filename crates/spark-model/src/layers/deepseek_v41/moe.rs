@@ -27,6 +27,7 @@ pub struct MoeKernels {
     pub route: KernelHandle,
     /// The same in two launches, a block per (expert, token).
     pub scores: KernelHandle,
+    pub scores_tc: KernelHandle,
     pub pick: KernelHandle,
     /// A batch's scores from its logits.
     pub soften: KernelHandle,
@@ -62,6 +63,7 @@ impl MoeKernels {
         Ok(Self {
             route: kernel("dsv41_moe_route")?,
             scores: kernel("dsv41_moe_scores")?,
+            scores_tc: kernel("dsv41_moe_scores_tc")?,
             pick: kernel("dsv41_moe_pick")?,
             soften: kernel("dsv41_moe_soften")?,
             expert_in: gpu.kernel("dsv41_expert", "dsv41_expert_in")?,
@@ -167,6 +169,22 @@ pub fn route_fast(
                 .arg_ptr(scores)
                 .arg_u32((tokens * experts) as u32)
                 .launch(stream)?;
+        }
+        false
+            if (1..=16).contains(&tokens)
+                && experts.is_multiple_of(4)
+                && hidden.is_multiple_of(64) =>
+        {
+            KernelLaunch::new(gpu, kernels.scores_tc)
+                .grid([(experts / 4) as u32, 1, 1])
+                .block([THREADS, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(gate)
+                .arg_ptr(scores)
+                .arg_u32(hidden as u32)
+                .arg_u32(experts as u32)
+                .arg_u32(tokens as u32)
+                .launch(stream)?
         }
         false => KernelLaunch::new(gpu, kernels.scores)
             .grid([

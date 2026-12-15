@@ -61,15 +61,22 @@ pub fn load_layers(
     };
     let mean = match targets {
         [] => None,
-        _ => Some(gpu.kernel("dsv41_draft", "dsv41_stream_mean")?),
+        _ => Some((
+            gpu.kernel("dsv41_draft", "dsv41_stream_mean")?,
+            gpu.kernel("dsv41_draft", "dsv41_stream_mean_ring")?,
+        )),
     };
     let geometry = config.deepseek_v41_engram(config.engram_pad_id)?;
+    let ced_split = tail::ced_enabled()
+        .then_some(config.candidate_source_layer_id)
+        .flatten();
     tracing::info!(
-        "DeepSeek-V4.1: {layers} layers, parts {:?} of every wide projection, key sources {:?}, index sources {:?}, Engram at {:?}",
+        "DeepSeek-V4.1: {layers} layers, parts {:?} of every wide projection, key sources {:?}, index sources {:?}, Engram at {:?}, CED split {:?}",
         held.range(),
         config.kv_source_layer_ids,
         config.index_source_layer_ids,
-        config.engram_layer_ids
+        config.engram_layer_ids,
+        ced_split
     );
     let mut tables: Vec<Arc<EngramTable>> = Vec::new();
     if let Some(geometry) = &geometry {
@@ -108,8 +115,10 @@ pub fn load_layers(
             Some(source) if index_source && source < layer => Candidates::Reader,
             _ => Candidates::None,
         };
-        let owns = tail::rows_of_layer(layer, layers, &per_row).is_none()
-            && tail::rows_of_layer(layers - 1, layers, &per_row).is_some();
+        let layer_tail = tail::ced_rows_of_layer(layer, layers, &per_row, ced_split);
+        let ced_kv = ced_split == Some(layer);
+        let owns = layer_tail.is_none()
+            && tail::ced_rows_of_layer(layers - 1, layers, &per_row, ced_split).is_some();
         let weights = BlockWeights::load(
             store,
             gpu,
@@ -180,21 +189,21 @@ pub fn load_layers(
             compresses,
             first: layer == 0,
             last: layer + 1 == layers,
-            tail: tail::rows_of_layer(layer, layers, &per_row),
+            tail: layer_tail,
+            ced_kv,
             owns,
-            replicates: tail::rows_of_layer(layer, layers, &per_row).is_some()
+            replicates: layer_tail.is_some()
                 && layer > 0
-                && tail::rows_of_layer(layer - 1, layers, &per_row).is_none(),
-            target: targets
-                .iter()
-                .position(|&l| l == layer)
-                .zip(mean)
-                .map(|(index, mean)| Target {
+                && tail::ced_rows_of_layer(layer - 1, layers, &per_row, ced_split).is_none(),
+            target: targets.iter().position(|&l| l == layer).zip(mean).map(
+                |(index, (mean, mean_ring))| Target {
                     index,
                     of: targets.len(),
                     stages: config.num_mtp_modules,
                     mean,
-                }),
+                    mean_ring,
+                },
+            ),
         }));
     }
     Ok(out)

@@ -3,6 +3,7 @@
 //! One sequence's DeepSeek-V4.1 attention cache on one layer, and what
 //! source layers hand to the layers after them within a pass.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -18,7 +19,9 @@ use crate::layer::LayerState;
 
 /// The most rows of a batch whose effect on a sequence can be taken back
 /// ([`SeqState::roll_back`]): a verify of that many tokens less one draft.
-pub const KEPT_ROWS: usize = 16;
+pub const KEPT_ROWS: usize = 128;
+
+static NEXT_SEQ_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A source layer's compressed keys for one sequence, their index keys, and
 /// the group its compressor is filling.
@@ -72,6 +75,8 @@ impl CompressedKeys {
 
 /// One sequence's attention cache on one layer.
 pub struct SeqState {
+    /// Monotonic identifier unique to this allocation (CUDA graph key + eviction).
+    pub(super) seq_id: u64,
     /// `[128, 512]` BF16 ring: slot `position % 128` holds that position's key.
     pub window: DevicePtr,
     pub compressed: Option<CompressedKeys>,
@@ -87,6 +92,10 @@ pub struct SeqState {
     /// Number of tokens processed into this layer's state so far (used by
     /// Marconi prefix-cache snapshots to serialize only live compressed keys).
     pub len: usize,
+    /// Earliest prompt position whose sliding-window key is valid in `window`
+    /// (non-zero during CED Decoder SWA Bounded Replay; 0 once full window is
+    /// populated or in exact prefill).
+    pub swa_floor: usize,
     /// On an Engram layer: the compressed id of the token at every position
     /// so far, which the n-grams ending at the next ones are hashed from.
     pub history: Vec<u32>,
@@ -119,12 +128,14 @@ impl SeqState {
             }
         };
         Ok(Self {
+            seq_id: NEXT_SEQ_ID.fetch_add(1, Ordering::Relaxed),
             window,
             compressed,
             kept_window: gpu.alloc(KEPT_ROWS * HEAD_DIM * 2)?,
             kept: None,
             taken_back: None,
             len: 0,
+            swa_floor: 0,
             history: Vec::new(),
             draft: None,
         })
@@ -329,6 +340,11 @@ impl Handoff {
     ) -> Result<DevicePtr> {
         let (table, held) = (&mut self.table, &mut self.table_rows);
         grown(gpu, table, held, rows, topk * 4, stream)
+    }
+
+    /// Current chosen-positions table pointer (non-null once an index source ran).
+    pub(super) fn table_ptr(&self) -> DevicePtr {
+        self.table
     }
 
     /// The candidate blocks' flags, with room for `rows` rows of `cols`.

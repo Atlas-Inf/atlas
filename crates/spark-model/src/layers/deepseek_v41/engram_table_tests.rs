@@ -47,7 +47,7 @@ fn a_tokens_rows_are_the_ones_the_whole_sequence_hashes_to() {
 #[test]
 fn dead_image_tokens_block_lookback_like_reference() {
     let geometry = geometry();
-    let tokens = vec![10, 20, ENGRAM_DEAD, ENGRAM_DEAD, 30, 40, 50];
+    let tokens = [10, 20, ENGRAM_DEAD, ENGRAM_DEAD, 30, 40, 50];
     let whole: Vec<Option<u32>> = tokens
         .iter()
         .copied()

@@ -174,6 +174,7 @@ impl TransformerModel {
         // Errors are LOGGED, not propagated: a failed free must not strand the
         // sequence and leak the pool slot below, which would turn a memory
         // leak into a wedged scheduler.
+        self.dsv41_evict_seq(seq);
         for (layer, st) in self.layers.iter().zip(seq.layer_states.iter_mut()) {
             if let Err(e) = layer.free_state(self.gpu.as_ref(), st.as_mut()) {
                 tracing::error!("free_sequence: layer.free_state: {e:#}");

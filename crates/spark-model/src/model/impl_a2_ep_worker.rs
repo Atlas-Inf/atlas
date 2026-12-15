@@ -87,8 +87,8 @@ impl TransformerModel {
         self.verify_row_masks.reset();
         let (k, masked) = super::glm_verify_masks::split_verify_width(self.ep_broadcast_u32(0)?);
         anyhow::ensure!(
-            (2..=32).contains(&k),
-            "EP generic verify width must be 2..=32, got {k}"
+            (2..=128).contains(&k),
+            "EP generic verify width must be 2..=128, got {k}"
         );
         let tokens = self.ep_broadcast_tokens(&vec![0u32; k])?;
         if masked {

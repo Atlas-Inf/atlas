@@ -438,6 +438,9 @@ pub struct TransformerModel {
     /// Piecewise-captured GDN runs of the qwen4_exp decode and verify
     /// (`ATLAS_QWEN4EXP_DECODE_GRAPH=1`); see `model::decode_pieces`.
     pub(super) decode_pieces: super::verify_pieces::Pieces<super::decode_pieces::DecodePieceKey>,
+    /// Piecewise-captured pure-GPU layer runs of DeepSeek-V4.1 decode/verify;
+    /// see `model::dsv41_pieces`.
+    pub(super) dsv41_pieces: super::verify_pieces::Pieces<super::dsv41_pieces::Dsv41PieceKey>,
     /// Staging of the qwen4_exp TP2 vocabulary-split LM head
     /// (`ATLAS_QWEN4EXP_LMHEAD_SPLIT=1`); see `model::qwen4exp_lmhead_split`.
     pub(super) lmhead_split: Option<super::qwen4exp_lmhead_split::HeadSplit>,

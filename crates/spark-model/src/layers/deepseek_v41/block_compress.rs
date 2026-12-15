@@ -4,19 +4,118 @@
 //! keys, and the index keys, of the groups the batch completes.
 
 use anyhow::{Context, Result, ensure};
+use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::block::Block;
 use super::cache_recipe::group_position;
+use super::hc;
 use super::index::INDEX_DIM;
 use super::moe;
 use super::ops::{self, Fp4Scale, HEAD_DIM};
+use super::owned::{self, Owned};
+use super::parts::PARTS;
+use super::profile;
 use super::shape::MAX_RATIO;
 use super::side;
 use super::state::{KEPT_ROWS, SeqState};
 use super::weights::IndexKeyWeights;
 
 impl Block {
+    /// CED encoder-decoder split (layer 20): collapse + norm `streams` and
+    /// populate `state.compressed` (`keys` and `index_keys`) for all `rows` of
+    /// a prefill chunk without running attention or MoE. Uses the exact same
+    /// `Owned` row partition left by the previous encoder layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_ced_kv_prefix(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        state: &mut SeqState,
+        position: usize,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        stream: u64,
+    ) -> Result<()> {
+        let (s, k, sc, w) = (
+            &self.shared.shape,
+            &self.shared.kernels,
+            &self.shared.scratch,
+            &self.weights,
+        );
+        let (at, kept) = own.map_or((0, rows), |o| (o.first, o.count));
+        if kept > 0 {
+            let (row_b, mix_b) = (at * s.hidden * 2, at * s.hc.copies * 4);
+            let x = sc.x.offset(row_b);
+            let normed = sc.normed.offset(row_b);
+            profile::stage(gpu, stream, "site", || {
+                hc::collapse(
+                    gpu,
+                    k.hc.collapse,
+                    &s.hc,
+                    streams.offset(row_b * s.hc.copies),
+                    pre.offset(mix_b),
+                    x,
+                    kept,
+                    stream,
+                )?;
+                self.norm(gpu, x, w.attn.norm, normed, kept, s.hidden, stream)
+            })?;
+        }
+        profile::stage(gpu, stream, "compress and choose", || {
+            if self.ratio == 1
+                && let Some(o) = own
+            {
+                let held = state
+                    .compressed
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("CED split layer has no compressed keys"))?;
+                held.reserve(gpu, position + o.each * PARTS, stream)?;
+                if o.count > 0 {
+                    self.compress_from(gpu, state, o.first, position + o.first, o.count, stream)?;
+                }
+                let held = state.compressed.as_ref().expect("compressed keys");
+                let (h, recv) = (self.shared.held, sc.gather_recv);
+                owned::gather_rows(
+                    gpu,
+                    comm,
+                    h,
+                    o,
+                    held.keys.offset(position * HEAD_DIM * 2),
+                    recv,
+                    HEAD_DIM * 2,
+                    stream,
+                )?;
+                owned::gather_rows(
+                    gpu,
+                    comm,
+                    h,
+                    o,
+                    held.index_keys.offset(position * INDEX_DIM * 2),
+                    recv,
+                    INDEX_DIM * 2,
+                    stream,
+                )
+            } else {
+                if let Some(o) = own {
+                    owned::gather_rows(
+                        gpu,
+                        comm,
+                        self.shared.held,
+                        o,
+                        sc.normed,
+                        sc.gather_recv,
+                        s.hidden * 2,
+                        stream,
+                    )?;
+                }
+                self.compress(gpu, state, position, rows, stream)
+            }
+        })
+    }
+
     /// The compressor over `rows` tokens from `position`, whose attention
     /// inputs are `scratch.normed`: project each, pool every group the batch
     /// completes into its key and, on a layer that makes them, its index

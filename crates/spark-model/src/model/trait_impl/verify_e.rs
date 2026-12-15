@@ -69,7 +69,7 @@ impl TransformerModel {
             && ks.iter().sum::<usize>() <= super::verify_e2::VERIFY_ROW_CAP
             && (self.comm.is_none() || self.batched_verify_under_comm())
             && self.lora.is_none()
-            && !self.verify_hidden_stash.is_null()
+            && (!self.verify_hidden_stash.is_null() || self.config.model_type == "deepseek_v41")
             // HSS: the paged-decode kernel reads HBM only, missing on-disk
             // history (see verify_c2's HSS fallback) — batched path unsupported.
             && self
@@ -99,7 +99,9 @@ impl TransformerModel {
     /// on top, so γ=8 chunks cap at 12 sequences (`mtp_dcut::chunk_ranges`
     /// derives the same cap from the row budget).
     fn verify_batch_ks_ok(&self, ks: &[usize]) -> bool {
-        if self.dflash_hidden_save.is_some() {
+        if self.config.model_type == "deepseek_v41" {
+            ks.len() >= 2 && ks.iter().all(|&k| (1..=6).contains(&k)) && ks.iter().any(|&k| k >= 2)
+        } else if self.dflash_hidden_save.is_some() {
             ks.iter()
                 .all(|&k| (2..=self.dflash_hidden_save_rows).contains(&k))
                 && (2..=self.dflash_hidden_save_nseq).contains(&ks.len())
@@ -496,6 +498,7 @@ impl TransformerModel {
         // The graph decision (exact hit / drain-tail borrow) ran above,
         // before the metadata fill, so ghost rows were prepared with the
         // rest of this step's fixed-address refresh.
+        let mut head_picked: Option<DevicePtr> = None;
         if let Some(graph) = replay {
             // Replay: kernels read this step's metadata + WY tables from the
             // fixed addresses refreshed above; the ~4-5k launches of the
@@ -707,56 +710,51 @@ impl TransformerModel {
             }
 
             // R ≤ VERIFY_ROW_CAP = the 128-row logits buffer cap (sizes.rs).
-            // Vocab-split over a TP pair when admitted (both ranks run this
-            // forward in lockstep), single-row arithmetic per row under
-            // ATLAS_QWEN4EXP_BATCH_FAST.
-            self.lm_head_batched_tp(normed, r_total, stream)?;
+            // DeepSeek-V4.1 picks argmax directly across 4 TP shares via HeadPick
+            // (skipping lm_head + argmax_bf16_batch); other models run lm_head_batched_tp.
+            head_picked = if !capture {
+                self.head_picks_in_shares(normed, r_total, stream)?
+            } else {
+                None
+            };
+            if head_picked.is_none()
+                && (capture || !self.head_rows_in_shares(normed, r_total, stream)?)
+            {
+                self.lm_head_batched_tp(normed, r_total, stream)?;
+            }
 
             if k4_diag && let Err(e) = self.gpu.synchronize(stream) {
                 anyhow::bail!("K4_DIAG(batched): CUDA error after lm_head_batched: {e:#}");
             }
 
             let vocab = self.config.vocab_size;
-            // MAPPED-ARGMAX (2026-07-30, the 130 ms stall fix that finally
-            // held): the argmax kernel writes its 4 B/row results DIRECTLY to
-            // page-locked host-mapped memory (UMA device alias), so the step
-            // ends with a kernel, not a copy-engine op. Traced root cause
-            // (PROGRESS_LOG 6.16): a 128-320 B tail-of-queue DtoH sat ~137 ms
-            // on a FREE copy engine before being picked up (1.8 us to execute
-            // once it ran) — invariant to pageable/pinned/stream/spin/graph/
-            // keep-awake arms, all buried by experiment. No copy op, no
-            // pickup. Kill switch ATLAS_NO_MAPPED_ARGMAX=1 restores scratch +
-            // on-stream copy. The mapped blob is allocated once (before the
-            // first graph capture, so replays bake the same fixed address).
             let argmax_out = match mapped_argmax {
                 Some((_, dev)) => dev,
                 None => self.buffers.scratch(),
             };
-            // ONE launch, one block per row (single-row argmax is a one-CTA
-            // scan; R serial calls = R single-SM scans, ~100 us each at this
-            // vocab). Byte-identical per-row body; loop fallback when the
-            // kernel is absent.
-            if self.argmax_batch_kernel.0 != 0 {
-                ops::argmax_bf16_batch(
-                    self.gpu.as_ref(),
-                    self.argmax_batch_kernel,
-                    self.buffers.logits(),
-                    argmax_out,
-                    vocab as u32,
-                    r_total as u32,
-                    vocab as u32,
-                    stream,
-                )?;
-            } else {
-                for r in 0..r_total {
-                    ops::argmax_bf16(
+            if head_picked.is_none() {
+                if self.argmax_batch_kernel.0 != 0 {
+                    ops::argmax_bf16_batch(
                         self.gpu.as_ref(),
-                        self.argmax_kernel,
-                        self.buffers.logits().offset(r * vocab * bf16),
-                        argmax_out.offset(r * 4),
+                        self.argmax_batch_kernel,
+                        self.buffers.logits(),
+                        argmax_out,
+                        vocab as u32,
+                        r_total as u32,
                         vocab as u32,
                         stream,
                     )?;
+                } else {
+                    for r in 0..r_total {
+                        ops::argmax_bf16(
+                            self.gpu.as_ref(),
+                            self.argmax_kernel,
+                            self.buffers.logits().offset(r * vocab * bf16),
+                            argmax_out.offset(r * 4),
+                            vocab as u32,
+                            stream,
+                        )?;
+                    }
                 }
             }
 
@@ -811,7 +809,10 @@ impl TransformerModel {
         let launch_us = t_d2h.duration_since(t_launch).as_micros() as u64;
         let mut buf = vec![0u8; r_total * 4];
         let mut filled = false;
-        if let Some((host, _)) = mapped_argmax {
+        if let Some(picked_dev) = head_picked {
+            self.gpu.copy_d2h_on_stream(picked_dev, &mut buf, stream)?;
+            filled = true;
+        } else if let Some((host, _)) = mapped_argmax {
             // Kernel-written host-mapped results: one stream sync (kernels
             // only — no copy op in the queue), then read host memory.
             self.gpu.synchronize(stream)?;

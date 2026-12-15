@@ -37,7 +37,7 @@ impl Block {
     /// of the batch's own, which `front` has written there and which go on
     /// into the ring (`dsv41_window_unroll`). A small batch may be a verify
     /// whose rows are taken back, and leaves the keys its rows displace.
-    fn unroll_window(
+    pub(super) fn unroll_window(
         &self,
         gpu: &dyn GpuBackend,
         state: &SeqState,
@@ -45,13 +45,32 @@ impl Block {
         rows: usize,
         stream: u64,
     ) -> Result<()> {
-        let (k, sc) = (&self.shared.kernels.cache, &self.shared.scratch);
+        self.unroll_window_into(
+            gpu,
+            state,
+            self.shared.scratch.chunk_keys,
+            position,
+            rows,
+            stream,
+        )
+    }
+
+    pub(super) fn unroll_window_into(
+        &self,
+        gpu: &dyn GpuBackend,
+        state: &SeqState,
+        dst: DevicePtr,
+        position: usize,
+        rows: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let k = &self.shared.kernels.cache;
         let keep = if rows <= KEPT_ROWS { rows } else { 0 };
         KernelLaunch::new(gpu, k.window_unroll)
             .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
             .block([256, 1, 1])
             .arg_ptr(state.window)
-            .arg_ptr(sc.chunk_keys)
+            .arg_ptr(dst)
             .arg_ptr(state.kept_window)
             .arg_u32(position as u32)
             .arg_u32(rows as u32)
@@ -63,6 +82,7 @@ impl Block {
     /// `scratch.quantized`, into the parts of [`Block::attention_parts`].
     /// The heads, and the output projections behind them, are in four parts;
     /// `comm` reaches the ranks that hold the others.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attention(
         &self,
@@ -73,6 +93,35 @@ impl Block {
         position: usize,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
+        skip_compress: bool,
+        stream: u64,
+    ) -> Result<()> {
+        self.attention_mx(
+            gpu,
+            row,
+            rows,
+            state,
+            position,
+            comm,
+            own,
+            skip_compress,
+            false,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention_mx(
+        &self,
+        gpu: &dyn GpuBackend,
+        row: usize,
+        rows: usize,
+        state: &mut SeqState,
+        position: usize,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        skip_compress: bool,
+        pre_quantized: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w) = (
@@ -85,9 +134,7 @@ impl Block {
         // Before the ring is written or read: the keys a verify's refused
         // rows displaced.
         state.restore_window(gpu, k.cache.window_restore, stream)?;
-        // The low-rank query and the window key, both from the input's FP8
-        // form; then the query normed, and the key normed, turned to the
-        // token's position and rounded into the window.
+        // Low-rank query + window key from FP8 input; norm + rotate into window.
         let gemm = self.gemm.as_ref().filter(|_| rows >= GEMM_ROWS);
         match gemm {
             Some(g) => {
@@ -112,16 +159,19 @@ impl Block {
                     owned::gather_rows(gpu, comm, held, own, sc.normed, recv, bytes, stream)?;
                 }
             }
-            None => parts::project_two(
-                gpu,
-                k.parts.fp8_two,
-                sc.quantized,
-                (w.wq_a.rows_from(0), w.wq_a.n, sc.q_low),
-                (w.wkv.rows_from(0), w.wkv.n, sc.key),
-                s.hidden,
-                rows,
-                stream,
-            )?,
+            None => match self.l1_for(rows) {
+                Some(l1) => self.project_qk_l1(gpu, l1, rows, comm, pre_quantized, stream)?,
+                None => parts::project_two(
+                    gpu,
+                    k.parts.fp8_two,
+                    sc.quantized,
+                    (w.wq_a.rows_from(0), w.wq_a.n, sc.q_low),
+                    (w.wkv.rows_from(0), w.wkv.n, sc.key),
+                    s.hidden,
+                    rows,
+                    stream,
+                )?,
+            },
         }
         self.at(position + rows - 1)?;
         let turn = Turn {
@@ -129,8 +179,7 @@ impl Block {
             freqs: self.freqs,
             rope: s.rope,
         };
-        // One row writes its key into the ring and reads the ring. More read
-        // the window unrolled, with their own keys after it.
+        // One row writes its key into the ring; more unroll the window.
         let (window, slot) = match rows {
             1 => (
                 state.window,
@@ -138,16 +187,16 @@ impl Block {
             ),
             _ => (sc.chunk_keys, sc.chunk_keys.offset(WINDOW * HEAD_DIM * 2)),
         };
-        // Of the rows whose query and key are here: every row's, or the rows
-        // this rank keeps, whose normed query and rounded key the ranks then
-        // gather.
+        // Normed query and rotated key for this rank's rows, then gather.
         let (at, kept) = own.map_or((0, rows), |own| (own.first, own.count));
         if kept > 0 {
             let turn = Turn {
                 positions: self.at(position + at)?,
                 ..turn
             };
-            ops::front(
+            let mx_out = (own.is_none() && self.l1_for(rows).is_some())
+                .then_some((sc.l3.act_q, sc.l3.act_sf));
+            ops::front_mx(
                 gpu,
                 k.cache.front,
                 sc.q_low.offset(at * s.q_rank * 2),
@@ -160,6 +209,7 @@ impl Block {
                 s.q_rank,
                 kept,
                 s.norm_eps,
+                mx_out,
                 stream,
             )?;
         }
@@ -183,7 +233,7 @@ impl Block {
             _ => Chosen::Table(DevicePtr::NULL),
         };
         if self.ratio > 0 {
-            if self.weights.compressor.is_some() {
+            if !skip_compress && self.weights.compressor.is_some() {
                 self.compress(gpu, state, position, rows, stream)?;
             }
             (compressed, chosen) =
@@ -207,6 +257,7 @@ impl Block {
                     position,
                     1,
                     true,
+                    state.swa_floor,
                     stream,
                 )?;
                 keys
@@ -237,6 +288,7 @@ impl Block {
                     position,
                     rows,
                     rows == 1,
+                    state.swa_floor,
                     stream,
                 )?;
                 keys
@@ -304,23 +356,26 @@ impl Block {
                     rows,
                     stream,
                 )?,
-                None => {
-                    let wq = w.wq_b.rows_from(part * heads * HEAD_DIM);
-                    parts::project_rows(
-                        gpu,
-                        k.parts.fp8,
-                        sc.q_low_normed,
-                        wq.data,
-                        wq.scales,
-                        q,
-                        2,
-                        heads * HEAD_DIM,
-                        rows,
-                        heads * HEAD_DIM,
-                        w.wq_b.k,
-                        stream,
-                    )?
-                }
+                None => match self.l1_for(rows) {
+                    Some(l1) => self.project_wq_b_l1(gpu, l1, part, q, rows, false, stream)?,
+                    None => {
+                        let wq = w.wq_b.rows_from(part * heads * HEAD_DIM);
+                        parts::project_rows(
+                            gpu,
+                            k.parts.fp8,
+                            sc.q_low_normed,
+                            wq.data,
+                            wq.scales,
+                            q,
+                            2,
+                            heads * HEAD_DIM,
+                            rows,
+                            heads * HEAD_DIM,
+                            w.wq_b.k,
+                            stream,
+                        )?
+                    }
+                },
             }
             // A batch's heads leave the attention in the codes wo_a reads,
             // a group of heads an operand, where the values were.
@@ -393,93 +448,34 @@ impl Block {
                         )?;
                     }
                 }
-                // The heads' output rounded to FP8 once, where it lies.
-                None => {
-                    let (quant, values) = (k.cache.fp8_quant_dequant, rows * groups * group_in);
-                    ops::fp8_quant_dequant(gpu, quant, attended, attended, values, stream)?;
-                    parts::project_groups(
-                        gpu,
-                        k.parts.fp8_groups,
-                        attended,
-                        w.wo_a.rows_from(low),
-                        o_low,
-                        rows,
-                        groups,
-                        s.o_rank,
-                        group_in,
-                        stream,
-                    )?
-                }
+                None => match self.l1_for(rows) {
+                    Some(l1) => {
+                        self.project_wo_a_l1(gpu, l1, part, attended, o_low, rows, stream)?
+                    }
+                    None => {
+                        let (quant, values) = (k.cache.fp8_quant_dequant, rows * groups * group_in);
+                        ops::fp8_quant_dequant(gpu, quant, attended, attended, values, stream)?;
+                        parts::project_groups(
+                            gpu,
+                            k.parts.fp8_groups,
+                            attended,
+                            w.wo_a.rows_from(low),
+                            o_low,
+                            rows,
+                            groups,
+                            s.o_rank,
+                            group_in,
+                            stream,
+                        )?
+                    }
+                },
             }
             profile::end(gpu, stream, "output projections", began)?;
         }
         // A few rows: each part straight on through its columns of wo_b.
-        let Some(g) = gemm else {
-            return self.output_few(gpu, rows, comm, stream);
-        };
-        // A batch's wo_b reads every group, so the ranks gather their
-        // low-rank outputs, the codes the GEMMs left, and a part computes a
-        // quarter of wo_b's rows from them all.
-        let (width, part_n) = (groups * s.o_rank, s.hidden / PARTS);
-        ensure!(
-            w.wo_b.n == s.hidden && w.wo_b.k == PARTS * width,
-            "wo_b [{}, {}]",
-            w.wo_b.n,
-            w.wo_b.k
-        );
-        let sent = Sent::new(rows, groups, s.o_rank);
-        // With the rows shared out and wo_b whole here, a rank takes the rows
-        // it keeps through every part of wo_b: it needs the other ranks'
-        // codes of those rows alone, a quarter of the gather's traffic, and
-        // its output goes nowhere.
-        let whole = g.wo_b.iter().all(Option::is_some);
-        if let Some(own) = own.filter(|own| whole && held.count == 1 && own.each * PARTS == rows)
-            && self.codes_home(comm, own, sent, rows, stream)?
-        {
-            let began = profile::begin(gpu, stream)?;
-            let mine = own.first..own.first + own.count;
-            let act = sc
-                .gemm
-                .gathered_rows(gpu, sc.o_low, sent, rows, mine, stream)?;
-            for (part, block) in g.wo_b.iter().flatten().enumerate() {
-                let out = sc.attn_out.offset((part * rows + own.first) * part_n * 2);
-                block.gemm(act, out, own.count, stream)?;
-            }
-            return profile::end(gpu, stream, "output projections", began);
+        match gemm {
+            Some(g) => self.output_wide_gemm(gpu, g, rows, comm, own, stream),
+            None => self.output_few(gpu, rows, comm, stream),
         }
-        profile::stage(gpu, stream, "gather", || {
-            let recv = sc.gather_recv;
-            parts::gather(
-                gpu, comm, held, sc.o_low, recv, sent.bytes, sent.bytes, stream,
-            )
-        })?;
-        let began = profile::begin(gpu, stream)?;
-        for part in held.range() {
-            let out = sc.attn_out.offset(part * rows * part_n * 2);
-            // Every rank's codes, a row's together.
-            let act = sc.gemm.gathered(gpu, sc.o_low, sent, rows, stream)?;
-            let block = g.wo_b[part].as_ref().context("a held part of wo_b")?;
-            block.gemm(act, out, rows, stream)?;
-        }
-        profile::end(gpu, stream, "output projections", began)?;
-        profile::stage(gpu, stream, "gather", || {
-            let (recv, bytes) = (sc.gather_recv, part_n * 2);
-            match own {
-                // Only the rank that keeps a row reads its output.
-                Some(own) => {
-                    owned::to_owners(gpu, comm, held, own, sc.attn_out, recv, rows, bytes, stream)
-                }
-                None => parts::gather(
-                    gpu,
-                    comm,
-                    held,
-                    sc.attn_out,
-                    recv,
-                    rows * bytes,
-                    rows * bytes,
-                    stream,
-                ),
-            }
-        })
     }
 }

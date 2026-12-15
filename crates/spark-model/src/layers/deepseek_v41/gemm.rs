@@ -26,8 +26,8 @@ use super::weights::{BlockWeights, Fp8Proj, Slice, row_part};
 use crate::layers::ops::{MxAct, MxW8a8, mx_lt_inner_pad, mx_lt_scale_bytes};
 use crate::weight_map::Mxfp8Weight;
 
-/// The fewest rows a batch goes through the GEMMs with.
-pub const GEMM_ROWS: usize = 64;
+/// The fewest rows a batch goes through the GEMMs with (`L3_DECODE_MAX_M + 1`).
+pub const GEMM_ROWS: usize = 17;
 
 /// Whether batches go through the GEMMs at all: `ATLAS_DSV41_NO_GEMM` keeps
 /// every batch on the row-at-a-time kernels, whose bytes do not depend on

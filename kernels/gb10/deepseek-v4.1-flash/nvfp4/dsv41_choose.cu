@@ -357,7 +357,8 @@ extern "C" __global__ void dsv41_attn_index(
     unsigned int topk,
     unsigned int position,
     unsigned int rows,
-    unsigned int ring) {
+    unsigned int ring,
+    unsigned int swa_floor) {
     atlas_pdl_enter();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * keys) return;
@@ -365,12 +366,46 @@ extern "C" __global__ void dsv41_attn_index(
     const unsigned int at = position + r;
     int entry = -1;
     if (j < DSV41_WINDOW) {
-        const unsigned int first = at + 1u > DSV41_WINDOW ? at + 1u - DSV41_WINDOW : 0u;
+        const unsigned int w_first = at + 1u > DSV41_WINDOW ? at + 1u - DSV41_WINDOW : 0u;
+        const unsigned int first = w_first > swa_floor ? w_first : swa_floor;
         if (first + j <= at)
             entry = ring ? (int)((first + j) % DSV41_WINDOW)
                          : (int)(first + j + DSV41_WINDOW - position);
     } else if (chosen) {
         entry = chosen[(size_t)r * topk + (j - DSV41_WINDOW)];
+    } else {
+        entry = (int)(j - DSV41_WINDOW);
+    }
+    idx[i] = entry;
+}
+
+// Graph-capturable form of `dsv41_attn_index`: reads `position = meta[0]` and
+// `swa_floor = meta[1]` from device memory so the launch takes no per-step scalar.
+extern "C" __global__ void dsv41_attn_index_dev(
+    const int* __restrict__ chosen,
+    int* __restrict__ idx,
+    unsigned int keys,
+    unsigned int topk,
+    const unsigned int* __restrict__ meta,
+    unsigned int rows,
+    unsigned int ring) {
+    atlas_pdl_enter();
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * keys) return;
+    const unsigned int position = meta[0];
+    const unsigned int swa_floor = meta[1];
+    const unsigned int r = (unsigned int)(i / keys), j = (unsigned int)(i % keys);
+    const unsigned int at = position + r;
+    int entry = -1;
+    if (j < DSV41_WINDOW) {
+        const unsigned int w_first = at + 1u > DSV41_WINDOW ? at + 1u - DSV41_WINDOW : 0u;
+        const unsigned int first = w_first > swa_floor ? w_first : swa_floor;
+        if (first + j <= at)
+            entry = ring ? (int)((first + j) % DSV41_WINDOW)
+                         : (int)(first + j + DSV41_WINDOW - position);
+    } else if (chosen) {
+        const unsigned int c = j - DSV41_WINDOW;
+        entry = c < topk ? chosen[(size_t)r * topk + c] : -1;
     } else {
         entry = (int)(j - DSV41_WINDOW);
     }

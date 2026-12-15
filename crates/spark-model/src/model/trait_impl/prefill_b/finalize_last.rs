@@ -196,7 +196,11 @@ impl TransformerModel {
         let logits_ptr = if let Some(ptr) = logits_in {
             ptr
         } else if logits_row == 0 {
-            self.lm_head(normed, stream)?;
+            if self.config.model_type == "deepseek_v41" {
+                self.lm_head_tp(normed, stream)?;
+            } else {
+                self.lm_head(normed, stream)?;
+            }
             self.decode_logits_ptr()
         } else {
             let v = self.config.vocab_size;

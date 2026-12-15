@@ -67,6 +67,7 @@ impl TransformerModel {
         }
 
         // ── Per-layer processing ──
+        let mut dsv41_uploaded = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let layer_type = self.config.layer_type(i);
 
@@ -201,6 +202,21 @@ impl TransformerModel {
                     moe_lora_route: self.decode_moe_route(), // route-aware: base(Skip) decodes; adapter refuses
                 };
 
+                if self.dsv41_pieces_admitted(k, &ctx)
+                    && self.dsv41_piece_run(
+                        i,
+                        hidden,
+                        k,
+                        seq,
+                        seq.seq_len,
+                        &mut dsv41_uploaded,
+                        &ctx,
+                        stream,
+                    )?
+                {
+                    continue;
+                }
+
                 layer.decode_batched(
                     hidden,
                     residual,
@@ -265,63 +281,6 @@ impl TransformerModel {
         seq.seq_len += k;
 
         Ok(results)
-    }
-
-    pub(super) fn checkpoint_ssm_states_dispatch(&self, seq: &mut SequenceState) -> Result<()> {
-        use crate::layer::SsmLayerState;
-
-        // Every verify defers its commit: the live state is its own
-        // checkpoint until the verdict commits (`ssm_pool::defer_only`).
-        if self.ssm_pool.defer_only() {
-            return Ok(());
-        }
-
-        let stream = self.gpu.default_stream();
-        let mut h_plan = Vec::with_capacity(self.ssm_pool.num_ssm_layers);
-        let mut conv_plan = Vec::with_capacity(self.ssm_pool.num_ssm_layers);
-        for (i, layer_state) in seq.layer_states.iter_mut().enumerate() {
-            if self.config.layer_type(i) == atlas_core::config::LayerType::LinearAttention {
-                let ssm = layer_state
-                    .as_any_mut()
-                    .downcast_mut::<SsmLayerState>()
-                    .ok_or_else(|| anyhow::anyhow!("Expected SsmLayerState at layer {i}"))?;
-
-                // Determine sizes from config
-                // STORAGE width of pool h regions (SSOT: ssm_pool /
-                // ssm_reserve::ssm_h_stored_bytes) — FP32 today; halves
-                // under the stage-3 f16-sized pool so these copies can
-                // never overrun a narrow slot.
-                let h_bytes = self.ssm_pool.h_stored_bytes;
-                // Mamba-2 vs GDN: SSOT is config.ssm_conv_state_bytes(). The GDN
-                // nk*kd*2+nv*vd formula is 0 on Nemotron-H (no linear_* heads),
-                // which made MTP reject a no-op copy and leave live SSM state on
-                // the rejected draft.
-                let conv_bytes = self.config.ssm_conv_state_bytes();
-
-                // Lazy alloc checkpoint buffers
-                if ssm.h_state_checkpoint.is_none() {
-                    ssm.h_state_checkpoint = Some(self.gpu.alloc(h_bytes)?);
-                }
-                if ssm.conv_state_checkpoint.is_none() {
-                    ssm.conv_state_checkpoint = Some(self.gpu.alloc(conv_bytes)?);
-                }
-
-                // D2D copy: state → checkpoint
-                h_plan.push(StateCopy {
-                    src: ssm.h_state,
-                    dst: ssm.h_state_checkpoint.unwrap(),
-                    bytes: h_bytes,
-                });
-                conv_plan.push(StateCopy {
-                    src: ssm.conv_state,
-                    dst: ssm.conv_state_checkpoint.unwrap(),
-                    bytes: conv_bytes,
-                });
-            }
-        }
-        run_ssm_state_copies(self.gpu.as_ref(), &h_plan, &conv_plan, stream)?;
-        self.gpu.synchronize(stream)?;
-        Ok(())
     }
 
     pub(super) fn rollback_ssm_states_dispatch(

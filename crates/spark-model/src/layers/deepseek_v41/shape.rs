@@ -11,6 +11,7 @@ use super::cache_recipe::{WINDOW, rope_freqs};
 use super::gemm::GemmScratch;
 use super::hc::{HcKernels, HcShape};
 use super::index::{INDEX_DIM, IndexKernels};
+use super::l3::{L3Kernels, L3Scratch};
 use super::moe::MoeKernels;
 use super::moe_gemm::{ExpertGemm, expert_gemm_rows};
 use super::moe_grouped::GroupedScratch;
@@ -115,6 +116,7 @@ pub struct BlockKernels {
     pub cache: Kernels,
     pub hc: HcKernels,
     pub index: IndexKernels,
+    pub l3: L3Kernels,
     pub moe: MoeKernels,
     pub parts: PartKernels,
     pub side: SideKernels,
@@ -127,6 +129,7 @@ impl BlockKernels {
             cache: Kernels::load(gpu)?,
             hc: HcKernels::load(gpu)?,
             index: IndexKernels::load(gpu)?,
+            l3: L3Kernels::load(gpu)?,
             moe: MoeKernels::load(gpu)?,
             parts: PartKernels::load(gpu)?,
             side: SideKernels::load(gpu)?,
@@ -177,6 +180,8 @@ pub struct Scratch {
     /// The routed experts of a large batch as grouped GEMMs, where batches
     /// are that large.
     pub(super) expert_gemm: Option<ExpertGemm>,
+    /// SM121 L1/L3 decode scratch buffers (`1 <= M <= 16`).
+    pub(super) l3: L3Scratch,
     /// `[128 + rows, 512]` BF16: the window's keys in position order and
     /// then the batch's own, when a batch is more than one row.
     pub(super) chunk_keys: DevicePtr,
@@ -196,6 +201,13 @@ pub struct Scratch {
     /// `[max_positions / 2]` u32 (`0, 2, 4, ...`): precomputed group positions
     /// for `ratio == 2` compressors so `compress_from` never needs H2D copies.
     pub(super) even_positions: DevicePtr,
+    /// `[128]` u32 per-step row positions & `[4]` u32 `[pos, swa_floor, 0, 0]`
+    /// uploaded once before graph replay so graphed kernels take no position scalar.
+    pub(super) step_positions: DevicePtr,
+    pub(super) step_meta: DevicePtr,
+    /// Packed `[keys_a_ptrs[128], keys_b_ptrs[128], row_keys[128], positions[128]]`
+    /// (`3,072` B) for 1-launch `dsv41_attn_batch_multi_tc`.
+    pub(super) multi_attn_meta: DevicePtr,
     pub(super) max_positions: usize,
     pub(super) attended: DevicePtr,
     /// What the attention keeps of one part's heads between its launches.
@@ -302,6 +314,7 @@ impl Scratch {
                 from if from > 0 && rows >= from => Some(ExpertGemm::alloc(gpu, s, rows)?),
                 _ => None,
             },
+            l3: L3Scratch::alloc(gpu, s)?,
             chunk_keys: bf16((WINDOW + rows) * HEAD_DIM)?,
             x: bf16(rows * (s.hidden))?,
             normed: bf16(rows * (s.hidden))?,
@@ -329,9 +342,17 @@ impl Scratch {
                 gpu.copy_h2d(&words, table)?;
                 table
             },
+            step_positions: f32s(128)?,
+            step_meta: f32s(4)?,
+            multi_attn_meta: gpu.alloc(128 * (8 + 8 + 4 + 4))?,
             max_positions,
             attended: bf16(rows * (s.heads / PARTS * held.count * HEAD_DIM))?,
-            attn_records: gpu.alloc(attn_records(rows, s.heads / PARTS * held.count))?,
+            // For large prefill allocations (`rows >= 2048`), `dsv41_attn_batch_tc`
+            // never uses `attn_records` (`queries >= 64`); capping at 64 frees ~1.3 GB at 32K.
+            attn_records: gpu.alloc(attn_records(
+                if rows >= 2048 { 64 } else { rows },
+                s.heads / PARTS * held.count,
+            ))?,
             o_low: bf16(rows * (s.o_groups * s.o_rank))?,
             gate_up: bf16((s.top_k + 1) * 2 * s.inter / PARTS)?,
             inner_parts: bf16(rows * (s.top_k + 1) * s.inter)?,

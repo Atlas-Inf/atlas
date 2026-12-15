@@ -5,7 +5,7 @@
 
 use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
-use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::profile;
 use crate::layers::ops::{MxAct, mx_lt_inner_pad};
@@ -59,10 +59,13 @@ pub struct Kernels {
     attn_output_few: KernelHandle,
     /// A batch's logits, schedule and output in one launch.
     attn_batch: KernelHandle,
+    /// Multi-sequence ragged-row batched attention in one launch.
+    pub attn_batch_multi: KernelHandle,
     pub rotate: KernelHandle,
     pub fp8_quant_dequant: KernelHandle,
     /// A batch's window out of the ring, and a verify's refused rows back.
     pub window_unroll: KernelHandle,
+    pub window_unroll_dev: KernelHandle,
     pub window_restore: KernelHandle,
     pub fp4_quant_dequant: KernelHandle,
 }
@@ -78,9 +81,11 @@ impl Kernels {
             attn_logits_tc: gpu.kernel("dsv41_attn_tc", "dsv41_attn_logits_tc")?,
             attn_output_few: gpu.kernel("dsv41_attn_tc", "dsv41_attn_output_tc_few")?,
             attn_batch: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_tc")?,
+            attn_batch_multi: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_multi_tc")?,
             rotate: gpu.kernel("dsv41_cache", "dsv41_rotate")?,
             fp8_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp8_quant_dequant")?,
             window_unroll: gpu.kernel("dsv41_cache", "dsv41_window_unroll")?,
+            window_unroll_dev: gpu.kernel("dsv41_cache", "dsv41_window_unroll_dev")?,
             window_restore: gpu.kernel("dsv41_cache", "dsv41_window_restore")?,
             fp4_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp4_quant_dequant")?,
         })
@@ -96,14 +101,6 @@ pub struct Turn {
     pub rope: usize,
 }
 
-/// What each of `rows` tokens' attention does between its first two
-/// projections and its heads, in one launch (`dsv41_front.cu`): `q_normed`
-/// (`[rows, q_rank]` BF16) = the FP8 form of the norm of `q_low` under
-/// `q_weight`, which is what the heads' projection reads, and `slot`
-/// (`[rows, 512]` BF16) = the FP8 form of the norm of `key` under
-/// `key_weight` turned to the token's position (`turn.positions`, a row a
-/// token). The bytes of [`rotate`], [`fp8_quant_dequant`] and the RMS norm
-/// launched one at a time.
 #[allow(clippy::too_many_arguments)]
 pub fn front(
     gpu: &dyn GpuBackend,
@@ -120,11 +117,62 @@ pub fn front(
     eps: f32,
     stream: u64,
 ) -> Result<()> {
+    front_mx(
+        gpu, kernel, q_low, q_weight, q_normed, key, key_weight, slot, turn, q_rank, rows, eps,
+        None, stream,
+    )
+}
+
+/// [`front`] with optional fused MXFP8 E4M3+E8M0 output for `q_normed`.
+#[allow(clippy::too_many_arguments)]
+pub fn front_mx(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q_low: DevicePtr,
+    q_weight: DevicePtr,
+    q_normed: DevicePtr,
+    key: DevicePtr,
+    key_weight: DevicePtr,
+    slot: DevicePtr,
+    turn: Turn,
+    q_rank: usize,
+    rows: usize,
+    eps: f32,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    stream: u64,
+) -> Result<()> {
+    front_mx_ring(
+        gpu, kernel, q_low, q_weight, q_normed, key, key_weight, slot, turn, q_rank, rows, eps,
+        mx_out, 0, stream,
+    )
+}
+
+/// [`front_mx`] with optional ring addressing (`window_ring = 128` writes row `t`
+/// directly to `slot[(position[t] % 128) * 512]` for graph capture).
+#[allow(clippy::too_many_arguments)]
+pub fn front_mx_ring(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q_low: DevicePtr,
+    q_weight: DevicePtr,
+    q_normed: DevicePtr,
+    key: DevicePtr,
+    key_weight: DevicePtr,
+    slot: DevicePtr,
+    turn: Turn,
+    q_rank: usize,
+    rows: usize,
+    eps: f32,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    window_ring: usize,
+    stream: u64,
+) -> Result<()> {
     ensure!(
         q_rank.is_multiple_of(64) && q_rank <= 2048 && turn.rope <= HEAD_DIM,
         "dsv41_attn_front: q_rank {q_rank}, rope {}",
         turn.rope
     );
+    let (q_codes, q_scales) = mx_out.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
     KernelLaunch::new(gpu, kernel)
         .grid([rows as u32, 1, 1])
         .block([1024, 1, 1])
@@ -139,6 +187,9 @@ pub fn front(
         .arg_u32(q_rank as u32)
         .arg_u32(turn.rope as u32)
         .arg_f32(eps)
+        .arg_ptr(q_codes)
+        .arg_ptr(q_scales)
+        .arg_u32(window_ring as u32)
         .launch(stream)
 }
 
@@ -382,102 +433,9 @@ pub fn sparse_attn(
     profile::end(gpu, stream, "attention: output", began)
 }
 
-/// Rotate the last `rope` values of every vector of `x` (`[rows, vectors,
-/// dim]` BF16) to its row's position (`positions`, `[rows]` u32), in place.
-/// `freqs` is `[rope / 2]` FP32, radians per position. `inverse` undoes it.
-#[allow(clippy::too_many_arguments)]
-pub fn rotate(
-    gpu: &dyn GpuBackend,
-    kernel: KernelHandle,
-    x: DevicePtr,
-    positions: DevicePtr,
-    freqs: DevicePtr,
-    rows: usize,
-    vectors: usize,
-    dim: usize,
-    rope: usize,
-    inverse: bool,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        rope <= dim && rope.is_multiple_of(2),
-        "dsv41_rotate: rope {rope} of {dim}"
-    );
-    let pairs = (rows * vectors * rope / 2) as u32;
-    KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(pairs, THREADS), 1, 1])
-        .block([THREADS, 1, 1])
-        .arg_ptr(x)
-        .arg_ptr(positions)
-        .arg_ptr(freqs)
-        .arg_u32(rows as u32)
-        .arg_u32(vectors as u32)
-        .arg_u32(dim as u32)
-        .arg_u32(rope as u32)
-        .arg_u32(u32::from(inverse))
-        .launch(stream)
-}
-
-/// FP8 under a power-of-two scale per 32 values, as BF16: `values` BF16
-/// values of `src` into `dst`, which may be `src`.
-pub fn fp8_quant_dequant(
-    gpu: &dyn GpuBackend,
-    kernel: KernelHandle,
-    src: DevicePtr,
-    dst: DevicePtr,
-    values: usize,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        values.is_multiple_of(32),
-        "dsv41_fp8_quant_dequant: {values} values"
-    );
-    let blocks = (values / 32) as u32;
-    // A thread two values.
-    KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(blocks * 16, THREADS), 1, 1])
-        .block([THREADS, 1, 1])
-        .arg_ptr(src)
-        .arg_ptr(dst)
-        .arg_u32(blocks)
-        .launch(stream)
-}
-
-/// The scale an FP4 group is quantized under.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fp4Scale {
-    /// A power of two per 32 values: index keys.
-    PowerOfTwoPer32,
-    /// An E4M3 value per 16 values: compressed keys.
-    E4m3Per16,
-}
-
-/// FP4 under `scale`, back as BF16, over `values` BF16 values of `x` in place.
-pub fn fp4_quant_dequant(
-    gpu: &dyn GpuBackend,
-    kernel: KernelHandle,
-    x: DevicePtr,
-    values: usize,
-    scale: Fp4Scale,
-    stream: u64,
-) -> Result<()> {
-    let width = match scale {
-        Fp4Scale::PowerOfTwoPer32 => 32,
-        Fp4Scale::E4m3Per16 => 16,
-    };
-    ensure!(
-        values.is_multiple_of(width),
-        "dsv41_fp4_quant_dequant: {values} values"
-    );
-    let groups = (values / width) as u32;
-    KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(groups, THREADS), 1, 1])
-        .block([THREADS, 1, 1])
-        .arg_ptr(x)
-        .arg_u32(groups)
-        .arg_u32(u32::from(scale == Fp4Scale::E4m3Per16))
-        .launch(stream)
-}
+#[path = "ops_quant.rs"]
+mod quant;
+pub use quant::{Fp4Scale, fp4_quant_dequant, fp8_quant_dequant, rotate};
 
 #[cfg(test)]
 #[path = "ops_test_gpu.rs"]

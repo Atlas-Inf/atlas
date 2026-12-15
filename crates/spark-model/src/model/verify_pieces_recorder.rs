@@ -40,6 +40,12 @@ impl CommBackend for Recorder<'_> {
         if !self.inner.supports_gather_async(bytes) {
             return Ok(false);
         }
+        if self.capture_collectives
+            && stream == self.stream
+            && self.inner.gather_async(base, stride, bytes, stream)?
+        {
+            return Ok(true);
+        }
         let op = CommOp::GatherAsync {
             base,
             stride,

@@ -14,11 +14,14 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::head_bound::row_bounds;
+use super::l3::{self, L3Kernels};
 use super::parts::{self, Held, PARTS, PartKernels};
+use super::weights::Slice;
 use crate::weight_map::Mxfp8Weight;
 
-/// Rows a pick takes: the FP8 projection's tile, and more than a verify's.
-pub const ROWS: usize = 8;
+/// Rows a pick takes: covers decode, DSpark verify, 127-draft copy spec, and
+/// batched C=16 multi-sequence verify.
+pub const ROWS: usize = 128;
 /// Blocks that add a row's kept tokens, four tokens each at a time: one or
 /// two tokens are kept of most rows, and of a flat row the whole part, which
 /// this many blocks a row read about as fast as the head is read whole.
@@ -34,6 +37,7 @@ const LOAD_ROWS: usize = 2048;
 #[derive(Clone, Copy)]
 struct HeadKernels {
     coarse: KernelHandle,
+    coarse_l1: KernelHandle,
     low: KernelHandle,
     keep: KernelHandle,
     exact: KernelHandle,
@@ -46,9 +50,10 @@ pub struct HeadPick {
     /// Tokens of a part, and the width of a hidden row.
     n: usize,
     hidden: usize,
-    /// The head's rows of the parts held, BF16, and their FP8 copy.
+    /// The head's rows of the parts held, BF16, and their FP8 copy (row-major + L1 tiled).
     head: DevicePtr,
     copy: Mxfp8Weight,
+    copy_l1: Option<Slice>,
     /// `[held, n]` FP32: a token's bound.
     bound: DevicePtr,
     /// `[held, ROWS, n]`: a row's coarse logits (FP32) and kept tokens.
@@ -102,9 +107,23 @@ impl HeadPick {
         let bytes: Vec<u8> = bounds.iter().flat_map(|b| b.to_le_bytes()).collect();
         gpu.copy_h2d(&bytes, bound)?;
         let of = |name: &str| gpu.kernel("dsv41_head", name);
+        let l3_k = L3Kernels::load(gpu)?;
+        let stream = gpu.default_stream();
+        let copy_l1 = if l3::enabled() && n.is_multiple_of(8) && hidden.is_multiple_of(64) {
+            let src = Slice {
+                data: copy.data,
+                scales: copy.scales,
+            };
+            let tiled = l3::alloc_l1_fp8(gpu, &l3_k, src, rows, hidden, stream)?;
+            gpu.synchronize(stream)?;
+            Some(tiled)
+        } else {
+            None
+        };
         Ok(Self {
             kernels: HeadKernels {
                 coarse: PartKernels::load(gpu)?.fp8_f32_staged,
+                coarse_l1: l3_k.fp8_gemv_bf16_l1,
                 low: of("dsv41_head_low")?,
                 keep: of("dsv41_head_keep")?,
                 exact: of("dsv41_head_exact")?,
@@ -115,6 +134,7 @@ impl HeadPick {
             hidden,
             head,
             copy,
+            copy_l1,
             bound,
             coarse: gpu.alloc(held.count * ROWS * n * 4)?,
             list: gpu.alloc(held.count * ROWS * n * 4)?,
@@ -154,36 +174,58 @@ impl HeadPick {
                 self.count.offset(i * ROWS * 4),
             )
         };
+        let low_bytes = rows * 8;
+        let found_bytes = rows * BLOCKS * 8;
         for (i, part) in self.held.range().enumerate() {
             let (coarse, bound, _, count) = own(i);
             let at = i * n * hidden;
-            parts::project_rows(
-                gpu,
-                k.coarse,
-                x,
-                self.copy.data.offset(at),
-                self.copy.scales.offset(at / 32),
-                coarse,
-                4,
-                n,
-                rows,
-                n,
-                hidden,
-                stream,
-            )?;
+            if let Some(l1) = self.copy_l1 {
+                for start in (0..rows).step_by(l3::L3_DECODE_MAX_M) {
+                    let m = (rows - start).min(l3::L3_DECODE_MAX_M);
+                    KernelLaunch::new(gpu, k.coarse_l1)
+                        .grid([(n / 8) as u32, 1, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(x.offset(start * hidden * 2))
+                        .arg_ptr(l1.data.offset(at))
+                        .arg_ptr(l1.scales.offset(at / 32))
+                        .arg_ptr(coarse.offset(start * n * 4))
+                        .arg_u32(m as u32)
+                        .arg_u32(n32)
+                        .arg_u32(hidden32)
+                        .arg_u32(n32)
+                        .launch(stream)?;
+                }
+            } else {
+                parts::project_rows(
+                    gpu,
+                    k.coarse,
+                    x,
+                    self.copy.data.offset(at),
+                    self.copy.scales.offset(at / 32),
+                    coarse,
+                    4,
+                    n,
+                    rows,
+                    n,
+                    hidden,
+                    stream,
+                )?;
+            }
             KernelLaunch::new(gpu, k.low)
                 .grid([rows32, 1, 1])
                 .block([SCAN, 1, 1])
                 .arg_ptr(x)
                 .arg_ptr(coarse)
                 .arg_ptr(bound)
-                .arg_ptr(self.low.offset(part * LOW))
+                .arg_ptr(self.low.offset(part * low_bytes))
                 .arg_ptr(count)
                 .arg_u32(n32)
                 .arg_u32(hidden32)
                 .launch(stream)?;
         }
-        parts::gather(gpu, comm, self.held, self.low, self.recv, LOW, LOW, stream)?;
+        parts::gather(
+            gpu, comm, self.held, self.low, self.recv, low_bytes, low_bytes, stream,
+        )?;
         for (i, part) in self.held.range().enumerate() {
             let (coarse, bound, list, count) = own(i);
             KernelLaunch::new(gpu, k.keep)
@@ -196,7 +238,7 @@ impl HeadPick {
                 .arg_ptr(count)
                 .arg_u32(n32)
                 .arg_u32(PARTS as u32)
-                .arg_u32(ROWS as u32)
+                .arg_u32(rows32)
                 .launch(stream)?;
             KernelLaunch::new(gpu, k.exact)
                 .grid([BLOCKS as u32, rows32, 1])
@@ -205,25 +247,32 @@ impl HeadPick {
                 .arg_ptr(self.head.offset(i * n * hidden * 2))
                 .arg_ptr(list)
                 .arg_ptr(count)
-                .arg_ptr(self.found.offset(part * FOUND))
+                .arg_ptr(self.found.offset(part * found_bytes))
                 .arg_u32(n32)
                 .arg_u32(hidden32)
                 .arg_u32((part * n) as u32)
                 .launch(stream)?;
         }
         parts::gather(
-            gpu, comm, self.held, self.found, self.recv, FOUND, FOUND, stream,
+            gpu,
+            comm,
+            self.held,
+            self.found,
+            self.recv,
+            found_bytes,
+            found_bytes,
+            stream,
         )?;
         KernelLaunch::new(gpu, k.pick)
             .grid([1, 1, 1])
-            .block([ROWS as u32, 1, 1])
+            .block([rows32, 1, 1])
             .arg_ptr(self.found)
             .arg_ptr(self.picked)
             .arg_ptr(mark.map_or(DevicePtr::NULL, |m| m.logits))
             .arg_u32(rows32)
             .arg_u32(BLOCKS as u32)
             .arg_u32(PARTS as u32)
-            .arg_u32(ROWS as u32)
+            .arg_u32(rows32)
             .arg_u32(mark.map_or(0, |m| m.vocab as u32))
             .arg_u32(mark.map_or(0, |m| m.step))
             .launch(stream)?;

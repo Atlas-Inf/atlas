@@ -24,6 +24,7 @@ pub struct IndexKernels {
     pub choose: KernelHandle,
     pub candidates: KernelHandle,
     pub attn_index: KernelHandle,
+    pub attn_index_dev: KernelHandle,
 }
 
 impl IndexKernels {
@@ -34,6 +35,7 @@ impl IndexKernels {
             choose: gpu.kernel("dsv41_choose", "dsv41_index_choose")?,
             candidates: gpu.kernel("dsv41_choose", "dsv41_index_candidates")?,
             attn_index: gpu.kernel("dsv41_choose", "dsv41_attn_index")?,
+            attn_index_dev: gpu.kernel("dsv41_choose", "dsv41_attn_index_dev")?,
         })
     }
 }
@@ -287,6 +289,7 @@ pub fn attn_index(
     position: usize,
     rows: usize,
     ring: bool,
+    swa_floor: usize,
     stream: u64,
 ) -> Result<()> {
     ensure!(
@@ -301,6 +304,38 @@ pub fn attn_index(
         .arg_u32(keys as u32)
         .arg_u32(topk as u32)
         .arg_u32(position as u32)
+        .arg_u32(rows as u32)
+        .arg_u32(u32::from(ring))
+        .arg_u32(swa_floor as u32)
+        .launch(stream)
+}
+
+/// Graph-capturable [`attn_index`]: reads `[position, swa_floor]` from device `meta`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_index_dev(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    chosen: DevicePtr,
+    idx: DevicePtr,
+    keys: usize,
+    topk: usize,
+    meta: DevicePtr,
+    rows: usize,
+    ring: bool,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        !ring || rows == 1,
+        "dsv41_attn_index_dev: {rows} rows on a ring"
+    );
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil((rows * keys) as u32, THREADS), 1, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(chosen)
+        .arg_ptr(idx)
+        .arg_u32(keys as u32)
+        .arg_u32(topk as u32)
+        .arg_ptr(meta)
         .arg_u32(rows as u32)
         .arg_u32(u32::from(ring))
         .launch(stream)

@@ -8,6 +8,7 @@ use spark_runtime::fast_weights::{SliceAxis, with_deferred_slice};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::WeightStore;
 
+use super::l3::{self, L3Kernels};
 use super::parts::{self, PARTS, PartKernels};
 use super::shape::Shape;
 use super::weights::ExpertSlab;
@@ -65,10 +66,12 @@ fn expert_part(
 }
 
 /// Part `part` of every routed expert of the block named `layer`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expert_slab(
     store: &WeightStore,
     gpu: &dyn GpuBackend,
     kernels: &PartKernels,
+    l3_kernels: &L3Kernels,
     shape: &Shape,
     layer: &str,
     part: usize,
@@ -79,14 +82,20 @@ pub(super) fn expert_slab(
         inter.is_multiple_of(PARTS * 32) && hidden.is_multiple_of(32),
         "deepseek_v41: experts [{inter}, {hidden}] do not split in {PARTS} parts"
     );
-    // A part of w1 or w3 is inter / 4 rows of hidden values; a part of w2 is
-    // hidden rows of inter / 4 columns (matching w1/w3's local slice, so MoE
-    // never gathers intermediate hidden activations across ranks). Both are
-    // the exact same number of bytes.
+    let inter_part = inter / PARTS;
+    let use_l3 = l3::enabled() && inter_part.is_multiple_of(64) && hidden.is_multiple_of(64);
+    let data_bytes = inter_part * hidden / 2;
+    let scale_bytes = inter_part * hidden / 32;
     let slab = ExpertSlab {
-        base: gpu.alloc(shape.experts * 3 * (inter / PARTS) * (hidden / 2 + hidden / 32))?,
-        data: inter / PARTS * hidden / 2,
-        scales: inter / PARTS * hidden / 32,
+        base: gpu.alloc(shape.experts * 3 * (data_bytes + scale_bytes))?,
+        data: data_bytes,
+        scales: scale_bytes,
+        l3: use_l3,
+    };
+    let staging = if use_l3 {
+        Some((gpu.alloc(data_bytes)?, gpu.alloc(scale_bytes)?))
+    } else {
+        None
     };
     for expert in 0..shape.experts {
         let prefix = format!("{layer}.ffn.experts.{expert}");
@@ -96,9 +105,10 @@ pub(super) fn expert_slab(
             (2, "w2", hidden, inter, SliceAxis::Cols),
         ] {
             let slice = slab.slice(expert, projection);
+            let (dst_d, dst_s) = staging.unwrap_or((slice.data, slice.scales));
             for (tensor, row_bytes, dst) in [
-                ("weight", columns / 2, slice.data),
-                ("scale", columns / 32, slice.scales),
+                ("weight", columns / 2, dst_d),
+                ("scale", columns / 32, dst_s),
             ] {
                 expert_part(
                     store,
@@ -114,9 +124,31 @@ pub(super) fn expert_slab(
                 )
                 .with_context(|| format!("{prefix}.{name}.{tensor}"))?;
             }
+            if staging.is_some() {
+                let (nr, nc) = if projection < 2 {
+                    (inter_part, hidden)
+                } else {
+                    (hidden, inter_part)
+                };
+                l3::tile_fp4(
+                    gpu,
+                    l3_kernels,
+                    dst_d,
+                    dst_s,
+                    slice.data,
+                    slice.scales,
+                    nr,
+                    nc,
+                    stream,
+                )?;
+            }
         }
     }
     gpu.synchronize(stream)?;
+    if let Some((tmp_d, tmp_s)) = staging {
+        gpu.free(tmp_d)?;
+        gpu.free(tmp_s)?;
+    }
     Ok(slab)
 }
 

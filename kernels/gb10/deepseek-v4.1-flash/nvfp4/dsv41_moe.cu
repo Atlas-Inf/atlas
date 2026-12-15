@@ -172,6 +172,87 @@ extern "C" __global__ void __launch_bounds__(DSV41_MOE_THREADS) dsv41_moe_scores
     }
 }
 
+// Tensor-core single-read router gate scores for T <= 16 tokens:
+// score[t, e] = sqrt(softplus(x[t] . gate[e])).
+// Each CTA computes 4 experts (96 CTAs -> 2 full waves across GB10's 48 SMs
+// for 384 experts), reading `gate` ONCE across all T <= 16 tokens via 16-byte
+// loads with 2-ahead prefetch and BF16 m16n8k16 MMA.
+// Grid (experts / 4, 1, 1), block 256. Requires experts % 4 == 0, H % 64 == 0, 1 <= T <= 16.
+extern "C" __global__ void __launch_bounds__(256) dsv41_moe_scores_tc(
+    const __nv_bfloat16* __restrict__ x,
+    const unsigned char* __restrict__ gate_bytes,
+    float* __restrict__ score,
+    unsigned int H,
+    unsigned int experts,
+    unsigned int T) {
+    atlas_pdl_enter();
+    const __nv_bfloat16* gate = reinterpret_cast<const __nv_bfloat16*>(gate_bytes);
+    const unsigned int e0 = blockIdx.x * 4u;
+    if (e0 >= experts) return;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int g = lane >> 2, c = lane & 3u;
+    const unsigned int e_local = g & 3u;
+    const __nv_bfloat16* w_row =
+        (g < 4u && e0 + e_local < experts) ? gate + (size_t)(e0 + e_local) * H : nullptr;
+    const __nv_bfloat16* x_lo = (g < T) ? x + (size_t)g * H : nullptr;
+    const __nv_bfloat16* x_hi = (g + 8u < T) ? x + (size_t)(g + 8u) * H : nullptr;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    const unsigned int step = 8u * 64u;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const unsigned int k0 = warp * 64u + c * 8u;
+    if (k0 < H) {
+        uint4 w0_0 = w_row ? __ldg((const uint4*)(w_row + k0)) : zero;
+        uint4 w1_0 = w_row ? __ldg((const uint4*)(w_row + k0 + 32u)) : zero;
+        uint4 w0_1 = (w_row && k0 + step < H) ? __ldg((const uint4*)(w_row + k0 + step)) : zero;
+        uint4 w1_1 = (w_row && k0 + step < H) ? __ldg((const uint4*)(w_row + k0 + step + 32u)) : zero;
+        for (unsigned int k = k0; k < H; k += step) {
+            uint4 w0_2 =
+                (w_row && k + 2u * step < H) ? __ldg((const uint4*)(w_row + k + 2u * step)) : zero;
+            uint4 w1_2 = (w_row && k + 2u * step < H)
+                ? __ldg((const uint4*)(w_row + k + 2u * step + 32u))
+                : zero;
+            const uint4 a0_lo = x_lo ? __ldg((const uint4*)(x_lo + k)) : zero;
+            const uint4 a1_lo = x_lo ? __ldg((const uint4*)(x_lo + k + 32u)) : zero;
+            const uint4 a0_hi = x_hi ? __ldg((const uint4*)(x_hi + k)) : zero;
+            const uint4 a1_hi = x_hi ? __ldg((const uint4*)(x_hi + k + 32u)) : zero;
+            const unsigned int ww[8] = {w0_0.x, w0_0.y, w0_0.z, w0_0.w,
+                                        w1_0.x, w1_0.y, w1_0.z, w1_0.w};
+            const unsigned int xl[8] = {a0_lo.x, a0_lo.y, a0_lo.z, a0_lo.w,
+                                        a1_lo.x, a1_lo.y, a1_lo.z, a1_lo.w};
+            const unsigned int xh[8] = {a0_hi.x, a0_hi.y, a0_hi.z, a0_hi.w,
+                                        a1_hi.x, a1_hi.y, a1_hi.z, a1_hi.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                    : "r"(xl[2 * j]), "r"(xh[2 * j]), "r"(xl[2 * j + 1]), "r"(xh[2 * j + 1]),
+                      "r"(ww[2 * j]), "r"(ww[2 * j + 1]));
+            }
+            w0_0 = w0_1; w1_0 = w1_1;
+            w0_1 = w0_2; w1_1 = w1_2;
+        }
+    }
+    __shared__ float red[8][32][4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) red[warp][lane][q] = acc[q];
+    __syncthreads();
+    if (warp != 0u) return;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const unsigned int t = (q < 2) ? g : (g + 8u);
+        const unsigned int e_off = 2u * c + (unsigned int)(q & 1);
+        if (t < T && e_off < 4u && e0 + e_off < experts) {
+            float logit = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) logit += red[w][lane][q];
+            score[(size_t)t * experts + e0 + e_off] =
+                sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
+        }
+    }
+}
+
 // score[i] = sqrt(softplus(score[i])), in place: a batch's scores from the
 // logits a GEMM left (x . gate^T in FP32), as `dsv41_moe_scores` leaves them.
 extern "C" __global__ void dsv41_moe_soften(float* __restrict__ score, unsigned int count) {
@@ -201,22 +282,56 @@ extern "C" __global__ void __launch_bounds__(DSV41_MAX_EXPERTS) dsv41_moe_pick(
     unsigned int by_expert) {
     atlas_pdl_enter();
     const unsigned int t = blockIdx.x, tid = threadIdx.x;
-    __shared__ float value[DSV41_MAX_EXPERTS];
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
+    __shared__ float warp_v[16];
+    __shared__ unsigned int warp_i[16];
     __shared__ unsigned int pick[DSV41_MAX_TOPK];
     const float* s = score + (size_t)t * experts;
     const bool use_vl = (bias_vl != nullptr && token_ids != nullptr && image_token_id != 0u
                          && token_ids[t] == image_token_id);
     const float* b = use_vl ? bias_vl : bias;
-    if (tid < experts) value[tid] = s[tid] + b[tid];
-    __syncthreads();
-    if (tid < experts) {
-        const float mine = value[tid];
-        unsigned int ahead = 0;
-        for (unsigned int j = 0; j < experts; ++j)
-            ahead += (value[j] > mine) || (value[j] == mine && j < tid);
-        if (ahead < top_k) pick[ahead] = tid;
+    float mine = (tid < experts) ? (s[tid] + b[tid]) : -INFINITY;
+    unsigned int my_id = (tid < experts) ? tid : DSV41_NO_TOKEN;
+
+    // Fast O(top_k) warp-shuffled block-max selection (exact same tie-break:
+    // larger score+bias wins, lower expert id wins ties).
+    for (unsigned int k = 0; k < top_k; ++k) {
+        float bv = mine;
+        unsigned int bi = my_id;
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const unsigned int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (dsv41_candidate_before(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            warp_v[warp] = bv;
+            warp_i[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float gv = (lane < 16u) ? warp_v[lane] : -INFINITY;
+            unsigned int gi = (lane < 16u) ? warp_i[lane] : DSV41_NO_TOKEN;
+            #pragma unroll
+            for (unsigned int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, gv, o);
+                const unsigned int oi = __shfl_xor_sync(0xffffffffu, gi, o);
+                if (dsv41_candidate_before(ov, oi, gv, gi)) {
+                    gv = ov;
+                    gi = oi;
+                }
+            }
+            if (lane == 0u) pick[k] = gi;
+        }
+        __syncthreads();
+        if (my_id == pick[k]) {
+            mine = -INFINITY;
+            my_id = DSV41_NO_TOKEN;
+        }
     }
-    __syncthreads();
     if (tid != 0) return;
     float sum = 0.0f;
     for (unsigned int k = 0; k < top_k; ++k) sum += s[pick[k]];

@@ -263,6 +263,7 @@ fn zero_copy_gpu_attn_index_matches_window_positions() -> Result<()> {
             start_pos,
             rows,
             ring,
+            0,
             stream,
         )?;
         gpu.synchronize(stream)?;

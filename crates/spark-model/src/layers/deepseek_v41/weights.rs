@@ -17,10 +17,12 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::hc::HcSite;
+use super::l3::L3Kernels;
 use super::parts::{Held, PARTS, PartKernels};
 use super::shape::Shape;
 use super::weights_columns::{fp8_columns, free_columns};
 use super::weights_experts::{expert_slab, release_experts};
+use super::weights_l1::BlockL1;
 use crate::weight_map::{Mxfp8Weight, fp8_block_scales_to_rows};
 
 /// An FP8 projection `[n, k]`.
@@ -61,6 +63,8 @@ pub struct ExpertSlab {
     /// Bytes of one projection's part, and of its scales.
     pub(super) data: usize,
     pub(super) scales: usize,
+    /// Whether data and scales are stored in SM121 L3 tiled (`16×64`) layout.
+    pub l3: bool,
 }
 
 impl ExpertSlab {
@@ -174,6 +178,8 @@ pub struct BlockWeights {
     pub compressor: Option<CompressorWeights>,
     pub indexer: Option<IndexerWeights>,
     pub moe: MoeWeights,
+    /// SM121 L1-tiled FP8 decode weights (`None` when `ATLAS_DSV41_NO_L3=1`).
+    pub l1: Option<BlockL1>,
 }
 
 pub(super) fn tensor(store: &WeightStore, name: &str, dtype: WeightDtype) -> Result<DevicePtr> {
@@ -286,6 +292,9 @@ impl BlockWeights {
         for slab in self.moe.experts.iter().flatten() {
             gpu.free(slab.base)?;
         }
+        if let Some(l1) = &self.l1 {
+            l1.free(gpu)?;
+        }
         Ok(())
     }
 
@@ -389,6 +398,7 @@ impl BlockWeights {
                 },
             }),
         };
+        let l3_kernels = L3Kernels::load(gpu)?;
         let moe = MoeWeights {
             norm: bf16("ffn_norm.weight")?,
             gate: bf16("ffn.gate.weight")?,
@@ -405,7 +415,14 @@ impl BlockWeights {
                 let mut slabs = [None; PARTS];
                 for part in held.range().filter(|_| experts) {
                     slabs[part] = Some(expert_slab(
-                        store, gpu, kernels, shape, layer, part, stream,
+                        store,
+                        gpu,
+                        kernels,
+                        &l3_kernels,
+                        shape,
+                        layer,
+                        part,
+                        stream,
                     )?);
                 }
                 // The slabs hold this rank's part of every expert, and
@@ -425,6 +442,16 @@ impl BlockWeights {
                 cols
             },
         };
+        let l1 = BlockL1::build(
+            gpu,
+            &l3_kernels,
+            shape,
+            held,
+            &attn,
+            indexer.as_ref(),
+            &moe,
+            stream,
+        )?;
         Ok(Self {
             hc_attn: hc_site(store, layer, "attn")?,
             hc_ffn: hc_site(store, layer, "ffn")?,
@@ -432,6 +459,7 @@ impl BlockWeights {
             compressor,
             indexer,
             moe,
+            l1,
         })
     }
 }

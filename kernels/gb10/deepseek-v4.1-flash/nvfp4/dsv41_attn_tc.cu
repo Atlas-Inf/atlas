@@ -414,40 +414,62 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     for (int tile = 0; tile < 8; ++tile) acc[tile][0] = acc[tile][1] = acc[tile][2] = acc[tile][3] = 0.0f;
 
     for (unsigned int step = 0; step < steps; ++step) {
+        // Early-skip empty steps (all 64 keys invalid -> -INF logits, 0 weights).
+        const unsigned int at_key = step * DSV41_KEYS_PER_STEP;
+        if (!__syncthreads_or(t < DSV41_KEYS_PER_STEP && at_key + t < k && ids[at_key + t] >= 0)) {
+            continue;
+        }
         // The step's logits: a pair of warps 16 keys, a warp eight heads.
         {
             const unsigned int base = (warp / 2u) * 16u, set = warp & 1u;
             const unsigned int j[2] = {base + g, base + g + 8u};
-            const unsigned int at_key = step * DSV41_KEYS_PER_STEP;
             const __nv_bfloat16* key[2] = {
                 dsv41_tc_key(keys_a, keys_b, ids, at_key + j[0], k, split),
                 dsv41_tc_key(keys_a, keys_b, ids, at_key + j[1], k, split)};
             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll 2
-            for (unsigned int chunk = 0; chunk < DSV41_DIM / 64; ++chunk) {
-                const unsigned int at = chunk * 64u + 16u * c;
+            if (__any_sync(0xffffffffu, key[0] != nullptr || key[1] != nullptr)) {
                 uint4 w[2][2];
                 #pragma unroll
                 for (int which = 0; which < 2; ++which) {
                     w[which][0] = zero;
                     w[which][1] = zero;
                     if (key[which]) {
-                        const uint4* kp = (const uint4*)(key[which] + at);
+                        const uint4* kp = (const uint4*)(key[which] + 16u * c);
                         w[which][0] = kp[0];
                         w[which][1] = kp[1];
                     }
                 }
-                const unsigned int w0[8] = {w[0][0].x, w[0][0].y, w[0][0].z, w[0][0].w,
-                                            w[0][1].x, w[0][1].y, w[0][1].z, w[0][1].w};
-                const unsigned int w1[8] = {w[1][0].x, w[1][0].y, w[1][0].z, w[1][0].w,
-                                            w[1][1].x, w[1][1].y, w[1][1].z, w[1][1].w};
-                const uint4* col = qs + (size_t)(set * 8 + g) * (DSV41_DIM / 8) + at / 8;
-                const uint4 lo = col[0], hi = col[1];
-                const unsigned int xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    const unsigned int a[4] = {w0[2 * s], w1[2 * s], w0[2 * s + 1], w1[2 * s + 1]};
-                    dsv41_tc_mma(sum, a, xw[2 * s], xw[2 * s + 1]);
+                #pragma unroll 2
+                for (unsigned int chunk = 0; chunk < DSV41_DIM / 64; ++chunk) {
+                    uint4 wn[2][2];
+                    if (chunk + 1u < DSV41_DIM / 64) {
+                        const unsigned int nat = (chunk + 1u) * 64u + 16u * c;
+                        #pragma unroll
+                        for (int which = 0; which < 2; ++which) {
+                            wn[which][0] = zero;
+                            wn[which][1] = zero;
+                            if (key[which]) {
+                                const uint4* kp = (const uint4*)(key[which] + nat);
+                                wn[which][0] = kp[0];
+                                wn[which][1] = kp[1];
+                            }
+                        }
+                    }
+                    const unsigned int at = chunk * 64u + 16u * c;
+                    const unsigned int w0[8] = {w[0][0].x, w[0][0].y, w[0][0].z, w[0][0].w,
+                                                w[0][1].x, w[0][1].y, w[0][1].z, w[0][1].w};
+                    const unsigned int w1[8] = {w[1][0].x, w[1][0].y, w[1][0].z, w[1][0].w,
+                                                w[1][1].x, w[1][1].y, w[1][1].z, w[1][1].w};
+                    const uint4* col = qs + (size_t)(set * 8 + g) * (DSV41_DIM / 8) + at / 8;
+                    const uint4 lo = col[0], hi = col[1];
+                    const unsigned int xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const unsigned int a[4] = {w0[2 * s], w1[2 * s], w0[2 * s + 1], w1[2 * s + 1]};
+                        dsv41_tc_mma(sum, a, xw[2 * s], xw[2 * s + 1]);
+                    }
+                    w[0][0] = wn[0][0]; w[0][1] = wn[0][1];
+                    w[1][0] = wn[1][0]; w[1][1] = wn[1][1];
                 }
             }
             // The lane's sums: its two keys, by heads 2c and 2c + 1 of the set.
@@ -512,13 +534,15 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
                 const __nv_bfloat16* row = dsv41_tc_key(
                     keys_a, keys_b, ids, step * DSV41_KEYS_PER_STEP + chunk * 16u + (lane >> 1), k,
                     split);
+                const unsigned int of = lane >> 1, part = (lane & 1u) * 8u;
+                const __nv_bfloat16* base_ptr = (row ? row : any) + warp * 64u + part;
+                uint4 cur = *(const uint4*)base_ptr;
                 #pragma unroll
                 for (unsigned int quarter = 0; quarter < 4u; ++quarter) {
-                    {
-                        const unsigned int of = lane >> 1, part = (lane & 1u) * 8u;
-                        const uint4* from =
-                            (const uint4*)((row ? row : any) + warp * 64u + quarter * 16u + part);
-                        *(uint4*)&staged[warp][of][part] = from[0];
+                    *(uint4*)&staged[warp][of][part] = cur;
+                    uint4 nxt;
+                    if (quarter + 1u < 4u) {
+                        nxt = *(const uint4*)(base_ptr + (quarter + 1u) * 16u);
                     }
                     __syncwarp();
                     // The staged keys' four matrices: keys 0-7 and 8-15 of
@@ -529,6 +553,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
                         b, &staged[warp][(matrix & 1u) * 8u + line][(matrix >> 1) * 8u]);
                     dsv41_tc_mma(acc[quarter * 2u], a, b[0], b[1]);
                     dsv41_tc_mma(acc[quarter * 2u + 1u], a, b[2], b[3]);
+                    cur = nxt;
                     // The next quarter, or the next 16 keys, replace these.
                     __syncwarp();
                 }
@@ -614,6 +639,208 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
             if (d >= turned)
                 dsv41_rotate_pair(v0, v1, (float)positions[query] * freqs[(d - turned) / 2], true,
                                   v0, v1);
+            o[d] = __float2bfloat16(v0);
+            o[d + 1] = __float2bfloat16(v1);
+        }
+    }
+}
+
+// Multi-sequence ragged-row batched attention in ONE launch (`C = 2..=16`,
+// `R <= 128`): exact same arithmetic as `dsv41_attn_batch_tc`, reading each
+// query's `keys_a`, `keys_b`, `k`, and `position` from tiny per-query arrays
+// (`multi_attn_meta`). Eliminates 48x serial attention launches/layer at C=16!
+extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
+    const __nv_bfloat16* __restrict__ q,
+    const unsigned long long* __restrict__ keys_a_ptrs,
+    const unsigned long long* __restrict__ keys_b_ptrs,
+    const int* __restrict__ idx,
+    const float* __restrict__ sink,
+    __nv_bfloat16* __restrict__ out,
+    unsigned int h,
+    const unsigned int* __restrict__ row_keys,
+    unsigned int idx_stride,
+    unsigned int split,
+    float scale,
+    const unsigned int* __restrict__ positions,
+    const float* __restrict__ freqs,
+    unsigned int rope) {
+    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const unsigned int g = lane >> 2, c = lane & 3u;
+    const __nv_bfloat16* keys_a = reinterpret_cast<const __nv_bfloat16*>(keys_a_ptrs[query]);
+    const __nv_bfloat16* keys_b = reinterpret_cast<const __nv_bfloat16*>(keys_b_ptrs[query]);
+    const unsigned int k = row_keys[query];
+    const unsigned int pos = positions[query];
+    __shared__ uint4 qs[DSV41_GROUP * DSV41_DIM / 8];
+    __shared__ __align__(16) float logit[DSV41_GROUP][DSV41_KEYS_PER_STEP];
+    __shared__ __align__(16) unsigned short weight[DSV41_GROUP][DSV41_KEYS_PER_STEP];
+    __shared__ float top[DSV41_GROUP];
+    __shared__ float shrink[DSV41_GROUP];
+    __shared__ float total[DSV41_GROUP];
+    unsigned short (*staged)[16][16] = (unsigned short (*)[16][16])logit;
+
+    const uint4* qv = (const uint4*)(q + ((size_t)query * h + first) * DSV41_DIM);
+    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256) qs[i] = qv[i];
+    if (t < DSV41_GROUP) {
+        top[t] = -1e30f;
+        total[t] = 0.0f;
+    }
+    __syncthreads();
+    __nv_bfloat16* qb = (__nv_bfloat16*)qs;
+    const unsigned int pairs = rope / 2, turned = DSV41_DIM - rope;
+    for (unsigned int i = t; i < DSV41_GROUP * pairs; i += 256) {
+        __nv_bfloat16* pair = qb + (size_t)(i / pairs) * DSV41_DIM + turned + 2 * (i % pairs);
+        float re, im;
+        dsv41_rotate_pair(__bfloat162float(pair[0]), __bfloat162float(pair[1]),
+                          (float)pos * freqs[i % pairs], false, re, im);
+        pair[0] = __float2bfloat16(re);
+        pair[1] = __float2bfloat16(im);
+    }
+    __syncthreads();
+
+    const int* ids = idx + (size_t)query * idx_stride;
+    const unsigned int steps = dsv41_tc_steps(k);
+    const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
+    const __nv_bfloat16* any = first_key ? first_key : keys_a;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    float acc[8][4];
+    #pragma unroll
+    for (int tile = 0; tile < 8; ++tile) acc[tile][0] = acc[tile][1] = acc[tile][2] = acc[tile][3] = 0.0f;
+
+    for (unsigned int step = 0; step < steps; ++step) {
+        const unsigned int at_key = step * DSV41_KEYS_PER_STEP;
+        if (!__syncthreads_or(t < DSV41_KEYS_PER_STEP && at_key + t < k && ids[at_key + t] >= 0)) {
+            continue;
+        }
+        {
+            const unsigned int base = (warp / 2u) * 16u, set = warp & 1u;
+            const unsigned int j[2] = {base + g, base + g + 8u};
+            const __nv_bfloat16* key[2] = {
+                dsv41_tc_key(keys_a, keys_b, ids, at_key + j[0], k, split),
+                dsv41_tc_key(keys_a, keys_b, ids, at_key + j[1], k, split)};
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (__any_sync(0xffffffffu, key[0] != nullptr || key[1] != nullptr)) {
+                uint4 w[2][2];
+                #pragma unroll
+                for (int which = 0; which < 2; ++which) {
+                    w[which][0] = zero; w[which][1] = zero;
+                    if (key[which]) {
+                        const uint4* kp = (const uint4*)(key[which] + 16u * c);
+                        w[which][0] = kp[0]; w[which][1] = kp[1];
+                    }
+                }
+                #pragma unroll 2
+                for (unsigned int chunk = 0; chunk < DSV41_DIM / 64; ++chunk) {
+                    uint4 wn[2][2];
+                    if (chunk + 1u < DSV41_DIM / 64) {
+                        const unsigned int nat = (chunk + 1u) * 64u + 16u * c;
+                        #pragma unroll
+                        for (int which = 0; which < 2; ++which) {
+                            wn[which][0] = zero; wn[which][1] = zero;
+                            if (key[which]) {
+                                const uint4* kp = (const uint4*)(key[which] + nat);
+                                wn[which][0] = kp[0]; wn[which][1] = kp[1];
+                            }
+                        }
+                    }
+                    const unsigned int at = chunk * 64u + 16u * c;
+                    const unsigned int w0[8] = {w[0][0].x, w[0][0].y, w[0][0].z, w[0][0].w,
+                                                w[0][1].x, w[0][1].y, w[0][1].z, w[0][1].w};
+                    const unsigned int w1[8] = {w[1][0].x, w[1][0].y, w[1][0].z, w[1][0].w,
+                                                w[1][1].x, w[1][1].y, w[1][1].z, w[1][1].w};
+                    const uint4* col = qs + (size_t)(set * 8 + g) * (DSV41_DIM / 8) + at / 8;
+                    const uint4 lo = col[0], hi = col[1];
+                    const unsigned int xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const unsigned int a[4] = {w0[2 * s], w1[2 * s], w0[2 * s + 1], w1[2 * s + 1]};
+                        dsv41_tc_mma(sum, a, xw[2 * s], xw[2 * s + 1]);
+                    }
+                    w[0][0] = wn[0][0]; w[0][1] = wn[0][1];
+                    w[1][0] = wn[1][0]; w[1][1] = wn[1][1];
+                }
+            }
+            #pragma unroll
+            for (int which = 0; which < 2; ++which) {
+                #pragma unroll
+                for (int p = 0; p < 2; ++p)
+                    logit[set * 8 + 2u * c + p][j[which]] =
+                        key[which] ? sum[which * 2 + p] * scale : -INFINITY;
+            }
+        }
+        __syncthreads();
+        if (t < DSV41_GROUP) {
+            float peak = -INFINITY;
+            for (unsigned int i = 0; i < DSV41_KEYS_PER_STEP; ++i) peak = fmaxf(peak, logit[t][i]);
+            const float before = top[t], now = fmaxf(before, peak);
+            shrink[t] = expf(before - now);
+            top[t] = now;
+        }
+        __syncthreads();
+        for (unsigned int i = t; i < DSV41_GROUP * DSV41_KEYS_PER_STEP; i += 256) {
+            const unsigned int head = i / DSV41_KEYS_PER_STEP, key = i % DSV41_KEYS_PER_STEP;
+            const float e = expf(logit[head][key] - top[head]);
+            logit[head][key] = e;
+            weight[head][key] = __bfloat16_as_ushort(__float2bfloat16(e));
+        }
+        __syncthreads();
+        if (t < DSV41_GROUP) {
+            float sum = 0.0f;
+            for (unsigned int i = 0; i < DSV41_KEYS_PER_STEP; ++i) sum += logit[t][i];
+            total[t] = total[t] * shrink[t] + sum;
+        }
+        __syncthreads();
+        {
+            const float s0 = shrink[g], s1 = shrink[g + 8u];
+            #pragma unroll
+            for (int tile = 0; tile < 8; ++tile) {
+                acc[tile][0] *= s0; acc[tile][1] *= s0;
+                acc[tile][2] *= s1; acc[tile][3] *= s1;
+            }
+            for (unsigned int chunk = 0; chunk < DSV41_KEYS_PER_STEP / 16; ++chunk) {
+                const unsigned int matrix = lane >> 3, line = lane & 7u;
+                unsigned int a[4];
+                dsv41_attn_rows(
+                    a, &weight[(matrix & 1u) * 8u + line][chunk * 16u + (matrix >> 1) * 8u]);
+                const __nv_bfloat16* row = dsv41_tc_key(
+                    keys_a, keys_b, ids, at_key + chunk * 16u + (lane >> 1), k, split);
+                const unsigned int of = lane >> 1, part = (lane & 1u) * 8u;
+                const __nv_bfloat16* base_ptr = (row ? row : any) + warp * 64u + part;
+                uint4 cur = *(const uint4*)base_ptr;
+                #pragma unroll
+                for (unsigned int quarter = 0; quarter < 4u; ++quarter) {
+                    *(uint4*)&staged[warp][of][part] = cur;
+                    uint4 nxt;
+                    if (quarter + 1u < 4u) {
+                        nxt = *(const uint4*)(base_ptr + (quarter + 1u) * 16u);
+                    }
+                    __syncwarp();
+                    unsigned int b[4];
+                    dsv41_attn_columns(
+                        b, &staged[warp][(matrix & 1u) * 8u + line][(matrix >> 1) * 8u]);
+                    dsv41_tc_mma(acc[quarter * 2u], a, b[0], b[1]);
+                    dsv41_tc_mma(acc[quarter * 2u + 1u], a, b[2], b[3]);
+                    cur = nxt;
+                    __syncwarp();
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (t < DSV41_GROUP) total[t] = total[t] + expf(sink[first + t] - top[t]);
+    __syncthreads();
+    #pragma unroll
+    for (int which = 0; which < 2; ++which) {
+        const float denominator = total[g + 8u * which];
+        __nv_bfloat16* o = out + ((size_t)query * h + first + g + 8u * which) * DSV41_DIM;
+        #pragma unroll
+        for (int tile = 0; tile < 8; ++tile) {
+            const unsigned int d = (warp * 8u + tile) * 8u + 2u * c;
+            float v0 = dsv41_bf16(acc[tile][which * 2] / denominator);
+            float v1 = dsv41_bf16(acc[tile][which * 2 + 1] / denominator);
+            if (d >= turned)
+                dsv41_rotate_pair(v0, v1, (float)pos * freqs[(d - turned) / 2], true, v0, v1);
             o[d] = __float2bfloat16(v0);
             o[d + 1] = __float2bfloat16(v1);
         }

@@ -22,6 +22,7 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
+use super::l3::{self, L3_DECODE_MAX_M, MXG_L3_SHARED};
 use super::moe_grouped::Plan;
 use super::parts::PARTS;
 use super::shape::Shape;
@@ -41,7 +42,13 @@ pub fn expert_gemm_rows() -> usize {
     std::env::var("ATLAS_DSV41_EXPERT_GEMM_ROWS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(EXPERT_GEMM_ROWS)
+        .unwrap_or_else(|| {
+            if l3::enabled() {
+                L3_DECODE_MAX_M + 1
+            } else {
+                EXPERT_GEMM_ROWS
+            }
+        })
 }
 
 /// A plan's pairs as the tiles of a launch: up to `TILE` of an expert's
@@ -159,6 +166,7 @@ pub struct Act {
 pub struct ExpertGemm {
     quant: KernelHandle,
     multiply: KernelHandle,
+    multiply_l3: KernelHandle,
     pairs_sum: KernelHandle,
     /// The batch's input as E4M3 codes, `[rows, hidden]`; and its scales
     /// `[rows, hidden / 32]` on the way in.
@@ -194,6 +202,7 @@ impl ExpertGemm {
         Ok(Self {
             quant: gpu.kernel("dsv41_mx", "dsv41_mx_quant")?,
             multiply: gpu.kernel("dsv41_mxg", "dsv41_mxg")?,
+            multiply_l3: gpu.kernel("dsv41_l3", "dsv41_mxg_l3")?,
             pairs_sum: gpu.kernel("dsv41_mx", "dsv41_pairs_sum")?,
             // Rows gathered a part each fill whole parts.
             codes: gpu.alloc(rows.next_multiple_of(PARTS) * s.hidden)?,
@@ -304,10 +313,15 @@ impl ExpertGemm {
         let at = |projection: usize| (projection * (data + scales)) as u32;
         let [p0, p1] = halves.projections;
         let act = halves.act;
-        KernelLaunch::new(gpu, self.multiply)
+        let (kern, blk, shm) = if slab.l3 {
+            (self.multiply_l3, 256u32, MXG_L3_SHARED)
+        } else {
+            (self.multiply, TILE as u32, SHARED)
+        };
+        KernelLaunch::new(gpu, kern)
             .grid([(n / halves.row_step) as u32, tiles.len() as u32, 1])
-            .block([TILE as u32, 1, 1])
-            .shared_mem(SHARED)
+            .block([blk, 1, 1])
+            .shared_mem(shm)
             .arg_ptr(codes)
             .arg_ptr(sf)
             .arg_ptr(a_rows)

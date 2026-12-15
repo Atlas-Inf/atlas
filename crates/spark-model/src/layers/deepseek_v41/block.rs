@@ -188,22 +188,27 @@ impl Block {
                 rows,
                 stream,
             ),
-            None => hc::site(
-                gpu,
-                &k.hc,
-                &s.hc,
-                weights,
-                before,
-                streams,
-                pre_in,
-                pre_out,
-                post,
-                comb,
-                norm_weight,
-                out,
-                rows,
-                stream,
-            ),
+            None => {
+                let mx_out = (own.is_none() && self.l1_for(rows).is_some())
+                    .then_some((sc.l3.act_q, sc.l3.act_sf));
+                hc::site_mx(
+                    gpu,
+                    &k.hc,
+                    &s.hc,
+                    weights,
+                    before,
+                    streams,
+                    pre_in,
+                    pre_out,
+                    post,
+                    comb,
+                    norm_weight,
+                    out,
+                    mx_out,
+                    rows,
+                    stream,
+                )
+            }
         })
     }
 
@@ -232,6 +237,7 @@ impl Block {
         position: usize,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
+        skip_compress: bool,
         stream: u64,
     ) -> Result<()> {
         let (sc, w) = (&self.shared.scratch, &self.weights);
@@ -253,7 +259,18 @@ impl Block {
             own,
             stream,
         )?;
-        self.attention(gpu, row, rows, state, position, comm, own, stream)
+        self.attention_mx(
+            gpu,
+            row,
+            rows,
+            state,
+            position,
+            comm,
+            own,
+            skip_compress,
+            own.is_none() && self.l1_for(rows).is_some(),
+            stream,
+        )
     }
 
     /// The rest of the block: the attention's output into the stream, the
@@ -289,7 +306,15 @@ impl Block {
             own,
             stream,
         )?;
-        self.moe(gpu, rows, token_ids, comm, own, stream)?;
+        self.moe_with_mx(
+            gpu,
+            rows,
+            token_ids,
+            comm,
+            own,
+            own.is_none() && self.l1_for(rows).is_some(),
+            stream,
+        )?;
         // The MoE's output into the stream: of the rows kept here.
         let (at, kept) = own.map_or((0, rows), |own| (own.first, own.count));
         if kept == 0 {
@@ -337,8 +362,39 @@ impl Block {
         own: Option<Owned>,
         stream: u64,
     ) -> Result<()> {
+        self.forward_rows_with(
+            gpu, row, rows, streams, pre, state, position, token_ids, comm, own, false, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_rows_with(
+        &self,
+        gpu: &dyn GpuBackend,
+        row: usize,
+        rows: usize,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        state: &mut SeqState,
+        position: usize,
+        token_ids: Option<DevicePtr>,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        skip_compress: bool,
+        stream: u64,
+    ) -> Result<()> {
         self.attend(
-            gpu, row, rows, streams, pre, state, position, comm, own, stream,
+            gpu,
+            row,
+            rows,
+            streams,
+            pre,
+            state,
+            position,
+            comm,
+            own,
+            skip_compress,
+            stream,
         )?;
         self.finish(gpu, rows, streams, pre, token_ids, comm, own, stream)
     }
