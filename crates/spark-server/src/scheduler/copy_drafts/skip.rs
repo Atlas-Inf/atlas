@@ -30,13 +30,13 @@ fn dsv41_settings() -> &'static Dsv41Copy {
                 .filter(|&v| ok(v))
                 .unwrap_or(default)
         };
-        let match_len = num("ATLAS_DSV41_COPY_MATCH", 6, &|v| (2..=64).contains(&v));
+        let match_len = num("ATLAS_DSV41_COPY_MATCH", 12, &|v| (2..=64).contains(&v));
         let max = num("ATLAS_DSV41_COPY_MAX", 127, &|v| (1..=127).contains(&v));
-        let start = num("ATLAS_DSV41_COPY_START", 64, &|v| (1..=max).contains(&v));
-        let reply_match = num("ATLAS_DSV41_COPY_REPLY_MATCH", 16, &|v| {
+        let start = num("ATLAS_DSV41_COPY_START", 7, &|v| (1..=max).contains(&v));
+        let reply_match = num("ATLAS_DSV41_COPY_REPLY_MATCH", 20, &|v| {
             v == 0 || (v > match_len && v <= 64)
         });
-        let miss_max = num("ATLAS_DSV41_COPY_MISS_MAX", 32, &|v| v <= max);
+        let miss_max = num("ATLAS_DSV41_COPY_MISS_MAX", 8, &|v| v <= max);
         Dsv41Copy {
             enabled,
             start,
@@ -77,7 +77,8 @@ pub(crate) fn propose_dsv41(model: &dyn Model, a: &mut ActiveSeq) -> bool {
             .saturating_mul(2)
             .min(cap)
     } else {
-        cfg.start.saturating_mul(1usize << streak).min(cap)
+        let ramp = [cfg.start, 23, 63, 127][streak as usize];
+        ramp.max(cfg.start).min(cap)
     };
     let mut s = cfg.settings;
     if partial_hit {

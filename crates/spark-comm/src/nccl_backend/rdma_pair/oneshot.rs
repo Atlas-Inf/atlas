@@ -81,7 +81,7 @@ use super::{SPLIT_MIN, cu, cuMemcpyAsync};
 use crate::nccl_backend::{cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2};
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `CUlaunchAttribute` / `CUlaunchConfig` (driver API), as in atlas-core's
 /// `registry/launch.rs`.
@@ -351,11 +351,8 @@ pub(in crate::nccl_backend) struct OneShot {
     /// Channel 0 of a four-rank chain (`config::RS_FUSED_SEG`): the fused
     /// region and its completion words.
     fused: Option<FusedRegion>,
-    /// Fused ops begun (each op's `epoch`), and whether the channel has
-    /// run no op since the last that every rank hears from its neighbours
-    /// (`fused` module doc).
+    /// Fused ops begun (each op's `epoch`; parity bank = `epoch & 1`).
     epoch: AtomicU32,
-    fused_last: AtomicBool,
 }
 
 /// This rank's fused region (`fused` module): host and device addresses,
@@ -389,7 +386,6 @@ impl OneShot {
             kernel: AtomicU64::new(0),
             fused: None,
             epoch: AtomicU32::new(0),
-            fused_last: AtomicBool::new(false),
         })
     }
 

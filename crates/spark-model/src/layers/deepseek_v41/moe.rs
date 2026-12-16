@@ -11,14 +11,8 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use super::weights::{ExpertSlab, Slice};
 
 const THREADS: u32 = 256;
-/// The experts one block of `dsv41_moe_scores` scores. With a block an
-/// expert the GPU cannot hold a token's 384 at once, and the kernels after
-/// it start only as it ends: the experts' then have no time to read their
-/// weights ahead.
 const SCORED_BY_A_BLOCK: u32 = 4;
-/// The rows of a batch such a block scores at once (`DSV41_SCORED_ROWS`).
 const SCORED_ROWS: u32 = 3;
-/// The widest activation a kernel here stages in shared memory.
 const MAX_K: usize = 5120;
 
 #[derive(Clone, Copy)]
@@ -28,6 +22,9 @@ pub struct MoeKernels {
     /// The same in two launches, a block per (expert, token).
     pub scores: KernelHandle,
     pub scores_tc: KernelHandle,
+    pub scores_vec_bf16: KernelHandle,
+    pub tile_bf16_8x64: KernelHandle,
+    pub scores_tc_tiled: KernelHandle,
     pub pick: KernelHandle,
     /// A batch's scores from its logits.
     pub soften: KernelHandle,
@@ -64,6 +61,9 @@ impl MoeKernels {
             route: kernel("dsv41_moe_route")?,
             scores: kernel("dsv41_moe_scores")?,
             scores_tc: kernel("dsv41_moe_scores_tc")?,
+            scores_vec_bf16: kernel("dsv41_moe_scores_vec_bf16")?,
+            tile_bf16_8x64: kernel("dsv41_tile_bf16_8x64")?,
+            scores_tc_tiled: kernel("dsv41_moe_scores_tc_tiled")?,
             pick: kernel("dsv41_moe_pick")?,
             soften: kernel("dsv41_moe_soften")?,
             expert_in: gpu.kernel("dsv41_expert", "dsv41_expert_in")?,
@@ -129,17 +129,28 @@ pub fn route(
         .launch(stream)
 }
 
-/// [`route`] as the block runs it: the same choice, the scores summed in
-/// another order. `scores` is `[tokens, experts]` FP32 scratch. `by_expert`
-/// leaves the chosen in ascending expert order, each with its weight, which
-/// is the order their outputs are added in. `batch` takes the scores as one
-/// GEMM, in yet another order.
+/// Router gate weight: row-major BF16 `[experts, hidden]` plus optional 8×64 L2 tile.
+#[derive(Clone, Copy)]
+pub struct GateWeight {
+    pub row_major: DevicePtr,
+    pub l2: Option<DevicePtr>,
+}
+impl From<DevicePtr> for GateWeight {
+    fn from(row_major: DevicePtr) -> Self {
+        Self {
+            row_major,
+            l2: None,
+        }
+    }
+}
+
+/// [`route`] as the block runs it (`by_expert` sorts chosen ascending; `batch` uses GEMM).
 #[allow(clippy::too_many_arguments)]
 pub fn route_fast(
     gpu: &dyn GpuBackend,
     kernels: &MoeKernels,
     x: DevicePtr,
-    gate: DevicePtr,
+    gate: impl Into<GateWeight>,
     bias: DevicePtr,
     bias_vl: DevicePtr,
     token_ids: DevicePtr,
@@ -156,6 +167,7 @@ pub fn route_fast(
     batch: bool,
     stream: u64,
 ) -> Result<()> {
+    let gate = gate.into();
     ensure!(
         experts <= 512 && top_k <= 8,
         "dsv41_moe_pick: {experts} experts, top {top_k}"
@@ -164,7 +176,7 @@ pub fn route_fast(
         // The logits as one GEMM, in FP32.
         true => {
             let (m, n, k) = (tokens as u32, experts as u32, hidden as u32);
-            crate::layers::ops::bf16_gemm_f32out(x, gate.0, scores, m, n, k, stream)?;
+            crate::layers::ops::bf16_gemm_f32out(x, gate.row_major.0, scores, m, n, k, stream)?;
             elementwise(gpu, kernels.soften, tokens * experts)
                 .arg_ptr(scores)
                 .arg_u32((tokens * experts) as u32)
@@ -172,14 +184,18 @@ pub fn route_fast(
         }
         false
             if (1..=16).contains(&tokens)
-                && experts.is_multiple_of(4)
+                && experts.is_multiple_of(8)
                 && hidden.is_multiple_of(64) =>
         {
-            KernelLaunch::new(gpu, kernels.scores_tc)
-                .grid([(experts / 4) as u32, 1, 1])
-                .block([THREADS, 1, 1])
+            let (kern, weight, blk) = match gate.l2 {
+                Some(l2) => (kernels.scores_tc_tiled, l2, 256u32),
+                None => (kernels.scores_tc, gate.row_major, THREADS),
+            };
+            KernelLaunch::new(gpu, kern)
+                .grid([(experts / 8) as u32, 1, 1])
+                .block([blk, 1, 1])
                 .arg_ptr(x)
-                .arg_ptr(gate)
+                .arg_ptr(weight)
                 .arg_ptr(scores)
                 .arg_u32(hidden as u32)
                 .arg_u32(experts as u32)
@@ -194,7 +210,7 @@ pub fn route_fast(
             ])
             .block([THREADS, 1, 1])
             .arg_ptr(x)
-            .arg_ptr(gate)
+            .arg_ptr(gate.row_major)
             .arg_ptr(scores)
             .arg_u32(hidden as u32)
             .arg_u32(experts as u32)

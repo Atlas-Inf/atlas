@@ -50,6 +50,10 @@ pub(super) const FP8_BIT: usize = 2;
 /// and the payload in 512-byte units from bit 3 ([`fused::code`]): one op of
 /// a whole seam is larger than the plain size field.
 pub(super) const FUSED_BIT: usize = 4;
+/// Parity bank bit (0 or 1) carried in a fused reduce-scatter's size field
+/// (bit 1, unused when `FUSED_BIT` is set) so consecutive fused ops alternate
+/// between two disjoint banks without waiting for an intermediate op.
+pub(super) const FUSED_BANK_BIT: usize = 2;
 
 /// Whether size field `code` names a fused reduce-scatter.
 pub(super) fn is_fused(code: usize) -> bool {
@@ -67,7 +71,7 @@ pub(super) fn fp8_wire(bytes: usize) -> usize {
 /// [`FP8_BIT`] their [`fp8_wire`] images.
 pub(super) fn rs_wire_pieces(code: usize) -> Vec<(usize, usize)> {
     let parts = rs_pieces(decode_size(code).0);
-    if code & RS_BIT != 0 && code & (A2A_BIT | FP8_BIT) == FP8_BIT {
+    if code & RS_BIT != 0 && code & (A2A_BIT | FUSED_BIT | FP8_BIT) == FP8_BIT {
         parts
             .into_iter()
             .map(|(o, l)| (fp8_wire(o), fp8_wire(l)))

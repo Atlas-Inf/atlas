@@ -5,13 +5,13 @@
 use anyhow::{Context, Result, ensure};
 use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
-use spark_runtime::kernel_args::KernelLaunch;
 
 use super::block::Block;
 use super::block_index::Chosen;
 use super::cache_recipe::{WINDOW, visible_groups, window_row, window_slot};
 use super::gemm::{GEMM_ROWS, Input, Sent};
 use super::index;
+use super::l3::{L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
 use super::ops::{self, Coded, HEAD_DIM, MAX_KEYS, Turn};
 use super::owned::{self, Owned};
 use super::parts::{self, PARTS};
@@ -30,52 +30,6 @@ impl Block {
             sc.max_groups
         );
         Ok(sc.positions.offset(position * 4))
-    }
-
-    /// The window's keys for a batch of more than one row from `position`,
-    /// in `scratch.chunk_keys`: the ring unrolled into position order, ahead
-    /// of the batch's own, which `front` has written there and which go on
-    /// into the ring (`dsv41_window_unroll`). A small batch may be a verify
-    /// whose rows are taken back, and leaves the keys its rows displace.
-    pub(super) fn unroll_window(
-        &self,
-        gpu: &dyn GpuBackend,
-        state: &SeqState,
-        position: usize,
-        rows: usize,
-        stream: u64,
-    ) -> Result<()> {
-        self.unroll_window_into(
-            gpu,
-            state,
-            self.shared.scratch.chunk_keys,
-            position,
-            rows,
-            stream,
-        )
-    }
-
-    pub(super) fn unroll_window_into(
-        &self,
-        gpu: &dyn GpuBackend,
-        state: &SeqState,
-        dst: DevicePtr,
-        position: usize,
-        rows: usize,
-        stream: u64,
-    ) -> Result<()> {
-        let k = &self.shared.kernels.cache;
-        let keep = if rows <= KEPT_ROWS { rows } else { 0 };
-        KernelLaunch::new(gpu, k.window_unroll)
-            .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(state.window)
-            .arg_ptr(dst)
-            .arg_ptr(state.kept_window)
-            .arg_u32(position as u32)
-            .arg_u32(rows as u32)
-            .arg_u32(keep as u32)
-            .launch(stream)
     }
 
     /// Attention of the `rows` inputs in `scratch.normed`, and in FP8 in
@@ -106,6 +60,7 @@ impl Block {
             own,
             skip_compress,
             false,
+            None,
             stream,
         )
     }
@@ -122,6 +77,7 @@ impl Block {
         own: Option<Owned>,
         skip_compress: bool,
         pre_quantized: bool,
+        async_streams: Option<DevicePtr>,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w) = (
@@ -135,15 +91,22 @@ impl Block {
         // rows displaced.
         state.restore_window(gpu, k.cache.window_restore, stream)?;
         // Low-rank query + window key from FP8 input; norm + rotate into window.
-        let gemm = self.gemm.as_ref().filter(|_| rows >= GEMM_ROWS);
+        let use_gemm = own.is_some()
+            || rows > L3_WIDE_L1_MAX_M
+            || (rows >= GEMM_ROWS && self.l1_for(rows).is_none());
+        let gemm = self.gemm.as_ref().filter(|_| use_gemm);
         match gemm {
             Some(g) => {
                 // Of the rows whose input is here: every row's, or the rows
                 // this rank keeps, which the ranks then gather.
                 let (at, kept) = own.map_or((0, rows), |own| (own.first, own.count));
                 if kept > 0 {
-                    let x = Input::rows(sc.quantized.offset(at * s.hidden * 2), s.hidden);
-                    let act = sc.gemm.quantize(gpu, x, kept, s.hidden, stream)?;
+                    let act = if pre_quantized {
+                        sc.gemm.act()
+                    } else {
+                        let x = Input::rows(sc.quantized.offset(at * s.hidden * 2), s.hidden);
+                        sc.gemm.quantize(gpu, x, kept, s.hidden, stream)?
+                    };
                     g.wq_a
                         .gemm(act, sc.q_low.offset(at * s.q_rank * 2), kept, stream)?;
                     g.wkv
@@ -196,12 +159,21 @@ impl Block {
             };
             let mx_out = (own.is_none() && self.l1_for(rows).is_some())
                 .then_some((sc.l3.act_q, sc.l3.act_sf));
+            let skip_q_bf16 = mx_out.is_some()
+                && gemm.is_none()
+                && (self.weights.indexer.is_none()
+                    || (rows < GEMM_ROWS
+                        && self.l1_for(rows).is_some_and(|l1| l1.index_wq_b.is_some())));
             ops::front_mx(
                 gpu,
                 k.cache.front,
                 sc.q_low.offset(at * s.q_rank * 2),
                 w.q_norm,
-                sc.q_low_normed.offset(at * s.q_rank * 2),
+                if skip_q_bf16 {
+                    DevicePtr::NULL
+                } else {
+                    sc.q_low_normed.offset(at * s.q_rank * 2)
+                },
                 sc.key.offset(at * HEAD_DIM * 2),
                 w.kv_norm,
                 slot.offset(at * HEAD_DIM * 2),
@@ -213,12 +185,7 @@ impl Block {
                 stream,
             )?;
         }
-        if let Some(own) = own {
-            let (held, recv) = (self.shared.held, sc.gather_recv);
-            for (base, row_bytes) in [(sc.q_low_normed, s.q_rank * 2), (slot, HEAD_DIM * 2)] {
-                owned::gather_rows(gpu, comm, held, own, base, recv, row_bytes, stream)?;
-            }
-        }
+        self.gather_q_and_key(gpu, comm, own, gemm.is_some(), at, kept, slot, stream)?;
         if rows > 1 {
             self.unroll_window(gpu, state, position, rows, stream)?;
         }
@@ -295,7 +262,18 @@ impl Block {
             }
         };
         profile::end(gpu, stream, "compress and choose", began)?;
-        self.attend_keys(gpu, rows, window, compressed, keys, turn, comm, own, stream)
+        self.attend_keys(
+            gpu,
+            rows,
+            window,
+            compressed,
+            keys,
+            turn,
+            comm,
+            own,
+            async_streams,
+            stream,
+        )
     }
 
     /// The rest of the attention, from the keys: each of the `rows` queries
@@ -314,6 +292,7 @@ impl Block {
         turn: Turn,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
+        async_streams: Option<DevicePtr>,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w) = (
@@ -323,7 +302,10 @@ impl Block {
             &self.weights.attn,
         );
         let held = self.shared.held;
-        let gemm = self.gemm.as_ref().filter(|_| rows >= GEMM_ROWS);
+        let use_gemm = own.is_some()
+            || rows > L3_WIDE_L1_MAX_M
+            || (rows >= GEMM_ROWS && self.l1_for(rows).is_none());
+        let gemm = self.gemm.as_ref().filter(|_| use_gemm);
         ensure!(
             keys <= MAX_KEYS,
             "layer {}: {keys} keys for one query",
@@ -341,6 +323,7 @@ impl Block {
             w.wq_b.n,
             w.wq_b.k
         );
+        let mut g0_sent = false;
         for part in held.range() {
             let began = profile::begin(gpu, stream)?;
             // This part's heads: projected from the query's FP8 form, and
@@ -348,14 +331,23 @@ impl Block {
             let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
             let (q, attended) = (sc.q.offset(of_held), sc.attended.offset(of_held));
             match gemm {
-                Some(g) => sc.gemm.project(
-                    gpu,
-                    Input::rows(sc.q_low_normed, s.q_rank),
-                    g.wq_b[part].as_ref().context("a held part of wq_b")?,
-                    q,
-                    rows,
-                    stream,
-                )?,
+                Some(g) => {
+                    let wq_b = g.wq_b[part].as_ref().context("a held part of wq_b")?;
+                    match self.q_low_coded(own, true) {
+                        Some((_, codes, scales)) => {
+                            let act = sc.gemm.coded(gpu, codes, scales, rows, s.q_rank, stream)?;
+                            wq_b.gemm(act, q, rows, stream)?;
+                        }
+                        None => sc.gemm.project(
+                            gpu,
+                            Input::rows(sc.q_low_normed, s.q_rank),
+                            wq_b,
+                            q,
+                            rows,
+                            stream,
+                        )?,
+                    }
+                }
                 None => match self.l1_for(rows) {
                     Some(l1) => self.project_wq_b_l1(gpu, l1, part, q, rows, false, stream)?,
                     None => {
@@ -389,7 +381,12 @@ impl Block {
                     scale_stride: Scratch::attn_scale_bytes(s, sc.rows),
                     group_heads: s.heads / s.o_groups,
                 });
-            ops::sparse_attn(
+            let fuse_wo_a_mx = gemm.is_none()
+                && rows <= L3_DECODE_MAX_M
+                && self.tensor_cores
+                && self.l1_for(rows).is_some()
+                && coded.is_none();
+            ops::sparse_attn_mx(
                 gpu,
                 &k.cache,
                 q,
@@ -398,6 +395,7 @@ impl Block {
                 sc.idx,
                 w.sink.offset(part * heads * 4),
                 attended,
+                fuse_wo_a_mx.then_some((sc.l3.act_q, sc.l3.act_sf)),
                 sc.attn_records,
                 rows,
                 heads,
@@ -421,6 +419,13 @@ impl Block {
                 Some(g) => {
                     let sent = Sent::new(rows, groups, s.o_rank);
                     let (to, values) = (sc.o_low.offset(part * sent.bytes), sc.gather_recv);
+                    let overlap_g0 = groups == 2
+                        && comm.is_some()
+                        && own.is_some_and(|o| {
+                            g.wo_b.iter().all(Option::is_some)
+                                && held.count == 1
+                                && o.each * PARTS == rows
+                        });
                     for group in 0..groups {
                         let block = g.wo_a[part * groups + group]
                             .as_ref()
@@ -446,12 +451,26 @@ impl Block {
                             s.o_rank,
                             stream,
                         )?;
+                        if group == 0 && overlap_g0 {
+                            let o = own.expect("overlap_g0 requires own");
+                            sc.beside.send(gpu, 0, stream, |bs| {
+                                g0_sent = self.codes_home_group(comm, o, sent, rows, 0, bs)?;
+                                Ok(())
+                            })?;
+                        }
                     }
                 }
                 None => match self.l1_for(rows) {
-                    Some(l1) => {
-                        self.project_wo_a_l1(gpu, l1, part, attended, o_low, rows, stream)?
-                    }
+                    Some(l1) => self.project_wo_a_l1_mx(
+                        gpu,
+                        l1,
+                        part,
+                        attended,
+                        o_low,
+                        rows,
+                        fuse_wo_a_mx,
+                        stream,
+                    )?,
                     None => {
                         let (quant, values) = (k.cache.fp8_quant_dequant, rows * groups * group_in);
                         ops::fp8_quant_dequant(gpu, quant, attended, attended, values, stream)?;
@@ -474,8 +493,8 @@ impl Block {
         }
         // A few rows: each part straight on through its columns of wo_b.
         match gemm {
-            Some(g) => self.output_wide_gemm(gpu, g, rows, comm, own, stream),
-            None => self.output_few(gpu, rows, comm, stream),
+            Some(g) => self.output_wide_gemm(gpu, g, rows, comm, own, g0_sent, stream),
+            None => self.output_few_async(gpu, rows, comm, async_streams, stream),
         }
     }
 }

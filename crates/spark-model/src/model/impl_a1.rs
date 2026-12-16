@@ -901,6 +901,7 @@ impl TransformerModel {
             verify_pieces: Default::default(),
             decode_pieces: super::decode_pieces::new_cache(),
             dsv41_pieces: super::dsv41_pieces::new_cache(),
+            dsv41_multi_pieces: super::dsv41_pieces::new_multi_cache(),
             prefix_cache,
             warm,
             secondary_stream,

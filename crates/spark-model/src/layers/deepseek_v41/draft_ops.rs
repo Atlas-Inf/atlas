@@ -22,8 +22,14 @@ pub struct DraftKernels {
     markov_reduce: KernelHandle,
     pub(super) markov_reduce_batch: KernelHandle,
     pub(super) markov_close_batch: KernelHandle,
-    quant_fp4_l3: KernelHandle,
+    pub(super) markov_topk_local: KernelHandle,
+    pub(super) markov_chain_local: KernelHandle,
+    pub(super) markov_tree_fp8: KernelHandle,
+    pub(super) markov_tree_reduce: KernelHandle,
     fp4_gemv_mx: KernelHandle,
+    fp4_gemm_mx_wide: KernelHandle,
+    fp6_gemv_mx: KernelHandle,
+    fp6_gemm_mx_wide: KernelHandle,
     confidence: KernelHandle,
     pub(super) confidence_batch: KernelHandle,
 }
@@ -40,37 +46,21 @@ impl DraftKernels {
             markov_reduce: gpu.kernel("dsv41_draft", "dsv41_markov_reduce")?,
             markov_reduce_batch: gpu.kernel("dsv41_draft", "dsv41_markov_reduce_batch")?,
             markov_close_batch: gpu.kernel("dsv41_draft", "dsv41_markov_close_batch")?,
-            quant_fp4_l3: gpu.kernel("dsv41_l3", "dsv41_quantize_fp4_l3")?,
+            markov_topk_local: gpu.kernel("dsv41_draft", "dsv41_markov_topk_local")?,
+            markov_chain_local: gpu.kernel("dsv41_draft", "dsv41_markov_chain_local")?,
+            markov_tree_fp8: gpu.kernel("dsv41_draft", "dsv41_markov_tree_fp8")?,
+            markov_tree_reduce: gpu.kernel("dsv41_draft", "dsv41_markov_tree_reduce")?,
             fp4_gemv_mx: gpu.kernel("dsv41_l3", "dsv41_fp4_gemv_mx")?,
+            fp4_gemm_mx_wide: gpu.kernel("dsv41_l3", "dsv41_fp4_gemm_mx_wide")?,
+            fp6_gemv_mx: gpu.kernel("dsv41_head", "dsv41_fp6_gemv_mx")?,
+            fp6_gemm_mx_wide: gpu.kernel("dsv41_head", "dsv41_fp6_gemm_mx_wide")?,
             confidence: gpu.kernel("dsv41_l3", "dsv41_draft_confidence")?,
             confidence_batch: gpu.kernel("dsv41_l3", "dsv41_draft_confidence_batch")?,
         })
     }
 }
 
-/// Quantize BF16 `[rows, cols]` directly into MXFP4 L3 (`16×64`) layout.
-pub fn quantize_fp4_l3(
-    gpu: &dyn GpuBackend,
-    kernels: &DraftKernels,
-    src: DevicePtr,
-    dst_data: DevicePtr,
-    dst_scales: DevicePtr,
-    rows: usize,
-    cols: usize,
-    stream: u64,
-) -> Result<()> {
-    KernelLaunch::new(gpu, kernels.quant_fp4_l3)
-        .grid([(rows / 16) as u32, (cols / 64) as u32, 1])
-        .block([32, 1, 1])
-        .arg_ptr(src)
-        .arg_ptr(dst_data)
-        .arg_ptr(dst_scales)
-        .arg_u32(rows as u32)
-        .arg_u32(cols as u32)
-        .launch(stream)
-}
-
-/// MXFP4 L3 GEMV (`1 <= m <= 16`) outputting FP32 `[m, out_stride]`.
+/// MXFP4 L3 GEMV/GEMM (`1 <= m <= 80`) outputting FP32 `[m, out_stride]`.
 #[allow(clippy::too_many_arguments)]
 pub fn fp4_gemv_mx(
     gpu: &dyn GpuBackend,
@@ -86,19 +76,70 @@ pub fn fp4_gemv_mx(
     out_stride: usize,
     stream: u64,
 ) -> Result<()> {
-    KernelLaunch::new(gpu, kernels.fp4_gemv_mx)
-        .grid([(n / 16) as u32, 1, 1])
-        .block([128, 1, 1])
-        .arg_ptr(act_q)
-        .arg_ptr(act_sf)
-        .arg_ptr(w_l3)
-        .arg_ptr(s_l3)
-        .arg_ptr(out)
-        .arg_u32(m as u32)
-        .arg_u32(n as u32)
-        .arg_u32(cols as u32)
-        .arg_u32(out_stride as u32)
-        .launch(stream)
+    for start in (0..m).step_by(80) {
+        let sub = (m - start).min(80);
+        let kern = if sub > 16 {
+            kernels.fp4_gemm_mx_wide
+        } else {
+            kernels.fp4_gemv_mx
+        };
+        KernelLaunch::new(gpu, kern)
+            .grid([(n / 16) as u32, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(act_q.offset(start * cols))
+            .arg_ptr(act_sf.offset(start * (cols / 32)))
+            .arg_ptr(w_l3)
+            .arg_ptr(s_l3)
+            .arg_ptr(out.offset(start * out_stride * 4))
+            .arg_u32(sub as u32)
+            .arg_u32(n as u32)
+            .arg_u32(cols as u32)
+            .arg_u32(out_stride as u32)
+            .launch(stream)?;
+    }
+    Ok(())
+}
+
+/// Shared MXFP6 E2M3 GEMV/GEMM (`1 <= m <= 80` per launch) outputting FP32 `[m, out_stride]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fp6_gemv_mx(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    act_q: DevicePtr,
+    act_sf: DevicePtr,
+    w_lo: DevicePtr,
+    w_hi: DevicePtr,
+    w_sf: DevicePtr,
+    out: DevicePtr,
+    m: usize,
+    n: usize,
+    cols: usize,
+    out_stride: usize,
+    stream: u64,
+) -> Result<()> {
+    for start in (0..m).step_by(80) {
+        let sub = (m - start).min(80);
+        let kern = if sub > 16 {
+            kernels.fp6_gemm_mx_wide
+        } else {
+            kernels.fp6_gemv_mx
+        };
+        KernelLaunch::new(gpu, kern)
+            .grid([(n / 16) as u32, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(act_q.offset(start * cols))
+            .arg_ptr(act_sf.offset(start * (cols / 32)))
+            .arg_ptr(w_lo)
+            .arg_ptr(w_hi)
+            .arg_ptr(w_sf)
+            .arg_ptr(out.offset(start * out_stride * 4))
+            .arg_u32(sub as u32)
+            .arg_u32(n as u32)
+            .arg_u32(cols as u32)
+            .arg_u32(out_stride as u32)
+            .launch(stream)?;
+    }
+    Ok(())
 }
 
 /// Compute DSpark per-row confidence logits on GPU (`[rows]` f32).

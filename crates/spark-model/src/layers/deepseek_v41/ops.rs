@@ -47,6 +47,7 @@ const ATTN_RECORD: usize = 656;
 #[derive(Clone, Copy)]
 pub struct Kernels {
     pub front: KernelHandle,
+    pub front_multi: KernelHandle,
     /// The attention with a block a head, and with the heads sharing the
     /// keys they read, in three launches.
     pub sparse_attn: KernelHandle,
@@ -61,11 +62,18 @@ pub struct Kernels {
     attn_batch: KernelHandle,
     /// Multi-sequence ragged-row batched attention in one launch.
     pub attn_batch_multi: KernelHandle,
+    /// Single-pass Split-K Flash-Decoding (`1 <= queries <= 16`) + fused MXFP8 combine.
+    pub attn_splitk: KernelHandle,
+    pub attn_splitk_multi: KernelHandle,
+    pub attn_splitk_combine: KernelHandle,
     pub rotate: KernelHandle,
     pub fp8_quant_dequant: KernelHandle,
     /// A batch's window out of the ring, and a verify's refused rows back.
     pub window_unroll: KernelHandle,
     pub window_unroll_dev: KernelHandle,
+    pub window_unroll_multi: KernelHandle,
+    pub window_unroll_tree: KernelHandle,
+    pub window_commit_tree: KernelHandle,
     pub window_restore: KernelHandle,
     pub fp4_quant_dequant: KernelHandle,
 }
@@ -74,6 +82,7 @@ impl Kernels {
     pub fn load(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             front: gpu.kernel("dsv41_front", "dsv41_attn_front")?,
+            front_multi: gpu.kernel("dsv41_front", "dsv41_attn_front_multi")?,
             sparse_attn: gpu.kernel("dsv41_attn", "dsv41_sparse_attn")?,
             attn_logits: gpu.kernel("dsv41_attn", "dsv41_attn_logits")?,
             attn_schedule: gpu.kernel("dsv41_attn", "dsv41_attn_schedule")?,
@@ -82,10 +91,16 @@ impl Kernels {
             attn_output_few: gpu.kernel("dsv41_attn_tc", "dsv41_attn_output_tc_few")?,
             attn_batch: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_tc")?,
             attn_batch_multi: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_multi_tc")?,
+            attn_splitk: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_tc")?,
+            attn_splitk_multi: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_multi_tc")?,
+            attn_splitk_combine: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_combine")?,
             rotate: gpu.kernel("dsv41_cache", "dsv41_rotate")?,
             fp8_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp8_quant_dequant")?,
             window_unroll: gpu.kernel("dsv41_cache", "dsv41_window_unroll")?,
             window_unroll_dev: gpu.kernel("dsv41_cache", "dsv41_window_unroll_dev")?,
+            window_unroll_multi: gpu.kernel("dsv41_cache", "dsv41_window_unroll_multi")?,
+            window_unroll_tree: gpu.kernel("dsv41_cache", "dsv41_window_unroll_tree")?,
+            window_commit_tree: gpu.kernel("dsv41_cache", "dsv41_window_commit_tree")?,
             window_restore: gpu.kernel("dsv41_cache", "dsv41_window_restore")?,
             fp4_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp4_quant_dequant")?,
         })
@@ -266,9 +281,12 @@ pub fn sparse_attn_plain(
         .launch(stream)
 }
 
-/// Bytes of the scratch [`sparse_attn`] keeps between its launches.
+/// Bytes of the scratch [`sparse_attn`] keeps between its launches (covers both
+/// legacy 3-launch records and Split-K decode partials for up to 16 queries × 8 splits).
 pub fn attn_records(queries: usize, heads: usize) -> usize {
-    queries * heads * ATTN_RECORD * 4
+    let splitk_min =
+        (queries.min(16) * (heads / ATTN_GROUP).max(1) * 10) * ATTN_GROUP * (HEAD_DIM + 2) * 4;
+    (queries * heads * ATTN_RECORD * 4).max(splitk_min)
 }
 
 /// [`sparse_attn_plain`] with the heads of a query sharing the keys they
@@ -306,6 +324,34 @@ pub fn sparse_attn(
     coded: Option<Coded>,
     stream: u64,
 ) -> Result<()> {
+    sparse_attn_mx(
+        gpu, kernels, q, keys_a, keys_b, idx, sink, out, None, records, queries, heads, keys,
+        split, turn, batch, coded, stream,
+    )
+}
+
+/// [`sparse_attn`] with optional fused MXFP8 `(out_q, out_sf)` on Split-K decode (`1..=16`).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_mx(
+    gpu: &dyn GpuBackend,
+    kernels: &Kernels,
+    q: DevicePtr,
+    keys_a: DevicePtr,
+    keys_b: DevicePtr,
+    idx: DevicePtr,
+    sink: DevicePtr,
+    out: DevicePtr,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    records: DevicePtr,
+    queries: usize,
+    heads: usize,
+    keys: usize,
+    split: usize,
+    turn: Option<Turn>,
+    batch: bool,
+    coded: Option<Coded>,
+    stream: u64,
+) -> Result<()> {
     ensure!(
         coded.is_none() || in_one_launch(queries, batch),
         "dsv41_attn: {queries} queries do not leave their output in codes"
@@ -320,16 +366,21 @@ pub fn sparse_attn(
         "dsv41_attn: {keys} keys, {heads} heads, rope {}",
         turn.rope
     );
-    // A block is 16 heads of a query, by 16 keys and then by 16 values.
     let groups = (queries * heads / ATTN_GROUP) as u32;
     let block = [(ATTN_GROUP * ATTN_GROUP) as u32, 1, 1];
     let steps = keys.div_ceil(64) as u32;
-    // The turn's arguments, which end every launch here but one.
     fn turned<'a>(launch: KernelLaunch<'a>, turn: &Turn) -> KernelLaunch<'a> {
         launch
             .arg_ptr(turn.positions)
             .arg_ptr(turn.freqs)
             .arg_u32(turn.rope as u32)
+    }
+    // Single-pass Split-K Flash-Decoding for decode/verify (`1 <= queries <= 16`).
+    if batch && queries <= 16 && coded.is_none() {
+        return quant::launch_attn_splitk(
+            gpu, kernels, q, keys_a, keys_b, idx, sink, out, mx_out, records, heads, keys, split,
+            groups, steps, &turn, stream,
+        );
     }
     // A block a (query, heads) fills the GPU with a batch; a few queries
     // are spread over more blocks.
@@ -438,13 +489,11 @@ mod quant;
 pub use quant::{Fp4Scale, fp4_quant_dequant, fp8_quant_dequant, rotate};
 
 #[cfg(test)]
-#[path = "ops_test_gpu.rs"]
-mod test_gpu;
-
+#[path = "front_test_gpu.rs"]
+mod front_test_gpu;
 #[cfg(test)]
 #[path = "proj_test_gpu.rs"]
 mod proj_test_gpu;
-
 #[cfg(test)]
-#[path = "front_test_gpu.rs"]
-mod front_test_gpu;
+#[path = "ops_test_gpu.rs"]
+mod test_gpu;

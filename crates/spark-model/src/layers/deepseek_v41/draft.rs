@@ -25,6 +25,7 @@ use super::block::{Block, BlockKernels, Shape};
 use super::draft_ops::{self, DraftKernels, Markov};
 use super::draft_seq::{DraftSeq, Plan};
 use super::hc;
+use super::head::HeadFp6;
 use super::l3;
 use super::parts::{self, Held, PARTS};
 use super::seen::Seen;
@@ -33,12 +34,17 @@ use crate::layers::ops::rms_norm;
 use crate::model::verify_pieces::Pieces;
 use crate::weight_map::{DenseWeight, Mxfp8Weight};
 
-/// Rows a stage's scratch has room for: up to `MAX_BATCH * 5 = 15 <= 16`.
-pub(super) const BLOCK_ROOM: usize = 16;
-/// Maximum sequences proposed in one batched DSpark pass (`3 * 5 = 15 <= L3_DECODE_MAX_M`).
-pub(super) const MAX_BATCH: usize = 3;
-/// Bytes of the agreement buffer the ranks exchange pass metadata with.
-pub(super) const WORD: usize = 64;
+/// Rows a stage's scratch has room for: matches `WINDOW = 128` for batched ingest & `MAX_BATCH * 5`.
+pub(super) const BLOCK_ROOM: usize = 128;
+/// Maximum sequences proposed in one batched DSpark pass (`16 * 5 = 80`).
+pub(super) const MAX_BATCH: usize = 16;
+/// Maximum rows proposed in a dynamic single-sequence draft pass (5 native ->
+/// 7 hot streak, keeping verify M <= 8 inside L3's fast `hi_m == false` tier).
+pub(super) const MAX_SINGLE_ROWS: usize = 7;
+/// Maximum rows proposed per sequence in a small-batch (`B <= 3`) draft pass.
+pub(super) const MAX_BATCH_WIDE_ROWS: usize = 7;
+/// Bytes of the agreement buffer the ranks exchange pass metadata with (`1 + 3*16 = 49` u32s).
+pub(super) const WORD: usize = 256;
 
 /// The buffers of a pass.
 pub(super) struct Buffers {
@@ -69,6 +75,12 @@ pub(super) struct Buffers {
     /// (`[rows, 4]` of [`Markov::bytes`]) and the rows' drafts (`[rows]`
     /// u32).
     pub(super) embeds: DevicePtr,
+    /// Dedicated `[MAX_BATCH * MAX_SINGLE_ROWS, hidden]` BF16 buffer with noise
+    /// pre-filled at stride `MAX_SINGLE_ROWS` for `blk7` batched DSpark propose.
+    pub(super) embeds_batch7: DevicePtr,
+    /// Dedicated `[MAX_SINGLE_ROWS, hidden]` BF16 buffer for single-seq `blk5/blk7`
+    /// with rows `1..MAX_SINGLE_ROWS` pre-filled with noise (isolated from `embeds`).
+    pub(super) embeds_single: DevicePtr,
     pub(super) streams: DevicePtr,
     pub(super) pre: DevicePtr,
     pub(super) x: DevicePtr,
@@ -78,6 +90,10 @@ pub(super) struct Buffers {
     pub(super) winners: DevicePtr,
     pub(super) drafts: DevicePtr,
     pub(super) conf: DevicePtr,
+    /// Scratch buffers (`21 KiB` total) for exact full-vocab DSpark tree Markov.
+    pub(super) tree_found: DevicePtr,
+    pub(super) tree_winners: Seen,
+    pub(super) tree_parents: DevicePtr,
     /// `drafts` (`rows * 4`) + `conf` (`rows * 4`) = 40 B GPU->CPU readback.
     pub(super) read: Seen,
 }
@@ -105,8 +121,10 @@ pub struct Draft {
     /// the head is a third of what a pass reads.
     pub(super) embed: DevicePtr,
     head: Mxfp8Weight,
-    /// MXFP4 L3 copy of this rank's rows of `head` (84 MB vs 168 MB FP8 -> 2x faster DSpark head).
-    pub(super) head_fp4_l3: Option<Slice>,
+    /// Shared MXFP6 E2M3 LM head (`131 MB/rank`, passed to lossless `HeadPick`).
+    pub(super) head_fp6: Option<HeadFp6>,
+    /// Fast MXFP4 E2M1 draft LM head (`84 MB/rank`, `-0.24 ms/step`, draft-only).
+    pub(super) head_fp4: Option<Slice>,
     /// GPU copy of confidence head projection `[hidden + rank]` BF16 (rank 0).
     pub(super) conf_w: Option<DevicePtr>,
     pub(super) markov: Markov,
@@ -118,6 +136,10 @@ pub struct Draft {
     pub(super) buffers: Buffers,
     /// Per-sequence CUDA graph cache for the post-ingest draft body.
     pub(super) graphs: Pieces<(u64, usize)>,
+    /// Per-sequence CUDA graph cache for the pre-Markov tree head body.
+    pub(super) tree_head_graphs: Pieces<(u64, usize)>,
+    /// Stashed dynamic speculative tree from the last single-sequence `propose()`.
+    pub(super) last_tree: std::sync::Mutex<Option<crate::speculative::draft_tree::DraftTree>>,
 }
 
 impl Draft {
@@ -126,6 +148,11 @@ impl Draft {
     /// (`head.rs`).
     pub fn head_copy(&self) -> (Held, Mxfp8Weight) {
         (self.held, self.head)
+    }
+
+    /// Shared MXFP6 E2M3 LM head table (if built), reused by `HeadPick` without duplicating VRAM.
+    pub fn head_fp6(&self) -> Option<HeadFp6> {
+        self.head_fp6
     }
 
     /// Whether `token` is one of the model's.
@@ -159,34 +186,36 @@ impl Draft {
 
     /// The word of a pass, which the rank that serves the request says and
     /// the others hear: the token the block starts from, the sequence's
-    /// length, and optional batch index (`go == 1` -> `current()`,
-    /// `go >= 2` -> `batch_at(go - 2)`), or that there is no pass (`go == 0`).
+    /// length, optional batch index (`go == 1` -> `current()`, `go >= 2` ->
+    /// `batch_at(go - 2)`), and dynamic draft row count (`5` or `7`), or no pass.
     pub(super) fn agree(
         &self,
         gpu: &dyn GpuBackend,
         comm: Option<&dyn CommBackend>,
-        said: Option<Option<(u32, usize, Option<usize>)>>,
+        said: Option<Option<(u32, usize, Option<usize>, usize)>>,
         stream: u64,
-    ) -> Result<Option<(u32, usize, Option<usize>)>> {
+    ) -> Result<Option<(u32, usize, Option<usize>, usize)>> {
         let Some(comm) = comm.filter(|_| self.held.count < PARTS) else {
             return Ok(said.flatten());
         };
-        let encode = |v: Option<(u32, usize, Option<usize>)>| -> [u32; 3] {
+        let encode = |v: Option<(u32, usize, Option<usize>, usize)>| -> [u32; 4] {
             match v {
-                Some((token, len, None)) => [1u32, token, len as u32],
-                Some((token, len, Some(idx))) => [2u32 + idx as u32, token, len as u32],
-                None => [0, 0, 0],
+                Some((token, len, None, rows)) => [1u32, token, len as u32, rows as u32],
+                Some((token, len, Some(idx), rows)) => {
+                    [2u32 + idx as u32, token, len as u32, rows as u32]
+                }
+                None => [0, 0, 0, 0],
             }
         };
-        let decode = |w: [u32; 3]| -> Option<(u32, usize, Option<usize>)> {
+        let decode = |w: [u32; 4]| -> Option<(u32, usize, Option<usize>, usize)> {
             match w[0] {
                 0 => None,
-                1 => Some((w[1], w[2] as usize, None)),
-                go => Some((w[1], w[2] as usize, Some((go - 2) as usize))),
+                1 => Some((w[1], w[2] as usize, None, w[3] as usize)),
+                go => Some((w[1], w[2] as usize, Some((go - 2) as usize), w[3] as usize)),
             }
         };
-        if comm.command_words_max() >= 3 {
-            let mut words = [0u32; 3];
+        if comm.command_words_max() >= 4 {
+            let mut words = [0u32; 4];
             if let Some(said) = said {
                 words = encode(said);
                 comm.send_command_words(&words)?;
@@ -207,7 +236,7 @@ impl Draft {
         comm.broadcast(word.0, bytes.len(), 0)?;
         let bytes = self.buffers.word.read(gpu, stream)?;
         let value = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|b| bytes[at * 4 + b]));
-        Ok(decode([value(0), value(1), value(2)]))
+        Ok(decode([value(0), value(1), value(2), value(3)]))
     }
 
     /// This rank's part of a pass for a sequence of `len` tokens whose next
@@ -221,21 +250,24 @@ impl Draft {
         comm: Option<&dyn CommBackend>,
         token: u32,
         len: usize,
+        active_rows: usize,
         seq: &mut DraftSeq,
         plan: &Plan,
         stream: u64,
     ) -> Result<()> {
         let (b, k, s) = (&self.buffers, &self.kernels, &self.shape);
-        let (rows, hidden) = (self.rows, s.hidden);
+        let (rows, hidden) = (active_rows, s.hidden);
         ensure!(
-            self.holds(token) && seq.windows.len() == self.stages.len(),
-            "deepseek_v41: a draft from token {token} over {} windows",
+            self.holds(token)
+                && (1..=MAX_SINGLE_ROWS).contains(&rows)
+                && seq.windows.len() == self.stages.len(),
+            "deepseek_v41: a draft of {rows} rows from token {token} over {} windows",
             seq.windows.len()
         );
         self.ingest(gpu, comm, seq, plan, stream)?;
-        // The block: row 0 is the chosen token; rows 1..rows hold pre-filled noise.
+        // The block: row 0 is the chosen token; rows 1..MAX_SINGLE_ROWS hold pre-filled noise.
         let from = self.embed.offset(token as usize * hidden * 2);
-        gpu.copy_d2d_async(from, b.embeds, hidden * 2, stream)?;
+        gpu.copy_d2d_async(from, b.embeds_single, hidden * 2, stream)?;
         draft_ops::fill_draft_idx(
             gpu,
             &self.own,
@@ -246,14 +278,35 @@ impl Draft {
             super::cache_recipe::WINDOW,
             stream,
         )?;
-        if self.can_graph_body() {
+        if self.can_graph_body(rows) {
             seq.ran(plan);
-            return self.pass_body_graphed(gpu, comm, token, len, seq, stream);
+            return self.pass_body_graphed(gpu, comm, token, len, rows, seq, stream);
         }
-        hc::start(gpu, &k.hc, &s.hc, b.embeds, b.streams, b.pre, rows, stream)?;
-        for (stage, window) in self.stages.iter().zip(&seq.windows) {
-            stage
-                .forward_drafts_prepared(gpu, rows, b.streams, b.pre, *window, len, comm, stream)?;
+        hc::start(
+            gpu,
+            &k.hc,
+            &s.hc,
+            b.embeds_single,
+            b.streams,
+            b.pre,
+            rows,
+            stream,
+        )?;
+        let can_fuse = self.stages.iter().all(|st| st.can_async_hc(rows, None));
+        let last_stage = self.stages.len().saturating_sub(1);
+        for (i, (stage, window)) in self.stages.iter().zip(&seq.windows).enumerate() {
+            stage.forward_drafts_prepared_fused(
+                gpu,
+                rows,
+                b.streams,
+                b.pre,
+                *window,
+                len,
+                can_fuse && i > 0,
+                can_fuse && i < last_stage,
+                comm,
+                stream,
+            )?;
         }
         seq.ran(plan);
         hc::collapse(
@@ -267,15 +320,14 @@ impl Draft {
             stream,
         )?;
         self.norm(gpu, b.x, self.norm, b.normed, rows, stream)?;
-        // The head: the logits of the parts held, then the Markov chain a
-        // row at a time, each part's best of a row gathered before the next
-        // row reads which token the ranks chose.
+        // The head: MXFP4/FP6 logits, then 1-gather local Markov chain (top-32/rank ->
+        // 128 global candidates/row -> 1 single RDMA gather + 1-CTA Markov chain!).
         let (m, part_n, bytes) = (&self.markov, self.markov.share(), self.markov.bytes());
         let logits = |part: usize| {
             b.logits
                 .offset((part - self.held.first) * rows * part_n * 4)
         };
-        if self.head_fp4_l3.is_some() {
+        if self.has_fast_head() {
             let sc = &self.stages[0].shared.scratch.l3;
             l3::act_quant_mx(
                 gpu,
@@ -287,26 +339,10 @@ impl Draft {
                 hidden,
                 stream,
             )?;
-        }
-        for part in self.held.range() {
-            let at = (part - self.held.first) * part_n * hidden;
-            if let Some(hl3) = self.head_fp4_l3 {
-                let sc = &self.stages[0].shared.scratch.l3;
-                draft_ops::fp4_gemv_mx(
-                    gpu,
-                    &self.own,
-                    sc.act_q,
-                    sc.act_sf,
-                    hl3.data.offset(at / 2),
-                    hl3.scales.offset(at / 32),
-                    logits(part),
-                    rows,
-                    part_n,
-                    hidden,
-                    part_n,
-                    stream,
-                )?;
-            } else {
+            self.project_head_l3(gpu, rows, logits, stream)?;
+        } else {
+            for part in self.held.range() {
+                let at = (part - self.held.first) * part_n * hidden;
                 let (weights, scales) =
                     (self.head.data.offset(at), self.head.scales.offset(at / 32));
                 parts::project_rows(
@@ -391,11 +427,23 @@ impl Draft {
         Ok(())
     }
 
-    /// What a pass left for the host: the rows' drafts and GPU-computed
-    /// confidence logits (40 bytes total instead of 51.2 KB).
-    pub(super) fn read(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<(Vec<u32>, Vec<f32>)> {
-        let (max_draft_b, _) = Buffers::read_layout(MAX_BATCH * self.rows);
-        let draft_b = self.rows * 4;
+    /// Whether the fast SM121 MXFP4/MXFP6 draft LM-head projection is available.
+    pub(super) fn has_fast_head(&self) -> bool {
+        self.head_fp4.is_some() || self.head_fp6.is_some()
+    }
+
+    /// What a pass left for the host: `rows` drafts and GPU-computed confidence logits.
+    pub(super) fn read(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        stream: u64,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let max_rows = (MAX_BATCH * self.rows)
+            .max(MAX_BATCH * MAX_BATCH_WIDE_ROWS)
+            .max(MAX_SINGLE_ROWS);
+        let (max_draft_b, _) = Buffers::read_layout(max_rows);
+        let draft_b = rows * 4;
         let read = self.buffers.read.read(gpu, stream)?;
         let drafts = read[..draft_b]
             .chunks_exact(4)

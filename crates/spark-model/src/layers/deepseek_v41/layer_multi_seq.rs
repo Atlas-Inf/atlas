@@ -37,6 +37,12 @@ impl Layer {
         let pre = ctx.buffers.hc_post();
 
         if self.first {
+            shared.scratch.flip_multi_meta_bank();
+            {
+                let mut h = shared.handoff.lock().expect("handoff");
+                h.pending_expand = None;
+                h.flag_base = usize::MAX;
+            }
             profile::pass_begins();
             hc::start(
                 gpu,
@@ -51,6 +57,9 @@ impl Layer {
         }
         if let Some(ahead) = &self.ahead {
             self.look_ahead_multi(ahead, &mut seq_states, positions, ctx, stream)?;
+        }
+        if self.lookup.is_some() || self.target.is_some() {
+            self.block.flush_pending_expand(gpu, stream)?;
         }
         if let Some(lookup) = &self.lookup {
             self.look_up_multi(lookup, streams, &mut seq_states, positions, ctx, stream)?;
@@ -135,7 +144,6 @@ impl Layer {
             "deepseek_v41 multi_seq_rows: trailing rows past {n} sequences"
         );
 
-        let (gpu, shared) = (ctx.gpu, &self.block.shared);
         let mut seq_states: Vec<&mut SeqState> = states
             .iter_mut()
             .map(|s| {
@@ -144,10 +152,39 @@ impl Layer {
                     .context("deepseek_v41: multi_seq_rows state type mismatch")
             })
             .collect::<Result<_>>()?;
+        self.run_multi_seq_rows_inner(
+            hidden,
+            num_rows,
+            &mut seq_states,
+            &ks,
+            &start_positions,
+            ctx,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_multi_seq_rows_inner(
+        &self,
+        hidden: DevicePtr,
+        num_rows: usize,
+        seq_states: &mut [&mut SeqState],
+        ks: &[usize],
+        start_positions: &[usize],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let (gpu, shared) = (ctx.gpu, &self.block.shared);
         let streams = ctx.buffers.hc_streams();
         let pre = ctx.buffers.hc_post();
 
         if self.first {
+            shared.scratch.flip_multi_meta_bank();
+            {
+                let mut h = shared.handoff.lock().expect("handoff");
+                h.pending_expand = None;
+                h.flag_base = usize::MAX;
+            }
             profile::pass_begins();
             hc::start(
                 gpu,
@@ -161,15 +198,18 @@ impl Layer {
             )?;
         }
         if let Some(ahead) = &self.ahead {
-            self.look_ahead_multi_rows(ahead, &mut seq_states, &ks, &start_positions, ctx, stream)?;
+            self.look_ahead_multi_rows(ahead, seq_states, ks, start_positions, ctx, stream)?;
+        }
+        if self.lookup.is_some() || self.target.is_some() {
+            self.block.flush_pending_expand(gpu, stream)?;
         }
         if let Some(lookup) = &self.lookup {
             self.look_up_multi_rows(
                 lookup,
                 streams,
-                &mut seq_states,
-                &ks,
-                &start_positions,
+                seq_states,
+                ks,
+                start_positions,
                 ctx,
                 stream,
             )?;
@@ -179,9 +219,9 @@ impl Layer {
                 gpu,
                 &shared.shape,
                 streams,
-                &seq_states,
-                &ks,
-                &start_positions,
+                seq_states,
+                ks,
+                start_positions,
                 stream,
             )?;
         }
@@ -191,9 +231,10 @@ impl Layer {
             num_rows,
             streams,
             pre,
-            &mut seq_states,
-            &ks,
-            &start_positions,
+            seq_states,
+            ks,
+            start_positions,
+            !self.last,
             comm,
             stream,
         )?;
@@ -201,6 +242,7 @@ impl Layer {
             st.len = start_positions[i] + ks[i];
         }
         if self.last {
+            self.block.flush_pending_expand(gpu, stream)?;
             hc::collapse(
                 gpu,
                 shared.kernels.hc.collapse,
@@ -215,5 +257,49 @@ impl Layer {
             profile::pass_ends(gpu, stream)?;
         }
         Ok(())
+    }
+
+    /// Multi-sequence batched short-prompt prefill (`TransformerLayer::prefill_multi`).
+    pub(super) fn run_prefill_multi(
+        &self,
+        pass: &mut crate::layer::MultiPass<'_, '_>,
+    ) -> Result<()> {
+        let n = pass.segs.len();
+        if n == 0 || pass.total == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            let seg = &mut pass.segs[0];
+            return self.run(
+                pass.hidden,
+                seg.rows,
+                seg.state,
+                seg.start,
+                seg.ctx,
+                pass.stream,
+            );
+        }
+        let mut ks = Vec::with_capacity(n);
+        let mut start_positions = Vec::with_capacity(n);
+        let mut seq_states: Vec<&mut SeqState> = Vec::with_capacity(n);
+        for seg in pass.segs.iter_mut() {
+            ks.push(seg.rows);
+            start_positions.push(seg.start);
+            seq_states.push(
+                seg.state
+                    .as_any_mut()
+                    .downcast_mut::<SeqState>()
+                    .context("deepseek_v41: prefill_multi state type mismatch")?,
+            );
+        }
+        self.run_multi_seq_rows_inner(
+            pass.hidden,
+            pass.total,
+            &mut seq_states,
+            &ks,
+            &start_positions,
+            pass.ctx,
+            pass.stream,
+        )
     }
 }

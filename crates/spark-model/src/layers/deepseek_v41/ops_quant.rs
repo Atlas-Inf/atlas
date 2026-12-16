@@ -6,7 +6,65 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
-use super::THREADS;
+use super::{ATTN_GROUP, HEAD_DIM, Kernels, THREADS, Turn, profile};
+
+/// Single-pass Split-K Flash-Decoding launch for decode/verify (`1 <= queries <= 16`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_attn_splitk(
+    gpu: &dyn GpuBackend,
+    kernels: &Kernels,
+    q: DevicePtr,
+    keys_a: DevicePtr,
+    keys_b: DevicePtr,
+    idx: DevicePtr,
+    sink: DevicePtr,
+    out: DevicePtr,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    records: DevicePtr,
+    heads: usize,
+    keys: usize,
+    split: usize,
+    groups: u32,
+    steps: u32,
+    turn: &Turn,
+    stream: u64,
+) -> Result<()> {
+    let block = [(ATTN_GROUP * ATTN_GROUP) as u32, 1, 1];
+    let splits = steps.max(1).min((48 / groups).max(1)).min(10);
+    let (out_q, out_sf) = mx_out.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
+    let began = profile::begin(gpu, stream)?;
+    KernelLaunch::new(gpu, kernels.attn_splitk)
+        .grid([splits, groups, 1])
+        .block(block)
+        .arg_ptr(q)
+        .arg_ptr(keys_a)
+        .arg_ptr(keys_b)
+        .arg_ptr(idx)
+        .arg_ptr(records)
+        .arg_u32(heads as u32)
+        .arg_u32(keys as u32)
+        .arg_u32(split as u32)
+        .arg_f32((HEAD_DIM as f32).powf(-0.5))
+        .arg_ptr(turn.positions)
+        .arg_ptr(turn.freqs)
+        .arg_u32(turn.rope as u32)
+        .launch(stream)?;
+    KernelLaunch::new(gpu, kernels.attn_splitk_combine)
+        .grid([16, groups, 1])
+        .block(block)
+        .arg_ptr(records)
+        .arg_ptr(sink)
+        .arg_ptr(out)
+        .arg_ptr(out_q)
+        .arg_ptr(out_sf)
+        .arg_u32(heads as u32)
+        .arg_u32(splits)
+        .arg_ptr(turn.positions)
+        .arg_ptr(turn.freqs)
+        .arg_u32(turn.rope as u32)
+        .launch(stream)?;
+    profile::end(gpu, stream, "attention", began)
+}
 
 /// Rotate the last `rope` values of every vector of `x` (`[rows, vectors,
 /// dim]` BF16) to its row's position (`positions`, `[rows]` u32), in place.

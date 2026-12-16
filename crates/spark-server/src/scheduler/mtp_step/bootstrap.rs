@@ -295,6 +295,7 @@ pub(super) fn bootstrap_one(
     // (`will_propose` is the single spec_allowed evaluation above.)
     if will_propose
         && (_mtp_grammar_mask.is_some()
+            || n_active > 1
             || !crate::scheduler::copy_drafts::skip::propose_dsv41(model, a))
     {
         match model.run_mtp_propose_multi(

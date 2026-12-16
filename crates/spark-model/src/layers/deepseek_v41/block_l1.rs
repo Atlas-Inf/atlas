@@ -8,16 +8,23 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::block::Block;
-use super::l3::{self, GemvOutMode, L3_DECODE_MAX_M};
+use super::l3::{self, GemvOutMode, L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
 use super::ops::HEAD_DIM;
 use super::parts::{self, PARTS};
 use super::profile;
 use super::weights_l1::BlockL1;
 
 impl Block {
-    /// Returns this block's L1 decode weights when `1 <= rows <= 16`.
+    /// Returns this block's L1 decode/wide weights: `1..=64` on TP=4 BF16 AR
+    /// (covering single-seq verify AND C=2/4/8 multi-seq verify without padded
+    /// 128x128 cuBLASLt), or `1..=16` otherwise.
     pub(super) fn l1_for(&self, rows: usize) -> Option<&BlockL1> {
-        (1..=L3_DECODE_MAX_M)
+        let max_m = if self.shared.held.count == 1 && !l3::exact_f32_reduce() {
+            L3_WIDE_L1_MAX_M
+        } else {
+            L3_DECODE_MAX_M
+        };
+        (1..=max_m)
             .contains(&rows)
             .then_some(self.weights.l1.as_ref())
             .flatten()
@@ -59,17 +66,30 @@ impl Block {
             let sum_p = qa_p + kv_p;
             let part_bytes = rows * sum_p * 2;
             let my_out = sc.l3.qk_parts.offset(self.shared.held.first * part_bytes);
-            l3::fp8_gemv_two_mx(
-                gpu,
-                k,
-                sc.l3.act_q,
-                sc.l3.act_sf,
-                (l1.wq_a, my_out, qa_p, sum_p),
-                (l1.wkv, my_out.offset(qa_p * 2), kv_p, sum_p),
-                rows,
-                s.hidden,
-                stream,
-            )?;
+            if rows <= L3_DECODE_MAX_M && (qa_p / 8 + kv_p / 8) <= 256 {
+                l3::fp8_gemv_two_mx_ks3(
+                    gpu,
+                    k,
+                    &sc.l3,
+                    (l1.wq_a, my_out, qa_p, sum_p),
+                    (l1.wkv, my_out.offset(qa_p * 2), kv_p, sum_p),
+                    rows,
+                    s.hidden,
+                    stream,
+                )?;
+            } else {
+                l3::fp8_gemv_two_mx(
+                    gpu,
+                    k,
+                    sc.l3.act_q,
+                    sc.l3.act_sf,
+                    (l1.wq_a, my_out, qa_p, sum_p),
+                    (l1.wkv, my_out.offset(qa_p * 2), kv_p, sum_p),
+                    rows,
+                    s.hidden,
+                    stream,
+                )?;
+            }
             parts::gather(
                 gpu,
                 comm,
@@ -153,7 +173,9 @@ impl Block {
         )
     }
 
-    /// Quantize `attended` and compute block-diagonal `wo_a` into `o_low`.
+    /// Quantize `attended` (unless `pre_quantized` was fused into `sparse_attn_mx`)
+    /// and compute block-diagonal `wo_a` into `o_low`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_wo_a_l1(
         &self,
         gpu: &dyn GpuBackend,
@@ -164,6 +186,21 @@ impl Block {
         rows: usize,
         stream: u64,
     ) -> Result<()> {
+        self.project_wo_a_l1_mx(gpu, l1, part, attended, o_low, rows, false, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_wo_a_l1_mx(
+        &self,
+        gpu: &dyn GpuBackend,
+        l1: &BlockL1,
+        part: usize,
+        attended: DevicePtr,
+        o_low: DevicePtr,
+        rows: usize,
+        pre_quantized: bool,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc) = (
             &self.shared.shape,
             &self.shared.kernels.l3,
@@ -171,32 +208,52 @@ impl Block {
         );
         let groups = s.o_groups / PARTS;
         let group_in = s.heads / s.o_groups * HEAD_DIM;
-        l3::act_quant_mx(
-            gpu,
-            k,
-            attended,
-            sc.l3.act_q,
-            sc.l3.act_sf,
-            rows,
-            groups * group_in,
-            stream,
-        )?;
-        let w = l1.wo_a[part].context("held L1 wo_a")?;
-        if self.shared.held.count == 1 && !l3::exact_f32_reduce() {
-            l3::fp8_gemv_groups_mx_q(
+        if !pre_quantized {
+            l3::act_quant_mx(
                 gpu,
                 k,
+                attended,
                 sc.l3.act_q,
                 sc.l3.act_sf,
-                w,
-                sc.l3.o_low_q,
-                sc.l3.o_low_sf,
                 rows,
-                groups,
-                s.o_rank,
-                group_in,
+                groups * group_in,
                 stream,
-            )
+            )?;
+        }
+        let w = l1.wo_a[part].context("held L1 wo_a")?;
+        if self.shared.held.count == 1 && !l3::exact_f32_reduce() {
+            // K-split=4 fused `wo_a` -> MXFP8 across ALL 1..=64 rows (256 CTAs vs 64 CTAs
+            // eliminates the 1.33-wave tail on 48 SMs: ~40 us vs ~81 us, 0-diff).
+            if rows <= L3_WIDE_L1_MAX_M && group_in >= 512 && groups * (s.o_rank / 32) <= 64 {
+                l3::fp8_gemv_groups_mx_q_ks4(
+                    gpu,
+                    k,
+                    &sc.l3,
+                    w,
+                    sc.l3.o_low_q,
+                    sc.l3.o_low_sf,
+                    rows,
+                    groups,
+                    s.o_rank,
+                    group_in,
+                    stream,
+                )
+            } else {
+                l3::fp8_gemv_groups_mx_q(
+                    gpu,
+                    k,
+                    sc.l3.act_q,
+                    sc.l3.act_sf,
+                    w,
+                    sc.l3.o_low_q,
+                    sc.l3.o_low_sf,
+                    rows,
+                    groups,
+                    s.o_rank,
+                    group_in,
+                    stream,
+                )
+            }
         } else {
             l3::fp8_gemv_groups_mx(
                 gpu,
@@ -255,7 +312,10 @@ impl Block {
             (sc.l3.act_q, sc.l3.act_sf)
         };
         let n_part = l1.index_wq_b_rows;
-        if l1.tp_split && comm.is_some() {
+        if n_part < s.index_heads * super::index::INDEX_DIM {
+            if comm.is_none() {
+                return Ok(false);
+            }
             let part_bytes = count * n_part * 2;
             let buf = if count == 1 { sc.index_q } else { sc.o_low };
             l3::fp8_gemv_mx(
@@ -331,12 +391,15 @@ impl Block {
     /// Run SM121 L3 MoE decode/verify (`1 <= rows <= 16`) with fused SwiGLU,
     /// ascending-expert FP32 sum, and BF16 `all_reduce_bf16` (or FP32
     /// gather+round when `ATLAS_DSV41_EXACT_F32_REDUCE=1` or single-rank).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn moe_l3_decode(
         &self,
         gpu: &dyn GpuBackend,
         rows: usize,
         comm: Option<&dyn CommBackend>,
         pre_quantized: bool,
+        shared_overlapped: bool,
+        async_hc_ffn: Option<(DevicePtr, DevicePtr)>,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w) = (
@@ -365,11 +428,26 @@ impl Block {
             let part = held.first;
             let slab = w.experts[part].context("held L3 expert slab")?;
             let shared = l1.shared[part].context("held L1 shared expert")?;
-            l3::moe_decode_mx(
-                gpu, &k.l3, &sc.l3, &slab, shared, sc.chosen, sc.weights, sc.moe_out, rows, s,
-                false, stream,
+            let join = || sc.beside.brought(gpu, 2, stream);
+            l3::moe_decode_mx_ready_split(
+                gpu,
+                &k.l3,
+                &sc.l3,
+                &slab,
+                shared,
+                sc.moe_out,
+                rows,
+                s,
+                false,
+                shared_overlapped.then_some(&join as &dyn Fn() -> Result<()>),
+                stream,
             )?;
             profile::end(gpu, stream, "experts out", began)?;
+            if let Some((streams, pre_out)) = async_hc_ffn {
+                return profile::stage(gpu, stream, "allreduce", || {
+                    self.overlap_ar_hc_ffn(gpu, rows, streams, pre_out, comm, stream)
+                });
+            }
             return profile::stage(gpu, stream, "allreduce", || {
                 parts::all_reduce_bf16(comm, held, sc.moe_out, rows * s.hidden * 2, stream)
             });
@@ -378,14 +456,12 @@ impl Block {
         for part in held.range() {
             let slab = w.experts[part].context("held L3 expert slab")?;
             let shared = l1.shared[part].context("held L1 shared expert")?;
-            l3::moe_decode_mx(
+            l3::moe_decode_mx_ready(
                 gpu,
                 &k.l3,
                 &sc.l3,
                 &slab,
                 shared,
-                sc.chosen,
-                sc.weights,
                 sc.attn_partial.offset(part * partial_bytes),
                 rows,
                 s,

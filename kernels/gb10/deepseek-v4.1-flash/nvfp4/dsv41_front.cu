@@ -18,6 +18,7 @@
 // (`dsv41_common.cuh`). So the bytes are those of the five launches.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include "dsv41_common.cuh"
@@ -82,7 +83,6 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
     atlas_pdl_enter();
     const unsigned int tid = threadIdx.x, t = blockIdx.x;
     q_low += (size_t)t * q_rank;
-    q_normed += (size_t)t * q_rank;
     key += (size_t)t * DSV41_KEY;
     slot += (size_t)(window_ring ? (position[t] % window_ring) : t) * DSV41_KEY;
     __shared__ float q_squares[DSV41_FRONT_WARPS];
@@ -99,7 +99,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
     const float q_rms = rsqrtf(q_squares[0] / (float)q_rank + eps);
     const unsigned int* x32 = (const unsigned int*)q_low;
     const unsigned int* w32 = (const unsigned int*)q_weight;
-    unsigned int* out32 = (unsigned int*)q_normed;
+    unsigned int* out32 = q_normed ? (unsigned int*)(q_normed + (size_t)t * q_rank) : nullptr;
     unsigned short* qc16 = q_codes ? reinterpret_cast<unsigned short*>(q_codes + (size_t)t * q_rank) : nullptr;
     unsigned char* qsf = q_scales ? (q_scales + (size_t)t * (q_rank >> 5)) : nullptr;
     const unsigned int lane = tid & 31u;
@@ -115,17 +115,21 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
         #pragma unroll
         for (unsigned int o = 8; o > 0; o >>= 1)
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float scale = dsv41_fp8_scale(amax);
-        out32[i] = dsv41_pack2(dsv41_fp8_value(v0, scale), dsv41_fp8_value(v1, scale));
+        const unsigned char sf_b = dsv41_fp8_scale_byte(amax);
+        const float inv = dsv41_fp8_inv_scale(sf_b);
+        const unsigned char c0 = (unsigned char)__nv_cvt_float_to_fp8(
+            v0 * inv, __NV_SATFINITE, __NV_E4M3);
+        const unsigned char c1 = (unsigned char)__nv_cvt_float_to_fp8(
+            v1 * inv, __NV_SATFINITE, __NV_E4M3);
+        if (out32) {
+            const float sc = __uint_as_float((unsigned int)sf_b << 23);
+            const float dv0 = __half2float(__half(__nv_cvt_fp8_to_halfraw(c0, __NV_E4M3))) * sc;
+            const float dv1 = __half2float(__half(__nv_cvt_fp8_to_halfraw(c1, __NV_E4M3))) * sc;
+            out32[i] = dsv41_pack2(dv0, dv1);
+        }
         if (qc16) {
-            const float s0 = fminf(fmaxf(v0 / scale, -448.0f), 448.0f);
-            const float s1 = fminf(fmaxf(v1 / scale, -448.0f), 448.0f);
-            const unsigned char c0 = (unsigned char)__nv_cvt_float_to_fp8(
-                dsv41_round_e4m3(s0), __NV_SATFINITE, __NV_E4M3);
-            const unsigned char c1 = (unsigned char)__nv_cvt_float_to_fp8(
-                dsv41_round_e4m3(s1), __NV_SATFINITE, __NV_E4M3);
             qc16[i] = (unsigned short)c0 | ((unsigned short)c1 << 8);
-            if ((lane & 15u) == 0u) qsf[i >> 4] = (unsigned char)(dsv41_exponent(scale) + 127);
+            if ((lane & 15u) == 0u) qsf[i >> 4] = sf_b;
         }
     }
     const float key_rms = rsqrtf(key_squares[0] / (float)DSV41_KEY + eps);
@@ -143,5 +147,118 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
                           pair[1]);
     }
     __syncthreads();
-    if (tid < DSV41_KEY / 32) dsv41_fp8_block(normed + tid * 32, slot + tid * 32);
+    if (tid < DSV41_KEY) {
+        const float v = normed[tid];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned char sf_b = dsv41_fp8_scale_byte(amax);
+        const float inv = dsv41_fp8_inv_scale(sf_b);
+        const float sc = __uint_as_float((unsigned int)sf_b << 23);
+        const unsigned char c = (unsigned char)__nv_cvt_float_to_fp8(
+            v * inv, __NV_SATFINITE, __NV_E4M3);
+        slot[tid] = __float2bfloat16(
+            __half2float(__half(__nv_cvt_fp8_to_halfraw(c, __NV_E4M3))) * sc);
+    }
+}
+
+// Multi-sequence batched `dsv41_attn_front`: processes all `r_total` rows across
+// `n` concurrent sequences in ONE launch, reading each row's position from
+// `positions[t]` and destination key slot pointer from `slot_ptrs[t]`.
+// Grid (r_total), Block 1024.
+extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_front_multi(
+    const __nv_bfloat16* __restrict__ q_low,
+    const __nv_bfloat16* __restrict__ q_weight,
+    __nv_bfloat16* __restrict__ q_normed,
+    const __nv_bfloat16* __restrict__ key,
+    const __nv_bfloat16* __restrict__ key_weight,
+    const unsigned long long* __restrict__ slot_ptrs,
+    const unsigned int* __restrict__ positions,
+    const float* __restrict__ freqs,
+    unsigned int q_rank,
+    unsigned int rope,
+    float eps,
+    unsigned char* __restrict__ q_codes,
+    unsigned char* __restrict__ q_scales) {
+    atlas_pdl_enter();
+    const unsigned int tid = threadIdx.x, t = blockIdx.x;
+    q_low += (size_t)t * q_rank;
+    key += (size_t)t * DSV41_KEY;
+    __nv_bfloat16* slot = reinterpret_cast<__nv_bfloat16*>(slot_ptrs[t]);
+    __shared__ float q_squares[DSV41_FRONT_WARPS];
+    __shared__ float key_squares[DSV41_FRONT_WARPS];
+    __shared__ float normed[DSV41_KEY];
+
+    dsv41_squares_warps(q_low, q_rank, DSV41_FRONT_THREADS, q_squares);
+    dsv41_squares_warps(key, DSV41_KEY, DSV41_KEY, key_squares);
+    __syncthreads();
+    dsv41_squares_block(DSV41_FRONT_THREADS, q_squares);
+    dsv41_squares_block(DSV41_KEY, key_squares);
+    __syncthreads();
+
+    const float q_rms = rsqrtf(q_squares[0] / (float)q_rank + eps);
+    const unsigned int* x32 = (const unsigned int*)q_low;
+    const unsigned int* w32 = (const unsigned int*)q_weight;
+    unsigned int* out32 = q_normed ? (unsigned int*)(q_normed + (size_t)t * q_rank) : nullptr;
+    unsigned short* qc16 =
+        q_codes ? reinterpret_cast<unsigned short*>(q_codes + (size_t)t * q_rank) : nullptr;
+    unsigned char* qsf = q_scales ? (q_scales + (size_t)t * (q_rank >> 5)) : nullptr;
+    const unsigned int lane = tid & 31u;
+    for (unsigned int i = tid; i < q_rank / 2; i += DSV41_FRONT_THREADS) {
+        float x0, x1, w0, w1;
+        dsv41_unpack2(x32[i], x0, x1);
+        dsv41_unpack2(w32[i], w0, w1);
+        float v0, v1;
+        dsv41_unpack2(dsv41_pack2(x0 * q_rms * w0, x1 * q_rms * w1), v0, v1);
+        float amax = fmaxf(fabsf(v0), fabsf(v1));
+        #pragma unroll
+        for (unsigned int o = 8; o > 0; o >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned char sf_b = dsv41_fp8_scale_byte(amax);
+        const float inv = dsv41_fp8_inv_scale(sf_b);
+        const unsigned char c0 = (unsigned char)__nv_cvt_float_to_fp8(
+            v0 * inv, __NV_SATFINITE, __NV_E4M3);
+        const unsigned char c1 = (unsigned char)__nv_cvt_float_to_fp8(
+            v1 * inv, __NV_SATFINITE, __NV_E4M3);
+        if (out32) {
+            const float sc = __uint_as_float((unsigned int)sf_b << 23);
+            const float dv0 = __half2float(__half(__nv_cvt_fp8_to_halfraw(c0, __NV_E4M3))) * sc;
+            const float dv1 = __half2float(__half(__nv_cvt_fp8_to_halfraw(c1, __NV_E4M3))) * sc;
+            out32[i] = dsv41_pack2(dv0, dv1);
+        }
+        if (qc16) {
+            qc16[i] = (unsigned short)c0 | ((unsigned short)c1 << 8);
+            if ((lane & 15u) == 0u) qsf[i >> 4] = sf_b;
+        }
+    }
+    const float key_rms = rsqrtf(key_squares[0] / (float)DSV41_KEY + eps);
+    if (tid < DSV41_KEY / 2) {
+        float x0, x1, w0, w1;
+        dsv41_unpack2(((const unsigned int*)key)[tid], x0, x1);
+        dsv41_unpack2(((const unsigned int*)key_weight)[tid], w0, w1);
+        normed[2 * tid] = dsv41_bf16(x0 * key_rms * w0);
+        normed[2 * tid + 1] = dsv41_bf16(x1 * key_rms * w1);
+    }
+    __syncthreads();
+    if (tid < rope / 2) {
+        float* pair = normed + (DSV41_KEY - rope) + 2 * tid;
+        dsv41_rotate_pair(pair[0], pair[1], (float)positions[t] * freqs[tid], false, pair[0],
+                          pair[1]);
+    }
+    __syncthreads();
+    if (tid < DSV41_KEY) {
+        const float v = normed[tid];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned char sf_b = dsv41_fp8_scale_byte(amax);
+        const float inv = dsv41_fp8_inv_scale(sf_b);
+        const float sc = __uint_as_float((unsigned int)sf_b << 23);
+        const unsigned char c = (unsigned char)__nv_cvt_float_to_fp8(
+            v * inv, __NV_SATFINITE, __NV_E4M3);
+        slot[tid] = __float2bfloat16(
+            __half2float(__half(__nv_cvt_fp8_to_halfraw(c, __NV_E4M3))) * sc);
+    }
 }

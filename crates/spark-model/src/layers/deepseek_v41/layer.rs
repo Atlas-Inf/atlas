@@ -2,7 +2,7 @@
 
 //! A DeepSeek-V4.1 block as the engine's `TransformerLayer`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
@@ -49,6 +49,8 @@ pub struct Layer {
     pub(super) owns: bool,
     pub(super) replicates: bool,
     pub(super) target: Option<Target>,
+    /// Recycled sequence states (up to 16) keeping GPU buffers & CUDA graphs warm.
+    pub(super) state_pool: Mutex<Vec<SeqState>>,
 }
 
 impl Layer {
@@ -77,7 +79,7 @@ impl Layer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        self.run_with(hidden, rows, state, position, false, ctx, stream)
+        self.run_with(hidden, rows, state, position, false, false, ctx, stream)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -88,6 +90,7 @@ impl Layer {
         state: &mut dyn LayerState,
         position: usize,
         skip_compress: bool,
+        defer_expand: bool,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
@@ -101,6 +104,10 @@ impl Layer {
         let streams = ctx.buffers.hc_streams().offset(row * copies * hidden_bytes);
         let pre = ctx.buffers.hc_post().offset(row * copies * 4);
         if self.first {
+            let mut h = shared.handoff.lock().expect("handoff");
+            h.flag_base = usize::MAX;
+            h.pending_expand = None;
+            drop(h);
             profile::pass_begins();
             let (kernels, shape) = (&shared.kernels.hc, &shared.shape.hc);
             hc::start(gpu, kernels, shape, hidden, streams, pre, rows, stream)?;
@@ -108,14 +115,19 @@ impl Layer {
         if let Some(ahead) = &self.ahead {
             self.look_ahead(ahead, row, rows, state, position, ctx, stream)?;
         }
+        let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
+        let own = self.owned(rows, ctx).filter(|_| self.owns);
+        if self.lookup.is_some() || self.target.is_some() {
+            self.block.flush_pending_expand(gpu, stream)?;
+        }
         if let Some(lookup) = &self.lookup {
-            self.look_up(lookup, row, rows, streams, state, position, ctx, stream)?;
+            self.look_up(
+                lookup, row, rows, streams, state, position, own, ctx, stream,
+            )?;
         }
         if let Some(target) = &self.target {
             target.take(gpu, &shared.shape, streams, rows, state, position, stream)?;
         }
-        let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
-        let own = self.owned(rows, ctx).filter(|_| self.owns);
         let token_ids = ctx.token_ids.map(|p| p.offset(row * 4));
         self.block.forward_rows_with(
             gpu,
@@ -129,10 +141,12 @@ impl Layer {
             comm,
             own,
             skip_compress,
+            defer_expand,
             stream,
         )?;
         state.len = position + rows;
         if self.last {
+            self.block.flush_pending_expand(gpu, stream)?;
             hc::collapse(
                 gpu,
                 shared.kernels.hc.collapse,
@@ -226,6 +240,10 @@ impl TransformerLayer for Layer {
         let width = self.block.shared.shape.hidden * 2;
         let batch = self.block.shared.scratch.rows;
         if self.first {
+            let mut h = self.block.shared.handoff.lock().expect("handoff");
+            h.flag_base = usize::MAX;
+            h.pending_expand = None;
+            drop(h);
             self.agree_on_rows(ctx, stream)?;
         }
         let (whole, after) = {
@@ -234,6 +252,9 @@ impl TransformerLayer for Layer {
         };
         let from = tail::first_row_after(self.tail, num_tokens, whole, after);
         let align = self.aligns_owned(ctx);
+        if (self.ced_kv && from > 0) || (self.replicates && from < num_tokens) {
+            self.block.flush_pending_expand(ctx.gpu, stream)?;
+        }
         if self.ced_kv && from > 0 {
             let shared = &self.block.shared;
             let copies = shared.shape.hc.copies;
@@ -272,7 +293,12 @@ impl TransformerLayer for Layer {
             self.replicate(hidden, num_tokens, from, ctx, stream)?;
         }
         let skip_compress = self.ced_kv && from > 0;
-        for (first, rows) in rows::prefill_chunks(from, num_tokens, batch, align && self.owns) {
+        let chunks = rows::prefill_chunks(from, num_tokens, batch, align && self.owns);
+        if chunks.is_empty() {
+            self.block.flush_pending_expand(ctx.gpu, stream)?;
+        }
+        let defer = !self.last && chunks.len() == 1;
+        for (first, rows) in chunks {
             let at = hidden.offset(first * width);
             self.run_with(
                 at,
@@ -280,6 +306,7 @@ impl TransformerLayer for Layer {
                 state,
                 seq_len_start + first,
                 skip_compress,
+                defer,
                 ctx,
                 stream,
             )?;
@@ -288,6 +315,9 @@ impl TransformerLayer for Layer {
     }
 
     fn alloc_state(&self, gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>> {
+        if let Some(state) = self.state_pool.lock().expect("state pool").pop() {
+            return Ok(Box::new(state));
+        }
         let mut state = SeqState::alloc(gpu, self.compresses, FIRST_POSITIONS)?;
         if let Some(target) = &self.target {
             state.draft = target.sequence(gpu, self.block.shared.shape.hidden)?;
@@ -296,8 +326,24 @@ impl TransformerLayer for Layer {
     }
 
     fn free_state(&self, gpu: &dyn GpuBackend, state: &mut dyn LayerState) -> Result<()> {
+        const MAX_POOL: usize = 8;
+        const MAX_REUSE_GROUPS: usize = 8192;
         match state.as_any_mut().downcast_mut::<SeqState>() {
-            Some(state) => state.free(gpu),
+            Some(state) => {
+                let small_enough = state
+                    .compressed
+                    .as_ref()
+                    .is_none_or(|c| c.capacity <= MAX_REUSE_GROUPS);
+                if !state.window.is_null() && small_enough {
+                    let mut pool = self.state_pool.lock().expect("state pool");
+                    if pool.len() < MAX_POOL {
+                        state.reset_for_reuse(gpu)?;
+                        pool.push(std::mem::replace(state, SeqState::empty()));
+                        return Ok(());
+                    }
+                }
+                state.free(gpu)
+            }
             None => Ok(()),
         }
     }
@@ -391,6 +437,10 @@ impl TransformerLayer for Layer {
         )
     }
 
+    fn prefill_multi(&self, pass: &mut crate::layer::MultiPass<'_, '_>) -> Result<()> {
+        self.run_prefill_multi(pass)
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -419,8 +469,19 @@ mod aux;
 #[path = "layer_multi_seq.rs"]
 mod multi_seq;
 
+#[path = "layer_multi_graph.rs"]
+mod multi_graph;
+
 #[path = "layer_graph.rs"]
 mod graph;
+
+#[path = "layer_tree.rs"]
+mod tree;
+#[path = "layer_tree_graph.rs"]
+mod tree_graph;
+#[path = "layer_tree_ops.rs"]
+mod tree_ops;
+pub(crate) use tree::Dsv41TreePlan;
 
 #[path = "layer_load.rs"]
 mod load;

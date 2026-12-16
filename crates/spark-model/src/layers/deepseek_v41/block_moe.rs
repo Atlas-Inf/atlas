@@ -60,6 +60,21 @@ impl Block {
         pre_quantized: bool,
         stream: u64,
     ) -> Result<()> {
+        self.moe_with_mx_async(gpu, rows, token_ids, comm, own, pre_quantized, None, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_with_mx_async(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        token_ids: Option<DevicePtr>,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        pre_quantized: bool,
+        async_hc_ffn: Option<(DevicePtr, DevicePtr)>,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc, w) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -75,6 +90,20 @@ impl Block {
         let routed = at * s.top_k * 4;
         let bias_vl = w.bias_vl.unwrap_or(DevicePtr::NULL);
         let row_token_ids = token_ids.map_or(DevicePtr::NULL, |p| p.offset(at * 4));
+        let gate_l2 = self.weights.l1.as_ref().and_then(|l1| l1.gate_l2);
+        // Fast SM121 L3 decode/verify path (1 <= rows <= 16, zero host sync):
+        // fuses router pick + CSR union into 1 CTA (zero chosen/weights DRAM round-trip).
+        if own.is_none() && self.can_moe_l3(rows) {
+            return self.moe_l3_step(
+                gpu,
+                rows,
+                row_token_ids,
+                comm,
+                pre_quantized,
+                async_hc_ffn,
+                stream,
+            );
+        }
         profile::stage(gpu, stream, "route", || {
             if kept == 0 {
                 return Ok(());
@@ -83,7 +112,10 @@ impl Block {
                 gpu,
                 &k.moe,
                 sc.normed.offset(at * s.hidden * 2),
-                w.gate,
+                moe::GateWeight {
+                    row_major: w.gate,
+                    l2: gate_l2,
+                },
                 w.bias,
                 bias_vl,
                 row_token_ids,
@@ -101,14 +133,10 @@ impl Block {
                 stream,
             )
         })?;
-        // Fast SM121 L3 decode/verify path (1 <= rows <= 16, zero host sync).
-        if own.is_none() && self.can_moe_l3(rows) {
-            return self.moe_l3_decode(gpu, rows, comm, pre_quantized, stream);
-        }
         // Fast 100% GPU-resident Wide SM121 L3 MoE path (17 <= rows <= 128,
         // zero host sync, single `all_reduce_bf16`).
         if own.is_none() && self.can_moe_l3_wide(rows) {
-            return self.moe_l3_wide(gpu, rows, comm, stream);
+            return self.moe_l3_wide(gpu, rows, comm, pre_quantized, async_hc_ffn, stream);
         }
         // A large batch's experts go to the block-scaled tensor cores, which
         // read the input in codes: the rows here rounded once, for the routed
@@ -120,7 +148,7 @@ impl Block {
         let coded = sc.expert_gemm.as_ref().filter(|big| {
             self.gemm.is_some() && rows >= big.from && (has_l3 || rows > moe_grouped::DEVICE_ROWS)
         });
-        if let Some(big) = coded {
+        if let Some(big) = coded.filter(|_| !pre_quantized) {
             let x = sc.quantized.offset(at * s.hidden * 2);
             big.round_rows(gpu, x, at, kept, s.hidden, stream)?;
         }
@@ -223,7 +251,7 @@ impl Block {
         let part_bytes = room * 2;
         for part in held.range() {
             let of = part_of(part)?;
-            let inner = sc.inner_parts.offset(part * part_bytes);
+            let inner = sc.inner_parts.offset((part - held.first) * part_bytes);
             let Some(grouped) = grouped else {
                 moe::experts_in(
                     gpu,
@@ -387,7 +415,7 @@ impl Block {
         let began = profile::begin(gpu, stream)?;
         for part in held.range() {
             let of = part_of(part)?;
-            let inner = sc.inner_parts.offset(part * part_bytes);
+            let inner = sc.inner_parts.offset((part - held.first) * part_bytes);
             let shared_x = inner.offset(grouped.pairs * part_rows * 2);
             match gemm.and_then(|g| g.shared[part].as_ref()) {
                 Some([_, _, w2]) => {

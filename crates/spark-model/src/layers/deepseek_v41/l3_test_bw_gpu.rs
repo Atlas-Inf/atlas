@@ -24,8 +24,8 @@ fn l3_bandwidth_microbench() -> Result<()> {
     for &(n, cols, label) in &[
         (1280usize, 5120usize, "wq_a 1280x5120"),
         (320, 5120, "wq_a_tp 320x5120"),
-        (4096, 1280, "wq_b 4096x1280"),
-        (5120, 1024, "wo_b 5120x1024"),
+        (8192, 1280, "wq_b 8192x1280"),
+        (5120, 2048, "wo_b 5120x2048"),
         (32768, 5120, "head 32768x5120"),
     ] {
         let w_rm = gpu.alloc(n * cols)?;
@@ -189,6 +189,8 @@ fn l3_bandwidth_microbench() -> Result<()> {
         data: data_b,
         scales: scales_b,
         l3: true,
+        scale_code: DevicePtr::NULL,
+        code_mat_stride: 0,
     };
     let out = gpu.alloc(16 * hidden * 4)?;
     for &m in &[1usize, 6] {
@@ -377,6 +379,110 @@ fn l3_bandwidth_microbench() -> Result<()> {
         let ms_out = t1.elapsed().as_secs_f64() * 1e3 / 10.0;
         let gbs_out = (experts * (data_b + scales_b) / 4) as f64 / (ms_out * 1e6);
         eprintln!("[BENCH PREFILL {name:10} OUT 64e] {ms_out:6.2}ms ({gbs_out:5.1} GB/s)");
+    }
+
+    // 4. wo_a grouped FP8 GEMV (16 heads x 1024 x 512)
+    {
+        let (groups, n, cols) = (16usize, 1024usize, 512usize);
+        let w_rm = gpu.alloc(groups * n * cols)?;
+        let s_rm = gpu.alloc(groups * n * cols / 32)?;
+        gpu.memset(w_rm, 0x38, groups * n * cols)?;
+        gpu.memset(s_rm, 127, groups * n * cols / 32)?;
+        let w_l1 = alloc_l1_fp8_groups(
+            gpu,
+            &k,
+            Slice {
+                data: w_rm,
+                scales: s_rm,
+            },
+            groups,
+            n,
+            cols,
+            stream,
+        )?;
+        let x = gpu.alloc(16 * groups * cols * 2)?;
+        let aq = gpu.alloc(16 * groups * cols)?;
+        let asf = gpu.alloc(16 * groups * cols / 32)?;
+        let out = gpu.alloc(16 * n)?;
+        let out_sf = gpu.alloc(16 * n / 32)?;
+        gpu.memset(x, 0x3F, 16 * groups * cols * 2)?;
+        act_quant_mx(gpu, &k, x, aq, asf, 16, groups * cols, stream)?;
+        gpu.synchronize(stream)?;
+        let bytes = (groups * n * cols + groups * n * cols / 32) as f64;
+        for &m in &[1usize, 6, 8, 12] {
+            for _ in 0..5 {
+                fp8_gemv_groups_mx_q(
+                    gpu, &k, aq, asf, w_l1, out, out_sf, m, groups, n, cols, stream,
+                )?;
+            }
+            gpu.synchronize(stream)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..50 {
+                fp8_gemv_groups_mx_q(
+                    gpu, &k, aq, asf, w_l1, out, out_sf, m, groups, n, cols, stream,
+                )?;
+            }
+            gpu.synchronize(stream)?;
+            let us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+            eprintln!(
+                "[BENCH wo_a 16x1024x512 M={m:2}] {us:6.1}us ({:5.1} GB/s) => 40L={:.2}ms",
+                bytes / (us * 1e3),
+                us * 40.0 / 1e3
+            );
+        }
+    }
+
+    // 5. Q2 head screen timing (32320 x 5120) vs FP8 L1 head
+    {
+        let (n, cols) = (32320usize, 5120usize);
+        let q2_s = gpu.kernel("dsv41_head", "dsv41_head_q2_screen")?;
+        let codes = gpu.alloc((n / 16) * (cols / 32) * 32 * 4)?;
+        let scales = gpu.alloc((n / 16) * (cols / 32) * 16 * 4)?;
+        let x = gpu.alloc(16 * cols * 2)?;
+        let coarse = gpu.alloc(16 * n * 4)?;
+        let row_max = gpu.alloc(16 * 4)?;
+        gpu.memset(codes, 0x55, (n / 16) * (cols / 32) * 32 * 4)?;
+        gpu.memset(scales, 0x38, (n / 16) * (cols / 32) * 16 * 4)?;
+        gpu.memset(x, 0x3F, 16 * cols * 2)?;
+        let bytes = ((n / 16) * (cols / 32) * (32 + 16) * 4) as f64;
+        for &m in &[1usize, 6, 8, 12] {
+            for _ in 0..5 {
+                KernelLaunch::new(gpu, q2_s)
+                    .grid([(n / 16).div_ceil(8) as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(x)
+                    .arg_ptr(codes)
+                    .arg_ptr(scales)
+                    .arg_ptr(coarse)
+                    .arg_ptr(row_max)
+                    .arg_u32(m as u32)
+                    .arg_u32(n as u32)
+                    .arg_u32(cols as u32)
+                    .launch(stream)?;
+            }
+            gpu.synchronize(stream)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..30 {
+                KernelLaunch::new(gpu, q2_s)
+                    .grid([(n / 16).div_ceil(8) as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(x)
+                    .arg_ptr(codes)
+                    .arg_ptr(scales)
+                    .arg_ptr(coarse)
+                    .arg_ptr(row_max)
+                    .arg_u32(m as u32)
+                    .arg_u32(n as u32)
+                    .arg_u32(cols as u32)
+                    .launch(stream)?;
+            }
+            gpu.synchronize(stream)?;
+            let us = t0.elapsed().as_secs_f64() * 1e6 / 30.0;
+            eprintln!(
+                "[BENCH head_q2_screen 32320x5120 M={m:2}] {us:6.1}us ({:5.1} GB/s)",
+                bytes / (us * 1e3)
+            );
+        }
     }
     Ok(())
 }

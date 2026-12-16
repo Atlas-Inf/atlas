@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
-use super::draft::Draft;
-use super::draft_head::worth;
+use super::draft::{Draft, MAX_SINGLE_ROWS};
+use super::draft_head::gate_choice;
 use super::draft_seq::tap;
 use super::parts::PARTS;
 use crate::layer::ForwardContext;
@@ -17,27 +17,15 @@ use crate::layers::dflash_head::SequenceGeneration;
 use crate::model::DraftAssist;
 use crate::speculative::{DraftProposer, ProposerState};
 
-/// The chance, of a draft and all before it standing, below which a pass
-/// stops offering drafts, unless `ATLAS_DSV41_DRAFT_FLOOR` says: a verified
-/// row costs a part of a decode step, and a refused one buys nothing. About
-/// a row's cost over a token's: at 0.2 prose, code and JSON were each as
-/// fast as at any floor from 0.12 to 0.45.
-const FLOOR: f32 = 0.2;
-
-fn floor() -> f32 {
-    static SAID: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *SAID.get_or_init(|| {
-        std::env::var("ATLAS_DSV41_DRAFT_FLOOR")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(FLOOR)
-    })
+/// Per-sequence proposer state: remembers the previous step's accepted draft
+/// count so single-sequence DSpark stays on its 5-row native block during low-
+/// acceptance prose and upshifts to `MAX_SINGLE_ROWS` (7) on high-acceptance bursts.
+#[derive(Default)]
+struct Dsv41ProposerState {
+    last_accepted: usize,
 }
 
-/// A sequence's side of the head lives with its layers (`draft_seq.rs`).
-struct Stateless;
-
-impl ProposerState for Stateless {
+impl ProposerState for Dsv41ProposerState {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -48,7 +36,7 @@ impl ProposerState for Stateless {
 
 impl DraftProposer for Draft {
     fn alloc_state(&self, _gpu: &dyn GpuBackend) -> Result<Box<dyn ProposerState>> {
-        Ok(Box::new(Stateless))
+        Ok(Box::new(Dsv41ProposerState::default()))
     }
 
     /// Every pass of a model on more than one rank is the ranks' together.
@@ -103,7 +91,6 @@ impl DraftProposer for Draft {
             last_tokens,
             positions,
             num_drafts,
-            floor(),
             ctx.gpu,
             ctx.comm,
             stream,
@@ -118,7 +105,7 @@ impl DraftProposer for Draft {
         _target_hidden: DevicePtr,
         position: usize,
         num_drafts: usize,
-        _state: &mut dyn ProposerState,
+        state: &mut dyn ProposerState,
         _expected_owner: Option<SequenceGeneration>,
         ctx: &ForwardContext,
         stream: u64,
@@ -131,6 +118,18 @@ impl DraftProposer for Draft {
         if self.held.count < PARTS && comm.is_none() {
             return Ok(Vec::new());
         }
+        // Adaptive 2-tier DSpark width: native 5-row block on prose/cold steps,
+        // 7 rows on warm/hot streaks (`M <= 8` verify keeps L3 `hi_m == false`).
+        let last_accepted = state
+            .as_any()
+            .downcast_ref::<Dsv41ProposerState>()
+            .map_or(0, |s| s.last_accepted);
+        let active_rows = match last_accepted {
+            0..=1 => self.rows,
+            _ => MAX_SINGLE_ROWS,
+        }
+        .min(num_drafts)
+        .max(1);
         // No pass for a sequence whose layers have not just run, nor under a
         // grammar, which the head knows nothing of, nor from a token the
         // model does not have: the other ranks are told only of a pass that
@@ -141,37 +140,85 @@ impl DraftProposer for Draft {
         let plan = seq
             .as_ref()
             .and_then(|seq| seq.lock().expect("draft sequence").plan(position));
-        let said = plan.as_ref().map(|_| (last_token, position, batch_idx));
+        let said = plan
+            .as_ref()
+            .map(|_| (last_token, position, batch_idx, active_rows));
         self.agree(gpu, comm, Some(said), stream)?;
         let (Some(seq), Some(plan)) = (seq, plan) else {
             return Ok(Vec::new());
         };
+        if self.tree_enabled() {
+            let mut chain = {
+                let mut seq = seq.lock().expect("draft sequence");
+                self.pass_tree(
+                    gpu,
+                    comm,
+                    last_token,
+                    position,
+                    active_rows,
+                    &mut seq,
+                    &plan,
+                    stream,
+                )?
+            };
+            let most = num_drafts.min(active_rows);
+            chain.truncate(most);
+            // If the selected optimal tree is a pure chain, trim `chain` to its
+            // throughput-optimal depth and drop `last_tree` so chain verify runs graphed.
+            let mut stashed = self.last_tree.lock().expect("dsv41 last_tree");
+            if let Some(t) = stashed.as_ref()
+                && t.is_chain()
+            {
+                chain.truncate(t.rows().saturating_sub(1).min(most));
+                *stashed = None;
+            }
+            return Ok(chain);
+        }
         {
             let mut seq = seq.lock().expect("draft sequence");
-            self.pass(gpu, comm, last_token, position, &mut seq, &plan, stream)?;
+            self.pass(
+                gpu,
+                comm,
+                last_token,
+                position,
+                active_rows,
+                &mut seq,
+                &plan,
+                stream,
+            )?;
         }
-        let (drafts, mut confidence) = self.read(gpu, stream)?;
+        let (drafts, mut confidence) = self.read(gpu, active_rows, stream)?;
         // A row that found no token ends the drafts.
         let mut drafts: Vec<u32> = drafts.into_iter().take_while(|&t| self.holds(t)).collect();
         confidence.truncate(drafts.len());
-        let most = num_drafts.min(self.rows);
-        drafts.truncate(worth(&confidence, floor(), most));
+        let most = num_drafts.min(active_rows);
+        drafts.truncate(gate_choice(&confidence, most, 1));
         tracing::debug!(
-            "DSpark: {} of {most} drafts offered after {position} tokens, confidence {confidence:?}",
+            "DSpark: {} of {most} drafts (rows={active_rows}) offered after {position} tokens, confidence {confidence:?}",
             drafts.len()
         );
         Ok(drafts)
     }
 
-    /// Nothing of a pass outlasts it, so there is nothing to take back.
     fn after_verify(
         &self,
-        _num_accepted: usize,
+        num_accepted: usize,
         _expected_owner: Option<SequenceGeneration>,
-        _state: &mut dyn ProposerState,
+        state: &mut dyn ProposerState,
         _stream: u64,
     ) -> Result<()> {
+        if let Some(s) = state.as_any_mut().downcast_mut::<Dsv41ProposerState>() {
+            s.last_accepted = num_accepted;
+        }
         Ok(())
+    }
+
+    fn draft_tree(
+        &self,
+        _gpu: &dyn GpuBackend,
+        rows: usize,
+    ) -> Result<Option<crate::speculative::draft_tree::DraftTree>> {
+        Ok(self.take_last_tree(rows))
     }
 }
 
@@ -188,7 +235,9 @@ impl DraftAssist for Draft {
         if word > 0 {
             return self.serve_batch(gpu, comm, stream);
         }
-        let Some((token, len, batch_idx)) = self.agree(gpu, Some(comm), None, stream)? else {
+        let Some((token, len, batch_idx, active_rows)) =
+            self.agree(gpu, Some(comm), None, stream)?
+        else {
             return Ok(());
         };
         let seq = match batch_idx {
@@ -200,6 +249,28 @@ impl DraftAssist for Draft {
         let plan = seq.plan(len).with_context(|| {
             format!("deepseek_v41: a draft pass after {len} tokens, which this rank's layers have not run")
         })?;
-        self.pass(gpu, Some(comm), token, len, &mut seq, &plan, stream)
+        if self.tree_enabled() {
+            let _ = self.pass_tree(
+                gpu,
+                Some(comm),
+                token,
+                len,
+                active_rows,
+                &mut seq,
+                &plan,
+                stream,
+            )?;
+            return Ok(());
+        }
+        self.pass(
+            gpu,
+            Some(comm),
+            token,
+            len,
+            active_rows,
+            &mut seq,
+            &plan,
+            stream,
+        )
     }
 }

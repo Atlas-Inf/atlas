@@ -66,6 +66,107 @@ impl Target {
         )
     }
 
+    /// Resolve `(tree_means_base, wide)` for a sequence's draft target without
+    /// launching a kernel (used ahead of CUDA-graph capture).
+    pub(super) fn tree_means_ptr(
+        &self,
+        shape: &Shape,
+        state: &SeqState,
+    ) -> Result<(DevicePtr, usize)> {
+        let tap = draft_seq::tap();
+        let seq = match &state.draft {
+            Some(seq) => {
+                tap.set(seq);
+                seq.clone()
+            }
+            None => tap
+                .current()
+                .context("deepseek_v41: a draft target layer ran before the first of them")?,
+        };
+        let guard = seq.lock().expect("draft sequence");
+        Ok((guard.tree_means, guard.num_targets() * shape.hidden))
+    }
+
+    /// Pure-GPU launch of `dsv41_stream_mean` into `tree_means` (graph-safe).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn take_tree_raw(
+        &self,
+        gpu: &dyn GpuBackend,
+        shape: &Shape,
+        streams: DevicePtr,
+        tree_means: DevicePtr,
+        wide: usize,
+        rows: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let (hidden, copies) = (shape.hidden, shape.hc.copies);
+        spark_runtime::kernel_args::KernelLaunch::new(gpu, self.mean)
+            .grid([
+                spark_runtime::kernel_args::div_ceil((rows * hidden) as u32, 256),
+                1,
+                1,
+            ])
+            .block([256, 1, 1])
+            .arg_ptr(streams)
+            .arg_ptr(tree_means.offset(self.index * hidden * 2))
+            .arg_u32(hidden as u32)
+            .arg_u32(copies as u32)
+            .arg_u32(wide as u32)
+            .arg_u32(rows as u32)
+            .launch(stream)
+    }
+
+    /// Tree-verify counterpart of [`Self::take`]: saves tree row means to
+    /// `DraftSeq::tree_means` without mutating the committed ring.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn take_tree(
+        &self,
+        gpu: &dyn GpuBackend,
+        shape: &Shape,
+        streams: DevicePtr,
+        rows: usize,
+        state: &SeqState,
+        stream: u64,
+    ) -> Result<()> {
+        let (tree_means, wide) = self.tree_means_ptr(shape, state)?;
+        self.take_tree_raw(gpu, shape, streams, tree_means, wide, rows, stream)
+    }
+
+    /// Commit accepted tree path's stream means into `DraftSeq::means`.
+    pub(super) fn commit_tree(
+        &self,
+        gpu: &dyn GpuBackend,
+        shape: &Shape,
+        state: &SeqState,
+        position: usize,
+        path: &[usize],
+        stream: u64,
+    ) -> Result<()> {
+        let tap = draft_seq::tap();
+        let seq = match &state.draft {
+            Some(seq) => {
+                tap.set(seq);
+                seq.clone()
+            }
+            None => tap
+                .current()
+                .context("deepseek_v41: commit_tree target missing draft seq")?,
+        };
+        let mut guard = seq.lock().expect("draft sequence");
+        let (hidden, wide) = (shape.hidden, guard.num_targets() * shape.hidden);
+        let bytes = hidden * 2;
+        for (d, &row) in path.iter().enumerate() {
+            let slot = (position + d) % super::super::cache_recipe::WINDOW;
+            let src = guard
+                .tree_means
+                .offset((row * wide + self.index * hidden) * 2);
+            let dst = guard.means.offset((slot * wide + self.index * hidden) * 2);
+            gpu.copy_d2d_async(src, dst, bytes, stream)?;
+        }
+        guard.wrote(self.index, position, path.len());
+        Ok(())
+    }
+
     /// Host-side bookkeeping for [`Self::take_dev`] (runs on every step, even
     /// when GPU launches are replayed from a CUDA graph).
     pub(super) fn bookkeep(&self, state: &SeqState, rows: usize, position: usize) -> Result<()> {

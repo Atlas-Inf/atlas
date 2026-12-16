@@ -21,10 +21,17 @@ pub struct IndexKernels {
     /// The same for a batch on tensor cores, the choice among the scores,
     /// and a batch's index rows (`dsv41_choose.cu`).
     pub score_tc: KernelHandle,
+    pub score_tc_dev: KernelHandle,
+    pub score_tc_tree: KernelHandle,
+    pub score_tree_mask: KernelHandle,
     pub choose: KernelHandle,
+    pub choose_dev: KernelHandle,
+    pub choose_tree: KernelHandle,
     pub candidates: KernelHandle,
     pub attn_index: KernelHandle,
     pub attn_index_dev: KernelHandle,
+    pub attn_index_multi: KernelHandle,
+    pub attn_index_tree: KernelHandle,
 }
 
 impl IndexKernels {
@@ -32,10 +39,17 @@ impl IndexKernels {
         Ok(Self {
             score: gpu.kernel("dsv41_index", "dsv41_index_score")?,
             score_tc: gpu.kernel("dsv41_choose", "dsv41_index_score_tc")?,
+            score_tc_dev: gpu.kernel("dsv41_choose", "dsv41_index_score_tc_dev")?,
+            score_tc_tree: gpu.kernel("dsv41_choose", "dsv41_index_score_tc_tree")?,
+            score_tree_mask: gpu.kernel("dsv41_choose", "dsv41_index_score_tree_mask")?,
             choose: gpu.kernel("dsv41_choose", "dsv41_index_choose")?,
+            choose_dev: gpu.kernel("dsv41_choose", "dsv41_index_choose_dev")?,
+            choose_tree: gpu.kernel("dsv41_choose", "dsv41_index_choose_tree")?,
             candidates: gpu.kernel("dsv41_choose", "dsv41_index_candidates")?,
             attn_index: gpu.kernel("dsv41_choose", "dsv41_attn_index")?,
             attn_index_dev: gpu.kernel("dsv41_choose", "dsv41_attn_index_dev")?,
+            attn_index_multi: gpu.kernel("dsv41_choose", "dsv41_attn_index_multi")?,
+            attn_index_tree: gpu.kernel("dsv41_choose", "dsv41_attn_index_tree")?,
         })
     }
 }
@@ -338,6 +352,119 @@ pub fn attn_index_dev(
         .arg_ptr(meta)
         .arg_u32(rows as u32)
         .arg_u32(u32::from(ring))
+        .launch(stream)
+}
+
+/// Graph-capturable [`score_rows_tc`]: reads `position = meta[0]` on device.
+#[allow(clippy::too_many_arguments)]
+pub fn score_rows_tc_dev(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q: DevicePtr,
+    keys: DevicePtr,
+    weights: DevicePtr,
+    partial: DevicePtr,
+    heads: usize,
+    count: usize,
+    stride: usize,
+    ratio: usize,
+    meta: DevicePtr,
+    weight_scale: f32,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        heads.is_multiple_of(2) && heads <= 32,
+        "dsv41_index_score_tc_dev: {heads} heads"
+    );
+    if count == 0 || stride == 0 {
+        return Ok(());
+    }
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(stride as u32, 128), div_ceil(count as u32, 4), 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(keys)
+        .arg_ptr(weights)
+        .arg_ptr(partial)
+        .arg_u32(heads as u32)
+        .arg_u32(stride as u32)
+        .arg_f32(weight_scale)
+        .arg_ptr(meta)
+        .arg_u32(ratio as u32)
+        .arg_u32(count as u32)
+        .launch(stream)
+}
+
+/// Graph-capturable [`choose_rows`]: reads `position = meta[0]` on device.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_rows_dev(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    partial: DevicePtr,
+    chosen: DevicePtr,
+    topk: usize,
+    count: usize,
+    stride: usize,
+    ratio: usize,
+    meta: DevicePtr,
+    among: Option<Flags>,
+    stream: u64,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let among = among.unwrap_or(Flags {
+        flags: DevicePtr::NULL,
+        cols: 0,
+        block: 1,
+    });
+    KernelLaunch::new(gpu, kernel)
+        .grid([1, count as u32, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(partial)
+        .arg_ptr(chosen)
+        .arg_u32(stride as u32)
+        .arg_u32(topk as u32)
+        .arg_ptr(meta)
+        .arg_u32(ratio as u32)
+        .arg_ptr(among.flags)
+        .arg_u32(among.cols as u32)
+        .arg_u32(among.block as u32)
+        .launch(stream)
+}
+
+/// Multi-sequence batched `dsv41_attn_index`: builds `idx[r_total, max_keys]` in ONE launch.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_index_multi(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    chosen_ptrs: DevicePtr,
+    start_pos: DevicePtr,
+    swa_floor: DevicePtr,
+    row_seq: DevicePtr,
+    row_local: DevicePtr,
+    row_keys: DevicePtr,
+    row_is_ring: DevicePtr,
+    idx: DevicePtr,
+    r_total: usize,
+    max_keys: usize,
+    topk: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil((r_total * max_keys) as u32, THREADS), 1, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(chosen_ptrs)
+        .arg_ptr(start_pos)
+        .arg_ptr(swa_floor)
+        .arg_ptr(row_seq)
+        .arg_ptr(row_local)
+        .arg_ptr(row_keys)
+        .arg_ptr(row_is_ring)
+        .arg_ptr(idx)
+        .arg_u32(r_total as u32)
+        .arg_u32(max_keys as u32)
+        .arg_u32(topk as u32)
         .launch(stream)
 }
 

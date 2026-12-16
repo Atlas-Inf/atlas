@@ -97,7 +97,7 @@ pub fn markov_reduce_batch(
         .launch(stream)
 }
 
-/// Close the batched Markov chain: write `drafts[b * rows + rows - 1]` for each `b`.
+/// Close the batched Markov chain: write `drafts[b * rows + out_row]` for each `b`.
 pub fn markov_close_batch(
     gpu: &dyn GpuBackend,
     kernels: &DraftKernels,
@@ -105,6 +105,7 @@ pub fn markov_close_batch(
     drafts: DevicePtr,
     batch: usize,
     rows: usize,
+    out_row: usize,
     stream: u64,
 ) -> Result<()> {
     KernelLaunch::new(gpu, kernels.markov_close_batch)
@@ -115,10 +116,11 @@ pub fn markov_close_batch(
         .arg_u32(PARTS as u32)
         .arg_u32(batch as u32)
         .arg_u32(rows as u32)
+        .arg_u32(out_row as u32)
         .launch(stream)
 }
 
-/// Batched DSpark confidence head (`[batch * rows]` f32).
+/// Batched DSpark confidence head (`[batch * rows]` f32, computing `0..active_rows`).
 #[allow(clippy::too_many_arguments)]
 pub fn draft_confidence_batch(
     gpu: &dyn GpuBackend,
@@ -131,13 +133,14 @@ pub fn draft_confidence_batch(
     tokens_ptr: DevicePtr,
     batch: usize,
     rows: usize,
+    active_rows: usize,
     hidden: usize,
     rank: usize,
     vocab: usize,
     stream: u64,
 ) -> Result<()> {
     KernelLaunch::new(gpu, kernels.confidence_batch)
-        .grid([rows as u32, batch as u32, 1])
+        .grid([active_rows as u32, batch as u32, 1])
         .block([256, 1, 1])
         .arg_ptr(x)
         .arg_ptr(embed)
@@ -149,5 +152,64 @@ pub fn draft_confidence_batch(
         .arg_u32(hidden as u32)
         .arg_u32(rank as u32)
         .arg_u32(vocab as u32)
+        .launch(stream)
+}
+
+/// Top-K base-logit candidates extracted per rank per row for 1-gather local Markov.
+pub const MARKOV_LOCAL_K: usize = 32;
+
+/// Extract top-32 `(val_bits, global_tok)` per row from a rank's `logits [total_rows, share]`.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_topk_local(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    part: usize,
+    logits: DevicePtr,
+    out_cands: DevicePtr,
+    total_rows: usize,
+    stream: u64,
+) -> Result<()> {
+    let share = markov.share();
+    KernelLaunch::new(gpu, kernels.markov_topk_local)
+        .grid([total_rows as u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(logits)
+        .arg_ptr(out_cands)
+        .arg_u32(share as u32)
+        .arg_u32((part * share) as u32)
+        .arg_u32(total_rows as u32)
+        .launch(stream)
+}
+
+/// Run the full `rows`-step Markov chain locally inside 1 CTA/seq from gathered
+/// `[PARTS, B * rows, 32]` base-logit candidates (`128` global candidates/row).
+#[allow(clippy::too_many_arguments)]
+pub fn markov_chain_local(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    cands: DevicePtr,
+    tokens_ptr: DevicePtr,
+    drafts: DevicePtr,
+    batch: usize,
+    rows: usize,
+    first_token: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernels.markov_chain_local)
+        .grid([batch as u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(cands)
+        .arg_ptr(markov.head)
+        .arg_ptr(markov.embed)
+        .arg_ptr(tokens_ptr)
+        .arg_ptr(drafts)
+        .arg_u32(PARTS as u32)
+        .arg_u32(batch as u32)
+        .arg_u32(rows as u32)
+        .arg_u32(markov.rank as u32)
+        .arg_u32(markov.vocab as u32)
+        .arg_u32(first_token)
         .launch(stream)
 }

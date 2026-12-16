@@ -53,6 +53,8 @@ impl TransformerModel {
         // snapshot or sharing cached KV blocks, prefills alone after the pass
         // (`multi[k] == false`): the decision reads only data every rank
         // shares (the agreed match and restore depth, the tokens).
+        let is_dsv41 = self.config.model_type == "deepseek_v41";
+        let cached_multi = is_dsv41 || super::multi_ep::multi_cached();
         let mut multi = vec![true; n];
         let mut start = vec![0usize; n];
         {
@@ -77,8 +79,7 @@ impl TransformerModel {
                     exact_snap: seq.marconi_exact_snap.is_some(),
                     vision_pad: self.tokens_have_vision_pad(tokens),
                 };
-                let cached = super::multi_ep::multi_cached();
-                let at = super::multi_ep::multi_segment_start(cached, tokens.len(), &lookup);
+                let at = super::multi_ep::multi_segment_start(cached_multi, tokens.len(), &lookup);
                 multi[k] = at.is_some();
                 start[k] = at.unwrap_or(0);
             }
@@ -168,6 +169,7 @@ impl TransformerModel {
             end <= self.buffers.scratch_bytes(),
             "prefill_multi: scratch arena full"
         );
+        let is_dsv41 = self.config.model_type == "deepseek_v41";
         let scratch = self.buffers.scratch();
         let mut metas: Vec<AttnMetadataDev> = Vec::with_capacity(picked.len());
         {
@@ -198,6 +200,21 @@ impl TransformerModel {
                     }
                 }
                 self.ple_prefill_warm(tokens, from, seq)?;
+                if is_dsv41 {
+                    metas.push(AttnMetadataDev {
+                        positions: DevicePtr::NULL,
+                        positions_h: DevicePtr::NULL,
+                        positions_w: DevicePtr::NULL,
+                        slot: DevicePtr::NULL,
+                        seq_len: DevicePtr::NULL,
+                        block_table: DevicePtr::NULL,
+                        max_blocks_per_seq: 0,
+                        num_seqs: 1,
+                        seq_slot: DevicePtr::NULL,
+                        moe_row_adapter: DevicePtr::NULL,
+                    });
+                    continue;
+                }
                 let region = self.buffers.scratch_bytes().saturating_sub(at);
                 let m = self.prefill_b_upload_meta_at(
                     tokens,
@@ -289,13 +306,15 @@ impl TransformerModel {
             .map(|(i, &k)| ctx_for(metas[i], row0[k], rows[k]))
             .collect();
         {
-            let _rowinv = crate::layers::ops::qwen4exp_rowinv::enter(
-                self.gpu.as_ref(),
-                self.buffers.sizes().hc_lowrank_scratch,
-                self.config.hc_mult * h,
-                self.config.hc_lowrank,
-                true,
-            );
+            let _rowinv = (!is_dsv41).then(|| {
+                crate::layers::ops::qwen4exp_rowinv::enter(
+                    self.gpu.as_ref(),
+                    self.buffers.sizes().hc_lowrank_scratch,
+                    self.config.hc_mult * h,
+                    self.config.hc_lowrank,
+                    true,
+                )
+            });
             let mut kv = self.kv_cache.lock();
             // ATLAS_GLM_DET_TRACE: pass rows as positions of the first sequence's
             // request (the `prefill_multi` line maps them back).

@@ -80,6 +80,117 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+// One add of the chain's tree: __hadd per BF16 lane, as in the landing below.
+__device__ __forceinline__ uint4 oneshot_add(uint4 a, uint4 b) {
+    __nv_bfloat16* av = reinterpret_cast<__nv_bfloat16*>(&a);
+    const __nv_bfloat16* bv = reinterpret_cast<const __nv_bfloat16*>(&b);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        av[k] = __hadd(av[k], bv[k]);
+    }
+    return a;
+}
+
+__device__ __forceinline__ __nv_bfloat16 oneshot_add(__nv_bfloat16 a, __nv_bfloat16 b) {
+    return __hadd(a, b);
+}
+
+// Check one origin slot `i`'s `rails` flags (for R > 2, parity-indexed).
+template <int R>
+__device__ __forceinline__ bool oneshot_origin_arrived(
+    const uint64_t* flags, uint32_t i, uint32_t rails, uint64_t seq, uint32_t bytes,
+    uint64_t* poison) {
+    const uint64_t* of = flags + i * ONESHOT_ORIGIN_LINES * ONESHOT_FLAG_STRIDE
+                         + (R > 2 ? (seq & 1) : 0);
+    for (uint32_t r = 0; r < rails; ++r) {
+        const uint64_t f = oneshot_ld_acquire(of + r * ONESHOT_FLAG_STRIDE);
+        if ((f >> 24) < seq) {
+            return false;
+        }
+        if ((f >> 24) == seq && (f & 0xffffff) != bytes) {
+            oneshot_poison(poison, ONESHOT_POISON_MISMATCH | seq);
+        }
+        if ((f >> 24) > seq + 1) {
+            oneshot_poison(poison, ONESHOT_POISON_DESYNC | seq);
+        }
+    }
+    return true;
+}
+
+// Land `dst = (rank < mate) ? (dst + mate_buf) : (mate_buf + dst)` in place:
+// exact first level of the 4-rank pairwise tree `((x0+x1) + (x2+x3))`, overlapped
+// with the 2-hop opposite rank's wire flight.
+__device__ __forceinline__ void oneshot_land_mate4(
+    __nv_bfloat16* dst, const unsigned char* mate_buf, bool own_first,
+    uint32_t n, uint32_t n8, uint32_t tid, uint32_t stride) {
+    if (n8 != 0) {
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* m4 = reinterpret_cast<const uint4*>(mate_buf);
+        for (uint32_t base = tid; base < n8; base += ONESHOT_UNROLL * stride) {
+            uint4 p[ONESHOT_UNROLL];
+#pragma unroll
+            for (int u = 0; u < ONESHOT_UNROLL; ++u) {
+                if (base + u * stride < n8) {
+                    p[u] = oneshot_ld_v4(m4 + base + u * stride);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < ONESHOT_UNROLL; ++u) {
+                const uint32_t i = base + u * stride;
+                if (i < n8) {
+                    const uint4 q = d4[i];
+                    d4[i] = own_first ? oneshot_add(q, p[u]) : oneshot_add(p[u], q);
+                }
+            }
+        }
+    }
+    const unsigned short* m1 = reinterpret_cast<const unsigned short*>(mate_buf);
+    for (uint32_t i = n8 * 8 + tid; i < n; i += stride) {
+        const __nv_bfloat16 mv = __ushort_as_bfloat16(oneshot_ld_u16(m1 + i));
+        dst[i] = own_first ? oneshot_add(dst[i], mv) : oneshot_add(mv, dst[i]);
+    }
+}
+
+// Complete the 4-rank pairwise tree after `oneshot_land_mate4` left our pair in `dst`:
+// `dst = (rank < 2) ? (dst + (x2+x3)) : ((x0+x1) + dst)`. Bit-identical to `oneshot_land_sum<4>`.
+__device__ __forceinline__ void oneshot_land_far4(
+    __nv_bfloat16* dst, const unsigned char* lo_buf, const unsigned char* hi_buf, bool own_lo_pair,
+    uint32_t n, uint32_t n8, uint32_t tid, uint32_t stride) {
+    if (n8 != 0) {
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* l4 = reinterpret_cast<const uint4*>(lo_buf);
+        const uint4* h4 = reinterpret_cast<const uint4*>(hi_buf);
+        for (uint32_t base = tid; base < n8; base += ONESHOT_UNROLL * stride) {
+            uint4 pl[ONESHOT_UNROLL], ph[ONESHOT_UNROLL];
+#pragma unroll
+            for (int u = 0; u < ONESHOT_UNROLL; ++u) {
+                if (base + u * stride < n8) {
+                    pl[u] = oneshot_ld_v4(l4 + base + u * stride);
+                    ph[u] = oneshot_ld_v4(h4 + base + u * stride);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < ONESHOT_UNROLL; ++u) {
+                const uint32_t i = base + u * stride;
+                if (i < n8) {
+                    const uint4 far_pair = oneshot_add(pl[u], ph[u]);
+                    const uint4 own_pair = d4[i];
+                    d4[i] = own_lo_pair ? oneshot_add(own_pair, far_pair)
+                                        : oneshot_add(far_pair, own_pair);
+                }
+            }
+        }
+    }
+    const unsigned short* l1 = reinterpret_cast<const unsigned short*>(lo_buf);
+    const unsigned short* h1 = reinterpret_cast<const unsigned short*>(hi_buf);
+    for (uint32_t i = n8 * 8 + tid; i < n; i += stride) {
+        const __nv_bfloat16 lv = __ushort_as_bfloat16(oneshot_ld_u16(l1 + i));
+        const __nv_bfloat16 hv = __ushort_as_bfloat16(oneshot_ld_u16(h1 + i));
+        const __nv_bfloat16 far_pair = oneshot_add(lv, hv);
+        dst[i] = own_lo_pair ? oneshot_add(dst[i], far_pair) : oneshot_add(far_pair, dst[i]);
+    }
+}
+
 // Whether every origin's every rail flag has reached `seq` (poisons on a size
 // mismatch or a flag from beyond the next op). Origin slot i's flags start
 // ONESHOT_ORIGIN_LINES lines after slot i - 1's; with two ranks, slot 0 is the
@@ -152,21 +263,6 @@ __device__ __forceinline__ void oneshot_land_one(
         const __nv_bfloat16 p = __ushort_as_bfloat16(oneshot_ld_u16(s1 + i));
         dst[i] = add ? __hadd(dst[i], p) : p;
     }
-}
-
-// One add of the chain's tree: __hadd per BF16 lane, as in the landing above.
-__device__ __forceinline__ uint4 oneshot_add(uint4 a, uint4 b) {
-    __nv_bfloat16* av = reinterpret_cast<__nv_bfloat16*>(&a);
-    const __nv_bfloat16* bv = reinterpret_cast<const __nv_bfloat16*>(&b);
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        av[k] = __hadd(av[k], bv[k]);
-    }
-    return a;
-}
-
-__device__ __forceinline__ __nv_bfloat16 oneshot_add(__nv_bfloat16 a, __nv_bfloat16 b) {
-    return __hadd(a, b);
 }
 
 // The pairwise tree over every rank's value, in rank order: ranks 0+1, 2+3,
@@ -318,26 +414,66 @@ __device__ __noinline__ void oneshot_gather(
     auto len_of = [&](uint32_t p) { return min(part, bytes - p * part); };
     const uint32_t tid = threadIdx.x;
     if (sm_stage != 0) {
-        oneshot_pipe_gate(stage, state, seq, bytes, poison, timeout_ns);
-        uint64_t* ready =
-            reinterpret_cast<uint64_t*>(reinterpret_cast<unsigned char*>(stage) + ONESHOT_READY);
-        uint32_t* pending = reinterpret_cast<uint32_t*>(state + 4);
-        for (uint32_t p = 0; p < pieces; ++p) {
-            // The block's contiguous share of piece p, 16-byte aligned.
-            const uint32_t len = len_of(p);
-            const uint32_t share = ((len + gridDim.x - 1) / gridDim.x + 15u) & ~15u;
-            const uint32_t lo = min(len, blockIdx.x * share), hi = min(len, lo + share);
-            oneshot_block_copy(sbuf + p * part + lo, src + p * part + lo, hi - lo, sm_stage, true);
+        if (pieces == 1u) {
+            // Single-piece gather (all decode gathers: wq_a+wkv, markov, head, engram):
+            // stage directly and publish plain `stage = bytes`, eliminating the 2-phase
+            // PIPE_BIT -> READY[0] proxy round-trip and avoiding atomics for 1-block ops.
+            if (tid == 0) {
+                const uint64_t t0 = oneshot_now();
+                for (uint32_t spin = 1; oneshot_ld_acquire_u32(stage) != 0; ++spin) {
+                    if (spin % 64 == 0) {
+                        if (oneshot_ld_acquire(poison) != 0) __trap();
+                        if (timeout_ns != 0 && oneshot_now() - t0 > timeout_ns) {
+                            oneshot_poison(poison, ONESHOT_POISON_TIMEOUT | seq);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            const uint32_t share = ((bytes + gridDim.x - 1) / gridDim.x + 15u) & ~15u;
+            const uint32_t lo = min(bytes, blockIdx.x * share), hi = min(bytes, lo + share);
+            oneshot_block_copy(sbuf + lo, src + lo, hi - lo, sm_stage, true);
             __threadfence_system();
             __syncthreads();
-            if (tid == 0) {
-                uint32_t prior;
-                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
-                             : "=r"(prior) : "l"(pending + p) : "memory");
-                if (prior + 1 == gridDim.x) {
-                    pending[p] = 0;
-                    asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(ready + p), "l"(seq)
-                                 : "memory");
+            if (gridDim.x > 1 && tid == 0) {
+                uint32_t* staged = reinterpret_cast<uint32_t*>(state + 3);
+                asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(staged) : "memory");
+                if (blockIdx.x == 0) {
+                    for (;;) {
+                        uint32_t c;
+                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                     : "=r"(c) : "l"(staged) : "memory");
+                        if (c == gridDim.x) break;
+                    }
+                    *(volatile uint32_t*)staged = 0;
+                }
+            }
+            if (blockIdx.x == 0 && tid == 0) {
+                asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(stage), "r"(bytes)
+                             : "memory");
+            }
+        } else {
+            oneshot_pipe_gate(stage, state, seq, bytes, poison, timeout_ns);
+            uint64_t* ready =
+                reinterpret_cast<uint64_t*>(reinterpret_cast<unsigned char*>(stage) + ONESHOT_READY);
+            uint32_t* pending = reinterpret_cast<uint32_t*>(state + 4);
+            for (uint32_t p = 0; p < pieces; ++p) {
+                // The block's contiguous share of piece p, 16-byte aligned.
+                const uint32_t len = len_of(p);
+                const uint32_t share = ((len + gridDim.x - 1) / gridDim.x + 15u) & ~15u;
+                const uint32_t lo = min(len, blockIdx.x * share), hi = min(len, lo + share);
+                oneshot_block_copy(sbuf + p * part + lo, src + p * part + lo, hi - lo, sm_stage, true);
+                __threadfence_system();
+                __syncthreads();
+                if (tid == 0) {
+                    uint32_t prior;
+                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                 : "=r"(prior) : "l"(pending + p) : "memory");
+                    if (prior + 1 == gridDim.x) {
+                        pending[p] = 0;
+                        asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(ready + p), "l"(seq)
+                                     : "memory");
+                    }
                 }
             }
         }
@@ -430,8 +566,20 @@ __device__ __forceinline__ void oneshot_run(
         if (vsrc) {
             const uint4* s4 = reinterpret_cast<const uint4*>(src);
             uint4* o4 = reinterpret_cast<uint4*>(sbuf);
-            for (uint32_t i = tid; i < n8; i += stride) {
-                oneshot_st_v4(o4 + i, s4[i], sm_stage);
+            for (uint32_t base = tid; base < n8; base += ONESHOT_UNROLL * stride) {
+                uint4 v[ONESHOT_UNROLL];
+#pragma unroll
+                for (int u = 0; u < ONESHOT_UNROLL; ++u) {
+                    if (base + u * stride < n8) {
+                        v[u] = s4[base + u * stride];
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < ONESHOT_UNROLL; ++u) {
+                    if (base + u * stride < n8) {
+                        oneshot_st_v4(o4 + base + u * stride, v[u], sm_stage);
+                    }
+                }
             }
         }
         const unsigned short* s1 = reinterpret_cast<const unsigned short*>(src);
@@ -443,7 +591,7 @@ __device__ __forceinline__ void oneshot_run(
         // block counts itself; block 0 publishes once all blocks have.
         __threadfence_system();
         __syncthreads();
-        if (threadIdx.x == 0) {
+        if (gridDim.x > 1 && threadIdx.x == 0) {
             uint32_t* staged = reinterpret_cast<uint32_t*>(state + 3);
             asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(staged) : "memory");
             if (blockIdx.x == 0) {
@@ -456,8 +604,148 @@ __device__ __forceinline__ void oneshot_run(
                 }
                 // No block counts the next op before this kernel completes.
                 *(volatile uint32_t*)staged = 0;
-                __threadfence_system();
             }
+        }
+    }
+    const unsigned char* peer = recv + (seq & 1) * slot_stride;
+    if constexpr (R == 4) {
+        if (root == R) {
+            // Early 1-hop pair pre-reduction: while the 2-hop opposite rank is still
+            // in flight, hide reading and adding our 1-hop pair-mate (`rank ^ 1`)
+            // inside the wire wait. `state[24]` (`go_mate`) coordinates the 2-phase
+            // decision across blocks cleanly without extra writes on a late rank.
+            uint64_t* go_mate = state + 24;
+            const uint32_t mate = rank ^ 1u;
+            const uint32_t mate_slot = mate - (mate > rank);
+            const uint32_t far_lo = (rank < 2u) ? 2u : 0u;
+            const uint32_t far_hi = far_lo + 1u;
+            const uint32_t far_lo_slot = far_lo - (far_lo > rank);
+            const uint32_t far_hi_slot = far_hi - (far_hi > rank);
+            __shared__ uint32_t s_mode; // 0 = all arrived (1-pass), 1 = mate first (2-pass)
+            uint32_t seen = 0u;
+            if (threadIdx.x == 0) {
+                if (stage != nullptr && blockIdx.x == 0) {
+                    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(stage), "r"(bytes)
+                                 : "memory");
+                }
+                if (blockIdx.x == 0 && oneshot_ld_acquire(poison) != 0) {
+                    __trap();
+                }
+                const uint64_t t0 = oneshot_now();
+                uint32_t mode = 0u;
+                for (uint32_t spin = 0;; ++spin) {
+                    if (blockIdx.x == 0) {
+                        if (!(seen & (1u << mate_slot)) &&
+                            oneshot_origin_arrived<4>(flags, mate_slot, rails, seq, bytes, poison)) {
+                            seen |= 1u << mate_slot;
+                        }
+                        if (!(seen & (1u << far_lo_slot)) &&
+                            oneshot_origin_arrived<4>(flags, far_lo_slot, rails, seq, bytes, poison)) {
+                            seen |= 1u << far_lo_slot;
+                        }
+                        if (!(seen & (1u << far_hi_slot)) &&
+                            oneshot_origin_arrived<4>(flags, far_hi_slot, rails, seq, bytes, poison)) {
+                            seen |= 1u << far_hi_slot;
+                        }
+                        if (seen == 7u) {
+                            mode = 0u;
+                            if (gridDim.x > 1) {
+                                asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                                             ::"l"(go), "l"(seq) : "memory");
+                            }
+                            break;
+                        }
+                        if (seen & (1u << mate_slot)) {
+                            mode = 1u;
+                            if (gridDim.x > 1) {
+                                asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                                             ::"l"(go_mate), "l"(seq) : "memory");
+                            }
+                            break;
+                        }
+                    } else {
+                        if (oneshot_ld_acquire_gpu(go_mate) >= seq) {
+                            mode = 1u;
+                            break;
+                        }
+                        if (oneshot_ld_acquire_gpu(go) >= seq) {
+                            mode = (oneshot_ld_acquire_gpu(go_mate) >= seq) ? 1u : 0u;
+                            break;
+                        }
+                        if (spin % 256 == 255 &&
+                            oneshot_arrived<4>(flags, rails, seq, bytes, poison)) {
+                            mode = (oneshot_ld_acquire_gpu(go_mate) >= seq) ? 1u : 0u;
+                            break;
+                        }
+                    }
+                    if (spin % 64 == 63) {
+                        if (blockIdx.x == 0 && oneshot_ld_acquire(poison) != 0) {
+                            __trap();
+                        }
+                        if (timeout_ns != 0 && oneshot_now() - t0 > timeout_ns) {
+                            oneshot_poison(poison, ONESHOT_POISON_TIMEOUT | seq);
+                        }
+                    }
+                }
+                s_mode = mode;
+            }
+            __syncthreads();
+            if (s_mode == 0u) {
+                oneshot_land_sum<4>(dst, peer, slot_stride, rank, n, n8, tid, stride);
+            } else {
+                const uint64_t origin = 2 * slot_stride;
+                oneshot_land_mate4(dst, peer + mate_slot * origin, rank < mate, n, n8, tid, stride);
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    const uint64_t t0 = oneshot_now();
+                    for (uint32_t spin = 0;; ++spin) {
+                        if (blockIdx.x == 0) {
+                            if (!(seen & (1u << far_lo_slot)) &&
+                                oneshot_origin_arrived<4>(flags, far_lo_slot, rails, seq, bytes,
+                                                          poison)) {
+                                seen |= 1u << far_lo_slot;
+                            }
+                            if (!(seen & (1u << far_hi_slot)) &&
+                                oneshot_origin_arrived<4>(flags, far_hi_slot, rails, seq, bytes,
+                                                          poison)) {
+                                seen |= 1u << far_hi_slot;
+                            }
+                            if (seen == 7u) {
+                                if (gridDim.x > 1) {
+                                    asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                                                 ::"l"(go), "l"(seq) : "memory");
+                                }
+                                break;
+                            }
+                        } else if (oneshot_ld_acquire_gpu(go) >= seq ||
+                                   (spin % 256 == 255 &&
+                                    oneshot_arrived<4>(flags, rails, seq, bytes, poison))) {
+                            break;
+                        }
+                        if (spin % 64 == 63) {
+                            if (blockIdx.x == 0 && oneshot_ld_acquire(poison) != 0) {
+                                __trap();
+                            }
+                            if (timeout_ns != 0 && oneshot_now() - t0 > timeout_ns) {
+                                oneshot_poison(poison, ONESHOT_POISON_TIMEOUT | seq);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+                oneshot_land_far4(dst, peer + far_lo_slot * origin, peer + far_hi_slot * origin,
+                                  rank < 2u, n, n8, tid, stride);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint32_t* done = reinterpret_cast<uint32_t*>(state + 1);
+                __threadfence();
+                if (atomicAdd(done, 1u) == gridDim.x - 1) {
+                    *done = 0;
+                    *(volatile uint64_t*)state = seq;
+                }
+            }
+            return;
         }
     }
     if (threadIdx.x == 0) {
@@ -493,7 +781,6 @@ __device__ __forceinline__ void oneshot_run(
     }
     __syncthreads();
 
-    const unsigned char* peer = recv + (seq & 1) * slot_stride;
     if constexpr (R == 2) {
         oneshot_land_one(dst, peer, add, n, n8, vec, tid, stride);
     } else if (root == R) {
@@ -983,13 +1270,18 @@ struct OneshotRsFused {
     uint32_t pad;
 };
 
-__device__ __forceinline__ uint32_t oneshot_fused_code(uint32_t bytes) {
-    return ONESHOT_RS_BIT | ONESHOT_RS_FUSED_BIT | (bytes / 512) << 3;
+__device__ __forceinline__ uint32_t oneshot_fused_code(uint32_t bytes, uint32_t bank) {
+    return ONESHOT_RS_BIT | ONESHOT_RS_FUSED_BIT | ((bank & 1u) << 1) | ((bytes / 512) << 3);
 }
 
 // Raw segments staged at rank r (oneshot::fused_raw).
 __device__ __forceinline__ uint32_t oneshot_fused_nraw(uint32_t r) {
     return (r == 0 || r == 3) ? 3 : 1;
+}
+
+// Slots per parity bank of rank r's double-buffered fused region.
+__device__ __forceinline__ uint32_t oneshot_fused_entries(uint32_t r) {
+    return oneshot_fused_nraw(r) + ((r == 0 || r == 3) ? 2u : 5u);
 }
 
 // Entry of origin `o`'s segment `g` among rank r's received ones, after its
@@ -1009,16 +1301,18 @@ __device__ __noinline__ void oneshot_rs4_fused(
     uint64_t timeout_ns, uint32_t sm_stage, uint32_t rank, uint32_t pieces,
     const OneshotRsFused fused) {
     const uint64_t seq = *(volatile uint64_t*)state + 1;
-    const uint32_t code = oneshot_fused_code(bytes);
+    const uint32_t bank = fused.epoch & 1u;
+    const uint32_t code = oneshot_fused_code(bytes, bank);
     const uint32_t k = pieces / 4;
     const uint32_t piece = bytes / pieces;
     const uint32_t vecs = piece / 16;
     auto own = [&](uint32_t p) {
         return src + (int64_t)(p / k) * seg_stride + (p % k) * piece;
     };
-    // Origin `o`'s landed piece p (segment p / k) in this rank's region.
+    // Origin `o`'s landed piece p (segment p / k) in this rank's parity bank.
     auto landed = [&](uint32_t o, uint32_t p) {
-        const uint32_t e = oneshot_fused_nraw(rank) + oneshot_fused_recv(rank, o, p / k);
+        const uint32_t e = bank * oneshot_fused_entries(rank) + oneshot_fused_nraw(rank) +
+                           oneshot_fused_recv(rank, o, p / k);
         return region + e * seg_cap + (p % k) * piece;
     };
     const uint32_t tid = threadIdx.x;

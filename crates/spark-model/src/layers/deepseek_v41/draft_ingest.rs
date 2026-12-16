@@ -19,7 +19,7 @@ impl Draft {
     /// have none for: the target layers' means through the projection in
     /// front, which the ranks compute a quarter each, and through each
     /// stage's key projection.
-    pub(super) fn ingest(
+    pub(in super::super) fn ingest(
         &self,
         gpu: &dyn GpuBackend,
         comm: Option<&dyn CommBackend>,
@@ -110,16 +110,32 @@ impl Draft {
         )?;
         draft_ops::rows_of_parts(gpu, &self.own, b.projected, b.main, rows, part_n, stream)?;
         self.norm(gpu, b.main, self.main_norm, b.main_normed, rows, stream)?;
-        ops::fp8_quant_dequant(
-            gpu,
-            quant,
-            b.main_normed,
-            b.main_normed,
-            rows * hidden,
-            stream,
-        )?;
+        let use_keys_mx = (1..=l3::L3_DECODE_MAX_M).contains(&rows)
+            && self.stages.iter().all(|st| st.l1_for(rows).is_some());
+        if use_keys_mx {
+            let sc = &self.stages[0].shared.scratch.l3;
+            l3::act_quant_mx(
+                gpu,
+                &k.l3,
+                b.main_normed,
+                sc.act_q,
+                sc.act_sf,
+                rows,
+                hidden,
+                stream,
+            )?;
+        } else {
+            ops::fp8_quant_dequant(
+                gpu,
+                quant,
+                b.main_normed,
+                b.main_normed,
+                rows * hidden,
+                stream,
+            )?;
+        }
         for (stage, window) in self.stages.iter().zip(&seq.windows) {
-            stage.main_keys(
+            stage.main_keys_mx(
                 gpu,
                 b.main_normed,
                 rows,
@@ -127,6 +143,7 @@ impl Draft {
                 plan.ingest.start,
                 b.keys,
                 b.keys_normed,
+                use_keys_mx,
                 stream,
             )?;
         }

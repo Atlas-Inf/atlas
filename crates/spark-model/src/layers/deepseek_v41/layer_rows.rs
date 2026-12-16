@@ -18,11 +18,17 @@ use crate::layer::ForwardContext;
 /// gathers that sharing adds cost more than the mixing it saves.
 const OWNED_ROWS: usize = 1024;
 
+/// Row alignment for large owned prefill chunks (`PARTS * 8 = 32`): ensures
+/// `own.each = rows / 4` is divisible by the 8 fused ReduceScatter pieces so
+/// `codes_home`, `owned::to_owners`, and `rs_fused` all engage on every bulk
+/// chunk (`8K`, `16K`, `32K`, `64K`, `128K`, needles).
+const OWNED_ALIGN: usize = PARTS * 8;
+
 /// Split `from..num_tokens` into chunks of at most `batch` rows. When
 /// `align_parts` is set, any chunk of at least [`OWNED_ROWS`] whose row count
-/// is not a multiple of [`PARTS`] is split into `(rows & !(PARTS - 1))` plus
-/// the `1..3` trailing rows so `codes_home`, `owned::to_owners`, and
-/// `reduce_scatter_async` always engage on the bulk chunk.
+/// is not a multiple of [`OWNED_ALIGN`] is split into `(rows & !(OWNED_ALIGN - 1))`
+/// plus the trailing `1..31` rows so `codes_home`, `owned::to_owners`, and
+/// `reduce_scatter_fused_async` always engage on the bulk chunk.
 pub(super) fn prefill_chunks(
     from: usize,
     num_tokens: usize,
@@ -33,8 +39,8 @@ pub(super) fn prefill_chunks(
     let mut first = from;
     while first < num_tokens {
         let rows = (num_tokens - first).min(batch);
-        if align_parts && rows >= OWNED_ROWS && !rows.is_multiple_of(PARTS) {
-            let aligned = rows - (rows % PARTS);
+        if align_parts && rows >= OWNED_ROWS && !rows.is_multiple_of(OWNED_ALIGN) {
+            let aligned = rows - (rows % OWNED_ALIGN);
             out.push((first, aligned));
             first += aligned;
         } else {

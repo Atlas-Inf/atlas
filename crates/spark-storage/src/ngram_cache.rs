@@ -48,6 +48,8 @@ const BLOCK: usize = 4096;
 #[path = "ngram_cache_fault.rs"]
 mod fault;
 
+mod aio;
+pub use aio::pin_prefetch_core;
 mod fault_pool;
 mod keepalive;
 pub use keepalive::keepalive_from_env;
@@ -96,6 +98,10 @@ pub struct NgramRowCache {
     keepalive: Option<keepalive::KeepAlive>,
     /// `ATLAS_PLE_FAULT_POOL=1` workers, built on the first multi-row fault.
     fault_pool: Option<fault_pool::FaultPool>,
+    /// Single-thread Linux native AIO reader (used before `fault_pool` when
+    /// available so decode/prefill faults spawn zero extra OS threads).
+    aio: Option<aio::AioReader>,
+    aio_tried: bool,
     /// Cumulative wall time of the fault passes (pass 2 of `resolve_inner`).
     pub fault_us: u64,
     /// Throttle for the periodic residency line (item: observability).
@@ -258,6 +264,8 @@ impl NgramRowCache {
             evictions: 0,
             keepalive: None,
             fault_pool: None,
+            aio: None,
+            aio_tried: false,
             fault_us: 0,
             last_stats_log: std::time::Instant::now(),
         })

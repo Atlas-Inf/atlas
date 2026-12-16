@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use atlas_core::config::ModelConfig;
-use spark_runtime::gpu::GpuBackend;
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::WeightStore;
 
 use super::super::block::{Block, BlockKernels, Candidates, Handoff, Scratch, Shape, Shared};
@@ -14,7 +14,7 @@ use super::super::draft_seq;
 use super::super::engram::{Engram, EngramWeights, held_columns};
 use super::super::engram_table::{EngramHash, EngramTable, Prefetcher};
 use super::super::gemm::{GemmWeights, gemms};
-use super::super::parts::Held;
+use super::super::parts::{Held, PARTS};
 use super::super::shape::{batch_rows, ladder};
 use super::super::tail;
 use super::super::weights::BlockWeights;
@@ -36,12 +36,21 @@ pub fn load_layers(
         served => served.min(config.max_position_embeddings),
     };
     let scratch = Scratch::alloc_rows(gpu, &shape, positions, batch_rows(), held)?;
+    let mut handoff = Handoff::default();
+    if gemms() && !config.index_source_layer_ids.is_empty() && shape.index_topk > 0 {
+        handoff.table(gpu, batch_rows(), shape.index_topk, stream)?;
+    }
+    if gemms() && config.candidate_source_layer_id.is_some() && shape.candidate_block_size > 0 {
+        let cols = scratch.max_groups.div_ceil(shape.candidate_block_size);
+        let flag_rows = batch_rows().min(super::super::cache_recipe::WINDOW);
+        handoff.flags(gpu, flag_rows, cols, stream)?;
+    }
     let shared = Shared {
         shape,
         held,
         kernels: BlockKernels::load(gpu)?,
         scratch: Arc::new(scratch),
-        handoff: Arc::new(std::sync::Mutex::new(Handoff::default())),
+        handoff: Arc::new(std::sync::Mutex::new(handoff)),
     };
     ensure!(
         config.window_rope_theta > 0.0 && config.rope_theta > 0.0,
@@ -81,12 +90,15 @@ pub fn load_layers(
     let mut tables: Vec<Arc<EngramTable>> = Vec::new();
     if let Some(geometry) = &geometry {
         for (index, &layer) in config.engram_layer_ids.iter().enumerate() {
+            let hash = EngramHash::new(geometry, index);
+            let cols = held_columns(hash.columns(), held);
             tables.push(Arc::new(EngramTable::open(
                 store,
                 gpu,
                 layer,
-                EngramHash::new(geometry, index),
+                hash,
                 geometry.num_embeddings[index],
+                cols,
             )?));
         }
     }
@@ -102,7 +114,7 @@ pub fn load_layers(
         .chain(&config.engram_layer_ids)
         .copied()
         .collect();
-    let mut out: Vec<Box<dyn TransformerLayer>> = Vec::with_capacity(layers);
+    let mut built: Vec<Layer> = Vec::with_capacity(layers);
     for layer in 0..layers {
         let ratio = config.compress_ratios.get(layer).copied().unwrap_or(0);
         let compresses = match config.kv_source_layer_ids.contains(&layer) {
@@ -149,6 +161,7 @@ pub fn load_layers(
             tensor_cores: gemm.is_some(),
             gemm,
             shared: shared.clone(),
+            next_l2pf: [(DevicePtr::NULL, 0); 4],
         };
         let lookup = match config
             .engram_layer_ids
@@ -182,7 +195,7 @@ pub fn load_layers(
             }),
             _ => None,
         };
-        out.push(Box::new(Layer {
+        built.push(Layer {
             block,
             lookup,
             ahead,
@@ -204,7 +217,29 @@ pub fn load_layers(
                     mean_ring,
                 },
             ),
-        }));
+            state_pool: std::sync::Mutex::new(Vec::new()),
+        });
     }
-    Ok(out)
+    for i in 0..built.len().saturating_sub(1) {
+        let next = built[i + 1].block.weights.l1.as_ref().map(|l1| {
+            let part = held.first;
+            let wqa_bytes = l1.wq_a_rows * shape.hidden;
+            let wkv_bytes = l1.wkv_rows * shape.hidden;
+            let wqb_bytes = (shape.heads / PARTS) * super::super::ops::HEAD_DIM * shape.q_rank;
+            let wqb = l1.wq_b[part].map_or((DevicePtr::NULL, 0), |w| (w.data, wqb_bytes));
+            [
+                (l1.wq_a.data, wqa_bytes),
+                (l1.wkv.data, wkv_bytes),
+                wqb,
+                (DevicePtr::NULL, 0),
+            ]
+        });
+        if let Some(ranges) = next {
+            built[i].block.next_l2pf = ranges;
+        }
+    }
+    Ok(built
+        .into_iter()
+        .map(|l| Box::new(l) as Box<dyn TransformerLayer>)
+        .collect())
 }

@@ -68,6 +68,7 @@ fn column_split_w2_moe_all_batch_regimes_match_single_row() -> Result<()> {
         handoff: Arc::new(Mutex::new(Handoff::default())),
     };
     let (mut blk, store) = block(gpu, 0, true, shared)?;
+    blk.tensor_cores = true;
     blk.gemm = Some(GemmWeights::load(
         gpu,
         &SHAPE,
@@ -119,6 +120,32 @@ fn column_split_w2_moe_all_batch_regimes_match_single_row() -> Result<()> {
             stream,
         )?;
         blk.moe(gpu, 1, None, None, None, stream)?;
+        let w = &blk.weights.moe;
+        let gate_l2 = blk.weights.l1.as_ref().and_then(|l1| l1.gate_l2);
+        moe::route_fast(
+            gpu,
+            &k.moe,
+            sc.normed,
+            moe::GateWeight {
+                row_major: w.gate,
+                l2: gate_l2,
+            },
+            w.bias,
+            w.bias_vl.unwrap_or(DevicePtr::NULL),
+            DevicePtr::NULL,
+            s.image_token_id,
+            sc.route_scores,
+            sc.chosen,
+            sc.weights,
+            1,
+            s.hidden,
+            s.experts,
+            s.top_k,
+            s.route_scale,
+            true,
+            false,
+            stream,
+        )?;
         gpu.synchronize(stream)?;
         let mut chosen_b = vec![0u8; s.top_k * 4];
         let mut weight_b = vec![0u8; s.top_k * 4];
@@ -338,5 +365,118 @@ fn column_split_w2_moe_all_batch_regimes_match_single_row() -> Result<()> {
 
     free_store(gpu, &store)?;
     blk.weights.free_parts(gpu)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs GB10 GPU and ATLAS_DSV41_CKPT (shards 01..04)"]
+fn prefill_batch_65_matches_single_row() -> Result<()> {
+    let gpu = backend()?;
+    let stream = gpu.default_stream();
+    let max_rows = 192usize;
+    let shared = Shared {
+        shape: SHAPE,
+        held: Held::ALL,
+        kernels: BlockKernels::load(gpu)?,
+        scratch: Arc::new(Scratch::alloc_rows(gpu, &SHAPE, 256, max_rows, Held::ALL)?),
+        handoff: Arc::new(Mutex::new(Handoff::default())),
+    };
+    let (mut blk0, store0) = block(gpu, 0, true, shared.clone())?;
+    let (mut blk2, store2) = block(gpu, 2, true, shared)?;
+    for b in [&mut blk0, &mut blk2] {
+        b.tensor_cores = true;
+        b.gemm = Some(GemmWeights::load(
+            gpu,
+            &SHAPE,
+            &b.weights,
+            Held::ALL,
+            stream,
+        )?);
+    }
+    let (s, k) = (&blk0.shared.shape, &blk0.shared.kernels);
+    let (copies, hidden) = (s.hc.copies, s.hidden);
+    let n = 160usize;
+    let mut rng = Rng(0x2026_1215_beef);
+    let emb_b = le_bytes(&activations(&mut rng, n * hidden), u16::to_le_bytes);
+    let emb_d = gpu.alloc(emb_b.len())?;
+    gpu.copy_h2d(&emb_b, emb_d)?;
+
+    // 2-layer sequential reference (L0 -> L2) on rows=1..160.
+    let st_ref = gpu.alloc(n * copies * hidden * 2)?;
+    let pre_ref = gpu.alloc(n * copies * 4)?;
+    super::hc::start(gpu, &k.hc, &s.hc, emb_d, st_ref, pre_ref, n, stream)?;
+    let mut s0_ref = super::state::SeqState::alloc(gpu, 0, 2048)?;
+    let mut s2_ref = super::state::SeqState::alloc(gpu, 2, 2048)?;
+    for pos in 0..n {
+        let rs = st_ref.offset(pos * copies * hidden * 2);
+        let rp = pre_ref.offset(pos * copies * 4);
+        blk0.forward_rows(
+            gpu,
+            0,
+            1,
+            rs,
+            rp,
+            &mut s0_ref,
+            pos,
+            None,
+            None,
+            None,
+            stream,
+        )?;
+        blk2.forward_rows(
+            gpu,
+            0,
+            1,
+            rs,
+            rp,
+            &mut s2_ref,
+            pos,
+            None,
+            None,
+            None,
+            stream,
+        )?;
+    }
+    let ref_all = download(gpu, st_ref, n * copies * hidden)?;
+
+    // Compare fused-MXFP8 + deferred expand_parts (L0 defer=true -> L2) vs
+    // non-deferred (L0 defer=false -> L2) and 1-row reference at 64, 65, 160.
+    for &batch in &[64usize, 65, 160] {
+        let mut outs = Vec::new();
+        for defer in [false, true] {
+            let st_d = gpu.alloc(batch * copies * hidden * 2)?;
+            let pre_d = gpu.alloc(batch * copies * 4)?;
+            super::hc::start(gpu, &k.hc, &s.hc, emb_d, st_d, pre_d, batch, stream)?;
+            let mut s0 = super::state::SeqState::alloc(gpu, 0, 2048)?;
+            let mut s2 = super::state::SeqState::alloc(gpu, 2, 2048)?;
+            blk0.forward_rows_with(
+                gpu, 0, batch, st_d, pre_d, &mut s0, 0, None, None, None, false, defer, stream,
+            )?;
+            blk2.forward_rows_with(
+                gpu, 0, batch, st_d, pre_d, &mut s2, 0, None, None, None, false, false, stream,
+            )?;
+            outs.push(download(gpu, st_d, batch * copies * hidden)?);
+            gpu.free(st_d)?;
+            gpu.free(pre_d)?;
+        }
+        let nf = count_non_finite(&outs[1]);
+        let (exact_def, dist_def) = closeness(&outs[1], &outs[0]);
+        let (_, dist_ref) = closeness(&outs[1], &ref_all[..batch * copies * hidden]);
+        println!(
+            "[L0->L2 batch={batch:3}] defer vs non-defer: exact={:.3}% rel_l2={dist_def:.3e} | vs 1-row ref: rel_l2={dist_ref:.3e} nf={nf}",
+            exact_def * 100.0,
+        );
+        anyhow::ensure!(
+            nf == 0 && dist_def < 1e-4 && dist_ref < 2e-2,
+            "batch={batch} failed"
+        );
+    }
+    for p in [emb_d, st_ref, pre_ref] {
+        gpu.free(p)?;
+    }
+    free_store(gpu, &store0)?;
+    free_store(gpu, &store2)?;
+    blk0.weights.free_parts(gpu)?;
+    blk2.weights.free_parts(gpu)?;
     Ok(())
 }

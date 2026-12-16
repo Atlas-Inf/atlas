@@ -255,10 +255,12 @@ pub(super) fn plan(
         .iter()
         .map(|&i| active[i].pending_drafts.len().min(ladder_nd))
         .collect();
+    let total_rows: usize = caps.iter().map(|c| c + 1).sum();
     if !dcut_enabled()
         || ladder_nd < 2
         || batchable.is_empty()
         || batchable.len() > dcut_width_cap()
+        || (batchable.len() <= 2 && total_rows <= 16)
     {
         // Ordered by `mtp_step` (deepest first): with uniform caps that is
         // the slot order either arm produces.
@@ -279,11 +281,17 @@ pub(super) fn plan(
     // with the graph key. This is the ONE place the assignment is decided, so
     // it is the ONE place the width gate is asked — `mtp_step` re-applies the
     // ORDER with the `canonical` this returns.
+    // Non-SSM models (all slots == usize::MAX, e.g. DeepSeek-V4.1 whose
+    // `dsv41_multi_pieces` CUDA graphs are pointer- and order-independent)
+    // must keep each sequence's confidence-chosen depth rather than re-pairing
+    // high depths onto low batch indices and starving tail sequences.
+    let has_ssm_slots = slots.iter().any(|&s| s != usize::MAX);
     let (order, ks_out, canonical) = assign(
         &slots,
         &caps,
         &retained,
-        spark_model::speculative::verify_key::canonical_assignment(batchable.len()),
+        has_ssm_slots
+            && spark_model::speculative::verify_key::canonical_assignment(batchable.len()),
     );
     // Truncate to the ASSIGNED depth — a prefix of what the drafter produced
     // by construction (`assign` never deepens a sequence past its cap).

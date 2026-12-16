@@ -256,6 +256,8 @@ pub struct DraftSeq {
     /// `[128, targets * hidden]` BF16: slot `position % 128` holds the
     /// position's stream means at the target layers, side by side.
     pub means: DevicePtr,
+    /// `[16, targets * hidden]` BF16 scratch for speculative-tree row means.
+    pub tree_means: DevicePtr,
     /// A stage's window: `[128, 512]` BF16, slot `position % 128` the key of
     /// the main model's position.
     pub windows: Vec<DevicePtr>,
@@ -280,10 +282,22 @@ impl DraftSeq {
         Ok(Self {
             seq_id: NEXT_DRAFT_SEQ_ID.fetch_add(1, Ordering::Relaxed),
             means: gpu.alloc(WINDOW * targets * hidden * 2)?,
+            tree_means: gpu.alloc(16 * targets * hidden * 2)?,
             windows: (0..stages).map(|_| window()).collect::<Result<_>>()?,
             written: vec![0..0; targets],
             held: 0..0,
         })
+    }
+
+    pub fn reset_for_reuse(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        for &keys in &self.windows {
+            gpu.memset(keys, 0, WINDOW * HEAD_DIM * 2)?;
+        }
+        for w in &mut self.written {
+            *w = 0..0;
+        }
+        self.held = 0..0;
+        Ok(())
     }
 
     pub fn free(&self, gpu: &dyn GpuBackend) -> Result<()> {
@@ -292,6 +306,7 @@ impl DraftSeq {
             .expect("forgotten draft seqs")
             .push(self.seq_id);
         gpu.free(self.means)?;
+        gpu.free(self.tree_means)?;
         self.windows.iter().try_for_each(|&keys| gpu.free(keys))
     }
 
@@ -381,6 +396,11 @@ impl DraftSeq {
     /// The pass `plan` was for has run.
     pub fn ran(&mut self, plan: &Plan) {
         self.held = plan.seen.clone();
+    }
+
+    /// Number of target layers tracked in `means` / `tree_means`.
+    pub fn num_targets(&self) -> usize {
+        self.written.len()
     }
 
     /// Clear tracked ranges after restoring a sequence from a Marconi snapshot.

@@ -420,6 +420,7 @@ impl TransformerModel {
         self.verify_pieces.clear(self.gpu.as_ref());
         self.decode_pieces.clear(self.gpu.as_ref());
         self.dsv41_pieces.clear(self.gpu.as_ref());
+        self.dsv41_multi_pieces.clear(self.gpu.as_ref());
     }
 
     /// Runtime adapter rotation (eager-on-rotate). Selects the resident

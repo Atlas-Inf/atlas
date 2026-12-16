@@ -65,6 +65,10 @@ pub struct ExpertSlab {
     pub(super) scales: usize,
     /// Whether data and scales are stored in SM121 L3 tiled (`16×64`) layout.
     pub l3: bool,
+    /// Optional 1-bit lossless E8M0 scale code buffer across all `(expert, mat)`
+    /// (`DevicePtr::NULL` when off); `code_mat_stride` bytes per matrix.
+    pub scale_code: DevicePtr,
+    pub code_mat_stride: usize,
 }
 
 impl ExpertSlab {
@@ -450,6 +454,7 @@ impl BlockWeights {
             &attn,
             indexer.as_ref(),
             &moe,
+            !layer.starts_with("mtp."),
             stream,
         )?;
         Ok(Self {

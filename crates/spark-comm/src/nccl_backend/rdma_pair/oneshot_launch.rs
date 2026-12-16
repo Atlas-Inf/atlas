@@ -196,13 +196,6 @@ impl OneShot {
         if kernel == 0 || !fits {
             return Ok(false);
         }
-        // Whether a fused op may follow (`fused` module doc): not right
-        // after one, until an op every rank hears from its neighbours.
-        match land {
-            Land::Fused(..) => self.fused_last.store(true, Ordering::Relaxed),
-            Land::Root(_) => {}
-            _ => self.fused_last.store(false, Ordering::Relaxed),
-        }
         let ctrl = self.dev + ctrl_off(self.cfg.max, self.shape.origins()) as u64;
         let stage = ctrl + STAGE as u64;
         let sm = if rs {
@@ -213,6 +206,8 @@ impl OneShot {
         let fence = self.stage_on_stream(stage, src, bytes, sm, stream)?;
         let blocks = if rs {
             RS_BLOCKS
+        } else if bytes <= 65536 {
+            (bytes / 16).div_ceil(THREADS).clamp(1, 4)
         } else {
             (bytes / 16).div_ceil(THREADS).clamp(1, MAX_BLOCKS)
         } as u32;

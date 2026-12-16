@@ -7,18 +7,21 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::kernel_args::KernelLaunch;
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::super::block::{Block, BlockKernels, Candidates, Handoff, Scratch, Shape, Shared};
 use super::super::cache_recipe::WINDOW;
 use super::super::draft_ops::{DraftKernels, Markov};
+use super::super::gemm::{self, GemmWeights};
+use super::super::head::HeadFp6;
 use super::super::l3;
 use super::super::ops::HEAD_DIM;
 use super::super::parts::{Held, PARTS};
 use super::super::seen::Seen;
 use super::super::shape::ladder;
 use super::super::weights::{BlockWeights, Parted, Slice, fp8_held, row_part, tensor};
-use super::{BLOCK_ROOM, Buffers, Draft, MAX_BATCH, WORD};
+use super::{BLOCK_ROOM, Buffers, Draft, MAX_BATCH, MAX_BATCH_WIDE_ROWS, MAX_SINGLE_ROWS, WORD};
 use crate::layers::ops::mxfp8_quantize;
 use crate::weight_map::Mxfp8Weight;
 
@@ -92,21 +95,25 @@ impl Draft {
                     0,
                     false,
                     held,
-                    false,
+                    true,
                     true,
                     stream,
                 )
                 .with_context(|| name.clone())?;
+                let gemm = gemm::gemms()
+                    .then(|| GemmWeights::load(gpu, &shape, &weights, held, stream))
+                    .transpose()?;
                 Ok(Block {
                     index: config.num_hidden_layers + stage,
                     ratio: 0,
                     candidates: Candidates::None,
                     freqs,
                     weights,
-                    gemm: None,
+                    gemm,
                     // A draft is checked, not kept: the fast form.
                     tensor_cores: true,
                     shared: shared.clone(),
+                    next_l2pf: [(DevicePtr::NULL, 0); 4],
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -160,7 +167,9 @@ impl Draft {
         };
         let bf16 = |values: usize| gpu.alloc(values * 2);
         let copies = shape.hc.copies;
-        let max_rows = MAX_BATCH * rows;
+        let max_rows = (MAX_BATCH * rows)
+            .max(MAX_BATCH * MAX_BATCH_WIDE_ROWS)
+            .max(MAX_SINGLE_ROWS);
         let (draft_b, conf_b) = Buffers::read_layout(max_rows);
         let read = Seen::alloc(gpu, draft_b + conf_b)?;
         let buffers = Buffers {
@@ -169,8 +178,8 @@ impl Draft {
             batch_tokens: gpu.alloc(MAX_BATCH * 4)?,
             batch_idx_meta: gpu.alloc(MAX_BATCH * 8)?,
             means: bf16(WINDOW * targets * hidden)?,
-            means_q: gpu.alloc(l3::L3_DECODE_MAX_M * wide)?,
-            means_sf: gpu.alloc(l3::L3_DECODE_MAX_M * (wide / 32))?,
+            means_q: gpu.alloc(WINDOW * wide)?,
+            means_sf: gpu.alloc(WINDOW * (wide / 32))?,
             projected: bf16(WINDOW * hidden)?,
             main: bf16(WINDOW * hidden)?,
             main_normed: bf16(WINDOW * hidden)?,
@@ -178,6 +187,8 @@ impl Draft {
             keys_normed: bf16(WINDOW * HEAD_DIM)?,
             recv: bf16(WINDOW * hidden)?,
             embeds: bf16(max_rows * hidden)?,
+            embeds_batch7: bf16(MAX_BATCH * MAX_BATCH_WIDE_ROWS * hidden)?,
+            embeds_single: bf16(MAX_SINGLE_ROWS * hidden)?,
             streams: bf16(max_rows * copies * hidden)?,
             pre: gpu.alloc(max_rows * copies * 4)?,
             x: bf16(max_rows * hidden)?,
@@ -187,9 +198,22 @@ impl Draft {
             winners: gpu.alloc(max_rows * PARTS * 8)?,
             drafts: read.at,
             conf: read.at.offset(draft_b),
+            tree_found: gpu.alloc(
+                held.count
+                    * super::super::draft_tree_dsv41::TREE_MAX_PARENTS
+                    * markov.candidates()
+                    * super::super::draft_tree_dsv41::TREE_REC_BYTES,
+            )?,
+            tree_winners: Seen::alloc(
+                gpu,
+                PARTS
+                    * super::super::draft_tree_dsv41::TREE_MAX_PARENTS
+                    * super::super::draft_tree_dsv41::TREE_REC_BYTES,
+            )?,
+            tree_parents: gpu.alloc(super::super::draft_tree_dsv41::TREE_MAX_PARENTS * 4)?,
             read,
         };
-        // Pre-fill noise token embeddings in rows 1..rows of every batch slot once at load.
+        // Pre-fill noise token embeddings in rows 1..rows of every batch slot and 1..MAX_SINGLE_ROWS.
         let noise_src = embed.offset(config.dspark_noise_token_id as usize * hidden * 2);
         for slot in 0..MAX_BATCH {
             for row in 1..rows {
@@ -199,6 +223,22 @@ impl Draft {
                     hidden * 2,
                 )?;
             }
+            for row in 1..MAX_BATCH_WIDE_ROWS {
+                gpu.copy_d2d(
+                    noise_src,
+                    buffers
+                        .embeds_batch7
+                        .offset((slot * MAX_BATCH_WIDE_ROWS + row) * hidden * 2),
+                    hidden * 2,
+                )?;
+            }
+        }
+        for row in 1..MAX_SINGLE_ROWS {
+            gpu.copy_d2d(
+                noise_src,
+                buffers.embeds_single.offset(row * hidden * 2),
+                hidden * 2,
+            )?;
         }
         let own = DraftKernels::load(gpu)?;
         let conf_name = format!("{last}.confidence_head.proj.weight");
@@ -242,18 +282,31 @@ impl Draft {
         } else {
             None
         };
-        let head_fp4_l3 =
+        let head_fp6 =
             if l3::enabled() && (vocab / PARTS).is_multiple_of(16) && hidden.is_multiple_of(64) {
-                let data = gpu.alloc(rows_h * hidden / 2)?;
-                let scales = gpu.alloc(rows_h * hidden / 32)?;
-                super::super::draft_ops::quantize_fp4_l3(
-                    gpu, &own, bf16_head, data, scales, rows_h, hidden, stream,
-                )?;
-                gpu.synchronize(stream)?;
-                Some(Slice { data, scales })
+                Some(HeadFp6::build(gpu, bf16_head, rows_h, hidden, stream)?)
             } else {
                 None
             };
+        let head_fp4 = if head_fp6.is_some() {
+            let tiles = (rows_h / 16) * (hidden / 64);
+            let data = gpu.alloc(tiles * 512)?;
+            let scales = gpu.alloc(tiles * 32)?;
+            let qk = gpu.kernel("dsv41_l3", "dsv41_quantize_fp4_l3")?;
+            KernelLaunch::new(gpu, qk)
+                .grid([(rows_h / 16) as u32, (hidden / 64) as u32, 1])
+                .block([32, 1, 1])
+                .arg_ptr(bf16_head)
+                .arg_ptr(data)
+                .arg_ptr(scales)
+                .arg_u32(rows_h as u32)
+                .arg_u32(hidden as u32)
+                .launch(stream)?;
+            gpu.synchronize(stream)?;
+            Some(Slice { data, scales })
+        } else {
+            None
+        };
         Ok(Self {
             shape,
             held,
@@ -266,7 +319,8 @@ impl Draft {
             norm: tensor(store, &format!("{last}.norm.weight"), WeightDtype::BF16)?,
             embed,
             head: head_fp8,
-            head_fp4_l3,
+            head_fp6,
+            head_fp4,
             conf_w,
             markov,
             markov_head_fp8,
@@ -279,6 +333,67 @@ impl Draft {
                 32,
                 true,
             ),
+            tree_head_graphs: crate::model::verify_pieces::Pieces::new(
+                "dsv41_draft_tree",
+                "(seq, rows)",
+                32,
+                true,
+            ),
+            last_tree: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Project `sc.act_q/act_sf` (`[rows, hidden]`) through fast MXFP4 draft head
+    /// (`84 MB/rank`, falling back to shared `head_fp6`).
+    pub(in super::super) fn project_head_l3(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        logits: impl Fn(usize) -> DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        let (part_n, hidden) = (self.markov.share(), self.shape.hidden);
+        let part_tiles = (part_n / 16) * (hidden / 64);
+        let sc = &self.stages[0].shared.scratch.l3;
+        if let Some(fp4) = self.head_fp4 {
+            for (i, part) in self.held.range().enumerate() {
+                super::super::draft_ops::fp4_gemv_mx(
+                    gpu,
+                    &self.own,
+                    sc.act_q,
+                    sc.act_sf,
+                    fp4.data.offset(i * part_tiles * 512),
+                    fp4.scales.offset(i * part_tiles * 32),
+                    logits(part),
+                    rows,
+                    part_n,
+                    hidden,
+                    part_n,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        let Some(fp6) = self.head_fp6 else {
+            return Ok(());
+        };
+        for (i, part) in self.held.range().enumerate() {
+            super::super::draft_ops::fp6_gemv_mx(
+                gpu,
+                &self.own,
+                sc.act_q,
+                sc.act_sf,
+                fp6.lo.offset(i * part_tiles * 512),
+                fp6.hi.offset(i * part_tiles * 256),
+                fp6.sf.offset(i * part_tiles * 32),
+                logits(part),
+                rows,
+                part_n,
+                hidden,
+                part_n,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 }

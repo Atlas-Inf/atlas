@@ -133,10 +133,11 @@ impl OneShot {
             || !seg0.is_multiple_of(16)
             || stride % 16 != 0
             || (stride.unsigned_abs() as usize) < seg
-            || self.fused_last.load(Ordering::Relaxed)
         {
             return Ok(None);
         }
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let bank = (epoch & 1) as usize;
         let rank = self.shape.rank;
         let role = relay::rs_role(rank);
         let ctrl = self.dev + ctrl_off(self.cfg.max, self.shape.origins()) as u64;
@@ -146,7 +147,7 @@ impl OneShot {
             stage: ctrl + STAGE as u64,
             poison: ctrl + POISON as u64,
             timeout_ns: self.cfg.timeout_ns,
-            code: fused::code(bytes) as u32,
+            code: fused::code(bytes, bank) as u32,
             npieces: (MAX_RANKS * k) as u32,
             piece_bytes: piece as u32,
             mode: self.cfg.sm_stage.max(1),
@@ -171,7 +172,8 @@ impl OneShot {
                     *slot = crate::RsFusedPiece {
                         out: seg0.wrapping_add_signed(g as i64 * stride) + (j * piece) as u64,
                         s: if raw {
-                            f.dev + (fused::raw_index(rank, g) * f.cap + j * piece) as u64
+                            let s_idx = fused::slot(rank, bank, fused::raw_index(rank, g));
+                            f.dev + (s_idx * f.cap + j * piece) as u64
                         } else {
                             0
                         },
@@ -181,7 +183,6 @@ impl OneShot {
                 }
             }
         }
-        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Some(crate::RsFused {
             plan,
             done: f.done,

@@ -76,3 +76,38 @@ fn ring_floods_use_all_four_links() {
         assert_eq!(row.iter().sum::<usize>(), 3);
     }
 }
+
+#[test]
+fn ring_piece_balanced_flood_delivers_every_piece_once_and_balances_links() {
+    let mut edge = [[0usize; 4]; 4];
+    for piece in 0..2 {
+        for origin in 0..4 {
+            let mut arrivals = [0; 4];
+            let mut pending: Vec<_> = (0..2)
+                .filter_map(|side| {
+                    let r = Topology::Ring.neighbor(origin, 4, side)?;
+                    edge[origin][r] += 1;
+                    Some((r, 1))
+                })
+                .collect();
+            while let Some((rank, hops)) = pending.pop() {
+                arrivals[rank] += 1;
+                assert_eq!(arrivals[rank], 1, "dup piece={piece} {origin}->{rank}");
+                assert!(hops <= 2);
+                if let Some(side) = Topology::Ring.flood_forward_piece(rank, origin, 4, piece) {
+                    let next = Topology::Ring.neighbor(rank, 4, side).unwrap();
+                    edge[rank][next] += 1;
+                    pending.push((next, hops + 1));
+                }
+            }
+            for (rank, count) in arrivals.into_iter().enumerate() {
+                assert_eq!(count, usize::from(rank != origin));
+            }
+        }
+    }
+    // Every directed ring edge carries exactly 3 pieces (2 own + 1 forward): 100% balanced!
+    for r in 0..4 {
+        assert_eq!(edge[r][(r + 1) % 4], 3);
+        assert_eq!(edge[r][(r + 3) % 4], 3);
+    }
+}

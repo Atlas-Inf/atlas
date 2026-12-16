@@ -60,7 +60,7 @@ static __device__ __forceinline__ void dsv41_score_mma(
 // consecutive values of its keys and of its column, and feeds them to the
 // same k-slots of both operands (`dsv41_tc.cu`). Grid (ceil(stride / 128),
 // ceil(rows / 4)), block 256.
-extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc(
+static __device__ __forceinline__ void dsv41_index_score_tc_impl(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ keys,
     const __nv_bfloat16* __restrict__ weights,
@@ -69,6 +69,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc(
     unsigned int stride,
     float weight_scale,
     unsigned int position,
+    unsigned int max_visible,
     unsigned int ratio,
     unsigned int rows) {
     __shared__ uint4 qs[DSV41_SCORE_ROWS * DSV41_SCORE_HEADS * DSV41_SCORE_WIDTH / 8];
@@ -102,7 +103,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc(
             const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
             lo[which] = zero;
             hi[which] = zero;
-            if (key < stride) {
+            if (key < max_visible && key < stride) {
                 const uint4* kp = (const uint4*)(keys + (size_t)key * DSV41_SCORE_WIDTH +
                                                  half * 64 + 16u * c);
                 lo[which] = kp[0];
@@ -154,6 +155,45 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc(
         const unsigned int key = key0 + g + 8u * which;
         if (key < visible && key < stride) partial[(size_t)row * stride + key] = total[which];
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ keys,
+    const __nv_bfloat16* __restrict__ weights,
+    float* __restrict__ partial,
+    unsigned int heads,
+    unsigned int stride,
+    float weight_scale,
+    unsigned int position,
+    unsigned int ratio,
+    unsigned int rows) {
+    atlas_pdl_enter();
+    const unsigned int max_visible = (position + rows) / ratio;
+    if (blockIdx.x * DSV41_SCORE_KEYS >= max_visible) return;
+    dsv41_index_score_tc_impl(
+        q, keys, weights, partial, heads, stride, weight_scale, position, max_visible, ratio, rows);
+}
+
+// Graph-capturable form of `dsv41_index_score_tc`: reads `position = meta[0]`,
+// early-exiting CTAs past `max_visible` so `stride` can be a power-of-2 bucket.
+extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_dev(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ keys,
+    const __nv_bfloat16* __restrict__ weights,
+    float* __restrict__ partial,
+    unsigned int heads,
+    unsigned int stride,
+    float weight_scale,
+    const unsigned int* __restrict__ meta,
+    unsigned int ratio,
+    unsigned int rows) {
+    atlas_pdl_enter();
+    const unsigned int position = meta[0];
+    const unsigned int max_visible = (position + rows) / ratio;
+    if (blockIdx.x * DSV41_SCORE_KEYS >= max_visible) return;
+    dsv41_index_score_tc_impl(
+        q, keys, weights, partial, heads, stride, weight_scale, position, max_visible, ratio, rows);
 }
 
 // An index score as 16 bits that order as the score does.
@@ -266,7 +306,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_c
 // A block a query: the 16-bit keys are cut by two histograms of 8 bits, and
 // the positions kept are written in order by 256 threads that each own a run
 // of positions. Grid (1, queries), block 256.
-extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_choose(
+static __device__ __forceinline__ void dsv41_index_choose_impl(
     const float* __restrict__ partial,
     int* __restrict__ chosen,
     unsigned int stride,
@@ -276,7 +316,6 @@ extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_c
     const unsigned char* __restrict__ flags,
     unsigned int flag_cols,
     unsigned int block) {
-    atlas_pdl_enter();
     __shared__ unsigned int hist[256];
     __shared__ unsigned int cut[2];
     __shared__ unsigned int above[DSV41_CHOOSE_THREADS], equal[DSV41_CHOOSE_THREADS];
@@ -340,6 +379,37 @@ extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_c
             ++before_equal;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_choose(
+    const float* __restrict__ partial,
+    int* __restrict__ chosen,
+    unsigned int stride,
+    unsigned int topk,
+    unsigned int position,
+    unsigned int ratio,
+    const unsigned char* __restrict__ flags,
+    unsigned int flag_cols,
+    unsigned int block) {
+    atlas_pdl_enter();
+    dsv41_index_choose_impl(
+        partial, chosen, stride, topk, position, ratio, flags, flag_cols, block);
+}
+
+// Graph-capturable form of `dsv41_index_choose`: reads `position = meta[0]`.
+extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_choose_dev(
+    const float* __restrict__ partial,
+    int* __restrict__ chosen,
+    unsigned int stride,
+    unsigned int topk,
+    const unsigned int* __restrict__ meta,
+    unsigned int ratio,
+    const unsigned char* __restrict__ flags,
+    unsigned int flag_cols,
+    unsigned int block) {
+    atlas_pdl_enter();
+    dsv41_index_choose_impl(
+        partial, chosen, stride, topk, meta[0], ratio, flags, flag_cols, block);
 }
 
 // idx[r] = the keys query r of a batch attends to, [rows, keys] i32: its
@@ -410,4 +480,171 @@ extern "C" __global__ void dsv41_attn_index_dev(
         entry = (int)(j - DSV41_WINDOW);
     }
     idx[i] = entry;
+}
+
+// Multi-sequence batched `dsv41_attn_index`: builds `idx[r_total, max_keys]`
+// for all `n` concurrent sequences in ONE launch (replaces `n` serial launches).
+// Grid: (ceil(r_total * max_keys / 256)), Block: 256.
+extern "C" __global__ void dsv41_attn_index_multi(
+    const unsigned long long* __restrict__ chosen_ptrs,
+    const unsigned int* __restrict__ start_pos,
+    const unsigned int* __restrict__ swa_floor,
+    const unsigned int* __restrict__ row_seq,
+    const unsigned int* __restrict__ row_local,
+    const unsigned int* __restrict__ row_keys,
+    const unsigned int* __restrict__ row_is_ring,
+    int* __restrict__ idx,
+    unsigned int r_total,
+    unsigned int max_keys,
+    unsigned int topk) {
+    atlas_pdl_enter();
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)r_total * max_keys) return;
+    const unsigned int r = (unsigned int)(i / max_keys);
+    const unsigned int j = (unsigned int)(i % max_keys);
+    const unsigned int seq = row_seq[r];
+    const unsigned int rk = row_keys[r];
+    int entry = -1;
+    if (j < DSV41_WINDOW) {
+        const unsigned int pos = start_pos[seq];
+        const unsigned int loc = row_local[r];
+        const unsigned int at = pos + loc;
+        const unsigned int w_first = at + 1u > DSV41_WINDOW ? at + 1u - DSV41_WINDOW : 0u;
+        const unsigned int fl = swa_floor[seq];
+        const unsigned int first = w_first > fl ? w_first : fl;
+        if (first + j <= at) {
+            entry = row_is_ring[r] ? (int)((first + j) % DSV41_WINDOW)
+                                   : (int)(first + j + DSV41_WINDOW - pos);
+        }
+    } else if (j < rk) {
+        const unsigned int c = j - DSV41_WINDOW;
+        const int* chosen = reinterpret_cast<const int*>(chosen_ptrs[seq]);
+        if (chosen) {
+            entry = c < topk ? chosen[(size_t)row_local[r] * topk + c] : -1;
+        } else {
+            entry = (int)c;
+        }
+    }
+    idx[i] = entry;
+}
+
+// Tree-verify attention index (CUDA-graphable): reads per-step scalars from
+// `scalars[0..4] = {position, swa_floor, r2_prefix, r1_prefix}`. Every tree
+// row `r` attends to its causal sliding window plus either indexer-selected
+// `chosen[r * topk + c]` (filtered against `tg_masks[r]` past `prefix_groups`)
+// or passthrough prefix + ancestor tree-group slots `row_tree_groups[r * max_tg + ..]`.
+// Grid: (ceil(rows * keys / 256)), Block: 256.
+extern "C" __global__ void dsv41_attn_index_tree(
+    const int* __restrict__ chosen,
+    int* __restrict__ idx,
+    const unsigned int* __restrict__ depths,
+    const unsigned int* __restrict__ path_table,
+    const int* __restrict__ row_tree_groups,
+    const unsigned int* __restrict__ tg_masks,
+    const unsigned int* __restrict__ scalars,
+    unsigned int keys,
+    unsigned int topk,
+    unsigned int rows,
+    unsigned int is_ratio1,
+    unsigned int max_tg) {
+    atlas_pdl_enter();
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * keys) return;
+    const unsigned int r = (unsigned int)(i / keys), j = (unsigned int)(i % keys);
+    const unsigned int position = scalars[0];
+    const unsigned int swa_floor = scalars[1];
+    const unsigned int prefix_groups = scalars[2u + is_ratio1];
+    int entry = -1;
+    if (j < DSV41_WINDOW) {
+        const unsigned int at = position + depths[r];
+        const unsigned int w_first = at + 1u > DSV41_WINDOW ? at + 1u - DSV41_WINDOW : 0u;
+        const unsigned int first = w_first > swa_floor ? w_first : swa_floor;
+        const unsigned int q = first + j;
+        if (q <= at) {
+            if (q < position) {
+                entry = (int)(q + DSV41_WINDOW - position);
+            } else {
+                const unsigned int d = q - position;
+                entry = (int)(DSV41_WINDOW + path_table[r * 16u + d]);
+            }
+        }
+    } else if (chosen) {
+        const unsigned int c = j - DSV41_WINDOW;
+        if (c < topk) {
+            int slot = chosen[(size_t)r * topk + c];
+            if (slot >= (int)prefix_groups && tg_masks) {
+                const unsigned int tg = (unsigned int)(slot - (int)prefix_groups);
+                if (tg >= 32u || ((tg_masks[r] >> tg) & 1u) == 0u) slot = -1;
+            }
+            entry = slot;
+        }
+    } else {
+        const unsigned int c = j - DSV41_WINDOW;
+        if (c < prefix_groups) {
+            entry = (int)c;
+        } else if (row_tree_groups && c - prefix_groups < max_tg) {
+            entry = row_tree_groups[(size_t)r * max_tg + (c - prefix_groups)];
+        }
+    }
+    idx[i] = entry;
+}
+
+// Tree-verify indexer score over `[0 .. total_visible)` for every row `0..rows`.
+// Grid: (ceil(stride / 128), ceil(rows / 4), 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_tree(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ keys,
+    const __nv_bfloat16* __restrict__ weights,
+    float* __restrict__ partial,
+    unsigned int heads,
+    unsigned int stride,
+    float weight_scale,
+    unsigned int total_visible,
+    unsigned int rows) {
+    atlas_pdl_enter();
+    dsv41_index_score_tc_impl(
+        q, keys, weights, partial, heads, stride, weight_scale,
+        total_visible > 0u ? total_visible - 1u : 0u, total_visible, 1u, rows);
+}
+
+// Mask non-ancestor tree-group scores (`key >= prefix_groups`) to `-INFINITY`
+// so `dsv41_index_choose_tree` and `dsv41_index_candidates` select strictly
+// along each tree row's root-to-row path. Grid: (1, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tree_mask(
+    float* __restrict__ partial,
+    const unsigned int* __restrict__ tg_masks,
+    unsigned int stride,
+    unsigned int rows,
+    unsigned int prefix_groups,
+    unsigned int total_tree_groups) {
+    atlas_pdl_enter();
+    const unsigned int total = rows * total_tree_groups;
+    for (unsigned int i = threadIdx.x; i < total; i += 256u) {
+        const unsigned int r = i / total_tree_groups;
+        const unsigned int tg = i % total_tree_groups;
+        const unsigned int key = prefix_groups + tg;
+        if (key < stride && (tg >= 32u || ((tg_masks[r] >> tg) & 1u) == 0u)) {
+            partial[(size_t)r * stride + key] = -INFINITY;
+        }
+    }
+}
+
+// Tree-verify `dsv41_index_choose` over fixed `total_visible` keys per row.
+// Grid: (1, rows, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_choose_tree(
+    const float* __restrict__ partial,
+    int* __restrict__ chosen,
+    unsigned int stride,
+    unsigned int topk,
+    unsigned int total_visible,
+    const unsigned char* __restrict__ flags,
+    unsigned int flag_cols,
+    unsigned int block) {
+    atlas_pdl_enter();
+    const unsigned int y = blockIdx.y;
+    const unsigned int n = total_visible < stride ? total_visible : stride;
+    // Map `position = n - 1 - y` so `(position + y + 1) / 1 == n` for every row `y`.
+    // Only called when `n > topk` (`>= 512 >> rows <= 16`).
+    dsv41_index_choose_impl(
+        partial, chosen, stride, topk, n > y ? (n - 1u - y) : 0u, 1u, flags, flag_cols, block);
 }

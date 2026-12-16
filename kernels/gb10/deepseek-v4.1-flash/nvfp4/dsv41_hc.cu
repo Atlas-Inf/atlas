@@ -29,6 +29,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include "../../common/mxfp8_act_quant.cuh"
 #include "dsv41_common.cuh"
 
 #define DSV41_HC_THREADS 256
@@ -105,7 +106,15 @@ __device__ __forceinline__ void dsv41_hc_coefficients(
     float* post_out, float* comb_out) {
     if (lane < DSV41_MIX_SUMS) {
         float sum = 0.0f;
-        for (unsigned int b = 0; b < blocks; ++b) sum += partials[b * DSV41_MIX_SUMS + lane];
+        unsigned int b = 0u;
+        for (; b + 3u < blocks; b += 4u) {
+            const float v0 = partials[(b + 0u) * DSV41_MIX_SUMS + lane];
+            const float v1 = partials[(b + 1u) * DSV41_MIX_SUMS + lane];
+            const float v2 = partials[(b + 2u) * DSV41_MIX_SUMS + lane];
+            const float v3 = partials[(b + 3u) * DSV41_MIX_SUMS + lane];
+            sum = (((sum + v0) + v1) + v2) + v3;
+        }
+        for (; b < blocks; ++b) sum += partials[b * DSV41_MIX_SUMS + lane];
         mix[lane] = sum;
     }
     __syncwarp();
@@ -133,6 +142,29 @@ __device__ __forceinline__ void dsv41_hc_coefficients(
     // Columns once, then `sinkhorn_iters - 1` rounds of rows and columns in
     // registers via warp shuffles (zero shared-memory traffic or __syncwarp
     // inside the Sinkhorn loop; bit-exact left-to-right FP32 order).
+    if (hc == 4u) {
+        const unsigned int mine_row = lane >> 2, mine_col = lane & 3u;
+        const bool mine = lane < 16u;
+        float val = mine ? comb[lane] : 0.0f;
+        for (unsigned int round = 0; round < sinkhorn_iters; ++round) {
+            if (round > 0) {
+                const unsigned int rbase = mine ? (mine_row << 2) : 0u;
+                const float r0 = __shfl_sync(0xffffffffu, val, rbase + 0u);
+                const float r1 = __shfl_sync(0xffffffffu, val, rbase + 1u);
+                const float r2 = __shfl_sync(0xffffffffu, val, rbase + 2u);
+                const float r3 = __shfl_sync(0xffffffffu, val, rbase + 3u);
+                if (mine) val /= ((((r0 + r1) + r2) + r3) + hc_eps);
+            }
+            const unsigned int cbase = mine ? mine_col : 0u;
+            const float c0 = __shfl_sync(0xffffffffu, val, cbase + 0u);
+            const float c1 = __shfl_sync(0xffffffffu, val, cbase + 4u);
+            const float c2 = __shfl_sync(0xffffffffu, val, cbase + 8u);
+            const float c3 = __shfl_sync(0xffffffffu, val, cbase + 12u);
+            if (mine) val /= ((((c0 + c1) + c2) + c3) + hc_eps);
+        }
+        if (mine) comb_out[lane] = val;
+        return;
+    }
     const unsigned int mine_row = lane / hc, mine_col = lane % hc;
     const bool mine = lane < hc * hc;
     float val = mine ? comb[lane] : 0.0f;
@@ -251,8 +283,9 @@ __device__ __forceinline__ float dsv41_hc_gathered(
 }
 
 // The same expansion from the sublayer's output in its four parts
-// (`dsv41_hc_gathered`), in place into the stream. Grid (ceil(H / 256), T),
-// block 256.
+// (`dsv41_hc_gathered`), in place into the stream. Vectorized `uint4`
+// (8 BF16/thread) when `H % 32 == 0` with grid (ceil(H / 2048), T), else
+// scalar grid (ceil(H / 256), T), block 256.
 extern "C" __global__ void __launch_bounds__(DSV41_HC_THREADS) dsv41_hc_expand_parts(
     const __nv_bfloat16* __restrict__ x_parts,
     __nv_bfloat16* streams,
@@ -262,7 +295,75 @@ extern "C" __global__ void __launch_bounds__(DSV41_HC_THREADS) dsv41_hc_expand_p
     unsigned int hc,
     unsigned int part_rows) {
     atlas_pdl_enter();
-    const unsigned int t = blockIdx.y, d = blockIdx.x * DSV41_HC_THREADS + threadIdx.x;
+    const unsigned int t = blockIdx.y;
+    if ((H & 31u) == 0u && hc <= DSV41_HC_MAX) {
+        const unsigned int n8 = H >> 3;
+        const unsigned int d8 = blockIdx.x * DSV41_HC_THREADS + threadIdx.x;
+        if (d8 >= n8) return;
+        const unsigned int part_n8 = n8 >> 2;
+        const unsigned int p =
+            (d8 >= 2u * part_n8) ? (d8 >= 3u * part_n8 ? 3u : 2u) : (d8 >= part_n8 ? 1u : 0u);
+        const unsigned int pd8 = d8 - p * part_n8;
+        const uint4 x8 = reinterpret_cast<const uint4*>(x_parts)[((size_t)p * part_rows + t) * part_n8 + pd8];
+        uint4* st4 = reinterpret_cast<uint4*>(streams + (size_t)t * hc * H);
+        float po[DSV41_HC_MAX];
+        float co[DSV41_HC_MAX * DSV41_HC_MAX];
+        #pragma unroll
+        for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+            if (j < hc) {
+                po[j] = post[(size_t)t * hc + j];
+                #pragma unroll
+                for (unsigned int ci = 0u; ci < DSV41_HC_MAX; ++ci) {
+                    if (ci < hc) co[ci * DSV41_HC_MAX + j] = comb[((size_t)t * hc + ci) * hc + j];
+                }
+            }
+        }
+        uint4 sv[DSV41_HC_MAX];
+        #pragma unroll
+        for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+            if (j < hc) sv[j] = st4[(size_t)j * n8 + d8];
+        }
+        unsigned int out_st[DSV41_HC_MAX][4];
+        const unsigned int x_arr[4] = {x8.x, x8.y, x8.z, x8.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float rv0[DSV41_HC_MAX], rv1[DSV41_HC_MAX];
+            #pragma unroll
+            for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                if (j < hc) {
+                    const unsigned int raw =
+                        (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                    dsv41_unpack2(raw, rv0[j], rv1[j]);
+                }
+            }
+            float xd0, xd1;
+            dsv41_unpack2(x_arr[q], xd0, xd1);
+            #pragma unroll
+            for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                if (j < hc) {
+                    float m0 = co[j] * rv0[0], m1 = co[j] * rv1[0];
+                    #pragma unroll
+                    for (unsigned int ci = 1u; ci < DSV41_HC_MAX; ++ci) {
+                        if (ci < hc) {
+                            const float c_ij = co[ci * DSV41_HC_MAX + j];
+                            m0 += c_ij * rv0[ci];
+                            m1 += c_ij * rv1[ci];
+                        }
+                    }
+                    out_st[j][q] = dsv41_pack2(po[j] * xd0 + m0, po[j] * xd1 + m1);
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+            if (j < hc) {
+                st4[(size_t)j * n8 + d8] =
+                    make_uint4(out_st[j][0], out_st[j][1], out_st[j][2], out_st[j][3]);
+            }
+        }
+        return;
+    }
+    const unsigned int d = blockIdx.x * DSV41_HC_THREADS + threadIdx.x;
     if (d >= H) return;
     const float xd = dsv41_hc_gathered(x_parts, t, d, H, part_rows);
     streams += (size_t)t * hc * H;
@@ -567,13 +668,13 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_hc_site_sums_warp(
     }
 }
 
-// Ultra-fast vectorized HC site sums (`H % 128 == 0`, `hc == 4`):
-// Grid (H / 128, 6, ceil(T / 8)) = 240 CTAs (5 CTAs/SM x 4 warps = 20 warps/SM),
-// Block 128 (4 warps = 1 hc_fn row per warp). Each CTA stages its 128 columns of
-// `streams` (after optional `x_parts` expand) in 8 KB shared memory once, then
-// each warp streams its `hc_fn` row via 128-bit `float4` loads (512 B/warp ->
-// ~230 GB/s!) and writes only H/128 = 40 partials per (token, mix_row).
-extern "C" __global__ void __launch_bounds__(128) dsv41_hc_site_sums_v4(
+// Ultra-fast single-read HC site sums (`H % 64 == 0`, `hc == 4`):
+// Grid (H / 64, 1, ceil(T / 8)) = 80 CTAs across GB10's 48 SMs, Block 256
+// (8 warps = 3 hc_fn rows per warp). Each CTA reads `streams` + `x_parts`
+// ONCE into 4 KB shared memory (zero redundant expand/reads!), then all 8
+// warps stream `hc_fn` via 256-byte coalesced `float2` streaming loads with
+// software pipelining across rows & copies.
+extern "C" __global__ void __launch_bounds__(256) dsv41_hc_site_sums_v4(
     const __nv_bfloat16* __restrict__ x_parts,
     __nv_bfloat16* streams,
     const float* __restrict__ hc_fn,
@@ -589,104 +690,94 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_hc_site_sums_v4(
     atlas_pdl_enter();
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5, lane = tid & 31u;
-    const unsigned int col_base = blockIdx.x * 128u;
-    const unsigned int d = col_base + tid;
+    const unsigned int col_base = blockIdx.x * 64u;
     const unsigned int t0 = blockIdx.z * DSV41_HC_BATCH;
     const unsigned int cnt = t0 + DSV41_HC_BATCH <= T ? DSV41_HC_BATCH : (T > t0 ? T - t0 : 0u);
     if (cnt == 0u) return;
 
-    __shared__ __nv_bfloat16 sm_v[DSV41_HC_BATCH][DSV41_HC_MAX][128];
-    const bool is_owner = (blockIdx.y == 0u);
-    float sq[DSV41_HC_BATCH];
-    for (unsigned int b = 0; b < cnt; ++b) {
-        const unsigned int t = t0 + b;
-        __nv_bfloat16* st = streams + (size_t)t * hc * H;
-        float v[DSV41_HC_MAX];
-        if (x_parts) {
-            const float* po = post + (size_t)t * hc;
-            const float* co = comb + (size_t)t * hc * hc;
-            float rv[DSV41_HC_MAX];
-            #pragma unroll
-            for (unsigned int j = 0; j < 4u; ++j) rv[j] = __bfloat162float(st[j * H + d]);
-            const float xd = dsv41_hc_gathered(x_parts, t, d, H, part_rows);
-            #pragma unroll
-            for (unsigned int j = 0; j < 4u; ++j) {
-                const __nv_bfloat16 out =
-                    __float2bfloat16(dsv41_hc_expand_one(co, rv, po[j], xd, j, hc));
-                if (is_owner) st[j * H + d] = out;
-                sm_v[b][j][tid] = out;
-                v[j] = __bfloat162float(out);
+    __shared__ __nv_bfloat16 sm_v[DSV41_HC_BATCH][DSV41_HC_MAX][64];
+    __shared__ float sq_red[2][DSV41_HC_BATCH];
+    if (tid < 64u) {
+        const unsigned int d = col_base + tid;
+        for (unsigned int b = 0; b < cnt; ++b) {
+            const unsigned int t = t0 + b;
+            __nv_bfloat16* st = streams + (size_t)t * hc * H;
+            float v[DSV41_HC_MAX];
+            if (x_parts) {
+                const float* po = post + (size_t)t * hc;
+                const float* co = comb + (size_t)t * hc * hc;
+                float rv[DSV41_HC_MAX];
+                #pragma unroll
+                for (unsigned int j = 0; j < 4u; ++j) rv[j] = __bfloat162float(st[j * H + d]);
+                const float xd = dsv41_hc_gathered(x_parts, t, d, H, part_rows);
+                #pragma unroll
+                for (unsigned int j = 0; j < 4u; ++j) {
+                    const __nv_bfloat16 out =
+                        __float2bfloat16(dsv41_hc_expand_one(co, rv, po[j], xd, j, hc));
+                    st[j * H + d] = out;
+                    sm_v[b][j][tid] = out;
+                    v[j] = __bfloat162float(out);
+                }
+            } else {
+                #pragma unroll
+                for (unsigned int j = 0; j < 4u; ++j) {
+                    const __nv_bfloat16 raw = st[j * H + d];
+                    sm_v[b][j][tid] = raw;
+                    v[j] = __bfloat162float(raw);
+                }
             }
-        } else {
-            #pragma unroll
-            for (unsigned int j = 0; j < 4u; ++j) {
-                const __nv_bfloat16 raw = st[j * H + d];
-                sm_v[b][j][tid] = raw;
-                v[j] = __bfloat162float(raw);
-            }
-        }
-        if (is_owner) {
             const float* pr = pre_in + (size_t)t * hc;
             collapsed[(size_t)t * H + d] = __float2bfloat16(dsv41_hc_collapse_one(pr, v, hc));
-            sq[b] = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            float s = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            #pragma unroll
+            for (unsigned int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (lane == 0u) sq_red[warp][b] = s;
         }
     }
     __syncthreads();
 
     const unsigned int n_blocks = gridDim.x;
-    if (is_owner) {
-        __shared__ float sq_red[4][DSV41_HC_BATCH];
+    if (tid < cnt) {
+        partials[((size_t)(t0 + tid) * n_blocks + blockIdx.x) * DSV41_MIX_SUMS +
+                 DSV41_MIX_ROWS] = sq_red[0][tid] + sq_red[1][tid];
+    }
+
+    const unsigned int mix_hc = (2u + hc) * hc;
+    const unsigned int hc_dim = hc * H;
+    const unsigned int col_lane = col_base + lane * 2u;
+    for (unsigned int m = warp; m < mix_hc; m += 8u) {
+        const float* fn_row = hc_fn + (size_t)m * hc_dim + col_lane;
+        float acc[DSV41_HC_BATCH];
+        for (unsigned int b = 0; b < cnt; ++b) acc[b] = 0.0f;
+
+        float2 w_cur;
+        asm volatile("ld.global.nc.L1::no_allocate.v2.f32 {%0,%1}, [%2];"
+                     : "=f"(w_cur.x), "=f"(w_cur.y)
+                     : "l"(fn_row));
+        #pragma unroll
+        for (unsigned int j = 0; j < 4u; ++j) {
+            float2 w_nxt;
+            if (j + 1u < 4u) {
+                asm volatile("ld.global.nc.L1::no_allocate.v2.f32 {%0,%1}, [%2];"
+                             : "=f"(w_nxt.x), "=f"(w_nxt.y)
+                             : "l"(fn_row + (size_t)(j + 1u) * H));
+            }
+            for (unsigned int b = 0; b < cnt; ++b) {
+                const unsigned int raw =
+                    *reinterpret_cast<const unsigned int*>(&sm_v[b][j][lane * 2u]);
+                float v0, v1;
+                dsv41_unpack2(raw, v0, v1);
+                acc[b] += w_cur.x * v0 + w_cur.y * v1;
+            }
+            w_cur = w_nxt;
+        }
         for (unsigned int b = 0; b < cnt; ++b) {
-            float s = sq[b];
+            float s = acc[b];
             #pragma unroll
             for (unsigned int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-            if (lane == 0u) sq_red[warp][b] = s;
+            if (lane == 0u)
+                partials[((size_t)(t0 + b) * n_blocks + blockIdx.x) * DSV41_MIX_SUMS + m] = s;
         }
-        __syncthreads();
-        if (warp == 0u && lane < cnt) {
-            const float total =
-                (sq_red[0][lane] + sq_red[1][lane]) + (sq_red[2][lane] + sq_red[3][lane]);
-            partials[((size_t)(t0 + lane) * n_blocks + blockIdx.x) * DSV41_MIX_SUMS +
-                     DSV41_MIX_ROWS] = total;
-        }
-    }
-
-    const unsigned int m = blockIdx.y * 4u + warp;
-    const unsigned int mix_hc = (2u + hc) * hc;
-    if (m >= mix_hc) return;
-    const unsigned int hc_dim = hc * H;
-    const float* fn_row = hc_fn + (size_t)m * hc_dim + col_base + lane * 4u;
-    float acc[DSV41_HC_BATCH];
-    for (unsigned int b = 0; b < cnt; ++b) acc[b] = 0.0f;
-
-    // Prefetch j=0..3 with 128-bit float4 streaming loads (512 B/warp!).
-    float4 w_cur;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.f32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(w_cur.x), "=f"(w_cur.y), "=f"(w_cur.z), "=f"(w_cur.w)
-                 : "l"(fn_row));
-    #pragma unroll
-    for (unsigned int j = 0; j < 4u; ++j) {
-        float4 w_nxt;
-        if (j + 1u < 4u) {
-            asm volatile("ld.global.nc.L1::no_allocate.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(w_nxt.x), "=f"(w_nxt.y), "=f"(w_nxt.z), "=f"(w_nxt.w)
-                         : "l"(fn_row + (size_t)(j + 1u) * H));
-        }
-        for (unsigned int b = 0; b < cnt; ++b) {
-            const uint2 raw = *reinterpret_cast<const uint2*>(&sm_v[b][j][lane * 4u]);
-            float v0, v1, v2, v3;
-            dsv41_unpack2(raw.x, v0, v1);
-            dsv41_unpack2(raw.y, v2, v3);
-            acc[b] += w_cur.x * v0 + w_cur.y * v1 + w_cur.z * v2 + w_cur.w * v3;
-        }
-        w_cur = w_nxt;
-    }
-    for (unsigned int b = 0; b < cnt; ++b) {
-        float s = acc[b];
-        #pragma unroll
-        for (unsigned int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        if (lane == 0u)
-            partials[((size_t)(t0 + b) * n_blocks + blockIdx.x) * DSV41_MIX_SUMS + m] = s;
     }
 }
 
@@ -731,7 +822,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
     if (blockIdx.x == 1) {
         if (warp == 0) {
             if (warp_partials == 2u) {
-                const unsigned int n_blk = H / 128u;
+                const unsigned int n_blk = H / 64u;
                 dsv41_hc_coefficients(
                     partials + (size_t)t * n_blk * DSV41_MIX_SUMS, n_blk, mix, comb, lane, H, hc,
                     sinkhorn_iters, norm_eps, hc_eps, hc_scale, hc_base, pre_out + (size_t)t * hc,
@@ -850,7 +941,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
 //
 // The expansion, the collapse, the norm and the rounding are the
 // row-at-a-time site's, value for value. The mix's sums have another order.
-extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site_rows(
+extern "C" __global__ void __launch_bounds__(640) dsv41_hc_site_rows(
     __nv_bfloat16* __restrict__ streams,
     const __nv_bfloat16* __restrict__ x_parts,
     const float* __restrict__ post,
@@ -864,10 +955,343 @@ extern "C" __global__ void __launch_bounds__(DSV41_FINISH_THREADS) dsv41_hc_site
     float* __restrict__ partials,
     unsigned int H,
     unsigned int hc,
-    float norm_eps) {
-    const unsigned int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    const unsigned int t = blockIdx.x, half = H / 2;
-    __shared__ float squares[2][DSV41_FINISH_THREADS / 32];
+    float norm_eps,
+    unsigned char* __restrict__ gemm_q,
+    unsigned char* __restrict__ gemm_sf,
+    unsigned char* __restrict__ raw_sf,
+    unsigned int inner_pad) {
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int t = blockIdx.x;
+    __shared__ float squares[2][32];
+    // 1-pass 640-thread fast path (blockDim.x == H / 8, hc == 4): zero loop,
+    // shared pre/post/comb, hardware FP8 conversion, skips dead `collapsed` write
+    // when `collapsed == nullptr`.
+    if (hc == 4u && (H & 31u) == 0u && blockDim.x == (H >> 3)) {
+        const unsigned int n8 = H >> 3, part_n8 = n8 >> 2;
+        const unsigned int n_warps = blockDim.x >> 5;
+        __shared__ float s_pr[4], s_po[4], s_co[16];
+        if (tid < 4u) {
+            s_pr[tid] = pre_in[(size_t)t * 4u + tid];
+            s_po[tid] = x_parts ? post[(size_t)t * 4u + tid] : 0.0f;
+        }
+        if (tid < 16u) s_co[tid] = x_parts ? comb[(size_t)t * 16u + tid] : 0.0f;
+        __syncthreads();
+        uint4* st4 = reinterpret_cast<uint4*>(streams + (size_t)t * 4u * H);
+        const uint4* xp4 = x_parts ? reinterpret_cast<const uint4*>(x_parts) : nullptr;
+        uint4* c4 = collapsed ? reinterpret_cast<uint4*>(collapsed + (size_t)t * H) : nullptr;
+        uint4 sv[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sv[j] = st4[(size_t)j * n8 + tid];
+        uint4 x8 = make_uint4(0u, 0u, 0u, 0u);
+        if (xp4) {
+            const unsigned int p = (tid >= 2u * part_n8) ? (tid >= 3u * part_n8 ? 3u : 2u) : (tid >= part_n8 ? 1u : 0u);
+            const unsigned int pi = tid - p * part_n8;
+            x8 = xp4[((size_t)p * part_rows + t) * part_n8 + pi];
+        }
+        unsigned int out_cp[4], out_st[4][4];
+        const unsigned int x_arr[4] = {x8.x, x8.y, x8.z, x8.w};
+        float sum_sq = 0.0f, stream_sq = 0.0f;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float v0[4], v1[4];
+            if (xp4) {
+                float rv0[4], rv1[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned int raw = (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                    dsv41_unpack2(raw, rv0[j], rv1[j]);
+                }
+                float xd0, xd1;
+                dsv41_unpack2(x_arr[q], xd0, xd1);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float m0 = s_co[j] * rv0[0] + s_co[4 + j] * rv0[1] + s_co[8 + j] * rv0[2] + s_co[12 + j] * rv0[3];
+                    float m1 = s_co[j] * rv1[0] + s_co[4 + j] * rv1[1] + s_co[8 + j] * rv1[2] + s_co[12 + j] * rv1[3];
+                    const unsigned int pk = dsv41_pack2(s_po[j] * xd0 + m0, s_po[j] * xd1 + m1);
+                    out_st[j][q] = pk;
+                    dsv41_unpack2(pk, v0[j], v1[j]);
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned int raw = (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                    dsv41_unpack2(raw, v0[j], v1[j]);
+                }
+            }
+            const float a0 = s_pr[0] * v0[0] + s_pr[1] * v0[1] + s_pr[2] * v0[2] + s_pr[3] * v0[3];
+            const float a1 = s_pr[0] * v1[0] + s_pr[1] * v1[1] + s_pr[2] * v1[2] + s_pr[3] * v1[3];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) stream_sq += v0[j] * v0[j] + v1[j] * v1[j];
+            const unsigned int cp = dsv41_pack2(a0, a1);
+            out_cp[q] = cp;
+            float cv0, cv1;
+            dsv41_unpack2(cp, cv0, cv1);
+            sum_sq += cv0 * cv0 + cv1 * cv1;
+        }
+        if (xp4) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                st4[(size_t)j * n8 + tid] = make_uint4(out_st[j][0], out_st[j][1], out_st[j][2], out_st[j][3]);
+            }
+        }
+        const uint4 cp4 = make_uint4(out_cp[0], out_cp[1], out_cp[2], out_cp[3]);
+        if (c4) c4[tid] = cp4;
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, o);
+            stream_sq += __shfl_xor_sync(0xffffffffu, stream_sq, o);
+        }
+        if (lane == 0u) {
+            squares[0][warp] = sum_sq;
+            squares[1][warp] = stream_sq;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float total = (lane < n_warps) ? squares[0][lane] : 0.0f;
+            float of_stream = (lane < n_warps) ? squares[1][lane] : 0.0f;
+            #pragma unroll
+            for (unsigned int o = 16; o > 0; o >>= 1) {
+                total += __shfl_xor_sync(0xffffffffu, total, o);
+                of_stream += __shfl_xor_sync(0xffffffffu, of_stream, o);
+            }
+            if (lane == 0u) {
+                squares[0][0] = total;
+                partials[(size_t)t * DSV41_MIX_SUMS + DSV41_MIX_ROWS] = of_stream;
+            }
+        }
+        __syncthreads();
+        const float rms = rsqrtf(squares[0][0] / (float)H + norm_eps);
+        const uint4 ww = reinterpret_cast<const uint4*>(norm_weight)[tid];
+        const unsigned int cp_arr[4] = {cp4.x, cp4.y, cp4.z, cp4.w};
+        const unsigned int ww_arr[4] = {ww.x, ww.y, ww.z, ww.w};
+        unsigned int np_arr[4];
+        float nv[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float xv0, xv1, wv0, wv1;
+            dsv41_unpack2(cp_arr[q], xv0, xv1);
+            dsv41_unpack2(ww_arr[q], wv0, wv1);
+            const unsigned int pair = dsv41_pack2(xv0 * rms * wv0, xv1 * rms * wv1);
+            np_arr[q] = pair;
+            float n0, n1;
+            dsv41_unpack2(pair, n0, n1);
+            nv[2 * q] = n0;
+            nv[2 * q + 1] = n1;
+            amax = fmaxf(amax, fmaxf(fabsf(n0), fabsf(n1)));
+        }
+        if (normed) {
+            reinterpret_cast<uint4*>(normed + (size_t)t * H)[tid] =
+                make_uint4(np_arr[0], np_arr[1], np_arr[2], np_arr[3]);
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const unsigned char sf_byte = dsv41_fp8_scale_byte(amax);
+        const float inv_s = dsv41_fp8_inv_scale(sf_byte);
+        if (gemm_q) {
+            const unsigned short p0 = dsv41_cvt_f32x2_e4m3x2(nv[0] * inv_s, nv[1] * inv_s);
+            const unsigned short p1 = dsv41_cvt_f32x2_e4m3x2(nv[2] * inv_s, nv[3] * inv_s);
+            const unsigned short p2 = dsv41_cvt_f32x2_e4m3x2(nv[4] * inv_s, nv[5] * inv_s);
+            const unsigned short p3 = dsv41_cvt_f32x2_e4m3x2(nv[6] * inv_s, nv[7] * inv_s);
+            reinterpret_cast<uint2*>(gemm_q + (size_t)t * H)[tid] = make_uint2(
+                (unsigned int)p0 | ((unsigned int)p1 << 16),
+                (unsigned int)p2 | ((unsigned int)p3 << 16));
+            if ((tid & 3u) == 0u) {
+                const unsigned int b = tid >> 2;
+                if (gemm_sf) {
+                    gemm_sf[mx_sf_offset(t, b, inner_pad)] = sf_byte;
+                    if (b + 1u == (H >> 5)) mx_sf_zero_pad(gemm_sf, t, H >> 5, inner_pad);
+                }
+                if (raw_sf) raw_sf[(size_t)t * (H >> 5) + b] = sf_byte;
+            }
+        }
+        if (quantized) {
+            const float sc = __uint_as_float((unsigned int)sf_byte << 23);
+            auto hw_fp8_bf16 = [&](float v) -> float {
+                const __nv_fp8_storage_t c =
+                    __nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3);
+                const __half_raw hr = __nv_cvt_fp8_to_halfraw(c, __NV_E4M3);
+                return __half2float(__half(hr)) * sc;
+            };
+            reinterpret_cast<uint4*>(quantized + (size_t)t * H)[tid] = make_uint4(
+                dsv41_pack2(hw_fp8_bf16(nv[0]), hw_fp8_bf16(nv[1])),
+                dsv41_pack2(hw_fp8_bf16(nv[2]), hw_fp8_bf16(nv[3])),
+                dsv41_pack2(hw_fp8_bf16(nv[4]), hw_fp8_bf16(nv[5])),
+                dsv41_pack2(hw_fp8_bf16(nv[6]), hw_fp8_bf16(nv[7])));
+        }
+        return;
+    }
+    if ((H & 31u) == 0u && hc <= DSV41_HC_MAX) {
+        const unsigned int n8 = H >> 3;
+        const unsigned int part_n8 = n8 >> 2;
+        uint4* st4 = reinterpret_cast<uint4*>(streams + (size_t)t * hc * H);
+        const uint4* xp4 = x_parts ? reinterpret_cast<const uint4*>(x_parts) : nullptr;
+        uint4* c4 = reinterpret_cast<uint4*>(collapsed + (size_t)t * H);
+        float pr[DSV41_HC_MAX], po[DSV41_HC_MAX], co[DSV41_HC_MAX * DSV41_HC_MAX];
+        #pragma unroll
+        for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+            if (j < hc) {
+                pr[j] = pre_in[(size_t)t * hc + j];
+                if (xp4) {
+                    po[j] = post[(size_t)t * hc + j];
+                    #pragma unroll
+                    for (unsigned int ci = 0u; ci < DSV41_HC_MAX; ++ci)
+                        if (ci < hc) co[ci * DSV41_HC_MAX + j] = comb[((size_t)t * hc + ci) * hc + j];
+                }
+            }
+        }
+        uint4 cp_reg[3];
+        float sum_sq = 0.0f, stream_sq = 0.0f;
+        unsigned int iter = 0u;
+        for (unsigned int i = tid; i < n8; i += DSV41_FINISH_THREADS, ++iter) {
+            uint4 sv[DSV41_HC_MAX];
+            #pragma unroll
+            for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                if (j < hc) sv[j] = st4[(size_t)j * n8 + i];
+            }
+            uint4 x8 = make_uint4(0u, 0u, 0u, 0u);
+            if (xp4) {
+                const unsigned int p = (i >= 2u * part_n8) ? (i >= 3u * part_n8 ? 3u : 2u) : (i >= part_n8 ? 1u : 0u);
+                const unsigned int pi = i - p * part_n8;
+                x8 = xp4[((size_t)p * part_rows + t) * part_n8 + pi];
+            }
+            unsigned int out_cp[4];
+            unsigned int out_st[DSV41_HC_MAX][4];
+            const unsigned int x_arr[4] = {x8.x, x8.y, x8.z, x8.w};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float v0[DSV41_HC_MAX], v1[DSV41_HC_MAX];
+                if (xp4) {
+                    float rv0[DSV41_HC_MAX], rv1[DSV41_HC_MAX];
+                    #pragma unroll
+                    for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                        if (j < hc) {
+                            const unsigned int raw =
+                                (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                            dsv41_unpack2(raw, rv0[j], rv1[j]);
+                        }
+                    }
+                    float xd0, xd1;
+                    dsv41_unpack2(x_arr[q], xd0, xd1);
+                    #pragma unroll
+                    for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                        if (j < hc) {
+                            float m0 = co[j] * rv0[0], m1 = co[j] * rv1[0];
+                            #pragma unroll
+                            for (unsigned int ci = 1u; ci < DSV41_HC_MAX; ++ci) {
+                                if (ci < hc) {
+                                    const float c_ij = co[ci * DSV41_HC_MAX + j];
+                                    m0 += c_ij * rv0[ci];
+                                    m1 += c_ij * rv1[ci];
+                                }
+                            }
+                            const unsigned int pk = dsv41_pack2(po[j] * xd0 + m0, po[j] * xd1 + m1);
+                            out_st[j][q] = pk;
+                            dsv41_unpack2(pk, v0[j], v1[j]);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                        if (j < hc) {
+                            const unsigned int raw =
+                                (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                            dsv41_unpack2(raw, v0[j], v1[j]);
+                        }
+                    }
+                }
+                float a0 = pr[0] * v0[0], a1 = pr[0] * v1[0];
+                stream_sq += v0[0] * v0[0] + v1[0] * v1[0];
+                #pragma unroll
+                for (unsigned int j = 1u; j < DSV41_HC_MAX; ++j) {
+                    if (j < hc) {
+                        a0 += pr[j] * v0[j];
+                        a1 += pr[j] * v1[j];
+                        stream_sq += v0[j] * v0[j] + v1[j] * v1[j];
+                    }
+                }
+                const unsigned int cp = dsv41_pack2(a0, a1);
+                out_cp[q] = cp;
+                float cv0, cv1;
+                dsv41_unpack2(cp, cv0, cv1);
+                sum_sq += cv0 * cv0 + cv1 * cv1;
+            }
+            if (xp4) {
+                #pragma unroll
+                for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                    if (j < hc) {
+                        st4[(size_t)j * n8 + i] =
+                            make_uint4(out_st[j][0], out_st[j][1], out_st[j][2], out_st[j][3]);
+                    }
+                }
+            }
+            const uint4 cp4 = make_uint4(out_cp[0], out_cp[1], out_cp[2], out_cp[3]);
+            c4[i] = cp4;
+            if (iter < 3u) cp_reg[iter] = cp4;
+        }
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, o);
+            stream_sq += __shfl_xor_sync(0xffffffffu, stream_sq, o);
+        }
+        if (lane == 0u) {
+            squares[0][warp] = sum_sq;
+            squares[1][warp] = stream_sq;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float total = (lane < (DSV41_FINISH_THREADS / 32u)) ? squares[0][lane] : 0.0f;
+            float of_stream = (lane < (DSV41_FINISH_THREADS / 32u)) ? squares[1][lane] : 0.0f;
+            #pragma unroll
+            for (unsigned int o = 16; o > 0; o >>= 1) {
+                total += __shfl_xor_sync(0xffffffffu, total, o);
+                of_stream += __shfl_xor_sync(0xffffffffu, of_stream, o);
+            }
+            if (lane == 0u) {
+                squares[0][0] = total;
+                partials[(size_t)t * DSV41_MIX_SUMS + DSV41_MIX_ROWS] = of_stream;
+            }
+        }
+        __syncthreads();
+        const float rms = rsqrtf(squares[0][0] / (float)H + norm_eps);
+        const uint4* w4 = reinterpret_cast<const uint4*>(norm_weight);
+        uint4* n4 = reinterpret_cast<uint4*>(normed + (size_t)t * H);
+        uint4* q4 = reinterpret_cast<uint4*>(quantized + (size_t)t * H);
+        iter = 0u;
+        for (unsigned int i = tid; i < n8; i += DSV41_FINISH_THREADS, ++iter) {
+            const uint4 cp = (iter < 3u) ? cp_reg[iter] : c4[i];
+            const uint4 ww = w4[i];
+            const unsigned int cp_arr[4] = {cp.x, cp.y, cp.z, cp.w};
+            const unsigned int ww_arr[4] = {ww.x, ww.y, ww.z, ww.w};
+            unsigned int np_arr[4];
+            float nv[8];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float xv0, xv1, wv0, wv1;
+                dsv41_unpack2(cp_arr[q], xv0, xv1);
+                dsv41_unpack2(ww_arr[q], wv0, wv1);
+                const unsigned int pair = dsv41_pack2(xv0 * rms * wv0, xv1 * rms * wv1);
+                np_arr[q] = pair;
+                float n0, n1;
+                dsv41_unpack2(pair, n0, n1);
+                nv[2 * q] = n0;
+                nv[2 * q + 1] = n1;
+                amax = fmaxf(amax, fmaxf(fabsf(n0), fabsf(n1)));
+            }
+            n4[i] = make_uint4(np_arr[0], np_arr[1], np_arr[2], np_arr[3]);
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            const float scale = dsv41_fp8_scale(amax);
+            q4[i] = make_uint4(
+                dsv41_pack2(dsv41_fp8_value(nv[0], scale), dsv41_fp8_value(nv[1], scale)),
+                dsv41_pack2(dsv41_fp8_value(nv[2], scale), dsv41_fp8_value(nv[3], scale)),
+                dsv41_pack2(dsv41_fp8_value(nv[4], scale), dsv41_fp8_value(nv[5], scale)),
+                dsv41_pack2(dsv41_fp8_value(nv[6], scale), dsv41_fp8_value(nv[7], scale)));
+        }
+        return;
+    }
+    const unsigned int half = H / 2;
     unsigned int* s32 = (unsigned int*)(streams + (size_t)t * hc * H);
     post += (size_t)t * hc;
     comb += (size_t)t * hc * hc;
@@ -1004,4 +1428,323 @@ extern "C" __global__ void dsv41_hc_start(
     for (unsigned int copy = 0; copy < copies; ++copy)
         streams[(row * copies + copy) * per + at] = v;
     if (at < copies) pre[row * copies + at] = at == 0 ? 1.0f : 0.0f;
+}
+
+// Fast critical-path HC site prep (ZERO `hc_fn` reads!): optional
+// `expand_parts` + `collapse` + `rms_norm` + fused MXFP8 `(act_q, act_sf)` in
+// ONE single vectorized `uint4` pass (640 threads = 20 warps for H=5120 -> 1
+// pass of 8 BF16/thread, zero loop, zero fdiv/ldexpf/rintf/udiv). Pair with
+// async `dsv41_hc_mix_fast` + `dsv41_hc_mix_finish_fast` overlapped with RDMA.
+// Grid (T), Block (H/8 when H/8 <= 1024 and % 32 == 0, else 256).
+// Requires `H % 32 == 0` and `hc <= 4`.
+extern "C" __global__ void __launch_bounds__(640) dsv41_hc_prep_mx(
+    const __nv_bfloat16* __restrict__ x_parts,
+    __nv_bfloat16* streams,
+    const float* __restrict__ pre_in,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    __nv_bfloat16* __restrict__ collapsed,
+    __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ quantized,
+    unsigned char* __restrict__ act_q,
+    unsigned char* __restrict__ act_sf,
+    unsigned int H,
+    unsigned int hc,
+    unsigned int part_rows,
+    float norm_eps) {
+    atlas_pdl_enter();
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int t = blockIdx.x, n8 = H >> 3;
+    const unsigned int part_n8 = n8 >> 2;
+    __shared__ float squares[32];
+
+    float pr[DSV41_HC_MAX];
+    float po[DSV41_HC_MAX];
+    float co[DSV41_HC_MAX * DSV41_HC_MAX];
+    #pragma unroll
+    for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+        pr[j] = (j < hc) ? pre_in[(size_t)t * hc + j] : 0.0f;
+        po[j] = (x_parts && j < hc) ? post[(size_t)t * hc + j] : 0.0f;
+        #pragma unroll
+        for (unsigned int i = 0u; i < DSV41_HC_MAX; ++i) {
+            co[j * DSV41_HC_MAX + i] =
+                (x_parts && j < hc && i < hc) ? comb[(size_t)t * hc * hc + j * hc + i] : 0.0f;
+        }
+    }
+
+    uint4* st4 = reinterpret_cast<uint4*>(streams + (size_t)t * hc * H);
+    const uint4* xp4 = reinterpret_cast<const uint4*>(x_parts);
+    uint4* c4 = collapsed ? reinterpret_cast<uint4*>(collapsed + (size_t)t * H) : nullptr;
+    uint4 cp_reg[3];
+    float sum_sq = 0.0f;
+    unsigned int iter = 0u;
+    for (unsigned int i = tid; i < n8; i += blockDim.x, ++iter) {
+        uint4 sv[DSV41_HC_MAX];
+        #pragma unroll
+        for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+            if (j < hc) sv[j] = st4[(size_t)j * n8 + i];
+        }
+        uint4 x8 = make_uint4(0u, 0u, 0u, 0u);
+        if (xp4) {
+            const unsigned int p = i / part_n8;
+            const unsigned int pi = i - p * part_n8;
+            x8 = xp4[((size_t)p * part_rows + t) * part_n8 + pi];
+        }
+        unsigned int out_cp[4];
+        unsigned int out_st[DSV41_HC_MAX][4];
+        const unsigned int x_arr[4] = {x8.x, x8.y, x8.z, x8.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float v0[DSV41_HC_MAX], v1[DSV41_HC_MAX];
+            if (xp4) {
+                float rv0[DSV41_HC_MAX], rv1[DSV41_HC_MAX];
+                #pragma unroll
+                for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                    if (j < hc) {
+                        const unsigned int raw =
+                            (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                        dsv41_unpack2(raw, rv0[j], rv1[j]);
+                    }
+                }
+                float xd0, xd1;
+                dsv41_unpack2(x_arr[q], xd0, xd1);
+                #pragma unroll
+                for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                    if (j < hc) {
+                        float m0 = co[j] * rv0[0], m1 = co[j] * rv1[0];
+                        #pragma unroll
+                        for (unsigned int ci = 1u; ci < DSV41_HC_MAX; ++ci) {
+                            if (ci < hc) {
+                                const float c_ij = co[ci * DSV41_HC_MAX + j];
+                                m0 += c_ij * rv0[ci];
+                                m1 += c_ij * rv1[ci];
+                            }
+                        }
+                        const unsigned int pk = dsv41_pack2(po[j] * xd0 + m0, po[j] * xd1 + m1);
+                        out_st[j][q] = pk;
+                        dsv41_unpack2(pk, v0[j], v1[j]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                    if (j < hc) {
+                        const unsigned int raw =
+                            (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                        dsv41_unpack2(raw, v0[j], v1[j]);
+                    }
+                }
+            }
+            float a0 = pr[0] * v0[0], a1 = pr[0] * v1[0];
+            #pragma unroll
+            for (unsigned int j = 1u; j < DSV41_HC_MAX; ++j) {
+                if (j < hc) {
+                    a0 += pr[j] * v0[j];
+                    a1 += pr[j] * v1[j];
+                }
+            }
+            const unsigned int cp = dsv41_pack2(a0, a1);
+            out_cp[q] = cp;
+            float cv0, cv1;
+            dsv41_unpack2(cp, cv0, cv1);
+            sum_sq += cv0 * cv0 + cv1 * cv1;
+        }
+        if (xp4) {
+            #pragma unroll
+            for (unsigned int j = 0u; j < DSV41_HC_MAX; ++j) {
+                if (j < hc) {
+                    st4[(size_t)j * n8 + i] =
+                        make_uint4(out_st[j][0], out_st[j][1], out_st[j][2], out_st[j][3]);
+                }
+            }
+        }
+        const uint4 cp4 = make_uint4(out_cp[0], out_cp[1], out_cp[2], out_cp[3]);
+        if (c4) c4[i] = cp4;
+        if (iter < 3u) cp_reg[iter] = cp4;
+    }
+
+    #pragma unroll
+    for (unsigned int o = 16; o > 0; o >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, o);
+    if (lane == 0u) squares[warp] = sum_sq;
+    __syncthreads();
+    const unsigned int n_warps = blockDim.x >> 5;
+    if (warp == 0u) {
+        float total = (lane < n_warps) ? squares[lane] : 0.0f;
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1) total += __shfl_xor_sync(0xffffffffu, total, o);
+        if (lane == 0u) squares[0] = total;
+    }
+    __syncthreads();
+
+    const float rms = rsqrtf(squares[0] / (float)H + norm_eps);
+    const uint4* w4 = reinterpret_cast<const uint4*>(norm_weight);
+    uint4* n4 = reinterpret_cast<uint4*>(normed + (size_t)t * H);
+    uint4* q4 = quantized ? reinterpret_cast<uint4*>(quantized + (size_t)t * H) : nullptr;
+    uint2* aq8 = act_q ? reinterpret_cast<uint2*>(act_q + (size_t)t * H) : nullptr;
+    unsigned char* asf = act_sf ? (act_sf + (size_t)t * (H >> 5)) : nullptr;
+
+    iter = 0u;
+    for (unsigned int i = tid; i < n8; i += blockDim.x, ++iter) {
+        const uint4 cp = (iter < 3u) ? cp_reg[iter] : c4[i];
+        const uint4 ww = w4[i];
+        const unsigned int cp_arr[4] = {cp.x, cp.y, cp.z, cp.w};
+        const unsigned int ww_arr[4] = {ww.x, ww.y, ww.z, ww.w};
+        unsigned int np_arr[4];
+        float nv[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float xv0, xv1, wv0, wv1;
+            dsv41_unpack2(cp_arr[q], xv0, xv1);
+            dsv41_unpack2(ww_arr[q], wv0, wv1);
+            const unsigned int pair = dsv41_pack2(xv0 * rms * wv0, xv1 * rms * wv1);
+            np_arr[q] = pair;
+            float n0, n1;
+            dsv41_unpack2(pair, n0, n1);
+            nv[2 * q] = n0;
+            nv[2 * q + 1] = n1;
+            amax = fmaxf(amax, fmaxf(fabsf(n0), fabsf(n1)));
+        }
+        n4[i] = make_uint4(np_arr[0], np_arr[1], np_arr[2], np_arr[3]);
+        // 4 consecutive threads = 32 consecutive elements = 1 MXFP8 scale block.
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        if (aq8) {
+            const unsigned char sf_byte = dsv41_fp8_scale_byte(amax);
+            const float inv_s = dsv41_fp8_inv_scale(sf_byte);
+            const unsigned short b0 = dsv41_cvt_f32x2_e4m3x2(nv[0] * inv_s, nv[1] * inv_s);
+            const unsigned short b1 = dsv41_cvt_f32x2_e4m3x2(nv[2] * inv_s, nv[3] * inv_s);
+            const unsigned short b2 = dsv41_cvt_f32x2_e4m3x2(nv[4] * inv_s, nv[5] * inv_s);
+            const unsigned short b3 = dsv41_cvt_f32x2_e4m3x2(nv[6] * inv_s, nv[7] * inv_s);
+            aq8[i] = make_uint2(
+                (unsigned int)b0 | ((unsigned int)b1 << 16),
+                (unsigned int)b2 | ((unsigned int)b3 << 16));
+            if ((lane & 3u) == 0u) asf[i >> 2] = sf_byte;
+        } else if (q4) {
+            const float scale = dsv41_fp8_scale(amax);
+            q4[i] = make_uint4(
+                dsv41_pack2(dsv41_fp8_value(nv[0], scale), dsv41_fp8_value(nv[1], scale)),
+                dsv41_pack2(dsv41_fp8_value(nv[2], scale), dsv41_fp8_value(nv[3], scale)),
+                dsv41_pack2(dsv41_fp8_value(nv[4], scale), dsv41_fp8_value(nv[5], scale)),
+                dsv41_pack2(dsv41_fp8_value(nv[6], scale), dsv41_fp8_value(nv[7], scale)));
+        }
+    }
+}
+
+// Single-wave 240 GB/s HC mix projection (`H % 128 == 0`, `hc == 4`, `1 <= T <= 64`):
+// Grid (H / 128, 1, 1) = 40 CTAs (1 wave on GB10's 48 SMs!), Block 256
+// (8 warps = 3 hc_fn rows/warp). Streams `hc_fn` (1.96 MB) ONCE from DRAM for ALL T
+// tokens instead of `ceil(T / 8)` times (5x less DRAM traffic at C=8!), using smem for
+// `T <= 8` and L1/L2-hot `__ldg` reads across `b = 0..T` for `T > 8`.
+extern "C" __global__ void __launch_bounds__(256, 2) dsv41_hc_mix_fast(
+    const __nv_bfloat16* __restrict__ streams,
+    const float* __restrict__ hc_fn,
+    float* __restrict__ partials,
+    unsigned int H,
+    unsigned int hc,
+    unsigned int T) {
+    atlas_pdl_enter();
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
+    const unsigned int col_base = blockIdx.x * 128u;
+    const unsigned int n_blocks = gridDim.x;
+    if (T == 0u) return;
+
+    __shared__ __nv_bfloat16 sm_v[DSV41_HC_BATCH][DSV41_HC_MAX][128];
+    __shared__ float sq_red[4][DSV41_HC_BATCH];
+    const bool use_smem = (T <= DSV41_HC_BATCH);
+
+    for (unsigned int t0 = 0u; t0 < T; t0 += DSV41_HC_BATCH) {
+        const unsigned int cnt = (t0 + DSV41_HC_BATCH <= T) ? DSV41_HC_BATCH : (T - t0);
+        if (tid < 128u) {
+            const unsigned int d = col_base + tid;
+            for (unsigned int b = 0u; b < cnt; ++b) {
+                const __nv_bfloat16* st = streams + (size_t)(t0 + b) * hc * H;
+                float s = 0.0f;
+                #pragma unroll
+                for (unsigned int j = 0u; j < 4u; ++j) {
+                    const __nv_bfloat16 raw = st[j * H + d];
+                    if (use_smem) sm_v[b][j][tid] = raw;
+                    const float fv = __bfloat162float(raw);
+                    s += fv * fv;
+                }
+                #pragma unroll
+                for (unsigned int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+                if (lane == 0u) sq_red[warp][b] = s;
+            }
+        }
+        __syncthreads();
+        if (tid < cnt) {
+            partials[((size_t)(t0 + tid) * n_blocks + blockIdx.x) * DSV41_MIX_SUMS + DSV41_MIX_ROWS] =
+                (sq_red[0][tid] + sq_red[1][tid]) + (sq_red[2][tid] + sq_red[3][tid]);
+        }
+        if (t0 + DSV41_HC_BATCH < T) __syncthreads();
+    }
+
+    const unsigned int mix_hc = (2u + hc) * hc;
+    const unsigned int hc_dim = hc * H;
+    const unsigned int col_lane = col_base + lane * 4u;
+    if (warp < mix_hc) {
+        auto load_m = [&](unsigned int m, float4 (&w)[4]) {
+            const float* fn_row = hc_fn + (size_t)m * hc_dim + col_lane;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                asm volatile("ld.global.nc.L1::no_allocate.v4.f32 {%0,%1,%2,%3}, [%4];"
+                             : "=f"(w[j].x), "=f"(w[j].y), "=f"(w[j].z), "=f"(w[j].w)
+                             : "l"(fn_row + (size_t)j * H));
+            }
+        };
+        float4 w_cur[4], w_nxt[4];
+        load_m(warp, w_cur);
+        for (unsigned int m = warp; m < mix_hc; m += 8u) {
+            if (m + 8u < mix_hc) load_m(m + 8u, w_nxt);
+            for (unsigned int b = 0u; b < T; ++b) {
+                float sum_b = 0.0f;
+                const __nv_bfloat16* st_b = streams + (size_t)b * hc_dim + col_lane;
+                #pragma unroll
+                for (unsigned int j = 0u; j < 4u; ++j) {
+                    const uint2 raw = use_smem
+                        ? *reinterpret_cast<const uint2*>(&sm_v[b][j][lane * 4u])
+                        : __ldg(reinterpret_cast<const uint2*>(st_b + (size_t)j * H));
+                    float v0, v1, v2, v3;
+                    dsv41_unpack2(raw.x, v0, v1);
+                    dsv41_unpack2(raw.y, v2, v3);
+                    sum_b += (w_cur[j].x * v0 + w_cur[j].y * v1) +
+                             (w_cur[j].z * v2 + w_cur[j].w * v3);
+                }
+                #pragma unroll
+                for (unsigned int o = 16; o > 0; o >>= 1)
+                    sum_b += __shfl_xor_sync(0xffffffffu, sum_b, o);
+                if (lane == 0u)
+                    partials[((size_t)b * n_blocks + blockIdx.x) * DSV41_MIX_SUMS + m] = sum_b;
+            }
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) w_cur[j] = w_nxt[j];
+        }
+    }
+}
+
+// Finish `dsv41_hc_mix_fast` (`n_blocks = H / 128`): 1 warp per token.
+// Grid (T), Block 32.
+extern "C" __global__ void __launch_bounds__(32) dsv41_hc_mix_finish_fast(
+    const float* __restrict__ partials,
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    float* __restrict__ pre_out,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
+    unsigned int H,
+    unsigned int hc,
+    unsigned int sinkhorn_iters,
+    float norm_eps,
+    float hc_eps) {
+    atlas_pdl_enter();
+    const unsigned int t = blockIdx.x, n_blocks = H / 128u;
+    __shared__ float mix[DSV41_MIX_SUMS];
+    __shared__ volatile float comb[DSV41_HC_MAX * DSV41_HC_MAX];
+    dsv41_hc_coefficients(
+        partials + (size_t)t * n_blocks * DSV41_MIX_SUMS, n_blocks, mix, comb, threadIdx.x, H, hc,
+        sinkhorn_iters, norm_eps, hc_eps, hc_scale, hc_base, pre_out + (size_t)t * hc,
+        post_out + (size_t)t * hc, comb_out + (size_t)t * hc * hc);
 }

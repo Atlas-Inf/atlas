@@ -8,7 +8,8 @@
 //! `mxf8f6f4` decode GEMVs (`dsv41_l3.cu`) and TP-split `wq_a`/`wkv`/`indexer.wq_b`.
 
 use anyhow::Result;
-use spark_runtime::gpu::GpuBackend;
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::index::INDEX_DIM;
 use super::l3::{self, L3Kernels, alloc_l1_fp8, alloc_l1_fp8_groups};
@@ -24,6 +25,11 @@ pub struct BlockL1 {
     pub tp_split: bool,
     pub wq_a: Slice,
     pub wkv: Slice,
+    /// Replicated full `wq_a`/`wkv` when `tp_split == true` so wide multi-seq
+    /// batches (`17 <= M <= 64`) use `dsv41_fp8_gemm_two_mx_wide` instead of
+    /// padded 128x128 CUTLASS GEMMs (~9.5 MB/layer).
+    pub wq_a_full: Option<Slice>,
+    pub wkv_full: Option<Slice>,
     pub wq_a_rows: usize,
     pub wkv_rows: usize,
     pub wq_b: Parted,
@@ -33,6 +39,8 @@ pub struct BlockL1 {
     pub index_wq_b_rows: usize,
     /// `[w1, w3, w2]` in L1 per held part for the shared expert.
     pub shared: [Option<[Slice; 3]>; PARTS],
+    /// 8×64-tiled BF16 MoE router gate (`[experts/8, hidden/64, 1024 B]`) for ~235 GB/s routing.
+    pub gate_l2: Option<DevicePtr>,
 }
 
 impl BlockL1 {
@@ -47,6 +55,7 @@ impl BlockL1 {
         attn: &AttentionWeights,
         indexer: Option<&IndexerWeights>,
         moe: &MoeWeights,
+        allow_tp_split: bool,
         stream: u64,
     ) -> Result<Option<Self>> {
         let group_in = shape.heads / shape.o_groups * HEAD_DIM;
@@ -68,9 +77,11 @@ impl BlockL1 {
             return Ok(None);
         }
 
-        // TP-split wq_a/wkv/indexer.wq_b adds 48 RDMA gathers/step; only opt-in
-        // when link RTT is under ~15 us. Replicated L1 at 238 GB/s is faster.
-        let tp_split = held.count == 1 && std::env::var_os("ATLAS_DSV41_TP_SPLIT_QK").is_some();
+        // TP-split `wq_a`/`wkv` by default for M <= 16 (~30 us/layer vs ~39 us
+        // replicated), and also keep replicated full slices for wide M = 17..64.
+        let tp_split = allow_tp_split
+            && held.count == 1
+            && std::env::var("ATLAS_DSV41_NO_TP_SPLIT_QK").is_err();
         let (wq_a_rows, wkv_rows) = if tp_split {
             (shape.q_rank / PARTS, HEAD_DIM / PARTS)
         } else {
@@ -88,6 +99,28 @@ impl BlockL1 {
         };
         let wq_a = alloc_l1_fp8(gpu, k, wq_a_src, wq_a_rows, shape.hidden, stream)?;
         let wkv = alloc_l1_fp8(gpu, k, wkv_src, wkv_rows, shape.hidden, stream)?;
+        let (wq_a_full, wkv_full) = if tp_split {
+            (
+                Some(alloc_l1_fp8(
+                    gpu,
+                    k,
+                    attn.wq_a.rows_from(0),
+                    shape.q_rank,
+                    shape.hidden,
+                    stream,
+                )?),
+                Some(alloc_l1_fp8(
+                    gpu,
+                    k,
+                    attn.wkv.rows_from(0),
+                    HEAD_DIM,
+                    shape.hidden,
+                    stream,
+                )?),
+            )
+        } else {
+            (None, None)
+        };
 
         let mut wq_b = [None; PARTS];
         let mut wo_a = [None; PARTS];
@@ -137,31 +170,45 @@ impl BlockL1 {
             }
         }
 
+        // Keep `index_wq_b` replicated (`4096 × 1280` = 5.24 MB = ~21 us unsplit)
+        // to eliminate an extra RDMA gather + unpack on every indexer layer.
         let index_total = shape.index_heads * INDEX_DIM;
         let (index_wq_b, index_wq_b_rows) = match indexer {
-            Some(idx) if index_total.is_multiple_of(PARTS * 8) => {
-                let rows = if tp_split {
-                    index_total / PARTS
-                } else {
-                    index_total
-                };
-                let src = if tp_split {
-                    idx.wq_b.rows_from(held.first * rows)
-                } else {
-                    idx.wq_b.rows_from(0)
-                };
-                (
-                    Some(alloc_l1_fp8(gpu, k, src, rows, shape.q_rank, stream)?),
-                    rows,
-                )
-            }
+            Some(idx) if index_total.is_multiple_of(8) => (
+                Some(alloc_l1_fp8(
+                    gpu,
+                    k,
+                    idx.wq_b.rows_from(0),
+                    index_total,
+                    shape.q_rank,
+                    stream,
+                )?),
+                index_total,
+            ),
             _ => (None, 0),
+        };
+        let gate_l2 = if shape.experts.is_multiple_of(8) && shape.hidden.is_multiple_of(64) {
+            let tile_gate = gpu.kernel("dsv41_moe", "dsv41_tile_bf16_8x64")?;
+            let dst = gpu.alloc(shape.experts * shape.hidden * 2)?;
+            KernelLaunch::new(gpu, tile_gate)
+                .grid([(shape.experts / 8) as u32, (shape.hidden / 64) as u32, 1])
+                .block([32, 1, 1])
+                .arg_ptr(moe.gate)
+                .arg_ptr(dst)
+                .arg_u32(shape.experts as u32)
+                .arg_u32(shape.hidden as u32)
+                .launch(stream)?;
+            Some(dst)
+        } else {
+            None
         };
         gpu.synchronize(stream)?;
         Ok(Some(Self {
             tp_split,
             wq_a,
             wkv,
+            wq_a_full,
+            wkv_full,
             wq_a_rows,
             wkv_rows,
             wq_b,
@@ -170,6 +217,7 @@ impl BlockL1 {
             index_wq_b,
             index_wq_b_rows,
             shared,
+            gate_l2,
         }))
     }
 
@@ -180,6 +228,12 @@ impl BlockL1 {
         };
         free_slice(self.wq_a)?;
         free_slice(self.wkv)?;
+        if let Some(s) = self.wq_a_full {
+            free_slice(s)?;
+        }
+        if let Some(s) = self.wkv_full {
+            free_slice(s)?;
+        }
         for s in self.wq_b.iter().flatten() {
             free_slice(*s)?;
         }
@@ -196,6 +250,9 @@ impl BlockL1 {
             for s in tri {
                 free_slice(*s)?;
             }
+        }
+        if let Some(g) = self.gate_l2 {
+            gpu.free(g)?;
         }
         Ok(())
     }

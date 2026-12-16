@@ -86,11 +86,13 @@ pub(super) fn expert_slab(
     let use_l3 = l3::enabled() && inter_part.is_multiple_of(64) && hidden.is_multiple_of(64);
     let data_bytes = inter_part * hidden / 2;
     let scale_bytes = inter_part * hidden / 32;
-    let slab = ExpertSlab {
+    let mut slab = ExpertSlab {
         base: gpu.alloc(shape.experts * 3 * (data_bytes + scale_bytes))?,
         data: data_bytes,
         scales: scale_bytes,
         l3: use_l3,
+        scale_code: DevicePtr::NULL,
+        code_mat_stride: 0,
     };
     let staging = if use_l3 {
         Some((gpu.alloc(data_bytes)?, gpu.alloc(scale_bytes)?))
@@ -143,6 +145,12 @@ pub(super) fn expert_slab(
                 )?;
             }
         }
+    }
+    if use_l3 && l3::scale_code_enabled() {
+        let (sc_buf, sc_stride) =
+            l3::build_scale_code(gpu, l3_kernels, &slab, shape.experts, stream)?;
+        slab.scale_code = sc_buf;
+        slab.code_mat_stride = sc_stride;
     }
     gpu.synchronize(stream)?;
     if let Some((tmp_d, tmp_s)) = staging {

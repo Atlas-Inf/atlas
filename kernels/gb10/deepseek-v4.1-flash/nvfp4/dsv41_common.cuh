@@ -40,6 +40,7 @@ __device__ __forceinline__ unsigned int dsv41_touched(unsigned int rows, unsigne
 }
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #define DSV41_PARTS 4
 
@@ -89,6 +90,22 @@ __device__ __forceinline__ float dsv41_round_fp4(float v) {
 // number its FP8 form decodes to (exact in BF16).
 __device__ __forceinline__ float dsv41_fp8_scale(float amax) {
     return dsv41_pow2_ceil(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+}
+
+// Fast bit-exact MXFP8 E8M0 scale byte + power-of-2 reciprocal + hardware E4M3x2
+// conversion (IEEE-754 exact since scale = 2^(e - 127), zero fdiv/ldexpf/rintf).
+__device__ __forceinline__ unsigned char dsv41_fp8_scale_byte(float amax) {
+    const unsigned int bits = __float_as_uint(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+    return (unsigned char)(((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) != 0u));
+}
+
+__device__ __forceinline__ float dsv41_fp8_inv_scale(unsigned char sf_byte) {
+    return __uint_as_float((254u - (unsigned int)sf_byte) << 23);
+}
+
+__device__ __forceinline__ unsigned short dsv41_cvt_f32x2_e4m3x2(float a, float b) {
+    return (unsigned short)__nv_cvt_float2_to_fp8x2(
+        make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
 }
 
 __device__ __forceinline__ float dsv41_fp8_value(float v, float scale) {

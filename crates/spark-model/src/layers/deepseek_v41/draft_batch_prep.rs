@@ -6,6 +6,7 @@ use anyhow::Result;
 use spark_comm::CommBackend;
 use spark_runtime::gpu::GpuBackend;
 
+use super::super::cache_recipe::WINDOW;
 use super::super::draft_ops;
 use super::super::draft_seq::{DraftSeq, Plan, slot_runs};
 use super::super::l3;
@@ -17,23 +18,25 @@ use super::{Draft, MAX_BATCH, WORD};
 pub(super) type BatchItem = (usize, u32, usize);
 
 impl Draft {
-    /// Agree on a batched pass (`0` = abort/fallback; `2..=MAX_BATCH` items of
-    /// `(batch_idx, token, len)`). Up to `1 + 3 * MAX_BATCH = 10` u32 words.
+    /// Agree on a batched pass (`0` = abort/fallback; `(rows, active_markov, items)`
+    /// with `2..=MAX_BATCH` items of `(batch_idx, token, len)`).
     pub(super) fn agree_batch(
         &self,
         gpu: &dyn GpuBackend,
         comm: Option<&dyn CommBackend>,
-        said: Option<Option<&[BatchItem]>>,
+        said: Option<Option<(usize, usize, &[BatchItem])>>,
         stream: u64,
-    ) -> Result<Option<Vec<BatchItem>>> {
+    ) -> Result<Option<(usize, usize, Vec<BatchItem>)>> {
         let Some(comm) = comm.filter(|_| self.held.count < PARTS) else {
-            return Ok(said.flatten().map(|s| s.to_vec()));
+            return Ok(said.flatten().map(|(r, m, s)| (r, m, s.to_vec())));
         };
         const MAX_WORDS: usize = 1 + 3 * MAX_BATCH;
-        let encode = |v: Option<&[BatchItem]>| -> [u32; MAX_WORDS] {
+        let encode = |v: Option<(usize, usize, &[BatchItem])>| -> [u32; MAX_WORDS] {
             let mut w = [0u32; MAX_WORDS];
-            if let Some(items) = v {
-                w[0] = items.len() as u32;
+            if let Some((rows, active_markov, items)) = v {
+                w[0] = ((items.len() as u32) << 16)
+                    | ((active_markov as u32 & 0xFF) << 8)
+                    | (rows as u32 & 0xFF);
                 for (i, &(idx, tok, len)) in items.iter().enumerate() {
                     w[1 + 3 * i] = idx as u32;
                     w[1 + 3 * i + 1] = tok;
@@ -42,9 +45,11 @@ impl Draft {
             }
             w
         };
-        let decode = |w: &[u32]| -> Option<Vec<BatchItem>> {
-            let n = w[0] as usize;
-            if n == 0 {
+        let decode = |w: &[u32]| -> Option<(usize, usize, Vec<BatchItem>)> {
+            let n = (w[0] >> 16) as usize;
+            let active_markov = ((w[0] >> 8) & 0xFF) as usize;
+            let rows = (w[0] & 0xFF) as usize;
+            if n == 0 || rows == 0 || active_markov == 0 {
                 return None;
             }
             let mut out = Vec::with_capacity(n);
@@ -55,7 +60,7 @@ impl Draft {
                     w[1 + 3 * i + 2] as usize,
                 ));
             }
-            Some(out)
+            Some((rows, active_markov, out))
         };
         if comm.command_words_max() >= MAX_WORDS {
             let mut words = [0u32; MAX_WORDS];
@@ -99,7 +104,7 @@ impl Draft {
         if total == 0 {
             return Ok(());
         }
-        let use_batched_l1 = (1..=l3::L3_DECODE_MAX_M).contains(&total)
+        let use_batched_l1 = (1..=WINDOW).contains(&total)
             && self.held.range().all(|p| self.main_proj_l1[p].is_some());
         if !use_batched_l1 {
             for (seq, plan) in seqs.iter().zip(plans) {
@@ -128,21 +133,24 @@ impl Draft {
         }
         for part in self.held.range() {
             let w_l1 = self.main_proj_l1[part].expect("held L1 main_proj");
-            let out = b.projected.offset(part * total * part_n * 2);
-            l3::fp8_gemv_mx(
-                gpu,
-                &k.l3,
-                b.means_q,
-                b.means_sf,
-                w_l1,
-                out,
-                total,
-                part_n,
-                wide,
-                part_n,
-                l3::GemvOutMode::Bf16RowMajor,
-                stream,
-            )?;
+            for row0 in (0..total).step_by(l3::L3_DECODE_MAX_M) {
+                let sub = (total - row0).min(l3::L3_DECODE_MAX_M);
+                let out = b.projected.offset((part * total + row0) * part_n * 2);
+                l3::fp8_gemv_mx(
+                    gpu,
+                    &k.l3,
+                    b.means_q.offset(row0 * wide),
+                    b.means_sf.offset(row0 * (wide / 32)),
+                    w_l1,
+                    out,
+                    sub,
+                    part_n,
+                    wide,
+                    part_n,
+                    l3::GemvOutMode::Bf16RowMajor,
+                    stream,
+                )?;
+            }
         }
         let bytes = total * part_n * 2;
         parts::gather(
@@ -157,27 +165,44 @@ impl Draft {
         )?;
         draft_ops::rows_of_parts(gpu, &self.own, b.projected, b.main, total, part_n, stream)?;
         self.norm(gpu, b.main, self.main_norm, b.main_normed, total, stream)?;
-        ops::fp8_quant_dequant(
-            gpu,
-            k.cache.fp8_quant_dequant,
-            b.main_normed,
-            b.main_normed,
-            total * hidden,
-            stream,
-        )?;
+        let use_keys_mx = (1..=l3::L3_DECODE_MAX_M).contains(&total)
+            && self.stages.iter().all(|st| st.l1_for(total).is_some());
+        if use_keys_mx {
+            let sc = &self.stages[0].shared.scratch.l3;
+            l3::act_quant_mx(
+                gpu,
+                &k.l3,
+                b.main_normed,
+                sc.act_q,
+                sc.act_sf,
+                total,
+                hidden,
+                stream,
+            )?;
+        } else {
+            ops::fp8_quant_dequant(
+                gpu,
+                k.cache.fp8_quant_dequant,
+                b.main_normed,
+                b.main_normed,
+                total * hidden,
+                stream,
+            )?;
+        }
         let mut spans = Vec::with_capacity(seqs.len());
         for (stage_idx, stage) in self.stages.iter().enumerate() {
             spans.clear();
             for (seq, plan) in seqs.iter().zip(plans) {
                 spans.push((seq.windows[stage_idx], plan.ingest.start, plan.ingest.len()));
             }
-            stage.main_keys_batch(
+            stage.main_keys_batch_mx(
                 gpu,
                 b.main_normed,
                 total,
                 &spans,
                 b.keys,
                 b.keys_normed,
+                use_keys_mx,
                 stream,
             )?;
         }

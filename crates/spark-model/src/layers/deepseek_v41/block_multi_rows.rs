@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Multi-sequence ragged-row batched verify/decode for a DeepSeek-V4.1 block
-//! (`C = 2..=16`, `R = sum(ks) <= 128`).
-//!
-//! Batches every weight-bound projection (`hc_attn`, `wq_a/wkv`, `wq_b`,
-//! `wo_a`, `wo_b`, `hc_ffn`, `route_fast`, `MoE`, `hc_expand`) across all `R`
-//! rows in ONE weight sweep (L1/L3 SM121 for `R <= 16`; cuBLASLt MXFP8 +
-//! `dsv41_mxg_l3` for `R >= 17`), while looping per-sequence only over the
-//! small per-sequence cache operations (`restore_window`, `front_mx`,
-//! `unroll_window`, `compress_from`, `compressed_rows_at`, `sparse_attn`).
+//! (`C = 2..=16`, `R = sum(ks) <= 128`). Batches every weight-bound projection
+//! across all `R` rows in one weight sweep while running per-sequence cache ops.
 
 use anyhow::{Context, Result, ensure};
 use spark_comm::CommBackend;
@@ -19,10 +13,10 @@ use super::block_index::Chosen;
 use super::cache_recipe::{WINDOW, visible_groups, window_row, window_slot};
 use super::gemm::{GEMM_ROWS, Input};
 use super::index;
+use super::l3::L3_WIDE_L1_MAX_M;
 use super::ops::{self, HEAD_DIM, MAX_KEYS, Turn};
 use super::parts::{self, PARTS};
-use super::profile;
-use super::state::{KEPT_ROWS, SeqState};
+use super::state::{KEPT_ROWS, PendingExpand, SeqState};
 
 impl Block {
     /// Run `states.len()` independent sequences with ragged row counts `ks[i]`
@@ -38,6 +32,7 @@ impl Block {
         states: &mut [&mut SeqState],
         ks: &[usize],
         start_positions: &[usize],
+        defer_expand: bool,
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
@@ -59,39 +54,74 @@ impl Block {
             sc.rows
         );
         let mut off = Vec::with_capacity(n + 1);
-        let mut acc = 0usize;
+        off.push(0);
         for &k_rows in ks {
-            off.push(acc);
-            acc += k_rows;
+            off.push(off[off.len() - 1] + k_rows);
         }
-        off.push(acc);
+        let pending = self
+            .shared
+            .handoff
+            .lock()
+            .expect("handoff")
+            .pending_expand
+            .take();
+        let async_hc = self.can_async_hc(r_total, None);
+        if async_hc {
+            let before = match pending {
+                Some(p) if p.rows == r_total && p.streams == streams && p.own.is_none() => {
+                    Some(self.moe_parts(r_total))
+                }
+                Some(p) => {
+                    self.run_expand_parts(gpu, p.rows, p.streams, p.own, stream)?;
+                    None
+                }
+                None => None,
+            };
+            self.site_prep_mx(gpu, before, r_total, streams, pre, w.attn.norm, stream)?;
+        } else {
+            if let Some(p) = pending {
+                self.run_expand_parts(gpu, p.rows, p.streams, p.own, stream)?;
+            }
+            self.site(
+                gpu,
+                &w.hc_attn,
+                None,
+                r_total,
+                streams,
+                pre,
+                sc.site_pre,
+                w.attn.norm,
+                None,
+                stream,
+            )?;
+        }
 
-        // 1. Batched attention Hyper-Connection site across all `r_total` rows.
-        self.site(
-            gpu,
-            &w.hc_attn,
-            None,
-            r_total,
-            streams,
-            pre,
-            sc.site_pre,
-            w.attn.norm,
-            None,
-            stream,
-        )?;
-
-        // 2. Batched wq_a + wkv across all `r_total` rows.
-        let gemm = self.gemm.as_ref().filter(|_| r_total >= GEMM_ROWS);
+        // 2. Batched wq_a + wkv across all `r_total` rows (TP-split L1/L1-wide for <= 64,
+        // cuBLASLt > 64).
+        let gemm = self.gemm.as_ref().filter(|_| r_total > L3_WIDE_L1_MAX_M);
         let use_l1 = gemm.is_none() && self.l1_for(r_total).is_some();
-        match gemm {
+        let qk_gemm = gemm;
+        match qk_gemm {
             Some(g) => {
-                let x = Input::rows(sc.quantized, s.hidden);
-                let act = sc.gemm.quantize(gpu, x, r_total, s.hidden, stream)?;
+                let act = if async_hc {
+                    sc.gemm
+                        .coded(gpu, sc.l3.act_q, sc.l3.act_sf, r_total, s.hidden, stream)?
+                } else {
+                    let x = Input::rows(sc.quantized, s.hidden);
+                    sc.gemm.quantize(gpu, x, r_total, s.hidden, stream)?
+                };
                 g.wq_a.gemm(act, sc.q_low, r_total, stream)?;
                 g.wkv.gemm(act, sc.key, r_total, stream)?;
             }
             None => match self.l1_for(r_total) {
-                Some(l1) => self.project_qk_l1(gpu, l1, r_total, comm, true, stream)?,
+                Some(l1) => self.project_qk_l1(
+                    gpu,
+                    l1,
+                    r_total,
+                    comm,
+                    async_hc || r_total < GEMM_ROWS,
+                    stream,
+                )?,
                 None => parts::project_two(
                     gpu,
                     k.parts.fp8_two,
@@ -105,44 +135,52 @@ impl Block {
             },
         }
 
-        // 3. Per-sequence window restore + front (in-place on sc.key for k > 1).
-        for i in 0..n {
-            let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
-            states[i].restore_window(gpu, k.cache.window_restore, stream)?;
-            self.at(pos + k_rows - 1)?;
-            let turn = Turn {
-                positions: self.at(pos)?,
-                freqs: self.freqs,
-                rope: s.rope,
-            };
-            let slot = if k_rows == 1 {
-                states[i].window.offset(window_slot(pos) * HEAD_DIM * 2)
-            } else {
-                // `dsv41_attn_front` stages each key into shared memory before
-                // rotating, so writing back in place (`slot == key`) is safe.
-                sc.key.offset(row0 * HEAD_DIM * 2)
-            };
-            let mx_out = use_l1.then_some((
-                sc.l3.act_q.offset(row0 * s.q_rank),
-                sc.l3.act_sf.offset(row0 * (s.q_rank / 32)),
-            ));
-            ops::front_mx(
+        // 3. Batched front + window restore (`r_total <= 128` 1-launch; `> 128` per-seq).
+        let row_pos_dev = if r_total <= 128 {
+            Some(self.front_multi_rows(
                 gpu,
-                k.cache.front,
-                sc.q_low.offset(row0 * s.q_rank * 2),
-                w.attn.q_norm,
-                sc.q_low_normed.offset(row0 * s.q_rank * 2),
-                sc.key.offset(row0 * HEAD_DIM * 2),
-                w.attn.kv_norm,
-                slot,
-                turn,
-                s.q_rank,
-                k_rows,
-                s.norm_eps,
-                mx_out,
+                states,
+                ks,
+                &off,
+                start_positions,
+                r_total,
+                use_l1,
                 stream,
-            )?;
-        }
+            )?)
+        } else {
+            for i in 0..n {
+                let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
+                states[i].restore_window(gpu, k.cache.window_restore, stream)?;
+                self.at(pos + k_rows - 1)?;
+                let slot = if k_rows == 1 {
+                    states[i].window.offset(window_slot(pos) * HEAD_DIM * 2)
+                } else {
+                    sc.key.offset(row0 * HEAD_DIM * 2)
+                };
+                let turn = Turn {
+                    positions: self.at(pos)?,
+                    freqs: self.freqs,
+                    rope: s.rope,
+                };
+                ops::front_mx(
+                    gpu,
+                    k.cache.front,
+                    sc.q_low.offset(row0 * s.q_rank * 2),
+                    w.attn.q_norm,
+                    sc.q_low_normed.offset(row0 * s.q_rank * 2),
+                    sc.key.offset(row0 * HEAD_DIM * 2),
+                    w.attn.kv_norm,
+                    slot,
+                    turn,
+                    s.q_rank,
+                    k_rows,
+                    s.norm_eps,
+                    None,
+                    stream,
+                )?;
+            }
+            None
+        };
 
         // 4. Batched wq_b projection across all `r_total` rows per held part.
         let heads = s.heads / PARTS;
@@ -189,8 +227,32 @@ impl Block {
         let slot_stride = WINDOW + k_max;
         let use_multi_attn = self.tensor_cores
             && n >= 2
+            && k_max <= KEPT_ROWS
             && (4..=128).contains(&r_total)
             && n * slot_stride <= WINDOW + sc.rows;
+        let pre_compress = if self.ratio > 0 && n >= 2 {
+            self.precompute_compress_multi(gpu, r_total, stream)?
+        } else {
+            None
+        };
+        let pre_index_q = if let Some(pos_dev) = row_pos_dev
+            && self.ratio > 0
+            && n >= 2
+        {
+            self.precompute_index_queries_multi(
+                gpu,
+                r_total,
+                pos_dev,
+                ks,
+                start_positions,
+                comm,
+                use_l1,
+                stream,
+            )?
+        } else {
+            false
+        };
+        let mut attn_pre_quantized = false;
         if use_multi_attn {
             let max_keys = (0..n)
                 .map(|i| {
@@ -209,26 +271,22 @@ impl Block {
                 "layer {}: {max_keys} keys",
                 self.index
             );
+            self.unroll_windows_multi(gpu, states, ks, &off, start_positions, slot_stride, stream)?;
             let mut ka_ptrs = vec![0u64; r_total];
             let mut kb_ptrs = vec![0u64; r_total];
+            let mut chosen_ptrs = vec![0u64; n];
             let mut row_keys = vec![0u32; r_total];
             let mut row_pos = vec![0u32; r_total];
+            let mut row_seq = vec![0u32; r_total];
+            let mut row_local = vec![0u32; r_total];
+            let mut row_is_ring = vec![0u32; r_total];
+            let mut host_uploads: Vec<(usize, Vec<i32>)> = Vec::new();
             for i in 0..n {
                 let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
                 let window = if k_rows == 1 {
-                    states[i].kept = None;
                     states[i].window
                 } else {
-                    let win_i = sc.chunk_keys.offset(i * slot_stride * HEAD_DIM * 2);
-                    gpu.copy_d2d_async(
-                        sc.key.offset(row0 * HEAD_DIM * 2),
-                        win_i.offset(WINDOW * HEAD_DIM * 2),
-                        k_rows * HEAD_DIM * 2,
-                        stream,
-                    )?;
-                    self.unroll_window_into(gpu, states[i], win_i, pos, k_rows, stream)?;
-                    states[i].kept = (k_rows <= KEPT_ROWS).then_some((pos, k_rows));
-                    win_i
+                    sc.chunk_keys.offset(i * slot_stride * HEAD_DIM * 2)
                 };
                 let mut compressed = states[i].window;
                 let mut chosen = match k_rows {
@@ -237,13 +295,30 @@ impl Block {
                 };
                 if self.ratio > 0 {
                     if self.weights.compressor.is_some() {
-                        self.compress_from(gpu, states[i], row0, pos, k_rows, stream)?;
+                        self.compress_from_precomputed(
+                            gpu,
+                            states[i],
+                            row0,
+                            pos,
+                            k_rows,
+                            pre_compress,
+                            stream,
+                        )?;
                     }
                     (compressed, chosen) = self.compressed_rows_at(
-                        gpu, row0, row0, k_rows, use_l1, states[i], pos, comm, None, stream,
+                        gpu,
+                        row0,
+                        row0,
+                        k_rows,
+                        use_l1,
+                        pre_index_q,
+                        states[i],
+                        pos,
+                        comm,
+                        None,
+                        stream,
                     )?;
                 }
-                let idx_dst = sc.idx.offset(row0 * max_keys * 4);
                 let keys_i = match chosen {
                     Chosen::Host(positions_c)
                         if positions_c
@@ -251,50 +326,24 @@ impl Block {
                             .enumerate()
                             .all(|(idx, &p)| p == idx as i32) =>
                     {
-                        let keys = WINDOW + positions_c.len();
-                        index::attn_index(
-                            gpu,
-                            k.index.attn_index,
-                            DevicePtr::NULL,
-                            idx_dst,
-                            keys,
-                            0,
-                            pos,
-                            1,
-                            true,
-                            states[i].swa_floor,
-                            stream,
-                        )?;
-                        keys
+                        chosen_ptrs[i] = 0;
+                        WINDOW + positions_c.len()
                     }
                     Chosen::Host(positions_c) => {
                         let mut idx = window_row(pos);
                         idx.extend(positions_c);
-                        let bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
-                        gpu.copy_h2d_async(&bytes, idx_dst, stream)?;
-                        idx.len()
+                        let len = idx.len();
+                        host_uploads.push((row0, idx));
+                        chosen_ptrs[i] = 0;
+                        len
                     }
                     Chosen::Table(table) => {
                         let most = match self.ratio {
                             0 => 0,
                             ratio => visible_groups(pos + k_rows - 1, ratio).min(s.index_topk),
                         };
-                        let keys = WINDOW + most;
-                        let stride_keys = if table.is_null() { keys } else { max_keys };
-                        index::attn_index(
-                            gpu,
-                            k.index.attn_index,
-                            table,
-                            idx_dst,
-                            stride_keys,
-                            s.index_topk,
-                            pos,
-                            k_rows,
-                            k_rows == 1,
-                            states[i].swa_floor,
-                            stream,
-                        )?;
-                        keys
+                        chosen_ptrs[i] = table.0;
+                        WINDOW + most
                     }
                 };
                 for r in 0..k_rows {
@@ -302,54 +351,72 @@ impl Block {
                     kb_ptrs[row0 + r] = compressed.0;
                     row_keys[row0 + r] = keys_i as u32;
                     row_pos[row0 + r] = (pos + r) as u32;
+                    row_seq[row0 + r] = i as u32;
+                    row_local[row0 + r] = r as u32;
+                    row_is_ring[row0 + r] = u32::from(k_rows == 1);
                 }
             }
-            let mut meta = Vec::with_capacity(r_total * 24);
-            for &p in &ka_ptrs {
-                meta.extend_from_slice(&p.to_le_bytes());
-            }
+            let mut meta = Vec::with_capacity((r_total * 2 + n) * 8 + (r_total * 5 + n * 2) * 4);
+            meta.extend(ka_ptrs.iter().flat_map(|p| p.to_le_bytes()));
             let kb_off = meta.len();
-            for &p in &kb_ptrs {
-                meta.extend_from_slice(&p.to_le_bytes());
-            }
+            meta.extend(kb_ptrs.iter().flat_map(|p| p.to_le_bytes()));
+            let ch_off = meta.len();
+            meta.extend(chosen_ptrs.iter().flat_map(|p| p.to_le_bytes()));
             let rk_off = meta.len();
-            for &rk in &row_keys {
-                meta.extend_from_slice(&rk.to_le_bytes());
-            }
+            meta.extend(row_keys.iter().flat_map(|rk| rk.to_le_bytes()));
             let pos_off = meta.len();
-            for &rp in &row_pos {
-                meta.extend_from_slice(&rp.to_le_bytes());
+            meta.extend(row_pos.iter().flat_map(|rp| rp.to_le_bytes()));
+            let sp_off = meta.len();
+            meta.extend(
+                start_positions
+                    .iter()
+                    .flat_map(|&p| (p as u32).to_le_bytes()),
+            );
+            let fl_off = meta.len();
+            meta.extend(
+                states
+                    .iter()
+                    .flat_map(|st| (st.swa_floor as u32).to_le_bytes()),
+            );
+            let rs_off = meta.len();
+            meta.extend(row_seq.iter().flat_map(|v| v.to_le_bytes()));
+            let rl_off = meta.len();
+            meta.extend(row_local.iter().flat_map(|v| v.to_le_bytes()));
+            let rr_off = meta.len();
+            meta.extend(row_is_ring.iter().flat_map(|v| v.to_le_bytes()));
+            let m = sc.stage_multi_meta(gpu, self.index, 2, &meta, stream)?;
+            index::attn_index_multi(
+                gpu,
+                k.index.attn_index_multi,
+                m.offset(ch_off),
+                m.offset(sp_off),
+                m.offset(fl_off),
+                m.offset(rs_off),
+                m.offset(rl_off),
+                m.offset(rk_off),
+                m.offset(rr_off),
+                sc.idx,
+                r_total,
+                max_keys,
+                s.index_topk,
+                stream,
+            )?;
+            for (row0, idx) in host_uploads {
+                let bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+                gpu.copy_h2d_async(&bytes, sc.idx.offset(row0 * max_keys * 4), stream)?;
             }
-            gpu.copy_h2d_async(&meta, sc.multi_attn_meta, stream)?;
-            let ka_dev = sc.multi_attn_meta;
-            let kb_dev = sc.multi_attn_meta.offset(kb_off);
-            let rk_dev = sc.multi_attn_meta.offset(rk_off);
-            let pos_dev = sc.multi_attn_meta.offset(pos_off);
-            let groups_attn = (r_total * heads / 16) as u32;
-            let scale = (HEAD_DIM as f32).powf(-0.5);
-            for part in held.range() {
-                let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
-                profile::stage(gpu, stream, "attention", || {
-                    spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi)
-                        .grid([1, groups_attn, 1])
-                        .block([256, 1, 1])
-                        .arg_ptr(sc.q.offset(of_held))
-                        .arg_ptr(ka_dev)
-                        .arg_ptr(kb_dev)
-                        .arg_ptr(sc.idx)
-                        .arg_ptr(w.attn.sink.offset(part * heads * 4))
-                        .arg_ptr(sc.attended.offset(of_held))
-                        .arg_u32(heads as u32)
-                        .arg_ptr(rk_dev)
-                        .arg_u32(max_keys as u32)
-                        .arg_u32(WINDOW as u32)
-                        .arg_f32(scale)
-                        .arg_ptr(pos_dev)
-                        .arg_ptr(self.freqs)
-                        .arg_u32(s.rope as u32)
-                        .launch(stream)
-                })?;
-            }
+            let fuse_mx = gemm.is_none() && self.l1_for(r_total).is_some();
+            attn_pre_quantized = self.launch_multi_attn(
+                gpu,
+                r_total,
+                max_keys,
+                m,
+                m.offset(kb_off),
+                m.offset(rk_off),
+                m.offset(pos_off),
+                fuse_mx,
+                stream,
+            )?;
         } else {
             for i in 0..n {
                 let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
@@ -374,10 +441,28 @@ impl Block {
                 };
                 if self.ratio > 0 {
                     if self.weights.compressor.is_some() {
-                        self.compress_from(gpu, states[i], row0, pos, k_rows, stream)?;
+                        self.compress_from_precomputed(
+                            gpu,
+                            states[i],
+                            row0,
+                            pos,
+                            k_rows,
+                            pre_compress,
+                            stream,
+                        )?;
                     }
                     (compressed, chosen) = self.compressed_rows_at(
-                        gpu, row0, row0, k_rows, use_l1, states[i], pos, comm, None, stream,
+                        gpu,
+                        row0,
+                        row0,
+                        k_rows,
+                        use_l1,
+                        pre_index_q,
+                        states[i],
+                        pos,
+                        comm,
+                        None,
+                        stream,
                     )?;
                 }
                 let keys = match chosen {
@@ -465,9 +550,38 @@ impl Block {
         }
 
         // 6. Batched wo_a + wo_b output projections across all `r_total` rows.
-        self.output_multi_rows(gpu, gemm, r_total, comm, stream)?;
+        self.output_multi_rows(
+            gpu,
+            gemm,
+            r_total,
+            comm,
+            async_hc.then_some(streams),
+            attn_pre_quantized,
+            stream,
+        )?;
 
         // 7. Batched FFN HC site + MoE (L3 decode for R<=16; Wide L3 for 17<=R<=128) + HC expand.
-        self.finish(gpu, r_total, streams, pre, None, comm, None, stream)
+        if async_hc {
+            self.finish_overlapped_with_defer(
+                gpu,
+                r_total,
+                streams,
+                pre,
+                None,
+                comm,
+                defer_expand,
+                stream,
+            )?;
+            if defer_expand {
+                self.shared.handoff.lock().expect("handoff").pending_expand = Some(PendingExpand {
+                    rows: r_total,
+                    streams,
+                    own: None,
+                });
+            }
+            Ok(())
+        } else {
+            self.finish(gpu, r_total, streams, pre, None, comm, None, stream)
+        }
     }
 }

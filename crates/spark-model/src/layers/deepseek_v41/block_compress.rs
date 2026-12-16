@@ -8,7 +8,7 @@ use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::block::Block;
-use super::cache_recipe::group_position;
+use super::cache_recipe::{group_position, window_slot};
 use super::hc;
 use super::index::INDEX_DIM;
 use super::moe;
@@ -140,6 +140,137 @@ impl Block {
         rows: usize,
         stream: u64,
     ) -> Result<()> {
+        self.compress_from_precomputed(gpu, state, row_base, position, rows, None, stream)
+    }
+
+    /// Batched `dsv41_attn_front_multi` across all `r_total` rows of `states`
+    /// in ONE launch (eliminating `n - 1` serial front launches per layer).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn front_multi_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        states: &mut [&mut SeqState],
+        ks: &[usize],
+        off: &[usize],
+        start_positions: &[usize],
+        r_total: usize,
+        use_l1: bool,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let (s, k, sc, w) = (
+            &self.shared.shape,
+            &self.shared.kernels,
+            &self.shared.scratch,
+            &self.weights,
+        );
+        ensure!(
+            r_total <= 128 && s.q_rank.is_multiple_of(64) && s.q_rank <= 2048,
+            "dsv41_attn_front_multi: r_total={r_total} q_rank={}",
+            s.q_rank
+        );
+        let mut slot_ptrs = Vec::with_capacity(r_total);
+        let mut row_pos = Vec::with_capacity(r_total);
+        for i in 0..states.len() {
+            let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
+            states[i].restore_window(gpu, k.cache.window_restore, stream)?;
+            self.at(pos + k_rows - 1)?;
+            for r in 0..k_rows {
+                let slot = if k_rows == 1 {
+                    states[i].window.offset(window_slot(pos) * HEAD_DIM * 2)
+                } else {
+                    sc.key.offset((row0 + r) * HEAD_DIM * 2)
+                };
+                slot_ptrs.push(slot.0);
+                row_pos.push((pos + r) as u32);
+            }
+        }
+        let mut meta = Vec::with_capacity(r_total * 12);
+        for &p in &slot_ptrs {
+            meta.extend_from_slice(&p.to_le_bytes());
+        }
+        let pos_off = meta.len();
+        for &rp in &row_pos {
+            meta.extend_from_slice(&rp.to_le_bytes());
+        }
+        let m = sc.stage_multi_meta(gpu, self.index, 0, &meta, stream)?;
+        let (q_codes, q_scales) = if use_l1 {
+            (sc.l3.act_q, sc.l3.act_sf)
+        } else {
+            (DevicePtr::NULL, DevicePtr::NULL)
+        };
+        let skip_q_bf16 = use_l1
+            && (w.indexer.is_none()
+                || (r_total < super::gemm::GEMM_ROWS
+                    && self
+                        .l1_for(r_total)
+                        .is_some_and(|l1| l1.index_wq_b.is_some())));
+        spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.front_multi)
+            .grid([r_total as u32, 1, 1])
+            .block([1024, 1, 1])
+            .arg_ptr(sc.q_low)
+            .arg_ptr(w.attn.q_norm)
+            .arg_ptr(if skip_q_bf16 {
+                DevicePtr::NULL
+            } else {
+                sc.q_low_normed
+            })
+            .arg_ptr(sc.key)
+            .arg_ptr(w.attn.kv_norm)
+            .arg_ptr(m)
+            .arg_ptr(m.offset(pos_off))
+            .arg_ptr(self.freqs)
+            .arg_u32(s.q_rank as u32)
+            .arg_u32(s.rope as u32)
+            .arg_f32(s.norm_eps)
+            .arg_ptr(q_codes)
+            .arg_ptr(q_scales)
+            .launch(stream)?;
+        Ok(m.offset(pos_off))
+    }
+
+    /// Precompute compressor `wkv` (and optional `wgate`) FP32 projections ONCE
+    /// across all `r_total` rows into `sc.shared_out` (unused during attention),
+    /// eliminating `n - 1` redundant 10.5 MB weight sweeps per compressor layer!
+    pub(super) fn precompute_compress_multi(
+        &self,
+        gpu: &dyn GpuBackend,
+        r_total: usize,
+        stream: u64,
+    ) -> Result<Option<(DevicePtr, Option<DevicePtr>)>> {
+        let Some(w) = self.weights.compressor.as_ref() else {
+            return Ok(None);
+        };
+        let (s, sc) = (&self.shared.shape, &self.shared.scratch);
+        let kv_bytes = r_total * HEAD_DIM * 4;
+        if 2 * kv_bytes > sc.rows * s.hidden * 2 {
+            return Ok(None);
+        }
+        let kv_buf = sc.shared_out;
+        self.project_f32(
+            gpu, sc.normed, w.wkv, kv_buf, r_total, HEAD_DIM, s.hidden, stream,
+        )?;
+        let gate_buf = match w.wgate {
+            Some(wg) => {
+                let buf = kv_buf.offset(kv_bytes);
+                self.project_f32(gpu, sc.normed, wg, buf, r_total, HEAD_DIM, s.hidden, stream)?;
+                Some(buf)
+            }
+            None => None,
+        };
+        Ok(Some((kv_buf, gate_buf)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compress_from_precomputed(
+        &self,
+        gpu: &dyn GpuBackend,
+        state: &mut SeqState,
+        row_base: usize,
+        position: usize,
+        rows: usize,
+        precomputed: Option<(DevicePtr, Option<DevicePtr>)>,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -166,24 +297,46 @@ impl Block {
         let open = carried + rows - groups * ratio;
         held.reserve(gpu, first + groups, stream)?;
         let held = &*held;
-        let projections = [(Some(w.wkv), held.kv_state, sc.pool_kv, held.kept_kv)]
-            .into_iter()
-            .chain([(w.wgate, held.score_state, sc.pool_score, held.kept_score)]);
-        for (weights, kept, pool, saved) in projections {
+        let projections = [
+            (
+                Some(w.wkv),
+                precomputed.map(|(kv, _)| kv),
+                held.kv_state,
+                sc.pool_kv,
+                held.kept_kv,
+            ),
+            (
+                w.wgate,
+                precomputed.and_then(|(_, g)| g),
+                held.score_state,
+                sc.pool_score,
+                held.kept_score,
+            ),
+        ];
+        for (weights, pre_buf, kept, pool, saved) in projections {
             let Some(weights) = weights else { continue };
             if carried > 0 {
                 gpu.copy_d2d_async(kept, pool, carried * token, stream)?;
             }
-            self.project_f32(
-                gpu,
-                sc.normed.offset(row_base * s.hidden * 2),
-                weights,
-                pool.offset(carried * token),
-                rows,
-                HEAD_DIM,
-                s.hidden,
-                stream,
-            )?;
+            if let Some(src) = pre_buf {
+                gpu.copy_d2d_async(
+                    src.offset(row_base * token),
+                    pool.offset(carried * token),
+                    rows * token,
+                    stream,
+                )?;
+            } else {
+                self.project_f32(
+                    gpu,
+                    sc.normed.offset(row_base * s.hidden * 2),
+                    weights,
+                    pool.offset(carried * token),
+                    rows,
+                    HEAD_DIM,
+                    s.hidden,
+                    stream,
+                )?;
+            }
             if open > 0 {
                 let from = pool.offset(groups * ratio * token);
                 gpu.copy_d2d_async(from, kept, open * token, stream)?;
@@ -275,7 +428,7 @@ impl Block {
     /// compressed keys, normed and not yet rotated, are `latents`. Their
     /// positions are in `group_positions`.
     #[allow(clippy::too_many_arguments)]
-    fn index_keys(
+    pub(super) fn index_keys(
         &self,
         gpu: &dyn GpuBackend,
         w: &IndexKeyWeights,

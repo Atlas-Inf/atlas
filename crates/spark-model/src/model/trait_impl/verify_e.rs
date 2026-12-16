@@ -100,7 +100,7 @@ impl TransformerModel {
     /// derives the same cap from the row budget).
     fn verify_batch_ks_ok(&self, ks: &[usize]) -> bool {
         if self.config.model_type == "deepseek_v41" {
-            ks.len() >= 2 && ks.iter().all(|&k| (1..=6).contains(&k)) && ks.iter().any(|&k| k >= 2)
+            ks.len() >= 2 && ks.iter().all(|&k| (1..=16).contains(&k)) && ks.iter().any(|&k| k >= 2)
         } else if self.dflash_hidden_save.is_some() {
             ks.iter()
                 .all(|&k| (2..=self.dflash_hidden_save_rows).contains(&k))
@@ -446,27 +446,30 @@ impl TransformerModel {
         // Block tables: row r = seq i's table (bt staging sized for
         // VERIFY_ROW_CAP rows, sizes.rs `bt_rows`). Ghost rows read only entry 0 (causal clamp 1)
         // — point it at the dummy KV block, matching decode_a2's pad rows.
-        // `ATLAS_QWEN4EXP_VERIFY_BT_PINNED`: built in page-locked staging
-        // instead of a fresh pageable `Vec` (`model/pinned_upload.rs`).
-        let fill = |bt_buf: &mut [i32]| {
-            for (i, seq) in seqs.iter().enumerate() {
-                for j in 0..ks[i] {
-                    let row = off[i] + j;
-                    for (bi, &block) in seq.block_table.iter().enumerate().take(mb) {
-                        bt_buf[row * mb + bi] = block as i32;
+        // DeepSeek-V4.1 manages its own `SeqState` caches and never reads paged KV
+        // block tables, so skip the multi-MB `r_up * max_blocks` H2D copy on it.
+        let is_dsv41 = self.config.model_type == "deepseek_v41";
+        if !is_dsv41 {
+            let fill = |bt_buf: &mut [i32]| {
+                for (i, seq) in seqs.iter().enumerate() {
+                    for j in 0..ks[i] {
+                        let row = off[i] + j;
+                        for (bi, &block) in seq.block_table.iter().enumerate().take(mb) {
+                            bt_buf[row * mb + bi] = block as i32;
+                        }
                     }
                 }
-            }
-            for row in r_total..r_up {
-                bt_buf[row * mb] = self.dummy_kv_block as i32;
-            }
-        };
-        self.upload_i32_image(
-            r_up * mb,
-            fill,
-            meta_base.offset(super::verify_e2::META_BT_OFF),
-            stream,
-        )?;
+                for row in r_total..r_up {
+                    bt_buf[row * mb] = self.dummy_kv_block as i32;
+                }
+            };
+            self.upload_i32_image(
+                r_up * mb,
+                fill,
+                meta_base.offset(super::verify_e2::META_BT_OFF),
+                stream,
+            )?;
+        }
 
         // No-LoRA gate in can_batch: uniform upload returns DevicePtr(0)
         // (installed-pair path) — kept for structural parity with verify_c2.
@@ -552,11 +555,14 @@ impl TransformerModel {
 
             // Host-side per-row attention args (verify_c2 pattern, R rows).
             let mut seq_lens_vec: Vec<usize> = Vec::with_capacity(r_total);
-            let mut block_tables_vec: Vec<Vec<u32>> = Vec::with_capacity(r_total);
+            let mut block_tables_vec: Vec<Vec<u32>> =
+                Vec::with_capacity(if is_dsv41 { 0 } else { r_total });
             for (i, seq) in seqs.iter().enumerate() {
                 for j in 0..ks[i] {
                     seq_lens_vec.push(seq.seq_len + j);
-                    block_tables_vec.push(seq.block_table.clone());
+                    if !is_dsv41 {
+                        block_tables_vec.push(seq.block_table.clone());
+                    }
                 }
             }
 
@@ -596,8 +602,27 @@ impl TransformerModel {
                         .unwrap_or(0),
                 );
 
+            let start_positions_dsv41: Vec<usize> = if is_dsv41 {
+                seqs.iter().map(|s| s.seq_len).collect()
+            } else {
+                Vec::new()
+            };
             let mut ssm_idx = 0usize;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if is_dsv41
+                    && self.dsv41_multi_piece_run(
+                        layer_idx,
+                        r_total,
+                        ks,
+                        &off,
+                        &start_positions_dsv41,
+                        seqs,
+                        &ctx,
+                        stream,
+                    )?
+                {
+                    continue;
+                }
                 if let Some(key) = piece_key.as_deref()
                     && self.verify_batch_piece_run(
                         layer_idx,

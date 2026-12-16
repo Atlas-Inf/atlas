@@ -205,9 +205,11 @@ pub struct Scratch {
     /// uploaded once before graph replay so graphed kernels take no position scalar.
     pub(super) step_positions: DevicePtr,
     pub(super) step_meta: DevicePtr,
-    /// Packed `[keys_a_ptrs[128], keys_b_ptrs[128], row_keys[128], positions[128]]`
-    /// (`3,072` B) for 1-launch `dsv41_attn_batch_multi_tc`.
-    pub(super) multi_attn_meta: DevicePtr,
+    /// Double-buffered page-locked per-layer metadata (`2 * 48 * 3 * 8192` B) for
+    /// zero-copy `front_multi_rows`, `unroll_windows_multi`, `attn_index_multi`,
+    /// and `dsv41_attn_batch_multi_tc` (eliminates pageable H2D stalls!).
+    pub(super) multi_meta: super::seen::Seen,
+    multi_meta_bank: std::sync::atomic::AtomicUsize,
     pub(super) max_positions: usize,
     pub(super) attended: DevicePtr,
     /// What the attention keeps of one part's heads between its launches.
@@ -303,6 +305,11 @@ impl Scratch {
         let bf16 = |values: usize| gpu.alloc(values * 2);
         let f32s = |values: usize| gpu.alloc(values * 4);
         let copies = s.hc.copies;
+        let expert_gemm = match expert_gemm_rows() {
+            from if from > 0 && rows >= from => Some(ExpertGemm::alloc(gpu, s, rows)?),
+            _ => None,
+        };
+        let has_expert_gemm = expert_gemm.is_some();
         Ok(Self {
             rows,
             word: gpu.alloc(64)?,
@@ -310,10 +317,7 @@ impl Scratch {
             shared_gate_up: bf16(rows * 2 * s.inter / PARTS)?,
             gemm: GemmScratch::alloc(gpu, rows, s.hidden.max(s.o_groups * s.o_rank))?,
             shared_out: bf16(rows * s.hidden)?,
-            expert_gemm: match expert_gemm_rows() {
-                from if from > 0 && rows >= from => Some(ExpertGemm::alloc(gpu, s, rows)?),
-                _ => None,
-            },
+            expert_gemm,
             l3: L3Scratch::alloc(gpu, s)?,
             chunk_keys: bf16((WINDOW + rows) * HEAD_DIM)?,
             x: bf16(rows * (s.hidden))?,
@@ -344,7 +348,8 @@ impl Scratch {
             },
             step_positions: f32s(128)?,
             step_meta: f32s(4)?,
-            multi_attn_meta: gpu.alloc(128 * (8 + 8 + 4 + 4))?,
+            multi_meta: super::seen::Seen::alloc(gpu, 2 * 48 * 3 * 8192)?,
+            multi_meta_bank: std::sync::atomic::AtomicUsize::new(0),
             max_positions,
             attended: bf16(rows * (s.heads / PARTS * held.count * HEAD_DIM))?,
             // For large prefill allocations (`rows >= 2048`), `dsv41_attn_batch_tc`
@@ -355,11 +360,23 @@ impl Scratch {
             ))?,
             o_low: bf16(rows * (s.o_groups * s.o_rank))?,
             gate_up: bf16((s.top_k + 1) * 2 * s.inter / PARTS)?,
-            inner_parts: bf16(rows * (s.top_k + 1) * s.inter)?,
-            slot_out: gpu
-                .alloc((rows * (s.top_k + 1) * (s.hidden / PARTS) * 2).max(
-                    rows.min(super::moe_grouped::DEVICE_ROWS) * (s.top_k + 1) * s.hidden * 4,
-                ))?,
+            // Column-split `w2` computes only held parts' hidden activations (no
+            // inter-rank `inner_parts` gather), saving 3/4 of this buffer on TP=4.
+            inner_parts: bf16(rows * (s.top_k + 1) * (s.inter / PARTS * held.count))?,
+            // When `expert_gemm` handles large batches (`rows > DEVICE_ROWS`),
+            // `slot_out` is only used by small-batch `moe_grouped` (`<= DEVICE_ROWS`).
+            slot_out: {
+                let slot_rows = if has_expert_gemm {
+                    rows.min(super::moe_grouped::DEVICE_ROWS)
+                } else {
+                    rows
+                };
+                gpu.alloc(
+                    (slot_rows * (s.top_k + 1) * (s.hidden / PARTS) * 2).max(
+                        rows.min(super::moe_grouped::DEVICE_ROWS) * (s.top_k + 1) * s.hidden * 4,
+                    ),
+                )?
+            },
             attn_out: bf16(rows * s.hidden)?,
             moe_out: bf16(rows * s.hidden)?,
             attn_partial: f32s(PARTS * rows.min(PARTIAL_ROWS) * s.hidden)?,
@@ -372,7 +389,12 @@ impl Scratch {
                 } else {
                     0
                 };
-                let bytes = (rows * ((s.top_k + 1) * s.inter).max(s.o_groups * s.o_rank) * 2)
+                let wide_part = if held.count == 1 && has_expert_gemm {
+                    s.o_groups * s.o_rank
+                } else {
+                    ((s.top_k + 1) * s.inter).max(s.o_groups * s.o_rank)
+                };
+                let bytes = (rows * wide_part * 2)
                     .max(rows.min(PARTIAL_ROWS) * PARTS * s.hidden * 4)
                     .max(rows * s.index_topk * 4)
                     .max(flags);
@@ -400,6 +422,55 @@ impl Scratch {
             max_groups,
             score_rows,
         })
+    }
+
+    /// Flip double-buffer bank at layer 0 so consecutive steps never alias metadata.
+    pub(super) fn flip_multi_meta_bank(&self) {
+        self.multi_meta_bank
+            .fetch_xor(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Fixed device pointer of slot `(bank, layer_idx % 48, sub_slot)`.
+    pub(super) fn multi_meta_ptr(
+        &self,
+        bank: usize,
+        layer_idx: usize,
+        sub_slot: usize,
+    ) -> DevicePtr {
+        let off = (((bank & 1) * 48 + (layer_idx % 48)) * 3 + sub_slot) * 8192;
+        self.multi_meta.at.offset(off)
+    }
+
+    /// Stage `bytes` into an explicit bank/slot of page-locked `multi_meta`.
+    pub(super) fn stage_multi_meta_bank(
+        &self,
+        gpu: &dyn GpuBackend,
+        bank: usize,
+        layer_idx: usize,
+        sub_slot: usize,
+        bytes: &[u8],
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let off = (((bank & 1) * 48 + (layer_idx % 48)) * 3 + sub_slot) * 8192;
+        self.multi_meta.write(gpu, off, bytes, stream)?;
+        Ok(self.multi_meta.at.offset(off))
+    }
+
+    /// Stage `bytes` into disjoint page-locked slot `(bank=1, layer_idx % 48, sub_slot)`
+    /// (`sub_slot` in `0..3`, 8 KiB each) for eager multi-seq layers (bank 0 is
+    /// reserved for pointer-independent multi-seq CUDA graphs).
+    pub(super) fn stage_multi_meta(
+        &self,
+        gpu: &dyn GpuBackend,
+        layer_idx: usize,
+        sub_slot: usize,
+        bytes: &[u8],
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let _ = self
+            .multi_meta_bank
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.stage_multi_meta_bank(gpu, 1, layer_idx, sub_slot, bytes, stream)
     }
 }
 

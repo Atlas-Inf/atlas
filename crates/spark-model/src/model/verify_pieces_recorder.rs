@@ -14,10 +14,7 @@ impl CommBackend for Recorder<'_> {
     /// execute the same collective sequence whatever each rank captured. A
     /// refusal (size, channel off) splits as usual.
     fn all_reduce_async(&self, ptr: u64, bytes: usize, stream: u64) -> Result<()> {
-        if self.capture_collectives
-            && stream == self.stream
-            && self.inner.all_reduce_capturable(ptr, bytes, stream)?
-        {
+        if self.capture_collectives && self.inner.all_reduce_capturable(ptr, bytes, stream)? {
             return Ok(());
         }
         self.on_stream(stream, CommOp::AllReduceAsync { ptr, bytes, stream })
@@ -40,10 +37,7 @@ impl CommBackend for Recorder<'_> {
         if !self.inner.supports_gather_async(bytes) {
             return Ok(false);
         }
-        if self.capture_collectives
-            && stream == self.stream
-            && self.inner.gather_async(base, stride, bytes, stream)?
-        {
+        if self.capture_collectives && self.inner.gather_async(base, stride, bytes, stream)? {
             return Ok(true);
         }
         let op = CommOp::GatherAsync {

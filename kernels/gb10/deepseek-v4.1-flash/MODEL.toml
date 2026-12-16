@@ -68,8 +68,21 @@ top_k = 20
 presence_penalty = 0.0
 
 [behavior]
-enable_loop_watchdog = true
+spec_think = true
 thinking_default = false
+thinking_in_tools = true
+# DeepSeek-V4.1-Flash encodes reasoning_effort natively as a 1-100 budget in its
+# prompt; keep server-side thinking budget unbounded unless explicitly requested
+# by the client, and disable loop watchdogs that truncate structured JSON runs.
+max_thinking_budget = 0
+cap_thinking_at_max_tokens = false
+confidence_early_stop = false
+enable_think_loop_watchdog = false
+enable_loop_watchdog = false
+enable_stream_loop_guards = false
+min_reasoning_floor_tokens = 0
+disable_cwd_hint_injection = true
+tool_call_parser = "deepseek_v41"
 # The window KV is FP8 in the reference, as V4's is.
 default_kv_dtype = "fp8"
 fp8_kv_calibration_tokens = 256

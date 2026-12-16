@@ -66,6 +66,7 @@ impl Seen {
                     (host + offset) as *mut u8,
                     bytes.len(),
                 );
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 Ok(())
             },
             None => gpu.copy_h2d_async(bytes, self.at.offset(offset), stream),

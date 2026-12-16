@@ -128,7 +128,7 @@ fn wave_b3_groups_q_and_bf16_l1_parity() -> Result<()> {
             .arg_u32(n_h as u32)
             .launch(stream)?;
         KernelLaunch::new(gpu, k.fp8_gemv_bf16_l1)
-            .grid([(n_h / 8) as u32, 1, 1])
+            .grid([(n_h.div_ceil(16)) as u32, 1, 1])
             .block([128, 1, 1])
             .arg_ptr(xh_d)
             .arg_ptr(wh_l1.data)
@@ -366,18 +366,28 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
     )?;
     let wt_d = upload(gpu, &le_bytes(&[0.5f32; 12], f32::to_le_bytes))?;
     let out_d = gpu.alloc(6 * hidden * 4)?;
-    let slab = ExpertSlab {
+    let slab_raw = ExpertSlab {
         base: slab_l3,
         data: data_b,
         scales: scales_b,
         l3: true,
+        scale_code: DevicePtr::NULL,
+        code_mat_stride: 0,
     };
+    let (sc_ptr, sc_mat_stride) = build_scale_code(gpu, &k, &slab_raw, experts, stream)?;
+    gpu.synchronize(stream)?;
+    let slab_sc = ExpertSlab {
+        scale_code: sc_ptr,
+        code_mat_stride: sc_mat_stride,
+        ..slab_raw
+    };
+    let out_sc = gpu.alloc(6 * hidden * 4)?;
     for &m in &[1usize, 6] {
         moe_decode_mx(
             gpu,
             &k,
             &sc,
-            &slab,
+            &slab_raw,
             [sw1, sw3, sw2],
             ch_d,
             wt_d,
@@ -387,9 +397,29 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
             true,
             stream,
         )?;
+        moe_decode_mx(
+            gpu,
+            &k,
+            &sc,
+            &slab_sc,
+            [sw1, sw3, sw2],
+            ch_d,
+            wt_d,
+            out_sc,
+            m,
+            &shape,
+            true,
+            stream,
+        )?;
         gpu.synchronize(stream)?;
         let mut out_b = vec![0u8; m * hidden * 4];
+        let mut out_sc_b = vec![0u8; m * hidden * 4];
         gpu.copy_d2h(out_d, &mut out_b)?;
+        gpu.copy_d2h(out_sc, &mut out_sc_b)?;
+        assert_eq!(
+            out_b, out_sc_b,
+            "1-bit scale_code MoE output must be bit-identical to raw scales at M={m}"
+        );
         let mut nz = 0usize;
         for c in out_b.chunks_exact(4) {
             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
@@ -403,8 +433,10 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
             "MoE down output unexpectedly zero at M={m}"
         );
     }
+    gpu.free(out_sc)?;
+    gpu.free(sc_ptr)?;
     eprintln!(
-        "[Wave B3 dsv41_moe_down_mx inter_part=576 n_kp=9] M=1 & M=6 verified finite & non-zero!"
+        "[Wave B3 dsv41_moe_down_mx inter_part=576 n_kp=9] M=1 & M=6 verified finite, non-zero & bit-exact scale_code parity!"
     );
     Ok(())
 }

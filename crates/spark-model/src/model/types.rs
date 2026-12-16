@@ -441,6 +441,9 @@ pub struct TransformerModel {
     /// Piecewise-captured pure-GPU layer runs of DeepSeek-V4.1 decode/verify;
     /// see `model::dsv41_pieces`.
     pub(super) dsv41_pieces: super::verify_pieces::Pieces<super::dsv41_pieces::Dsv41PieceKey>,
+    /// Pointer-independent multi-seq piecewise graphs for DeepSeek-V4.1 (`C>=2`).
+    pub(super) dsv41_multi_pieces:
+        super::verify_pieces::Pieces<super::dsv41_pieces::Dsv41MultiPieceKey>,
     /// Staging of the qwen4_exp TP2 vocabulary-split LM head
     /// (`ATLAS_QWEN4EXP_LMHEAD_SPLIT=1`); see `model::qwen4exp_lmhead_split`.
     pub(super) lmhead_split: Option<super::qwen4exp_lmhead_split::HeadSplit>,

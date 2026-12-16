@@ -14,6 +14,7 @@ use super::cache_recipe::WINDOW;
 use super::draft_seq::{DraftSeq, tap};
 use super::index::INDEX_DIM;
 use super::ops::HEAD_DIM;
+use super::owned::Owned;
 use super::shape::MAX_RATIO;
 use crate::layer::LayerState;
 
@@ -21,7 +22,13 @@ use crate::layer::LayerState;
 /// ([`SeqState::roll_back`]): a verify of that many tokens less one draft.
 pub const KEPT_ROWS: usize = 128;
 
-static NEXT_SEQ_ID: AtomicU64 = AtomicU64::new(1);
+static FREED_STATE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever a `SeqState` actually frees GPU buffers
+/// (rather than being recycled into `Layer::state_pool`).
+pub(crate) fn freed_state_generation() -> u64 {
+    FREED_STATE_GEN.load(Ordering::Acquire)
+}
 
 /// A source layer's compressed keys for one sequence, their index keys, and
 /// the group its compressor is filling.
@@ -75,8 +82,6 @@ impl CompressedKeys {
 
 /// One sequence's attention cache on one layer.
 pub struct SeqState {
-    /// Monotonic identifier unique to this allocation (CUDA graph key + eviction).
-    pub(super) seq_id: u64,
     /// `[128, 512]` BF16 ring: slot `position % 128` holds that position's key.
     pub window: DevicePtr,
     pub compressed: Option<CompressedKeys>,
@@ -128,7 +133,6 @@ impl SeqState {
             }
         };
         Ok(Self {
-            seq_id: NEXT_SEQ_ID.fetch_add(1, Ordering::Relaxed),
             window,
             compressed,
             kept_window: gpu.alloc(KEPT_ROWS * HEAD_DIM * 2)?,
@@ -216,7 +220,50 @@ impl SeqState {
             .launch(stream)
     }
 
+    /// Empty placeholder left behind after recycling a `SeqState` into a pool.
+    pub(super) fn empty() -> Self {
+        Self {
+            window: DevicePtr::NULL,
+            compressed: None,
+            kept_window: DevicePtr::NULL,
+            kept: None,
+            taken_back: None,
+            len: 0,
+            swa_floor: 0,
+            history: Vec::new(),
+            draft: None,
+        }
+    }
+
+    /// Clear per-sequence state while keeping GPU buffers and `seq_id` alive
+    /// so captured piecewise CUDA graphs and draft graphs replay without re-capture.
+    pub(super) fn reset_for_reuse(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        if self.window.is_null() {
+            return Ok(());
+        }
+        gpu.memset(self.window, 0, WINDOW * HEAD_DIM * 2)?;
+        self.kept = None;
+        self.taken_back = None;
+        self.len = 0;
+        self.swa_floor = 0;
+        self.history.clear();
+        if let Some(c) = &mut self.compressed {
+            for p in c.retired.drain(..) {
+                gpu.free(p)?;
+            }
+        }
+        if let Some(draft) = &self.draft {
+            tap().forget(draft);
+            draft.lock().expect("draft seq").reset_for_reuse(gpu)?;
+        }
+        Ok(())
+    }
+
     pub fn free(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        if self.window.is_null() {
+            return Ok(());
+        }
+        FREED_STATE_GEN.fetch_add(1, Ordering::Release);
         gpu.free(self.window)?;
         gpu.free(self.kept_window)?;
         if let Some(draft) = self.draft.take() {
@@ -274,6 +321,15 @@ impl Default for RowHandoff {
     }
 }
 
+/// Deferred `expand_parts` from a prefill layer's MoE output (`sc.moe_out`,
+/// `sc.post`, `sc.comb`), folded into the next layer's `hc_attn` `site_rows`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingExpand {
+    pub(super) rows: usize,
+    pub(super) streams: DevicePtr,
+    pub(super) own: Option<Owned>,
+}
+
 /// What source layers hand down the stack within one pass, per row.
 pub struct Handoff {
     pub(super) rows: Vec<RowHandoff>,
@@ -285,10 +341,15 @@ pub struct Handoff {
     /// compressed positions the candidate source left to choose from.
     flags: DevicePtr,
     flag_rows: usize,
+    /// First row index covered by `flags` in the current pass (`usize::MAX`
+    /// until `Candidates::Source` runs), so CED tail passes at high `row`
+    /// offsets index `flags` from 0 instead of allocating 4–8 GiB of dead rows.
+    pub(super) flag_base: usize,
     /// Whether the pass reads every row of the last layer, and how many prompt
     /// tokens follow this chunk, as rank 0 said at its first layer (`tail.rs`).
     pub(super) whole: bool,
     pub(super) after: usize,
+    pub(super) pending_expand: Option<PendingExpand>,
 }
 
 impl Default for Handoff {
@@ -299,8 +360,10 @@ impl Default for Handoff {
             table_rows: 0,
             flags: DevicePtr::NULL,
             flag_rows: 0,
+            flag_base: usize::MAX,
             whole: true,
             after: 0,
+            pending_expand: None,
         }
     }
 }
@@ -345,6 +408,11 @@ impl Handoff {
     /// Current chosen-positions table pointer (non-null once an index source ran).
     pub(super) fn table_ptr(&self) -> DevicePtr {
         self.table
+    }
+
+    /// Current candidate-block flags pointer (non-null once a candidate source ran).
+    pub(super) fn flags_ptr(&self) -> DevicePtr {
+        self.flags
     }
 
     /// The candidate blocks' flags, with room for `rows` rows of `cols`.

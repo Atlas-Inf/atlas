@@ -12,32 +12,33 @@ use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::super::cache_recipe::WINDOW;
-use super::super::draft_head::worth;
-use super::super::draft_ops;
+use super::super::draft_head::gate_choice;
 use super::super::draft_ops_batch;
 use super::super::draft_seq::{DraftSeq, Plan, tap};
 use super::super::hc;
 use super::super::l3;
 use super::super::parts::{self, PARTS};
 use super::batch_prep::BatchItem;
-use super::{Buffers, Draft, MAX_BATCH};
+use super::{BLOCK_ROOM, Buffers, Draft, MAX_BATCH, MAX_BATCH_WIDE_ROWS, MAX_SINGLE_ROWS};
 
 impl Draft {
-    /// Whether this draft head can run the batched propose path (`B = 2..=3`).
+    /// Whether this draft head can run the batched propose path (`B = 2..=16`).
     pub(in super::super) fn can_propose_batch(&self) -> bool {
         self.rows > 0
-            && self.rows * MAX_BATCH <= l3::L3_DECODE_MAX_M
-            && self.head_fp4_l3.is_some()
+            && self.rows * MAX_BATCH <= BLOCK_ROOM
+            && self.has_fast_head()
             && self.markov_head_fp8.is_some()
     }
 
     /// Run one batched DSpark pass for `B = 2..=MAX_BATCH` sequences in lockstep
-    /// across all ranks.
+    /// across all ranks (`rows` is `self.rows` or `MAX_SINGLE_ROWS`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pass_batch(
         &self,
         gpu: &dyn GpuBackend,
         comm: Option<&dyn CommBackend>,
+        rows: usize,
+        active_markov: usize,
         tokens: &[u32],
         lens: &[usize],
         seqs: &mut [&mut DraftSeq],
@@ -45,16 +46,22 @@ impl Draft {
         stream: u64,
     ) -> Result<()> {
         let batch = seqs.len();
-        let rows = self.rows;
         let total_rows = batch * rows;
         let (b, k, s) = (&self.buffers, &self.kernels, &self.shape);
         let hidden = s.hidden;
+        let embeds = if rows == MAX_BATCH_WIDE_ROWS {
+            b.embeds_batch7
+        } else {
+            b.embeds
+        };
         ensure!(
             (2..=MAX_BATCH).contains(&batch)
+                && (rows == self.rows || rows == MAX_BATCH_WIDE_ROWS)
+                && total_rows <= BLOCK_ROOM
                 && tokens.len() == batch
                 && lens.len() == batch
                 && plans.len() == batch,
-            "deepseek_v41: draft pass_batch invalid batch={batch}"
+            "deepseek_v41: draft pass_batch invalid batch={batch} rows={rows}"
         );
         let seq_refs: Vec<&DraftSeq> = seqs.iter().map(|s| &**s).collect();
         self.ingest_batch(gpu, comm, &seq_refs, plans, stream)?;
@@ -68,7 +75,7 @@ impl Draft {
             let tok = tokens[i];
             tok_bytes.extend_from_slice(&tok.to_le_bytes());
             let from = self.embed.offset(tok as usize * hidden * 2);
-            let dst = b.embeds.offset(i * rows * hidden * 2);
+            let dst = embeds.offset(i * rows * hidden * 2);
             gpu.copy_d2d_async(from, dst, hidden * 2, stream)?;
             for r in 0..rows {
                 let p = (lens[i] + r) as u32;
@@ -100,9 +107,15 @@ impl Draft {
         )?;
 
         // 3 DSpark stages, reading every weight ONCE across all `B` sequences.
+        self.stages[0].shared.scratch.flip_multi_meta_bank();
         hc::start(
-            gpu, &k.hc, &s.hc, b.embeds, b.streams, b.pre, total_rows, stream,
+            gpu, &k.hc, &s.hc, embeds, b.streams, b.pre, total_rows, stream,
         )?;
+        let can_fuse = self
+            .stages
+            .iter()
+            .all(|st| st.can_async_hc(total_rows, None));
+        let last_stage = self.stages.len().saturating_sub(1);
         let mut stage_wins = Vec::with_capacity(batch);
         for (stage_idx, stage) in self.stages.iter().enumerate() {
             stage_wins.clear();
@@ -116,6 +129,8 @@ impl Draft {
                 &pos_host,
                 b.streams,
                 b.pre,
+                can_fuse && stage_idx > 0,
+                can_fuse && stage_idx < last_stage,
                 comm,
                 stream,
             )?;
@@ -135,18 +150,15 @@ impl Draft {
         )?;
         self.norm(gpu, b.x, self.norm, b.normed, total_rows, stream)?;
 
-        // MXFP4 L3 head: reads the 84 MB head ONCE for all `B * rows <= 15` rows!
+        // Fast L3/L1 head + exact batched full-vocab FP8 Markov chain across all `B` sequences.
         let (m, part_n, bytes) = (&self.markov, self.markov.share(), self.markov.bytes());
-        let hl3 = self
-            .head_fp4_l3
-            .context("batched draft requires head_fp4_l3")?;
-        let m_fp8 = self
-            .markov_head_fp8
-            .context("batched draft requires markov_head_fp8")?;
         let logits = |part: usize| {
             b.logits
                 .offset((part - self.held.first) * total_rows * part_n * 4)
         };
+        let m_fp8 = self
+            .markov_head_fp8
+            .context("batched draft requires markov_head_fp8")?;
         let sc = &self.stages[0].shared.scratch.l3;
         l3::act_quant_mx(
             gpu,
@@ -158,28 +170,11 @@ impl Draft {
             hidden,
             stream,
         )?;
-        for part in self.held.range() {
-            let at = (part - self.held.first) * part_n * hidden;
-            draft_ops::fp4_gemv_mx(
-                gpu,
-                &self.own,
-                sc.act_q,
-                sc.act_sf,
-                hl3.data.offset(at / 2),
-                hl3.scales.offset(at / 32),
-                logits(part),
-                total_rows,
-                part_n,
-                hidden,
-                part_n,
-                stream,
-            )?;
-        }
-
-        // Batched 5-round Markov chain: 5 gathers of `B * 8` B instead of `5 * B`.
+        self.project_head_l3(gpu, total_rows, logits, stream)?;
         let winner_row = |row: usize| b.winners.offset(row * PARTS * batch * 8);
         let none = DevicePtr::NULL;
-        for row in 0..rows {
+        let m_rounds = active_markov.clamp(1, rows);
+        for row in 0..m_rounds {
             let (before, chosen, tok_ptr) = match row {
                 0 => (none, none, b.batch_tokens),
                 _ => (winner_row(row - 1), b.drafts, none),
@@ -229,10 +224,11 @@ impl Draft {
         draft_ops_batch::markov_close_batch(
             gpu,
             &self.own,
-            winner_row(rows - 1),
+            winner_row(m_rounds - 1),
             b.drafts,
             batch,
             rows,
+            m_rounds - 1,
             stream,
         )?;
         if let Some(conf_w) = self.conf_w {
@@ -247,6 +243,7 @@ impl Draft {
                 b.batch_tokens,
                 batch,
                 rows,
+                m_rounds,
                 hidden,
                 m.rank,
                 m.vocab,
@@ -260,10 +257,14 @@ impl Draft {
         &self,
         gpu: &dyn GpuBackend,
         batch: usize,
+        rows: usize,
         stream: u64,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        let (max_draft_b, _) = Buffers::read_layout(MAX_BATCH * self.rows);
-        let take_b = batch * self.rows * 4;
+        let max_rows = (MAX_BATCH * self.rows)
+            .max(MAX_BATCH * MAX_BATCH_WIDE_ROWS)
+            .max(MAX_SINGLE_ROWS);
+        let (max_draft_b, _) = Buffers::read_layout(max_rows);
+        let take_b = batch * rows * 4;
         let read = self.buffers.read.read(gpu, stream)?;
         let drafts = read[..take_b]
             .chunks_exact(4)
@@ -283,7 +284,6 @@ impl Draft {
         last_tokens: &[u32],
         positions: &[usize],
         num_drafts: usize,
-        floor_val: f32,
         gpu: &dyn GpuBackend,
         comm: Option<&dyn CommBackend>,
         stream: u64,
@@ -329,7 +329,15 @@ impl Draft {
             None
         };
 
-        let said = prepared.as_ref().map(|(m, _, _)| m.as_slice());
+        let batch_rows = if num_drafts >= MAX_BATCH_WIDE_ROWS && batch <= 4 {
+            MAX_BATCH_WIDE_ROWS
+        } else {
+            self.rows
+        };
+        let active_markov = num_drafts.clamp(1, batch_rows);
+        let said = prepared
+            .as_ref()
+            .map(|(m, _, _)| (batch_rows, active_markov, m.as_slice()));
         self.agree_batch(gpu, comm, Some(said), stream)?;
         let Some((_, seq_arcs, plans)) = prepared else {
             return Ok(None);
@@ -340,25 +348,47 @@ impl Draft {
                 .map(|a| a.lock().expect("draft sequence"))
                 .collect();
             let mut refs: Vec<&mut DraftSeq> = guards.iter_mut().map(|g| &mut **g).collect();
-            self.pass_batch(gpu, comm, last_tokens, positions, &mut refs, &plans, stream)?;
+            self.pass_batch(
+                gpu,
+                comm,
+                batch_rows,
+                active_markov,
+                last_tokens,
+                positions,
+                &mut refs,
+                &plans,
+                stream,
+            )?;
         }
-        let (all_drafts, all_conf) = self.read_batch(gpu, batch, stream)?;
-        let most = num_drafts.min(self.rows);
+        let (all_drafts, all_conf) = self.read_batch(gpu, batch, batch_rows, stream)?;
+        let most = active_markov;
         let mut results = Vec::with_capacity(batch);
         let mut confs_out = Vec::with_capacity(batch);
         for i in 0..batch {
-            let base = i * self.rows;
-            let mut d: Vec<u32> = all_drafts[base..base + self.rows]
+            let base = i * batch_rows;
+            let mut d: Vec<u32> = all_drafts[base..base + active_markov]
                 .iter()
                 .copied()
                 .take_while(|&t| self.holds(t))
                 .collect();
-            let mut c: Vec<f32> = all_conf[base..base + d.len()].to_vec();
-            let keep = worth(&c, floor_val, most);
+            let c: Vec<f32> = all_conf[base..base + d.len()].to_vec();
+            let keep = gate_choice(&c, most, batch);
             d.truncate(keep);
-            c.truncate(keep);
+            // Convert DSpark confidence logits into log-probabilities (<= 0.0)
+            // so `mtp_dcut` ranks true survival log-probs and positive logits
+            // never collide with `COPY_CONF = 1.0` / `COPY_REPLY_CONF = 2.0`.
+            let lp: Vec<f32> = c[..keep]
+                .iter()
+                .map(|&z| {
+                    if z >= 0.0 {
+                        -(-z).exp().ln_1p()
+                    } else {
+                        z - z.exp().ln_1p()
+                    }
+                })
+                .collect();
             results.push(d);
-            confs_out.push(c);
+            confs_out.push(lp);
         }
         if let Some(oc) = out_conf {
             *oc = confs_out;
@@ -373,7 +403,9 @@ impl Draft {
         comm: &dyn CommBackend,
         stream: u64,
     ) -> Result<()> {
-        let Some(items) = self.agree_batch(gpu, Some(comm), None, stream)? else {
+        let Some((batch_rows, active_markov, items)) =
+            self.agree_batch(gpu, Some(comm), None, stream)?
+        else {
             return Ok(());
         };
         let mut seq_arcs = Vec::with_capacity(items.len());
@@ -399,6 +431,16 @@ impl Draft {
             plans.push(plan);
         }
         let mut refs: Vec<&mut DraftSeq> = guards.iter_mut().map(|g| &mut **g).collect();
-        self.pass_batch(gpu, Some(comm), &tokens, &lens, &mut refs, &plans, stream)
+        self.pass_batch(
+            gpu,
+            Some(comm),
+            batch_rows,
+            active_markov,
+            &tokens,
+            &lens,
+            &mut refs,
+            &plans,
+            stream,
+        )
     }
 }

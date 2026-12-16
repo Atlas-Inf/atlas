@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Four-GPU GB10 auto-profile for DeepSeek-V4.1-Flash (`deepseek_v41`).
+//!
+//! Applied from `main` strictly BEFORE the Tokio runtime is built, while the
+//! process is still single-threaded, so `set_var` cannot race a concurrent
+//! `getenv`. Every entry is installed via `set_if_unset`: an explicit user
+//! `ATLAS_*` (including `=0`) always wins. Opt out entirely with
+//! `ATLAS_DSV41_NO_DEFAULTS=1`.
+
+use crate::cli::{Cli, Command, ServeArgs};
+use crate::main_modules::serve_phases::{load_model_config, resolve_model_dir};
+
+type Lever = (&'static str, &'static str);
+
+const COMMON: &[Lever] = &[
+    ("ATLAS_DSV41_PDL", "1"),
+    ("ATLAS_GLM_CMD_RDMA", "1"),
+    ("ATLAS_PLE_FAULT_POOL", "1"),
+    ("ATLAS_EP_PROTOCOL", "v2"),
+    ("ATLAS_MARCONI_EXACT", "1"),
+    ("ATLAS_EXACT_DIRECT", "1"),
+    ("ATLAS_MARCONI_PREFILL_ONLY", "1"),
+    ("ATLAS_DECODE_SHARE_MAX_CHUNK", "8192"),
+    ("ATLAS_DECODE_TIME_SHARE", "0.03"),
+    ("ATLAS_PREFILL_BURST", "1"),
+    ("ATLAS_PREFILL_CODISPATCH", "1"),
+    ("ATLAS_PREFILL_CODISPATCH_SETTLE_MS", "3"),
+    ("ATLAS_PREFILL_CODISPATCH_WINDOW_MS", "20"),
+];
+
+const SPECULATIVE: &[Lever] = &[
+    ("ATLAS_DSV41_DRAFT", "1"),
+    ("ATLAS_DFLASH_TREE", "16"),
+    ("ATLAS_MTP_MAX_SEQS", "16"),
+    ("ATLAS_MTP_DFLASH_CTX_SCOPED", "1"),
+    ("ATLAS_MTP_GATE_FORCE", "1"),
+    ("ATLAS_MTP_DCUT_RATIO", "0.75"),
+    ("ATLAS_DSV41_COPY_MATCH", "6"),
+    ("ATLAS_DSV41_COPY_REPLY_MATCH", "8"),
+];
+
+fn ladder_for(num_drafts: usize) -> String {
+    let d = num_drafts.max(1);
+    format!(
+        "1:{d},2:{},4:{},8:{},16:{}",
+        d.min(5),
+        d.min(5),
+        d.min(5),
+        d.min(2)
+    )
+}
+
+fn is_dsv41(args: &ServeArgs) -> bool {
+    let name_hint = args
+        .model
+        .clone()
+        .or_else(|| {
+            args.model_from_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if let Ok(dir) = resolve_model_dir(args)
+        && let Ok((config, _)) = load_model_config(&dir)
+    {
+        return config.model_type == "deepseek_v41";
+    }
+    args.kernel_target.as_deref() == Some("deepseek-v4.1-flash")
+        || name_hint.to_lowercase().contains("deepseek-v4.1-flash")
+}
+
+fn apply(
+    vars: &[(&str, String)],
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    mut set: impl FnMut(&str, &str),
+) -> (usize, usize) {
+    let mut set_n = 0;
+    let mut kept_n = 0;
+    for (k, v) in vars {
+        if get(k).is_none() {
+            set(k, v);
+            set_n += 1;
+        } else {
+            kept_n += 1;
+        }
+    }
+    (set_n, kept_n)
+}
+
+fn build_vars(speculative: bool, num_drafts: usize) -> Vec<(&'static str, String)> {
+    let mut vars: Vec<(&'static str, String)> =
+        COMMON.iter().map(|&(k, v)| (k, v.to_string())).collect();
+    if speculative {
+        vars.extend(SPECULATIVE.iter().map(|&(k, v)| (k, v.to_string())));
+        vars.push(("ATLAS_MTP_K_LADDER", ladder_for(num_drafts)));
+    }
+    vars
+}
+
+/// Apply GB10 defaults for DeepSeek-V4.1-Flash when serving on GB10 CUDA.
+pub(crate) fn maybe_apply(cli: &Cli) -> Option<String> {
+    if !atlas_kernels::TARGETS_RESOLVED
+        .split(',')
+        .any(|t| t.starts_with("gb10/"))
+    {
+        return None;
+    }
+    let Command::Serve(args) = &cli.command else {
+        return None;
+    };
+    if args.check_kernels || std::env::var_os("ATLAS_DSV41_NO_DEFAULTS").is_some() {
+        return None;
+    }
+    if !is_dsv41(args) {
+        return None;
+    }
+    let num_drafts = args.num_drafts.unwrap_or(7);
+    let vars = build_vars(args.speculative, num_drafts);
+    let (set_n, kept_n) = apply(
+        &vars,
+        |k| std::env::var_os(k),
+        // SAFETY: called from `main` before the Tokio runtime exists.
+        |k, v| unsafe { std::env::set_var(k, v) },
+    );
+    Some(format!(
+        "DeepSeek-V4.1-Flash GB10 defaults applied (speculative={}, drafts={num_drafts}, {set_n} defaults set, {kept_n} user overrides preserved)",
+        args.speculative
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn speculative_defaults_include_tree_and_ladder() {
+        let vars = build_vars(true, 7);
+        let map: HashMap<_, _> = vars.into_iter().collect();
+        assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
+        assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:7,2:5,4:5,8:5,16:2");
+        assert_eq!(map["ATLAS_MTP_DCUT_RATIO"], "0.75");
+        assert_eq!(map["ATLAS_DECODE_SHARE_MAX_CHUNK"], "8192");
+        assert_eq!(map["ATLAS_PREFILL_CODISPATCH"], "1");
+    }
+
+    #[test]
+    fn plain_defaults_omit_speculative_levers() {
+        let vars = build_vars(false, 7);
+        let map: HashMap<_, _> = vars.into_iter().collect();
+        assert!(!map.contains_key("ATLAS_DFLASH_TREE"));
+        assert!(!map.contains_key("ATLAS_MTP_K_LADDER"));
+        assert_eq!(map["ATLAS_DSV41_PDL"], "1");
+    }
+
+    #[test]
+    fn apply_preserves_user_overrides() {
+        let env = std::cell::RefCell::new(HashMap::from([(
+            "ATLAS_DFLASH_TREE".to_string(),
+            "0".to_string(),
+        )]));
+        let vars = build_vars(true, 5);
+        let (set_n, kept_n) = apply(
+            &vars,
+            |k| env.borrow().get(k).map(|v| v.clone().into()),
+            |k, v| {
+                env.borrow_mut().insert(k.into(), v.into());
+            },
+        );
+        let env = env.into_inner();
+        assert_eq!(set_n + kept_n, vars.len());
+        assert_eq!(kept_n, 1);
+        assert_eq!(env["ATLAS_DFLASH_TREE"], "0");
+        assert_eq!(env["ATLAS_MTP_K_LADDER"], "1:5,2:5,4:5,8:5,16:2");
+    }
+}

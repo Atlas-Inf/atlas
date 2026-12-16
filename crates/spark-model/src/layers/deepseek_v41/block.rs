@@ -15,11 +15,11 @@ use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::gemm::{GEMM_ROWS, GemmWeights};
-use super::hc::{self, HcSite, SiteOut, SublayerParts};
+use super::hc::SublayerParts;
 use super::owned::Owned;
-use super::parts::{Held, PARTS};
-use super::profile;
+use super::parts::Held;
 pub use super::shape::{BlockKernels, Scratch, Shape};
+use super::state::PendingExpand;
 pub use super::state::{CompressedKeys, Handoff, SeqState};
 use super::weights::BlockWeights;
 use crate::layers::ops::rms_norm;
@@ -65,6 +65,8 @@ pub struct Block {
     /// block attends a row at a time in the reference's order.
     pub tensor_cores: bool,
     pub shared: Shared,
+    /// Next layer's L1 `(wq_a, wkv, wq_b)` weight ranges for side-stream L2PF.
+    pub(super) next_l2pf: [(DevicePtr, usize); 4],
 }
 
 impl Block {
@@ -111,105 +113,17 @@ impl Block {
             let (m, n, k) = (rows as u32, n as u32, k as u32);
             return crate::layers::ops::bf16_gemm_f32out(x, w.0, out, m, n, k, stream);
         }
-        let kernel = self.shared.kernels.side.gemv_f32;
-        super::side::gemv_f32_rows(gpu, kernel, x, w, out, rows, n, k, stream)
-    }
-
-    /// One Hyper-Connection site of `rows` tokens (`hc::site`): the sublayer
-    /// `before` into the stream, then the input of the next, collapsed with
-    /// `pre_in`, in `scratch.normed` and `scratch.quantized`. With `own`,
-    /// of the rows this rank keeps the stream of, and no others: every
-    /// buffer is a row a token, so those rows are where they would be.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn site(
-        &self,
-        gpu: &dyn GpuBackend,
-        weights: &HcSite,
-        before: Option<SublayerParts>,
-        rows: usize,
-        streams: DevicePtr,
-        pre_in: DevicePtr,
-        pre_out: DevicePtr,
-        norm_weight: DevicePtr,
-        own: Option<Owned>,
-        stream: u64,
-    ) -> Result<()> {
-        let (s, k, sc) = (
-            &self.shared.shape,
-            &self.shared.kernels,
-            &self.shared.scratch,
-        );
-        let (at, rows) = own.map_or((0, rows), |own| (own.first, own.count));
-        if rows == 0 {
-            return Ok(());
-        }
-        let (row, mix) = (at * s.hidden * 2, at * s.hc.copies * 4);
-        let (streams, pre_in, pre_out) = (
-            streams.offset(row * s.hc.copies),
-            pre_in.offset(mix),
-            pre_out.offset(mix),
-        );
-        let (post, comb) = (sc.post.offset(mix), sc.comb.offset(mix * s.hc.copies));
-        // A part of the sublayer before is a run of rows: a later row is
-        // the same number of values on in each.
-        let before = before.map(|b| SublayerParts {
-            parts: b.parts.offset(row / PARTS),
-            rows: b.rows,
-        });
-        let out = SiteOut {
-            collapsed: sc.x.offset(row),
-            normed: sc.normed.offset(row),
-            quantized: sc.quantized.offset(row),
-            partials: sc.hc_partials,
-        };
-        // A batch's mix is a GEMM against the site's weights in three BF16
-        // shares.
-        let split = self
-            .gemm
-            .as_ref()
-            .filter(|_| rows >= GEMM_ROWS)
-            .map(|g| g.hc[usize::from(before.is_some())]);
-        profile::stage(gpu, stream, "site", || match split {
-            Some(split) => hc::site_rows(
-                gpu,
-                &k.hc,
-                &s.hc,
-                weights,
-                split,
-                before,
-                streams,
-                pre_in,
-                pre_out,
-                post,
-                comb,
-                norm_weight,
-                out,
-                sc.hc_sums,
-                rows,
-                stream,
-            ),
-            None => {
-                let mx_out = (own.is_none() && self.l1_for(rows).is_some())
-                    .then_some((sc.l3.act_q, sc.l3.act_sf));
-                hc::site_mx(
-                    gpu,
-                    &k.hc,
-                    &s.hc,
-                    weights,
-                    before,
-                    streams,
-                    pre_in,
-                    pre_out,
-                    post,
-                    comb,
-                    norm_weight,
-                    out,
-                    mx_out,
-                    rows,
-                    stream,
-                )
-            }
-        })
+        super::side::gemv_f32_dispatch(
+            gpu,
+            &self.shared.kernels.side,
+            x,
+            w,
+            out,
+            rows,
+            n,
+            k,
+            stream,
+        )
     }
 
     /// The attention's output for a batch of `rows`, as the parts
@@ -247,10 +161,36 @@ impl Block {
             self.index,
             sc.rows
         );
-        self.site(
+        let pending = self
+            .shared
+            .handoff
+            .lock()
+            .expect("handoff")
+            .pending_expand
+            .take();
+        let kept = own.map_or(rows, |o| o.count);
+        let before = match pending {
+            Some(p)
+                if p.rows == rows
+                    && p.streams == streams
+                    && p.own == own
+                    && self.gemm.is_some()
+                    && kept >= GEMM_ROWS =>
+            {
+                Some(self.moe_parts(rows))
+            }
+            Some(p) => {
+                self.run_expand_parts(gpu, p.rows, p.streams, p.own, stream)?;
+                None
+            }
+            None => None,
+        };
+        let fused_mx = self.site_for(
             gpu,
             &w.hc_attn,
-            None,
+            false,
+            true,
+            before,
             rows,
             streams,
             pre,
@@ -268,15 +208,13 @@ impl Block {
             comm,
             own,
             skip_compress,
-            own.is_none() && self.l1_for(rows).is_some(),
+            fused_mx || (own.is_none() && self.l1_for(rows).is_some()),
+            None,
             stream,
         )
     }
 
-    /// The rest of the block: the attention's output into the stream, the
-    /// FFN, collapsed with the attention site's pre, and its output into the
-    /// stream. `pre` is left holding the FFN site's. `comm` reaches the
-    /// other ranks when the routed experts are split over them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &self,
         gpu: &dyn GpuBackend,
@@ -288,15 +226,28 @@ impl Block {
         own: Option<Owned>,
         stream: u64,
     ) -> Result<()> {
-        let (s, k, sc, w) = (
-            &self.shared.shape,
-            &self.shared.kernels,
-            &self.shared.scratch,
-            &self.weights,
-        );
-        self.site(
+        self.finish_with_defer(gpu, rows, streams, pre, token_ids, comm, own, false, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_with_defer(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        token_ids: Option<DevicePtr>,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        defer_expand: bool,
+        stream: u64,
+    ) -> Result<()> {
+        let (sc, w) = (&self.shared.scratch, &self.weights);
+        let fused_mx = self.site_for(
             gpu,
             &w.hc_ffn,
+            true,
+            true,
             Some(self.attention_parts(rows)),
             rows,
             streams,
@@ -312,32 +263,16 @@ impl Block {
             token_ids,
             comm,
             own,
-            own.is_none() && self.l1_for(rows).is_some(),
+            fused_mx || (own.is_none() && self.l1_for(rows).is_some()),
             stream,
         )?;
-        // The MoE's output into the stream: of the rows kept here.
-        let (at, kept) = own.map_or((0, rows), |own| (own.first, own.count));
-        if kept == 0 {
+        let kept = own.map_or(rows, |own| own.count);
+        if defer_expand && self.gemm.is_some() && kept >= GEMM_ROWS {
+            self.shared.handoff.lock().expect("handoff").pending_expand =
+                Some(PendingExpand { rows, streams, own });
             return Ok(());
         }
-        let (row, mix) = (at * s.hidden * 2, at * s.hc.copies * 4);
-        let parts = self.moe_parts(rows);
-        profile::stage(gpu, stream, "expand", || {
-            hc::expand_parts(
-                gpu,
-                k.hc.expand_parts,
-                &s.hc,
-                SublayerParts {
-                    parts: parts.parts.offset(row / PARTS),
-                    rows: parts.rows,
-                },
-                streams.offset(row * s.hc.copies),
-                sc.post.offset(mix),
-                sc.comb.offset(mix * s.hc.copies),
-                kept,
-                stream,
-            )
-        })
+        self.run_expand_parts(gpu, rows, streams, own, stream)
     }
 
     /// Run the block on `rows` consecutive tokens of a sequence, from
@@ -363,7 +298,8 @@ impl Block {
         stream: u64,
     ) -> Result<()> {
         self.forward_rows_with(
-            gpu, row, rows, streams, pre, state, position, token_ids, comm, own, false, stream,
+            gpu, row, rows, streams, pre, state, position, token_ids, comm, own, false, false,
+            stream,
         )
     }
 
@@ -381,8 +317,35 @@ impl Block {
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
         skip_compress: bool,
+        defer_expand: bool,
         stream: u64,
     ) -> Result<()> {
+        if self.can_async_hc(rows, own) {
+            self.flush_pending_expand(gpu, stream)?;
+            self.site_prep_mx(
+                gpu,
+                None,
+                rows,
+                streams,
+                pre,
+                self.weights.attn.norm,
+                stream,
+            )?;
+            self.attention_mx(
+                gpu,
+                row,
+                rows,
+                state,
+                position,
+                comm,
+                own,
+                skip_compress,
+                true,
+                Some(streams),
+                stream,
+            )?;
+            return self.finish_overlapped(gpu, rows, streams, pre, token_ids, comm, stream);
+        }
         self.attend(
             gpu,
             row,
@@ -396,7 +359,17 @@ impl Block {
             skip_compress,
             stream,
         )?;
-        self.finish(gpu, rows, streams, pre, token_ids, comm, own, stream)
+        self.finish_with_defer(
+            gpu,
+            rows,
+            streams,
+            pre,
+            token_ids,
+            comm,
+            own,
+            defer_expand,
+            stream,
+        )
     }
 }
 

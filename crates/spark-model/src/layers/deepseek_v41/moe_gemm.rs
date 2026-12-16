@@ -168,14 +168,15 @@ pub struct ExpertGemm {
     multiply: KernelHandle,
     multiply_l3: KernelHandle,
     pairs_sum: KernelHandle,
+    pub(super) pairs_sum_rs_fused: KernelHandle,
     /// The batch's input as E4M3 codes, `[rows, hidden]`; and its scales
     /// `[rows, hidden / 32]` on the way in.
     codes: DevicePtr,
     sf: DevicePtr,
-    tiles: DevicePtr,
-    pair_of: DevicePtr,
+    pub(super) tiles: DevicePtr,
+    pub(super) pair_of: DevicePtr,
     /// `[pairs, hidden / PARTS]` BF16 stripe output in pair order.
-    pair_out: DevicePtr,
+    pub(super) pair_out: DevicePtr,
     /// The fewest rows of a batch this takes.
     pub from: usize,
     /// Kept for span tests (`moe_spans.rs`).
@@ -199,17 +200,19 @@ impl ExpertGemm {
         );
         // An expert's run ends in at most one tile that is not full.
         let max_tiles = s.experts + pairs / TILE;
+        let pair_out = gpu.alloc(pairs * part_n * 2)?;
         Ok(Self {
             quant: gpu.kernel("dsv41_mx", "dsv41_mx_quant")?,
             multiply: gpu.kernel("dsv41_mxg", "dsv41_mxg")?,
             multiply_l3: gpu.kernel("dsv41_l3", "dsv41_mxg_l3")?,
             pairs_sum: gpu.kernel("dsv41_mx", "dsv41_pairs_sum")?,
+            pairs_sum_rs_fused: gpu.kernel("dsv41_mx", "dsv41_pairs_sum_rs_fused")?,
             // Rows gathered a part each fill whole parts.
             codes: gpu.alloc(rows.next_multiple_of(PARTS) * s.hidden)?,
             sf: gpu.alloc(pairs * s.inter / 32)?,
             tiles: gpu.alloc(max_tiles * 3 * 4)?,
             pair_of: gpu.alloc(pairs * 4)?,
-            pair_out: gpu.alloc(pairs * part_n * 2)?,
+            pair_out,
             from: expert_gemm_rows(),
             first_span: spans::first_span(),
             pairs,

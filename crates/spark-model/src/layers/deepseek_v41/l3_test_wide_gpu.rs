@@ -2,8 +2,7 @@
 
 //! GB10 GPU parity & microbenchmark tests for:
 //! 1. Wide SM121 L3 MoE (`17 <= M <= 128`): `moe_wide_mx` vs `dsv41_mxg_l3` + `pairs_sum`.
-//! 2. L2-resident prefill down-proj (`rows=16384`): `mxg_l3_acc` vs `mxg_l3 + pairs_sum`.
-//! 3. 1-launch batched multi-seq attention (`C=16, R=96`): `attn_batch_multi` vs serial.
+//! 2. 1-launch batched multi-seq attention (`C=16, R=96`): `attn_batch_multi` vs serial.
 
 use std::time::Instant;
 
@@ -136,6 +135,8 @@ fn alloc_l3_slab(
         data: rm_data,
         scales: rm_scales,
         l3: true,
+        scale_code: DevicePtr::NULL,
+        code_mat_stride: 0,
     }
 }
 
@@ -356,5 +357,98 @@ fn wide_l3_moe_parity_and_bench() {
             mxg_us * 40.0 / 1e3,
             mxg_us / wide_us
         );
+        if m <= 64 {
+            let zero_sh = vec![0u8; max_m * hidden * 2];
+            gpu.copy_h2d(&zero_sh, sh_dev).unwrap();
+            let zero_w = gpu.alloc(part_rows * hidden).unwrap();
+            let zero_s = gpu.alloc(part_rows * hidden / 32).unwrap();
+            gpu.memset(zero_w, 0, part_rows * hidden).unwrap();
+            gpu.memset(zero_s, 127, part_rows * hidden / 32).unwrap();
+            let zslice = super::super::weights::Slice {
+                data: zero_w,
+                scales: zero_s,
+            };
+            let shared_l1 = [zslice, zslice, zslice];
+            act_quant_mx(gpu, &k, x_dev, sc.act_q, sc.act_sf, m, hidden, stream).unwrap();
+            moe_wide_mx(
+                gpu,
+                &k,
+                &sc,
+                &l3_slab,
+                chosen_dev,
+                weights_dev,
+                sh_dev,
+                out_ref,
+                m,
+                &s,
+                stream,
+            )
+            .unwrap();
+            super::moe_wide_fused_mx(
+                gpu,
+                &k,
+                &sc,
+                &l3_slab,
+                shared_l1,
+                chosen_dev,
+                weights_dev,
+                out_wide,
+                m,
+                &s,
+                stream,
+            )
+            .unwrap();
+            gpu.synchronize(stream).unwrap();
+            let (mut br, mut bf) = (vec![0u8; m * hidden * 2], vec![0u8; m * hidden * 2]);
+            gpu.copy_d2h(out_ref, &mut br).unwrap();
+            gpu.copy_d2h(out_wide, &mut bf).unwrap();
+            let (fr, ff) = (from_bf16_bytes(&br), from_bf16_bytes(&bf));
+            let mut ex = 0usize;
+            let mut mabs = 0.0f32;
+            let mut sum_sq = 0.0f64;
+            let mut diff_sq = 0.0f64;
+            for (&a, &b) in fr.iter().zip(&ff) {
+                if f32_to_bf16(a) == f32_to_bf16(b) {
+                    ex += 1;
+                }
+                let d = (a - b).abs();
+                mabs = mabs.max(d);
+                sum_sq += (a as f64) * (a as f64);
+                diff_sq += (d as f64) * (d as f64);
+            }
+            let rel_l2 = (diff_sq / sum_sq.max(1e-12)).sqrt();
+            let tf = Instant::now();
+            for _ in 0..iters {
+                super::moe_wide_fused_mx(
+                    gpu,
+                    &k,
+                    &sc,
+                    &l3_slab,
+                    shared_l1,
+                    chosen_dev,
+                    weights_dev,
+                    out_wide,
+                    m,
+                    &s,
+                    stream,
+                )
+                .unwrap();
+            }
+            gpu.synchronize(stream).unwrap();
+            let fused_us = tf.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "[Wide Fused W9 M={m}] exact={ex}/{} rel_l2={rel_l2:.5} max_abs={mabs:.4} | fused={fused_us:.0}us (40L={:.1}ms) vs wide_old={wide_us:.0}us (40L={:.1}ms)",
+                fr.len(),
+                fused_us * 40.0 / 1e3,
+                wide_us * 40.0 / 1e3
+            );
+            assert!(
+                rel_l2 < 5e-3,
+                "moe_wide_fused_mx M={m} mismatch: rel_l2={rel_l2} max_abs={mabs}"
+            );
+            gpu.free(zero_w).unwrap();
+            gpu.free(zero_s).unwrap();
+            gpu.copy_h2d(&sh_bf, sh_dev).unwrap();
+        }
     }
 }

@@ -24,21 +24,23 @@ pub(crate) fn graphs_disabled() -> bool {
 
 impl Draft {
     /// Whether this pass can replay the graph-captured body.
-    pub(super) fn can_graph_body(&self) -> bool {
+    pub(super) fn can_graph_body(&self, rows: usize) -> bool {
         !graphs_disabled()
             && !profile::active()
-            && self.head_fp4_l3.is_some()
+            && self.has_fast_head()
             && self.markov_head_fp8.is_some()
-            && self.rows <= l3::L3_DECODE_MAX_M
+            && rows <= l3::L3_DECODE_MAX_M
     }
 
     /// Run the post-ingest draft body through the per-sequence CUDA graph cache.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pass_body_graphed(
         &self,
         gpu: &dyn GpuBackend,
         comm: Option<&dyn CommBackend>,
         token: u32,
         len: usize,
+        rows: usize,
         seq: &DraftSeq,
         stream: u64,
     ) -> Result<()> {
@@ -46,7 +48,6 @@ impl Draft {
         if !forgotten.is_empty() {
             self.graphs.evict(gpu, |&(id, _)| forgotten.contains(&id));
         }
-        let rows = self.rows;
         let mut pos_bytes = [0u8; 64];
         for r in 0..rows {
             pos_bytes[r * 4..r * 4 + 4].copy_from_slice(&((len + r) as u32).to_le_bytes());
@@ -74,10 +75,30 @@ impl Draft {
     ) -> Result<()> {
         let (b, k, s) = (&self.buffers, &self.kernels, &self.shape);
         let hidden = s.hidden;
-        hc::start(gpu, &k.hc, &s.hc, b.embeds, b.streams, b.pre, rows, stream)?;
-        for (stage, window) in self.stages.iter().zip(windows) {
-            stage
-                .forward_drafts_prepared_dev(gpu, rows, b.streams, b.pre, *window, comm, stream)?;
+        hc::start(
+            gpu,
+            &k.hc,
+            &s.hc,
+            b.embeds_single,
+            b.streams,
+            b.pre,
+            rows,
+            stream,
+        )?;
+        let can_fuse = self.stages.iter().all(|st| st.can_async_hc(rows, None));
+        let last_stage = self.stages.len().saturating_sub(1);
+        for (i, (stage, window)) in self.stages.iter().zip(windows).enumerate() {
+            stage.forward_drafts_prepared_dev(
+                gpu,
+                rows,
+                b.streams,
+                b.pre,
+                *window,
+                can_fuse && i > 0,
+                can_fuse && i < last_stage,
+                comm,
+                stream,
+            )?;
         }
         hc::collapse(
             gpu,
@@ -95,9 +116,6 @@ impl Draft {
             b.logits
                 .offset((part - self.held.first) * rows * part_n * 4)
         };
-        let hl3 = self
-            .head_fp4_l3
-            .expect("can_graph_body checked head_fp4_l3");
         let m_fp8 = self
             .markov_head_fp8
             .expect("can_graph_body checked markov_head_fp8");
@@ -112,23 +130,7 @@ impl Draft {
             hidden,
             stream,
         )?;
-        for part in self.held.range() {
-            let at = (part - self.held.first) * part_n * hidden;
-            draft_ops::fp4_gemv_mx(
-                gpu,
-                &self.own,
-                sc.act_q,
-                sc.act_sf,
-                hl3.data.offset(at / 2),
-                hl3.scales.offset(at / 32),
-                logits(part),
-                rows,
-                part_n,
-                hidden,
-                part_n,
-                stream,
-            )?;
-        }
+        self.project_head_l3(gpu, rows, logits, stream)?;
         let winner = |row: usize| b.winners.offset(row * PARTS * 8);
         let none = DevicePtr::NULL;
         for row in 0..rows {

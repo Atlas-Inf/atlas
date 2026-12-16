@@ -61,14 +61,7 @@ impl Layer {
         buf.extend_from_slice(&MAGIC);
         buf.extend_from_slice(&(st.len as u64).to_le_bytes());
 
-        let win_off = buf.len();
-        buf.resize(win_off + WINDOW_BYTES, 0);
-        crate::layers::aux_d2h::copy_pinned(
-            gpu,
-            st.window,
-            &mut buf[win_off..win_off + WINDOW_BYTES],
-            stream,
-        )?;
+        crate::layers::aux_d2h::copy_pinned_append(gpu, st.window, WINDOW_BYTES, buf, stream)?;
 
         buf.push(has_comp);
         if let Some(c) = st.compressed.as_ref().filter(|_| has_comp != 0) {
@@ -82,14 +75,7 @@ impl Layer {
                 (c.score_state, open_b),
             ] {
                 if len > 0 {
-                    let off = buf.len();
-                    buf.resize(off + len, 0);
-                    crate::layers::aux_d2h::copy_pinned(
-                        gpu,
-                        ptr,
-                        &mut buf[off..off + len],
-                        stream,
-                    )?;
+                    crate::layers::aux_d2h::copy_pinned_append(gpu, ptr, len, buf, stream)?;
                 }
             }
         }

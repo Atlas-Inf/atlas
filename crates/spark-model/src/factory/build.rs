@@ -674,7 +674,16 @@ pub fn build_model(
             }
         };
         let rows = lm_head.weight.offset(held.first * n * hidden * 2);
-        Some(HeadPick::load(gpu.as_ref(), rows, copy, held, n, hidden)?)
+        let shared_fp6 = dsv41_draft.as_ref().and_then(|d| d.head_fp6());
+        Some(HeadPick::load_with_fp6(
+            gpu.as_ref(),
+            rows,
+            copy,
+            held,
+            n,
+            hidden,
+            shared_fp6,
+        )?)
     } else {
         None
     };

@@ -87,6 +87,24 @@ impl Topology {
             }
         }
     }
+
+    /// Piece-balanced flood forwarding on a four-rank ring: even pieces go
+    /// clockwise (`origin -> origin+1 -> origin+2`, side 1) and odd pieces
+    /// counter-clockwise (`origin -> origin+3 -> origin+2`, side 0), splitting
+    /// 2-hop relay traffic 50/50 across both cables and rails (`-25%` peak
+    /// link load). Chains and single-piece ops (`piece == 0`) match `flood_forward`.
+    pub(in crate::nccl_backend) fn flood_forward_piece(
+        self,
+        rank: usize,
+        origin: usize,
+        ranks: usize,
+        piece: usize,
+    ) -> Option<usize> {
+        match self {
+            Self::Ring if (piece & 1) == 1 => (rank == (origin + ranks - 1) % ranks).then_some(0),
+            _ => self.flood_forward(rank, origin, ranks),
+        }
+    }
 }
 
 #[cfg(test)]

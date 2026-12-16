@@ -308,6 +308,8 @@ fn l3_moe_decode_mx_matches_cpu_reference() -> Result<()> {
         data: data_b,
         scales: scales_b,
         l3: true,
+        scale_code: DevicePtr::NULL,
+        code_mat_stride: 0,
     };
 
     // Synthetic shared expert FP8 weights (w1, w3, w2) -> L1.

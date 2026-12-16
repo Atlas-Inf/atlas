@@ -475,7 +475,8 @@ extern "C" __global__ void __launch_bounds__(DSV41_MARKOV_THREADS) dsv41_markov_
     unsigned int* __restrict__ drafts,
     unsigned int parts_count,
     unsigned int B,
-    unsigned int rows) {
+    unsigned int rows,
+    unsigned int out_row) {
     atlas_pdl_enter();
     __shared__ float values[DSV41_MARKOV_WARPS];
     __shared__ unsigned int tokens[DSV41_MARKOV_WARPS];
@@ -494,6 +495,425 @@ extern "C" __global__ void __launch_bounds__(DSV41_MARKOV_THREADS) dsv41_markov_
     dsv41_markov_warp_best(best, best_token);
     dsv41_markov_block_best(best, best_token, values, tokens);
     if (t == 0u) {
-        drafts[b * rows + (rows - 1u)] = best_token;
+        drafts[b * rows + out_row] = best_token;
+    }
+}
+
+#define DSV41_MARKOV_LOCAL_K 32u
+
+// Extract top-32 base-logit candidates `(val_bits, global_tok)` per row from
+// this rank's shard `logits [total_rows, n]` (FP32) into `out_cands [total_rows, 32]`.
+// Grid: (total_rows, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) dsv41_markov_topk_local(
+    const float* __restrict__ logits,
+    unsigned int* __restrict__ out_cands,
+    unsigned int n,
+    unsigned int first,
+    unsigned int total_rows) {
+    atlas_pdl_enter();
+    const unsigned int row = blockIdx.x;
+    if (row >= total_rows) return;
+    const unsigned int t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const float* rl = logits + (size_t)row * n;
+
+    // Pass 1: per-thread top-4 in registers -> 1024 shared candidates/CTA.
+    float bv[4] = {-1e38f, -1e38f, -1e38f, -1e38f};
+    unsigned int bt[4] = {DSV41_NO_TOKEN, DSV41_NO_TOKEN, DSV41_NO_TOKEN, DSV41_NO_TOKEN};
+    for (unsigned int v = t; v < n; v += 256u) {
+        const float x = rl[v];
+        if (x == x && dsv41_candidate_before(x, first + v, bv[3], bt[3])) {
+            unsigned int tok = first + v;
+            if (dsv41_candidate_before(x, tok, bv[0], bt[0])) {
+                bv[3] = bv[2]; bt[3] = bt[2];
+                bv[2] = bv[1]; bt[2] = bt[1];
+                bv[1] = bv[0]; bt[1] = bt[0];
+                bv[0] = x;     bt[0] = tok;
+            } else if (dsv41_candidate_before(x, tok, bv[1], bt[1])) {
+                bv[3] = bv[2]; bt[3] = bt[2];
+                bv[2] = bv[1]; bt[2] = bt[1];
+                bv[1] = x;     bt[1] = tok;
+            } else if (dsv41_candidate_before(x, tok, bv[2], bt[2])) {
+                bv[3] = bv[2]; bt[3] = bt[2];
+                bv[2] = x;     bt[2] = tok;
+            } else {
+                bv[3] = x;     bt[3] = tok;
+            }
+        }
+    }
+    __shared__ float sv[1024];
+    __shared__ unsigned int st[1024];
+    #pragma unroll
+    for (unsigned int j = 0u; j < 4u; ++j) {
+        sv[j * 256u + t] = bv[j];
+        st[j * 256u + t] = bt[j];
+    }
+    __syncthreads();
+
+    __shared__ float wv[8];
+    __shared__ unsigned int wt[8];
+    __shared__ unsigned int wi[8];
+    unsigned int* dst = out_cands + (size_t)row * DSV41_MARKOV_LOCAL_K * 2u;
+    for (unsigned int k = 0u; k < DSV41_MARKOV_LOCAL_K; ++k) {
+        float best_v = -1e38f;
+        unsigned int best_t = DSV41_NO_TOKEN;
+        unsigned int best_i = 0u;
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int idx = j * 256u + t;
+            const float v = sv[idx];
+            const unsigned int tok = st[idx];
+            if (tok != DSV41_NO_TOKEN && dsv41_candidate_before(v, tok, best_v, best_t)) {
+                best_v = v;
+                best_t = tok;
+                best_i = idx;
+            }
+        }
+        #pragma unroll
+        for (unsigned int o = 16u; o > 0u; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, o);
+            const unsigned int ot = __shfl_xor_sync(0xffffffffu, best_t, o);
+            const unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, o);
+            if (ot != DSV41_NO_TOKEN && dsv41_candidate_before(ov, ot, best_v, best_t)) {
+                best_v = ov; best_t = ot; best_i = oi;
+            }
+        }
+        if (lane == 0u) { wv[warp] = best_v; wt[warp] = best_t; wi[warp] = best_i; }
+        __syncthreads();
+        if (warp == 0u) {
+            float fv = lane < 8u ? wv[lane] : -1e38f;
+            unsigned int ft = lane < 8u ? wt[lane] : DSV41_NO_TOKEN;
+            unsigned int fi = lane < 8u ? wi[lane] : 0u;
+            #pragma unroll
+            for (unsigned int o = 4u; o > 0u; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, fv, o);
+                const unsigned int ot = __shfl_xor_sync(0xffffffffu, ft, o);
+                const unsigned int oi = __shfl_xor_sync(0xffffffffu, fi, o);
+                if (ot != DSV41_NO_TOKEN && dsv41_candidate_before(ov, ot, fv, ft)) {
+                    fv = ov; ft = ot; fi = oi;
+                }
+            }
+            if (lane == 0u) {
+                dst[2u * k] = __float_as_uint(fv);
+                dst[2u * k + 1u] = ft;
+                if (ft != DSV41_NO_TOKEN) {
+                    sv[fi] = -1e38f;
+                    st[fi] = DSV41_NO_TOKEN;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Run the entire `rows`-step Markov chain locally inside 1 CTA per sequence
+// from gathered `[PARTS, B * rows, 32]` base-logit candidates (128 global
+// candidates/row), eliminating `rows - 1` serial RDMA gathers and full-vocab
+// Markov head sweeps! Grid: (B, 1, 1), Block: 256 (8 warps = 16 cands/warp).
+extern "C" __global__ void __launch_bounds__(256) dsv41_markov_chain_local(
+    const unsigned int* __restrict__ cands,
+    const __nv_bfloat16* __restrict__ head,
+    const __nv_bfloat16* __restrict__ embed,
+    const unsigned int* __restrict__ tokens_ptr,
+    unsigned int* __restrict__ drafts,
+    unsigned int parts_count,
+    unsigned int B,
+    unsigned int rows,
+    unsigned int rank,
+    unsigned int vocab,
+    unsigned int first_token) {
+    atlas_pdl_enter();
+    const unsigned int b = blockIdx.x;
+    if (b >= B) return;
+    const unsigned int t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const bool live = 8u * lane < rank;
+    const unsigned int total_rows = B * rows;
+    const unsigned int total_cands = parts_count * DSV41_MARKOV_LOCAL_K;
+    __shared__ float values[8];
+    __shared__ unsigned int tokens[8];
+    __shared__ unsigned int chosen_shared;
+
+    unsigned int last = tokens_ptr ? tokens_ptr[b] : first_token;
+    for (unsigned int row = 0u; row < rows; ++row) {
+        float from[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (live && last < vocab) {
+            dsv41_markov_eight(embed + (size_t)last * rank + 8u * lane, from);
+        }
+        float best_v = -1e38f;
+        unsigned int best_t = DSV41_NO_TOKEN;
+        const size_t row_g = (size_t)(b * rows + row);
+        for (unsigned int c = warp; c < total_cands; c += 8u) {
+            const unsigned int p = c / DSV41_MARKOV_LOCAL_K;
+            const unsigned int s = c % DSV41_MARKOV_LOCAL_K;
+            const size_t idx = ((size_t)p * total_rows + row_g) * DSV41_MARKOV_LOCAL_K + s;
+            const float base_v = __uint_as_float(cands[2u * idx]);
+            const unsigned int tok = cands[2u * idx + 1u];
+            if (tok < vocab) {
+                float gain = 0.0f;
+                if (live) {
+                    float hv[8];
+                    dsv41_markov_eight(head + (size_t)tok * rank + 8u * lane, hv);
+                    gain = (from[0] * hv[0] + from[1] * hv[1]) +
+                           (from[2] * hv[2] + from[3] * hv[3]) +
+                           (from[4] * hv[4] + from[5] * hv[5]) +
+                           (from[6] * hv[6] + from[7] * hv[7]);
+                }
+                #pragma unroll
+                for (unsigned int o = 16u; o > 0u; o >>= 1) {
+                    gain += __shfl_xor_sync(0xffffffffu, gain, o);
+                }
+                const float now = base_v + gain;
+                if (now == now && dsv41_candidate_before(now, tok, best_v, best_t)) {
+                    best_v = now;
+                    best_t = tok;
+                }
+            }
+        }
+        if (lane == 0u) {
+            values[warp] = best_v;
+            tokens[warp] = best_t;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float fv = lane < 8u ? values[lane] : -1e38f;
+            unsigned int ft = lane < 8u ? tokens[lane] : DSV41_NO_TOKEN;
+            #pragma unroll
+            for (unsigned int o = 4u; o > 0u; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, fv, o);
+                const unsigned int ot = __shfl_xor_sync(0xffffffffu, ft, o);
+                if (ot != DSV41_NO_TOKEN && dsv41_candidate_before(ov, ot, fv, ft)) {
+                    fv = ov; ft = ot;
+                }
+            }
+            if (lane == 0u) {
+                chosen_shared = ft;
+                drafts[row_g] = ft;
+            }
+        }
+        __syncthreads();
+        last = chosen_shared;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact full-vocab Top-4 + Softmax Markov step for Dynamic Speculative Trees.
+// Output record per (parent, block): 10 u32 words (40 bytes):
+//   [0..7]: top-4 (float_bits, token_id) descending by dsv41_candidate_before
+//   [8]:    max_logit (float_bits)
+//   [9]:    sum_exp   (float_bits) = sum_v exp(logit[v] - max_logit)
+// ---------------------------------------------------------------------------
+#define DSV41_TREE_K 4u
+#define DSV41_TREE_REC_U32 10u
+
+static __device__ __forceinline__ void dsv41_tree_insert4(
+    float (&tv)[DSV41_TREE_K], unsigned int (&tt)[DSV41_TREE_K], float v, unsigned int tok) {
+    if (tok == DSV41_NO_TOKEN || !(v == v)) return;
+    if (!dsv41_candidate_before(v, tok, tv[DSV41_TREE_K - 1u], tt[DSV41_TREE_K - 1u])) return;
+    tv[DSV41_TREE_K - 1u] = v;
+    tt[DSV41_TREE_K - 1u] = tok;
+    #pragma unroll
+    for (int i = DSV41_TREE_K - 1; i > 0; --i) {
+        if (dsv41_candidate_before(tv[i], tt[i], tv[i - 1], tt[i - 1])) {
+            const float sv = tv[i - 1]; tv[i - 1] = tv[i]; tv[i] = sv;
+            const unsigned int st = tt[i - 1]; tt[i - 1] = tt[i]; tt[i] = st;
+        }
+    }
+}
+
+static __device__ __forceinline__ void dsv41_tree_merge_lse(
+    float& ma, float& sa, float mb, float sb) {
+    if (sb == 0.0f) return;
+    if (sa == 0.0f) { ma = mb; sa = sb; return; }
+    if (mb > ma) {
+        sa = sa * __expf(ma - mb) + sb;
+        ma = mb;
+    } else {
+        sa += sb * __expf(mb - ma);
+    }
+}
+
+// Batched full-vocab FP8 Markov top-4 + logsumexp for `P` parents at draft `row`.
+// `logits`: `[n]` FP32 for `row`; `parents`: `[P]` u32 parent token ids;
+// `mine`: `[P, gridDim.x, 10]` u32 output records.
+// Grid: (ceil(n / 256), P, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(DSV41_MARKOV_THREADS) dsv41_markov_tree_fp8(
+    const float* __restrict__ logits,
+    const unsigned char* __restrict__ head_q,
+    const unsigned char* __restrict__ head_sf,
+    const __nv_bfloat16* __restrict__ embed,
+    const unsigned int* __restrict__ parents,
+    unsigned int* __restrict__ mine,
+    unsigned int n,
+    unsigned int rank,
+    unsigned int first,
+    unsigned int vocab) {
+    atlas_pdl_enter();
+    __shared__ float s_tv[DSV41_MARKOV_WARPS * DSV41_TREE_K];
+    __shared__ unsigned int s_tt[DSV41_MARKOV_WARPS * DSV41_TREE_K];
+    __shared__ float s_max[DSV41_MARKOV_WARPS];
+    __shared__ float s_sum[DSV41_MARKOV_WARPS];
+    const unsigned int t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const unsigned int p = blockIdx.y;
+    const unsigned int last = parents[p];
+    const bool live = 8u * lane < rank;
+    float from[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (live) dsv41_markov_eight(embed + (size_t)(last < vocab ? last : 0u) * rank + 8u * lane, from);
+
+    float tv[DSV41_TREE_K] = {-1e38f, -1e38f, -1e38f, -1e38f};
+    unsigned int tt[DSV41_TREE_K] = {
+        DSV41_NO_TOKEN, DSV41_NO_TOKEN, DSV41_NO_TOKEN, DSV41_NO_TOKEN
+    };
+    float w_max = -1e38f, w_sum = 0.0f;
+
+    const unsigned int base = blockIdx.x * DSV41_MARKOV_THREADS + (t & ~31u);
+    const unsigned int sb_r = rank >> 5;
+    const unsigned int sf_col = lane >> 2;
+    for (unsigned int v = base; v < base + 32u && v < n; ++v) {
+        float gain = 0.0f;
+        if (live) {
+            const uint2 w = *reinterpret_cast<const uint2*>(head_q + (size_t)v * rank + 8u * lane);
+            const float sf = __uint_as_float((unsigned int)head_sf[(size_t)v * sb_r + sf_col] << 23);
+            const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w.x & 0xFFFFu), __NV_E4M3);
+            const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w.x >> 16), __NV_E4M3);
+            const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w.y & 0xFFFFu), __NV_E4M3);
+            const __half2_raw h3 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w.y >> 16), __NV_E4M3);
+            const float2 f0 = __half22float2(__half2(h0));
+            const float2 f1 = __half22float2(__half2(h1));
+            const float2 f2 = __half22float2(__half2(h2));
+            const float2 f3 = __half22float2(__half2(h3));
+            gain = sf * (from[0] * f0.x + from[1] * f0.y + from[2] * f1.x + from[3] * f1.y +
+                         from[4] * f2.x + from[5] * f2.y + from[6] * f3.x + from[7] * f3.y);
+        }
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1) gain += __shfl_xor_sync(0xffffffffu, gain, o);
+        const float now = logits[v] + gain;
+        if (lane == 0u && now == now) {
+            dsv41_tree_insert4(tv, tt, now, first + v);
+            dsv41_tree_merge_lse(w_max, w_sum, now, 1.0f);
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (unsigned int k = 0u; k < DSV41_TREE_K; ++k) {
+            s_tv[warp * DSV41_TREE_K + k] = tv[k];
+            s_tt[warp * DSV41_TREE_K + k] = tt[k];
+        }
+        s_max[warp] = w_max;
+        s_sum[warp] = w_sum;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        // 32 lanes hold the 8 * 4 = 32 warp candidates; select block top-4.
+        float cv = s_tv[lane];
+        unsigned int ct = s_tt[lane];
+        unsigned int* out = mine + ((size_t)p * gridDim.x + blockIdx.x) * DSV41_TREE_REC_U32;
+        #pragma unroll
+        for (unsigned int k = 0u; k < DSV41_TREE_K; ++k) {
+            float bv = cv;
+            unsigned int bt = ct;
+            unsigned int bi = lane;
+            #pragma unroll
+            for (unsigned int o = 16u; o > 0u; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const unsigned int ot = __shfl_xor_sync(0xffffffffu, bt, o);
+                const unsigned int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ot != DSV41_NO_TOKEN && dsv41_candidate_before(ov, ot, bv, bt)) {
+                    bv = ov; bt = ot; bi = oi;
+                }
+            }
+            if (lane == 0u) {
+                out[2u * k] = __float_as_uint(bv);
+                out[2u * k + 1u] = bt;
+            }
+            if (lane == bi) {
+                cv = -1e38f;
+                ct = DSV41_NO_TOKEN;
+            }
+        }
+        if (lane == 0u) {
+            float bm = -1e38f, bs = 0.0f;
+            #pragma unroll
+            for (unsigned int w = 0u; w < DSV41_MARKOV_WARPS; ++w) {
+                dsv41_tree_merge_lse(bm, bs, s_max[w], s_sum[w]);
+            }
+            out[8] = __float_as_uint(bm);
+            out[9] = __float_as_uint(bs);
+        }
+    }
+}
+
+// Reduce `count` block top-4 + logsumexp records per parent `p = blockIdx.y`
+// into 1 rank-local 40-byte record in `winner[p * 10]`.
+// Grid: (1, P, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(DSV41_MARKOV_THREADS) dsv41_markov_tree_reduce(
+    const unsigned int* __restrict__ candidates,
+    unsigned int* __restrict__ winner,
+    unsigned int count) {
+    atlas_pdl_enter();
+    __shared__ float s_tv[DSV41_MARKOV_WARPS * DSV41_TREE_K];
+    __shared__ unsigned int s_tt[DSV41_MARKOV_WARPS * DSV41_TREE_K];
+    __shared__ float s_max[DSV41_MARKOV_WARPS];
+    __shared__ float s_sum[DSV41_MARKOV_WARPS];
+    const unsigned int t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const unsigned int p = blockIdx.y;
+    const unsigned int* cand = candidates + (size_t)p * count * DSV41_TREE_REC_U32;
+    if (lane == 0u) {
+        float tv[DSV41_TREE_K] = {-1e38f, -1e38f, -1e38f, -1e38f};
+        unsigned int tt[DSV41_TREE_K] = {
+            DSV41_NO_TOKEN, DSV41_NO_TOKEN, DSV41_NO_TOKEN, DSV41_NO_TOKEN
+        };
+        float wm = -1e38f, ws = 0.0f;
+        for (unsigned int i = warp; i < count; i += DSV41_MARKOV_WARPS) {
+            const unsigned int* r = cand + (size_t)i * DSV41_TREE_REC_U32;
+            #pragma unroll
+            for (unsigned int k = 0u; k < DSV41_TREE_K; ++k) {
+                dsv41_tree_insert4(tv, tt, __uint_as_float(r[2u * k]), r[2u * k + 1u]);
+            }
+            dsv41_tree_merge_lse(wm, ws, __uint_as_float(r[8]), __uint_as_float(r[9]));
+        }
+        #pragma unroll
+        for (unsigned int k = 0u; k < DSV41_TREE_K; ++k) {
+            s_tv[warp * DSV41_TREE_K + k] = tv[k];
+            s_tt[warp * DSV41_TREE_K + k] = tt[k];
+        }
+        s_max[warp] = wm;
+        s_sum[warp] = ws;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float cv = s_tv[lane];
+        unsigned int ct = s_tt[lane];
+        unsigned int* out = winner + (size_t)p * DSV41_TREE_REC_U32;
+        #pragma unroll
+        for (unsigned int k = 0u; k < DSV41_TREE_K; ++k) {
+            float bv = cv;
+            unsigned int bt = ct;
+            unsigned int bi = lane;
+            #pragma unroll
+            for (unsigned int o = 16u; o > 0u; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const unsigned int ot = __shfl_xor_sync(0xffffffffu, bt, o);
+                const unsigned int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ot != DSV41_NO_TOKEN && dsv41_candidate_before(ov, ot, bv, bt)) {
+                    bv = ov; bt = ot; bi = oi;
+                }
+            }
+            if (lane == 0u) {
+                out[2u * k] = __float_as_uint(bv);
+                out[2u * k + 1u] = bt;
+            }
+            if (lane == bi) {
+                cv = -1e38f;
+                ct = DSV41_NO_TOKEN;
+            }
+        }
+        if (lane == 0u) {
+            float bm = -1e38f, bs = 0.0f;
+            #pragma unroll
+            for (unsigned int w = 0u; w < DSV41_MARKOV_WARPS; ++w) {
+                dsv41_tree_merge_lse(bm, bs, s_max[w], s_sum[w]);
+            }
+            out[8] = __float_as_uint(bm);
+            out[9] = __float_as_uint(bs);
+        }
     }
 }

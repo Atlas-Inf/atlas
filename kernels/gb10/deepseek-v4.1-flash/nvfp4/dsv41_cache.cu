@@ -140,6 +140,44 @@ extern "C" __global__ void dsv41_window_unroll_dev(
     if (row < rows) ring[slot * DSV41_KEY_QUADS + q] = run[(DSV41_RING + row) * DSV41_KEY_QUADS + q];
 }
 
+// Fused multi-sequence key copy + sliding-window unroll across `n` sequences
+// in ONE launch (eliminates `2 * n` per-sequence copies & unrolls on C=2/4/8).
+// Grid: (32, n, 1), Block: 256. Sequences with `k_rows <= 1` are skipped.
+extern "C" __global__ void dsv41_window_unroll_multi(
+    const unsigned long long* __restrict__ ring_ptrs,
+    const unsigned long long* __restrict__ run_ptrs,
+    const unsigned long long* __restrict__ kept_ptrs,
+    const uint4* __restrict__ key_base,
+    const unsigned int* __restrict__ row_offs,
+    const unsigned int* __restrict__ positions,
+    const unsigned int* __restrict__ k_rows_arr,
+    const unsigned int* __restrict__ keep_arr) {
+    atlas_pdl_enter();
+    const unsigned int s = blockIdx.y;
+    const unsigned int rows = k_rows_arr[s];
+    if (rows <= 1u) return;
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= DSV41_RING * DSV41_KEY_QUADS) return;
+    const unsigned int e = i / DSV41_KEY_QUADS, q = i % DSV41_KEY_QUADS;
+    uint4* ring = reinterpret_cast<uint4*>(ring_ptrs[s]);
+    uint4* run = reinterpret_cast<uint4*>(run_ptrs[s]);
+    uint4* kept = reinterpret_cast<uint4*>(kept_ptrs[s]);
+    const uint4* key_src = key_base + (size_t)row_offs[s] * DSV41_KEY_QUADS;
+    const unsigned int position = positions[s];
+    const unsigned int keep = keep_arr[s];
+    for (unsigned int r = e; r < rows; r += DSV41_RING) {
+        run[(DSV41_RING + r) * DSV41_KEY_QUADS + q] = key_src[r * DSV41_KEY_QUADS + q];
+    }
+    const unsigned int slot = (position + e) % DSV41_RING;
+    const uint4 old = ring[slot * DSV41_KEY_QUADS + q];
+    run[e * DSV41_KEY_QUADS + q] = old;
+    if (e < keep) kept[e * DSV41_KEY_QUADS + q] = old;
+    const unsigned int first = rows > DSV41_RING ? rows - DSV41_RING : 0u;
+    const unsigned int row =
+        first + (slot + DSV41_RING - (position + first) % DSV41_RING) % DSV41_RING;
+    if (row < rows) ring[slot * DSV41_KEY_QUADS + q] = key_src[row * DSV41_KEY_QUADS + q];
+}
+
 // The ring gets back the keys that rows `from`.. of a batch of `rows` from
 // `position` displaced: a verify's refused rows (`kept` as
 // `dsv41_window_unroll` left it). Grid (ceil((rows - from) * 64 / 256)).
@@ -154,4 +192,44 @@ extern "C" __global__ void dsv41_window_restore(
     if (i >= (rows - from) * DSV41_KEY_QUADS) return;
     const unsigned int row = from + i / DSV41_KEY_QUADS, q = i % DSV41_KEY_QUADS;
     ring[((position + row) % DSV41_RING) * DSV41_KEY_QUADS + q] = kept[row * DSV41_KEY_QUADS + q];
+}
+
+// Tree-verify window unroll: copies `[position - 128 .. position)` from `ring`
+// into `run[0..128]` WITHOUT mutating `ring`, and saves the tree's `rows` new
+// keys (written by `dsv41_attn_front` at `run[128..128+rows]`) into `kept`.
+// Reads `position = positions[0]` from device memory so it is CUDA-graphable.
+// Grid (128 * 64 / 256), Block 256.
+extern "C" __global__ void dsv41_window_unroll_tree(
+    const uint4* __restrict__ ring,
+    uint4* __restrict__ run,
+    uint4* __restrict__ kept,
+    const unsigned int* __restrict__ positions,
+    unsigned int rows) {
+    atlas_pdl_enter();
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= DSV41_RING * DSV41_KEY_QUADS) return;
+    const unsigned int position = positions[0];
+    const unsigned int e = i / DSV41_KEY_QUADS, q = i % DSV41_KEY_QUADS;
+    const unsigned int slot = (position + e) % DSV41_RING;
+    run[e * DSV41_KEY_QUADS + q] = ring[slot * DSV41_KEY_QUADS + q];
+    if (e < rows) {
+        kept[e * DSV41_KEY_QUADS + q] = run[(DSV41_RING + e) * DSV41_KEY_QUADS + q];
+    }
+}
+
+// Commit an accepted tree path `path_rows[0..path_len]` from `kept` into `ring`
+// at positions `position + 0 .. position + path_len - 1`.
+// Grid (ceil(path_len * 64 / 256)), Block 256.
+extern "C" __global__ void dsv41_window_commit_tree(
+    uint4* __restrict__ ring,
+    const uint4* __restrict__ kept,
+    const unsigned int* __restrict__ path_rows,
+    unsigned int position,
+    unsigned int path_len) {
+    atlas_pdl_enter();
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= path_len * DSV41_KEY_QUADS) return;
+    const unsigned int d = i / DSV41_KEY_QUADS, q = i % DSV41_KEY_QUADS;
+    const unsigned int row = path_rows[d];
+    ring[((position + d) % DSV41_RING) * DSV41_KEY_QUADS + q] = kept[row * DSV41_KEY_QUADS + q];
 }

@@ -38,29 +38,50 @@ impl Block {
         normed: DevicePtr,
         stream: u64,
     ) -> Result<()> {
+        self.main_keys_mx(gpu, x, rows, window, position, keys, normed, false, stream)
+    }
+
+    /// Like [`Self::main_keys`], skipping redundant `act_quant_mx` when the
+    /// caller already quantized `x` into `sc.l3.act_q/act_sf` across stages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn main_keys_mx(
+        &self,
+        gpu: &dyn GpuBackend,
+        x: DevicePtr,
+        rows: usize,
+        window: DevicePtr,
+        position: usize,
+        keys: DevicePtr,
+        normed: DevicePtr,
+        pre_quantized: bool,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc, w) = (
             &self.shared.shape,
             &self.shared.kernels,
             &self.shared.scratch,
             &self.weights.attn,
         );
-        if let Some(l1) = self.l1_for(rows).filter(|l1| !l1.tp_split) {
-            super::l3::act_quant_mx(
-                gpu,
-                &k.l3,
-                x,
-                sc.l3.act_q,
-                sc.l3.act_sf,
-                rows,
-                s.hidden,
-                stream,
-            )?;
+        if let Some(l1) = self.l1_for(rows) {
+            if !pre_quantized {
+                super::l3::act_quant_mx(
+                    gpu,
+                    &k.l3,
+                    x,
+                    sc.l3.act_q,
+                    sc.l3.act_sf,
+                    rows,
+                    s.hidden,
+                    stream,
+                )?;
+            }
+            let wkv = l1.wkv_full.unwrap_or(l1.wkv);
             super::l3::fp8_gemv_mx(
                 gpu,
                 &k.l3,
                 sc.l3.act_q,
                 sc.l3.act_sf,
-                l1.wkv,
+                wkv,
                 keys,
                 rows,
                 HEAD_DIM,
@@ -161,6 +182,39 @@ impl Block {
             pre,
             window,
             self.at(position)?,
+            false,
+            false,
+            comm,
+            stream,
+        )
+    }
+
+    /// Same as [`Self::forward_drafts_prepared`] with optional MoE `expand_parts`
+    /// fusion across consecutive draft stages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_drafts_prepared_fused(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        window: DevicePtr,
+        position: usize,
+        prev_moe_expand: bool,
+        defer_expand: bool,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<()> {
+        self.at(position + rows - 1)?;
+        self.forward_drafts_with_positions(
+            gpu,
+            rows,
+            streams,
+            pre,
+            window,
+            self.at(position)?,
+            prev_moe_expand,
+            defer_expand,
             comm,
             stream,
         )
@@ -176,11 +230,24 @@ impl Block {
         streams: DevicePtr,
         pre: DevicePtr,
         window: DevicePtr,
+        prev_moe_expand: bool,
+        defer_expand: bool,
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
         let positions = self.shared.scratch.step_positions;
-        self.forward_drafts_with_positions(gpu, rows, streams, pre, window, positions, comm, stream)
+        self.forward_drafts_with_positions(
+            gpu,
+            rows,
+            streams,
+            pre,
+            window,
+            positions,
+            prev_moe_expand,
+            defer_expand,
+            comm,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -192,6 +259,8 @@ impl Block {
         pre: DevicePtr,
         window: DevicePtr,
         positions: DevicePtr,
+        prev_moe_expand: bool,
+        defer_expand: bool,
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
@@ -207,18 +276,24 @@ impl Block {
             self.index,
             sc.rows,
         );
-        self.site(
-            gpu,
-            &w.hc_attn,
-            None,
-            rows,
-            streams,
-            pre,
-            sc.site_pre,
-            w.attn.norm,
-            None,
-            stream,
-        )?;
+        let async_hc = self.can_async_hc(rows, None);
+        if async_hc {
+            let before = prev_moe_expand.then(|| self.moe_parts(rows));
+            self.site_prep_mx(gpu, before, rows, streams, pre, w.attn.norm, stream)?;
+        } else {
+            self.site(
+                gpu,
+                &w.hc_attn,
+                None,
+                rows,
+                streams,
+                pre,
+                sc.site_pre,
+                w.attn.norm,
+                None,
+                stream,
+            )?;
+        }
         if let Some(l1) = self.l1_for(rows) {
             self.project_qk_l1(gpu, l1, rows, comm, true, stream)?;
         } else {
@@ -249,7 +324,11 @@ impl Block {
             k.cache.front,
             sc.q_low,
             w.attn.q_norm,
-            sc.q_low_normed,
+            if mx_out.is_some() {
+                DevicePtr::NULL
+            } else {
+                sc.q_low_normed
+            },
             sc.key,
             w.attn.kv_norm,
             own,
@@ -269,8 +348,22 @@ impl Block {
             turn,
             comm,
             None,
+            async_hc.then_some(streams),
             stream,
         )?;
-        self.finish(gpu, rows, streams, pre, None, comm, None, stream)
+        if async_hc {
+            self.finish_overlapped_with_defer(
+                gpu,
+                rows,
+                streams,
+                pre,
+                None,
+                comm,
+                defer_expand,
+                stream,
+            )
+        } else {
+            self.finish(gpu, rows, streams, pre, None, comm, None, stream)
+        }
     }
 }

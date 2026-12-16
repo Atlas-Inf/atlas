@@ -2,13 +2,15 @@
 
 //! Batched multi-sequence draft-stage execution on [`Block`] (`total_rows = B * rows <= 16`).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::block::Block;
 use super::cache_recipe::WINDOW;
 use super::draft_seq::slot_runs;
+use super::gemm::{GEMM_ROWS, Input};
+use super::l3::L3_WIDE_L1_MAX_M;
 use super::ops::{self, HEAD_DIM, Turn};
 use super::parts;
 
@@ -27,29 +29,58 @@ impl Block {
         normed: DevicePtr,
         stream: u64,
     ) -> Result<()> {
+        self.main_keys_batch_mx(gpu, x, total_rows, spans, keys, normed, false, stream)
+    }
+
+    /// Like [`Self::main_keys_batch`], skipping redundant `act_quant_mx` when
+    /// `x` is already quantized into `sc.l3.act_q/act_sf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn main_keys_batch_mx(
+        &self,
+        gpu: &dyn GpuBackend,
+        x: DevicePtr,
+        total_rows: usize,
+        spans: &[(DevicePtr, usize, usize)], // (window, start_pos, count)
+        keys: DevicePtr,
+        normed: DevicePtr,
+        pre_quantized: bool,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc, w) = (
             &self.shared.shape,
             &self.shared.kernels,
             &self.shared.scratch,
             &self.weights.attn,
         );
-        if let Some(l1) = self.l1_for(total_rows).filter(|l1| !l1.tp_split) {
-            super::l3::act_quant_mx(
+        if let Some(g) = self.gemm.as_ref().filter(|_| total_rows > L3_WIDE_L1_MAX_M) {
+            sc.gemm.project(
                 gpu,
-                &k.l3,
-                x,
-                sc.l3.act_q,
-                sc.l3.act_sf,
+                Input::rows(x, s.hidden),
+                &g.wkv,
+                keys,
                 total_rows,
-                s.hidden,
                 stream,
             )?;
+        } else if let Some(l1) = self.l1_for(total_rows) {
+            if !pre_quantized {
+                super::l3::act_quant_mx(
+                    gpu,
+                    &k.l3,
+                    x,
+                    sc.l3.act_q,
+                    sc.l3.act_sf,
+                    total_rows,
+                    s.hidden,
+                    stream,
+                )?;
+            }
+            let wkv = l1.wkv_full.unwrap_or(l1.wkv);
             super::l3::fp8_gemv_mx(
                 gpu,
                 &k.l3,
                 sc.l3.act_q,
                 sc.l3.act_sf,
-                l1.wkv,
+                wkv,
                 keys,
                 total_rows,
                 HEAD_DIM,
@@ -119,6 +150,8 @@ impl Block {
         positions_host: &[u32],
         streams: DevicePtr,
         pre: DevicePtr,
+        prev_moe_expand: bool,
+        defer_expand: bool,
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
@@ -137,31 +170,52 @@ impl Block {
             self.index,
             sc.rows,
         );
-        self.site(
-            gpu,
-            &w.hc_attn,
-            None,
-            total_rows,
-            streams,
-            pre,
-            sc.site_pre,
-            w.attn.norm,
-            None,
-            stream,
-        )?;
-        if let Some(l1) = self.l1_for(total_rows) {
-            self.project_qk_l1(gpu, l1, total_rows, comm, true, stream)?;
+        let async_hc = self.can_async_hc(total_rows, None);
+        if async_hc {
+            let before = prev_moe_expand.then(|| self.moe_parts(total_rows));
+            self.site_prep_mx(gpu, before, total_rows, streams, pre, w.attn.norm, stream)?;
         } else {
-            parts::project_two(
+            self.site(
                 gpu,
-                k.parts.fp8_two,
-                sc.quantized,
-                (w.attn.wq_a.rows_from(0), w.attn.wq_a.n, sc.q_low),
-                (w.attn.wkv.rows_from(0), w.attn.wkv.n, sc.key),
-                s.hidden,
+                &w.hc_attn,
+                None,
                 total_rows,
+                streams,
+                pre,
+                sc.site_pre,
+                w.attn.norm,
+                None,
                 stream,
             )?;
+        }
+        let gemm = self.gemm.as_ref().filter(|_| total_rows > L3_WIDE_L1_MAX_M);
+        match gemm {
+            Some(g) => {
+                let x = Input::rows(sc.quantized, s.hidden);
+                let act = sc.gemm.quantize(gpu, x, total_rows, s.hidden, stream)?;
+                g.wq_a.gemm(act, sc.q_low, total_rows, stream)?;
+                g.wkv.gemm(act, sc.key, total_rows, stream)?;
+            }
+            None => match self.l1_for(total_rows) {
+                Some(l1) => self.project_qk_l1(
+                    gpu,
+                    l1,
+                    total_rows,
+                    comm,
+                    async_hc || total_rows < GEMM_ROWS,
+                    stream,
+                )?,
+                None => parts::project_two(
+                    gpu,
+                    k.parts.fp8_two,
+                    sc.quantized,
+                    (w.attn.wq_a.rows_from(0), w.attn.wq_a.n, sc.q_low),
+                    (w.attn.wkv.rows_from(0), w.attn.wkv.n, sc.key),
+                    s.hidden,
+                    total_rows,
+                    stream,
+                )?,
+            },
         }
         let turn = Turn {
             positions: sc.step_positions,
@@ -178,7 +232,11 @@ impl Block {
             k.cache.front,
             sc.q_low,
             w.attn.q_norm,
-            sc.q_low_normed,
+            if gemm.is_none() && mx_out.is_some() {
+                DevicePtr::NULL
+            } else {
+                sc.q_low_normed
+            },
             sc.key,
             w.attn.kv_norm,
             own,
@@ -189,11 +247,7 @@ impl Block {
             mx_out,
             stream,
         )?;
-        let (heads, groups) = (
-            s.heads / super::parts::PARTS,
-            s.o_groups / super::parts::PARTS,
-        );
-        let group_in = s.heads / s.o_groups * HEAD_DIM;
+        let heads = s.heads / super::parts::PARTS;
         let keys = WINDOW + rows_per_seq;
         let mut meta = Vec::with_capacity(total_rows * 24);
         for &win in windows {
@@ -213,35 +267,48 @@ impl Block {
         for &pos in positions_host {
             meta.extend_from_slice(&pos.to_le_bytes());
         }
-        gpu.copy_h2d_async(&meta, sc.multi_attn_meta, stream)?;
-        let ka_dev = sc.multi_attn_meta;
-        let kb_dev = sc.multi_attn_meta.offset(kb_off);
-        let rk_dev = sc.multi_attn_meta.offset(rk_off);
-        let pos_dev = sc.multi_attn_meta.offset(pos_off);
+        let m = sc.stage_multi_meta(gpu, self.index, 2, &meta, stream)?;
+        let ka_dev = m;
+        let kb_dev = m.offset(kb_off);
+        let rk_dev = m.offset(rk_off);
+        let pos_dev = m.offset(pos_off);
         let groups_attn = (total_rows * heads / 16) as u32;
         let scale = (HEAD_DIM as f32).powf(-0.5);
         for part in held.range() {
             let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
             let q = sc.q.offset(of_held);
             let attended = sc.attended.offset(of_held);
-            if let Some(l1) = self.l1_for(total_rows) {
-                self.project_wq_b_l1(gpu, l1, part, q, total_rows, false, stream)?;
-            } else {
-                let wq = w.attn.wq_b.rows_from(part * heads * HEAD_DIM);
-                parts::project_rows(
+            match gemm {
+                Some(g) => sc.gemm.project(
                     gpu,
-                    k.parts.fp8,
-                    sc.q_low_normed,
-                    wq.data,
-                    wq.scales,
+                    Input::rows(sc.q_low_normed, s.q_rank),
+                    g.wq_b[part].as_ref().context("a held part of wq_b")?,
                     q,
-                    2,
-                    heads * HEAD_DIM,
                     total_rows,
-                    heads * HEAD_DIM,
-                    w.attn.wq_b.k,
                     stream,
-                )?;
+                )?,
+                None => match self.l1_for(total_rows) {
+                    Some(l1) => {
+                        self.project_wq_b_l1(gpu, l1, part, q, total_rows, false, stream)?
+                    }
+                    None => {
+                        let wq = w.attn.wq_b.rows_from(part * heads * HEAD_DIM);
+                        parts::project_rows(
+                            gpu,
+                            k.parts.fp8,
+                            sc.q_low_normed,
+                            wq.data,
+                            wq.scales,
+                            q,
+                            2,
+                            heads * HEAD_DIM,
+                            total_rows,
+                            heads * HEAD_DIM,
+                            w.attn.wq_b.k,
+                            stream,
+                        )?;
+                    }
+                },
             }
             spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi)
                 .grid([1, groups_attn, 1])
@@ -261,35 +328,29 @@ impl Block {
                 .arg_ptr(self.freqs)
                 .arg_u32(s.rope as u32)
                 .launch(stream)?;
-            let (low, width) = (part * groups * s.o_rank, groups * s.o_rank);
-            let o_low = sc.o_low.offset(part * total_rows * width * 2);
-            if let Some(l1) = self.l1_for(total_rows) {
-                self.project_wo_a_l1(gpu, l1, part, attended, o_low, total_rows, stream)?;
-            } else {
-                let quant = k.cache.fp8_quant_dequant;
-                ops::fp8_quant_dequant(
-                    gpu,
-                    quant,
-                    attended,
-                    attended,
-                    total_rows * groups * group_in,
-                    stream,
-                )?;
-                parts::project_groups(
-                    gpu,
-                    k.parts.fp8_groups,
-                    attended,
-                    w.attn.wo_a.rows_from(low),
-                    o_low,
-                    total_rows,
-                    groups,
-                    s.o_rank,
-                    group_in,
-                    stream,
-                )?;
-            }
         }
-        self.output_few(gpu, total_rows, comm, stream)?;
-        self.finish(gpu, total_rows, streams, pre, None, comm, None, stream)
+        self.output_multi_rows(
+            gpu,
+            gemm,
+            total_rows,
+            comm,
+            async_hc.then_some(streams),
+            false,
+            stream,
+        )?;
+        if async_hc {
+            self.finish_overlapped_with_defer(
+                gpu,
+                total_rows,
+                streams,
+                pre,
+                None,
+                comm,
+                defer_expand,
+                stream,
+            )
+        } else {
+            self.finish(gpu, total_rows, streams, pre, None, comm, None, stream)
+        }
     }
 }

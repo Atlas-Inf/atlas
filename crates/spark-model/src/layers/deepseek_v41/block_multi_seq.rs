@@ -174,7 +174,7 @@ impl Block {
                         self.compress_from(gpu, states[i], i, pos, 1, stream)?;
                     }
                     (compressed, chosen) = self.compressed_rows_at(
-                        gpu, i, i, 1, use_l1, states[i], pos, comm, None, stream,
+                        gpu, i, i, 1, use_l1, false, states[i], pos, comm, None, stream,
                     )?;
                 }
                 let idx_dst = sc.idx.offset(i * max_keys * 4);
@@ -251,11 +251,11 @@ impl Block {
             for &rp in &row_pos {
                 meta.extend_from_slice(&rp.to_le_bytes());
             }
-            gpu.copy_h2d_async(&meta, sc.multi_attn_meta, stream)?;
-            let ka_dev = sc.multi_attn_meta;
-            let kb_dev = sc.multi_attn_meta.offset(kb_off);
-            let rk_dev = sc.multi_attn_meta.offset(rk_off);
-            let pos_dev = sc.multi_attn_meta.offset(pos_off);
+            let m = sc.stage_multi_meta(gpu, self.index, 2, &meta, stream)?;
+            let ka_dev = m;
+            let kb_dev = m.offset(kb_off);
+            let rk_dev = m.offset(rk_off);
+            let pos_dev = m.offset(pos_off);
             let groups_attn = (active * heads / 16) as u32;
             let scale = (HEAD_DIM as f32).powf(-0.5);
             for part in held.range() {
@@ -291,7 +291,7 @@ impl Block {
                         self.compress_from(gpu, states[i], i, pos, 1, stream)?;
                     }
                     (compressed, chosen) = self.compressed_rows_at(
-                        gpu, i, i, 1, use_l1, states[i], pos, comm, None, stream,
+                        gpu, i, i, 1, use_l1, false, states[i], pos, comm, None, stream,
                     )?;
                 }
                 let keys = match chosen {

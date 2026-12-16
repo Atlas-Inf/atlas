@@ -33,6 +33,17 @@ impl Block {
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
+        self.output_few_async(gpu, rows, comm, None, stream)
+    }
+
+    pub(super) fn output_few_async(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        comm: Option<&dyn CommBackend>,
+        async_streams: Option<spark_runtime::gpu::DevicePtr>,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc, w) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -68,6 +79,11 @@ impl Block {
                     stream,
                 )?;
                 profile::end(gpu, stream, "output projections", began)?;
+                if let Some(streams) = async_streams {
+                    return profile::stage(gpu, stream, "allreduce", || {
+                        self.overlap_ar_hc_attn(gpu, rows, streams, comm, stream)
+                    });
+                }
                 return profile::stage(gpu, stream, "allreduce", || {
                     parts::all_reduce_bf16(comm, held, sc.attn_out, rows * s.hidden * 2, stream)
                 });
@@ -183,51 +199,6 @@ impl Block {
         Ok(())
     }
 
-    /// The other ranks' codes of the rows this rank keeps, of the low-rank
-    /// output each left in its part of `scratch.o_low` (`sent`), to where a
-    /// gather of the parts would leave them: an all-to-all a group, its
-    /// codes and their scales. False, with nothing queued, where that does
-    /// not serve; the ranks answer alike.
-    pub(super) fn codes_home(
-        &self,
-        comm: Option<&dyn CommBackend>,
-        own: Owned,
-        sent: Sent,
-        rows: usize,
-        stream: u64,
-    ) -> Result<bool> {
-        let Some(comm) = comm else {
-            return Ok(false);
-        };
-        let (sc, part) = (&self.shared.scratch, self.shared.held.first);
-        for group in 0..sent.groups {
-            // A group's rows of codes, and of scales, in a part.
-            let plane = |at: usize, row_bytes: usize| {
-                let at = at + group * rows * row_bytes;
-                spark_comm::AllToAllPlane {
-                    src: sc.o_low.offset(part * sent.bytes + at).0,
-                    src_stride: (own.each * row_bytes) as i64,
-                    dst: sc.o_low.offset(at + own.first * row_bytes).0,
-                    dst_stride: sent.bytes as i64,
-                    rows: own.each,
-                    row_bytes,
-                    pitch: row_bytes,
-                }
-            };
-            let planes = [plane(0, sent.piece), plane(sent.scales, sent.piece / 32)];
-            let queued = comm.all_to_all_async(&planes, stream)?;
-            ensure!(
-                queued || group == 0,
-                "layer {}: the all-to-all took one group's codes and not the next's",
-                self.index
-            );
-            if !queued {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// Gather low-rank `wo_a` codes and run `wo_b` GEMM (with CED owned-row
     /// `codes_home` / `owned::to_owners` when applicable).
     #[allow(clippy::too_many_arguments)]
@@ -238,6 +209,7 @@ impl Block {
         rows: usize,
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
+        g0_sent: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, sc, w, held) = (
@@ -256,19 +228,33 @@ impl Block {
         );
         let sent = Sent::new(rows, groups, s.o_rank);
         let whole = g.wo_b.iter().all(Option::is_some);
-        if let Some(own) = own.filter(|own| whole && held.count == 1 && own.each * PARTS == rows)
-            && self.codes_home(comm, own, sent, rows, stream)?
-        {
-            let began = profile::begin(gpu, stream)?;
-            let mine = own.first..own.first + own.count;
-            let act = sc
-                .gemm
-                .gathered_rows(gpu, sc.o_low, sent, rows, mine, stream)?;
-            for (part, block) in g.wo_b.iter().flatten().enumerate() {
-                let out = sc.attn_out.offset((part * rows + own.first) * part_n * 2);
-                block.gemm(act, out, own.count, stream)?;
+        if let Some(own) = own.filter(|own| whole && held.count == 1 && own.each * PARTS == rows) {
+            let sent_ok = if g0_sent {
+                sc.beside.send(gpu, 1, stream, |bs| {
+                    ensure!(
+                        self.codes_home_group(comm, own, sent, rows, 1, bs)?,
+                        "layer {}: overlapped all-to-all declined group 1",
+                        self.index
+                    );
+                    Ok(())
+                })?;
+                sc.beside.brought(gpu, 1, stream)?;
+                true
+            } else {
+                self.codes_home(comm, own, sent, rows, stream)?
+            };
+            if sent_ok {
+                let began = profile::begin(gpu, stream)?;
+                let mine = own.first..own.first + own.count;
+                let act = sc
+                    .gemm
+                    .gathered_rows(gpu, sc.o_low, sent, rows, mine, stream)?;
+                for (part, block) in g.wo_b.iter().flatten().enumerate() {
+                    let out = sc.attn_out.offset((part * rows + own.first) * part_n * 2);
+                    block.gemm(act, out, own.count, stream)?;
+                }
+                return profile::end(gpu, stream, "output projections", began);
             }
-            return profile::end(gpu, stream, "output projections", began);
         }
         profile::stage(gpu, stream, "gather", || {
             let recv = sc.gather_recv;
@@ -305,12 +291,15 @@ impl Block {
     }
 
     /// Batched `wo_a` + `wo_b` output projections for ragged multi-seq verify.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn output_multi_rows(
         &self,
         gpu: &dyn GpuBackend,
         gemm: Option<&GemmWeights>,
         r_total: usize,
         comm: Option<&dyn CommBackend>,
+        async_streams: Option<spark_runtime::gpu::DevicePtr>,
+        attn_pre_quantized: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w, held) = (
@@ -322,6 +311,48 @@ impl Block {
         );
         let (heads, groups) = (s.heads / PARTS, s.o_groups / PARTS);
         let group_in = s.heads / s.o_groups * HEAD_DIM;
+        // Fast single-AllReduce path for `R >= 17` on TP=4 (`held.count == 1`):
+        // local `wo_a` -> single-pass quantize -> `wo_b_columns` GEMM -> `rows_to_parts` -> 1 BF16 AR.
+        // Eliminates 40 RDMA gathers/step compared to gather(o_low) + row-split wo_b + gather(attn_out).
+        if let Some(g) = gemm
+            && held.count == 1
+            && !l3::exact_f32_reduce()
+            && let Some(wo_b_col) = g.wo_b_columns[held.first].as_ref()
+        {
+            let part = held.first;
+            let attended = sc.attended;
+            let width = groups * s.o_rank;
+            let began = profile::begin(gpu, stream)?;
+            for group in 0..groups {
+                let block = g.wo_a[part * groups + group]
+                    .as_ref()
+                    .context("a held group of wo_a")?;
+                let x = Input::rows(attended.offset(group * group_in * 2), groups * group_in);
+                let out = sc.o_low.offset(group * r_total * s.o_rank * 2);
+                sc.gemm.project(gpu, x, block, out, r_total, stream)?;
+            }
+            let low_in = Input {
+                x: sc.o_low,
+                stride: s.o_rank,
+                piece: s.o_rank,
+                piece_stride: r_total * s.o_rank,
+            };
+            let act = sc.gemm.quantize(gpu, low_in, r_total, width, stream)?;
+            wo_b_col.gemm(act, sc.shared_out, r_total, stream)?;
+            l3::rows_to_parts(
+                gpu,
+                &k.l3,
+                sc.shared_out,
+                sc.attn_out,
+                r_total,
+                s.hidden,
+                stream,
+            )?;
+            profile::end(gpu, stream, "output projections", began)?;
+            return profile::stage(gpu, stream, "allreduce", || {
+                parts::all_reduce_bf16(comm, held, sc.attn_out, r_total * s.hidden * 2, stream)
+            });
+        }
         for part in held.range() {
             let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
             let attended = sc.attended.offset(of_held);
@@ -352,9 +383,16 @@ impl Block {
                     }
                 }
                 None => match self.l1_for(r_total) {
-                    Some(l1) => {
-                        self.project_wo_a_l1(gpu, l1, part, attended, o_low, r_total, stream)?
-                    }
+                    Some(l1) => self.project_wo_a_l1_mx(
+                        gpu,
+                        l1,
+                        part,
+                        attended,
+                        o_low,
+                        r_total,
+                        attn_pre_quantized,
+                        stream,
+                    )?,
                     None => {
                         let quant = k.cache.fp8_quant_dequant;
                         ops::fp8_quant_dequant(
@@ -418,7 +456,7 @@ impl Block {
                 })
             }
             None => profile::stage(gpu, stream, "output_few multi_rows", || {
-                self.output_few(gpu, r_total, comm, stream)
+                self.output_few_async(gpu, r_total, comm, async_streams, stream)
             }),
         }
     }

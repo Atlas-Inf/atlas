@@ -11,9 +11,10 @@ use super::parts::PARTS;
 use super::shape::Shape;
 use super::weights::Slice;
 
-/// Maximum decode/verify/multi-seq row count handled by the SM121 L1/L3 decode
+/// Maximum decode/verify row count handled by the 1..=16 SM121 L1/L3 decode
 /// kernels (`dsv41_fp8_gemv_mx`, `dsv41_moe_up_mx`, `dsv41_moe_down_mx`).
 pub const L3_DECODE_MAX_M: usize = 16;
+pub use super::l3_wide::L3_WIDE_L1_MAX_M;
 
 /// Shared memory size for `dsv41_mxg_l3` (36,352 B -> 2 blocks/SM).
 pub const MXG_L3_SHARED: u32 = 36_864;
@@ -50,24 +51,41 @@ pub enum GemvOutMode {
 #[derive(Clone, Copy)]
 pub struct L3Kernels {
     pub tile_fp4: KernelHandle,
+    pub build_scale_code: KernelHandle,
     pub tile_fp8: KernelHandle,
     pub act_quant_mx: KernelHandle,
     pub act_quant_pieces_mx: KernelHandle,
     pub fp8_gemv_mx: KernelHandle,
+    pub fp8_gemv_mx_w4: KernelHandle,
+    pub fp8_gemv_mx_w4_n16: KernelHandle,
+    pub fp8_gemv_mx_n32: KernelHandle,
     pub fp8_gemv_two_mx: KernelHandle,
+    pub fp8_gemv_two_mx_ks3: KernelHandle,
     pub fp8_gemv_groups_mx: KernelHandle,
     pub fp8_gemv_groups_mx_q: KernelHandle,
+    pub fp8_gemv_groups_mx_q_ks4: KernelHandle,
+    pub fp8_gemm_mx_wide: KernelHandle,
+    pub fp8_gemm_mx_wide_n32: KernelHandle,
+    pub fp8_gemm_two_mx_wide: KernelHandle,
+    pub fp8_gemm_groups_mx_q_wide: KernelHandle,
+    pub fp8_gemm_groups_mx_q_wide_ks4: KernelHandle,
     pub fp8_gemv_bf16_l1: KernelHandle,
+    pub fp8_gemv_bf16_l1_wide: KernelHandle,
     pub moe_union: KernelHandle,
+    pub moe_pick_union: KernelHandle,
     pub moe_up_mx: KernelHandle,
     pub moe_down_mx: KernelHandle,
+    pub moe_down_w9_mx: KernelHandle,
     pub moe_union_wide: KernelHandle,
     pub moe_up_mx_wide: KernelHandle,
     pub moe_down_wide_mx: KernelHandle,
+    pub moe_down_w9_wide_mx: KernelHandle,
     pub pairs_sum_parts: KernelHandle,
     pub mxg_l3: KernelHandle,
     pub unpack_qk_parts: KernelHandle,
+    pub rows_to_parts: KernelHandle,
     pub parts_rows: KernelHandle,
+    pub l2pf: KernelHandle,
 }
 
 impl L3Kernels {
@@ -75,24 +93,41 @@ impl L3Kernels {
         let k = |name: &str| gpu.kernel("dsv41_l3", name);
         Ok(Self {
             tile_fp4: k("dsv41_tile_fp4")?,
+            build_scale_code: k("dsv41_build_scale_code")?,
             tile_fp8: k("dsv41_tile_fp8")?,
             act_quant_mx: k("dsv41_act_quant_mx")?,
             act_quant_pieces_mx: k("dsv41_act_quant_pieces_mx")?,
             fp8_gemv_mx: k("dsv41_fp8_gemv_mx")?,
+            fp8_gemv_mx_w4: k("dsv41_fp8_gemv_mx_w4")?,
+            fp8_gemv_mx_w4_n16: k("dsv41_fp8_gemv_mx_w4_n16")?,
+            fp8_gemv_mx_n32: k("dsv41_fp8_gemv_mx_n32")?,
             fp8_gemv_two_mx: k("dsv41_fp8_gemv_two_mx")?,
+            fp8_gemv_two_mx_ks3: k("dsv41_fp8_gemv_two_mx_ks3")?,
             fp8_gemv_groups_mx: k("dsv41_fp8_gemv_groups_mx")?,
             fp8_gemv_groups_mx_q: k("dsv41_fp8_gemv_groups_mx_q")?,
+            fp8_gemv_groups_mx_q_ks4: k("dsv41_fp8_gemv_groups_mx_q_ks4")?,
+            fp8_gemm_mx_wide: k("dsv41_fp8_gemm_mx_wide")?,
+            fp8_gemm_mx_wide_n32: k("dsv41_fp8_gemm_mx_wide_n32")?,
+            fp8_gemm_two_mx_wide: k("dsv41_fp8_gemm_two_mx_wide")?,
+            fp8_gemm_groups_mx_q_wide: k("dsv41_fp8_gemm_groups_mx_q_wide")?,
+            fp8_gemm_groups_mx_q_wide_ks4: k("dsv41_fp8_gemm_groups_mx_q_wide_ks4")?,
             fp8_gemv_bf16_l1: k("dsv41_fp8_gemv_bf16_l1")?,
+            fp8_gemv_bf16_l1_wide: k("dsv41_fp8_gemv_bf16_l1_wide")?,
             moe_union: k("dsv41_moe_union")?,
+            moe_pick_union: k("dsv41_moe_pick_union")?,
             moe_up_mx: k("dsv41_moe_up_mx")?,
             moe_down_mx: k("dsv41_moe_down_mx")?,
+            moe_down_w9_mx: k("dsv41_moe_down_w9_mx")?,
             moe_union_wide: k("dsv41_moe_union_wide")?,
             moe_up_mx_wide: k("dsv41_moe_up_mx_wide")?,
             moe_down_wide_mx: k("dsv41_moe_down_wide_mx")?,
+            moe_down_w9_wide_mx: k("dsv41_moe_down_w9_wide_mx")?,
             pairs_sum_parts: k("dsv41_pairs_sum_parts")?,
             mxg_l3: k("dsv41_mxg_l3")?,
             unpack_qk_parts: k("dsv41_unpack_qk_parts")?,
+            rows_to_parts: k("dsv41_rows_to_parts")?,
             parts_rows: gpu.kernel("dsv41_draft", "dsv41_parts_rows")?,
+            l2pf: k("dsv41_l2pf")?,
         })
     }
 }
@@ -111,7 +146,12 @@ pub struct L3Scratch {
     pub shared_q: DevicePtr,
     pub shared_sf: DevicePtr,
     pub wide_pair_out: DevicePtr,
+    /// `[512, 64]` u16 lookup `(active_expert, row) -> pair_id` (`64 KiB`, L2-hot).
+    pub wide_row_pair: DevicePtr,
     pub qk_parts: DevicePtr,
+    /// Self-resetting K-split partials (`512 KiB`) & atomic arrival counters (`1 KiB`).
+    pub ks_partials: DevicePtr,
+    pub ks_counters: DevicePtr,
 }
 
 impl L3Scratch {
@@ -124,18 +164,23 @@ impl L3Scratch {
         let act_rows = super::l3_wide::L3_WIDE_MAX_M;
         let inner_slots =
             (MAX_ACTIVE_EXPERTS * L3_DECODE_MAX_M).max(super::l3_wide::L3_WIDE_MAX_PAIRS);
+        let ks_counters = gpu.alloc(1024)?;
+        gpu.memset(ks_counters, 0, 1024)?;
         Ok(Self {
             act_q: gpu.alloc(act_rows * max_k)?,
             act_sf: gpu.alloc(act_rows * (max_k / 32))?,
-            o_low_q: gpu.alloc(L3_DECODE_MAX_M * o_low_k)?,
-            o_low_sf: gpu.alloc(L3_DECODE_MAX_M * (o_low_k / 32))?,
+            o_low_q: gpu.alloc(L3_WIDE_L1_MAX_M * o_low_k)?,
+            o_low_sf: gpu.alloc(L3_WIDE_L1_MAX_M * (o_low_k / 32))?,
             moe_union: gpu.alloc(MOE_UNION_BYTES)?,
             inner_q: gpu.alloc(inner_slots * inter_part)?,
             inner_sf: gpu.alloc(inner_slots * (inter_part / 32))?,
-            shared_q: gpu.alloc(L3_DECODE_MAX_M * inter_part)?,
-            shared_sf: gpu.alloc(L3_DECODE_MAX_M * (inter_part / 32))?,
+            shared_q: gpu.alloc(L3_WIDE_L1_MAX_M * inter_part)?,
+            shared_sf: gpu.alloc(L3_WIDE_L1_MAX_M * (inter_part / 32))?,
             wide_pair_out: gpu.alloc(super::l3_wide::L3_WIDE_MAX_PAIRS * s.hidden * 2)?,
-            qk_parts: gpu.alloc(PARTS * L3_DECODE_MAX_M * qk_part * 2)?,
+            wide_row_pair: gpu.alloc(super::l3_wide::L3_WIDE_MAX_EXPERTS * L3_WIDE_L1_MAX_M * 2)?,
+            qk_parts: gpu.alloc(PARTS * L3_WIDE_L1_MAX_M * qk_part * 2)?,
+            ks_partials: gpu.alloc(64 * 4 * 64 * 32 * 4)?,
+            ks_counters,
         })
     }
 }
@@ -284,13 +329,25 @@ pub fn fp8_gemv_mx(
     mode: GemvOutMode,
     stream: u64,
 ) -> Result<()> {
+    if m > L3_DECODE_MAX_M {
+        return super::l3_wide::fp8_gemm_mx_wide(
+            gpu, k, act_q, act_sf, w_l1, out, m, n, cols, out_stride, mode, stream,
+        );
+    }
     ensure!(
         (1..=L3_DECODE_MAX_M).contains(&m) && n.is_multiple_of(8) && cols.is_multiple_of(64),
         "dsv41_fp8_gemv_mx: m={m} n={n} k={cols}"
     );
-    KernelLaunch::new(gpu, k.fp8_gemv_mx)
-        .grid([(n / 8) as u32, 1, 1])
-        .block([256, 1, 1])
+    let (kern, grid_x) = if n >= 2048 && n.is_multiple_of(32) && cols <= 2048 {
+        (k.fp8_gemv_mx_n32, (n / 32) as u32)
+    } else if cols < 1536 && n.is_multiple_of(16) {
+        (k.fp8_gemv_mx_w4_n16, (n / 16) as u32)
+    } else {
+        (k.fp8_gemv_mx_w4, (n / 8) as u32)
+    };
+    KernelLaunch::new(gpu, kern)
+        .grid([grid_x, 1, 1])
+        .block([128, 1, 1])
         .arg_ptr(act_q)
         .arg_ptr(act_sf)
         .arg_ptr(w_l1.data)
@@ -317,6 +374,9 @@ pub fn fp8_gemv_two_mx(
     cols: usize,
     stream: u64,
 ) -> Result<()> {
+    if m > L3_DECODE_MAX_M {
+        return super::l3_wide::fp8_gemm_two_mx_wide(gpu, k, act_q, act_sf, a, b, m, cols, stream);
+    }
     let (wa, out_a, na, stride_a) = a;
     let (wb, out_b, nb, stride_b) = b;
     ensure!(
@@ -327,7 +387,7 @@ pub fn fp8_gemv_two_mx(
         "dsv41_fp8_gemv_two_mx: m={m} na={na} nb={nb} k={cols}"
     );
     KernelLaunch::new(gpu, k.fp8_gemv_two_mx)
-        .grid([((na + nb) / 8) as u32, 1, 1])
+        .grid([(na / 8 + nb / 8) as u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(act_q)
         .arg_ptr(act_sf)
@@ -343,40 +403,6 @@ pub fn fp8_gemv_two_mx(
         .arg_u32(cols as u32)
         .arg_u32(stride_a as u32)
         .arg_u32(stride_b as u32)
-        .launch(stream)
-}
-
-/// Block-diagonal SM121 L1 FP8 GEMV (`wo_a`, `1 <= m <= 16`).
-#[allow(clippy::too_many_arguments)]
-pub fn fp8_gemv_groups_mx(
-    gpu: &dyn GpuBackend,
-    k: &L3Kernels,
-    act_q: DevicePtr,
-    act_sf: DevicePtr,
-    w_l1: Slice,
-    out: DevicePtr,
-    m: usize,
-    groups: usize,
-    n: usize,
-    cols: usize,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        (1..=L3_DECODE_MAX_M).contains(&m) && n.is_multiple_of(8) && cols.is_multiple_of(64),
-        "dsv41_fp8_gemv_groups_mx: m={m} groups={groups} n={n} k={cols}"
-    );
-    KernelLaunch::new(gpu, k.fp8_gemv_groups_mx)
-        .grid([(n / 8) as u32, groups as u32, 1])
-        .block([128, 1, 1])
-        .arg_ptr(act_q)
-        .arg_ptr(act_sf)
-        .arg_ptr(w_l1.data)
-        .arg_ptr(w_l1.scales)
-        .arg_ptr(out)
-        .arg_u32(m as u32)
-        .arg_u32(groups as u32)
-        .arg_u32(n as u32)
-        .arg_u32(cols as u32)
         .launch(stream)
 }
 
@@ -396,13 +422,18 @@ pub fn fp8_gemv_groups_mx_q(
     cols: usize,
     stream: u64,
 ) -> Result<()> {
+    if m > L3_DECODE_MAX_M {
+        return super::l3_wide::fp8_gemm_groups_mx_q_wide(
+            gpu, k, act_q, act_sf, w_l1, out_q, out_sf, m, groups, n, cols, stream,
+        );
+    }
     ensure!(
         (1..=L3_DECODE_MAX_M).contains(&m) && n.is_multiple_of(32) && cols.is_multiple_of(64),
         "dsv41_fp8_gemv_groups_mx_q: m={m} groups={groups} n={n} k={cols}"
     );
     KernelLaunch::new(gpu, k.fp8_gemv_groups_mx_q)
         .grid([(n / 32) as u32, groups as u32, 1])
-        .block([512, 1, 1])
+        .block([128, 1, 1])
         .arg_ptr(act_q)
         .arg_ptr(act_sf)
         .arg_ptr(w_l1.data)
@@ -416,9 +447,16 @@ pub fn fp8_gemv_groups_mx_q(
         .launch(stream)
 }
 
+pub use super::l3_wide::rows_to_parts;
+
 #[path = "l3_moe.rs"]
 mod moe_ops;
-pub use moe_ops::{moe_decode_mx, unpack_qk_parts};
+pub use moe_ops::{
+    build_scale_code, fp8_gemv_groups_mx, fp8_gemv_groups_mx_q_ks4, fp8_gemv_two_mx_ks3,
+    moe_decode_mx, moe_decode_mx_ready, moe_decode_mx_ready_split, moe_pick_union,
+    moe_shared_up_mx, route_and_union_l3, scale_code_enabled, scale_code_mat_stride,
+    unpack_qk_parts,
+};
 
 #[cfg(test)]
 #[path = "l3_test_gpu.rs"]

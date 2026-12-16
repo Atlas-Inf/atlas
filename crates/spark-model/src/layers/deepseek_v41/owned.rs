@@ -6,10 +6,13 @@
 
 use std::ops::Range;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
+use super::block::Block;
+use super::gemm::Sent;
+use super::ops::HEAD_DIM;
 use super::parts::{Held, PARTS, gather};
 
 /// The rows of a batch whose stream one rank keeps.
@@ -105,6 +108,122 @@ pub fn to_owners(
         }
     }
     gather(gpu, comm, held, base, recv, part, part, stream)
+}
+
+impl Block {
+    /// When prefill runs on `own` rows with GEMMs, gather `q_low_normed` as
+    /// MXFP8 `(codes, scales)` packed into dead `sc.q_low` (half the RDMA bytes
+    /// and 4x less quant work before `wq_b`).
+    pub(super) fn q_low_coded(
+        &self,
+        own: Option<Owned>,
+        has_gemm: bool,
+    ) -> Option<(Owned, DevicePtr, DevicePtr)> {
+        let (s, sc) = (&self.shared.shape, &self.shared.scratch);
+        let o = own.filter(|o| {
+            has_gemm
+                && o.each.is_multiple_of(2)
+                && o.each * PARTS * (s.q_rank + s.q_rank / 32) + 64 <= sc.rows * s.q_rank * 2
+        })?;
+        let scales = sc
+            .q_low
+            .offset((o.each * PARTS * s.q_rank).next_multiple_of(64));
+        Some((o, sc.q_low, scales))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gather_q_and_key(
+        &self,
+        gpu: &dyn GpuBackend,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        has_gemm: bool,
+        at: usize,
+        kept: usize,
+        slot: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        let (s, sc, held) = (&self.shared.shape, &self.shared.scratch, self.shared.held);
+        let recv = sc.gather_recv;
+        if let Some((o, codes, scales)) = self.q_low_coded(own, has_gemm) {
+            if kept > 0 {
+                let qn = sc.q_low_normed.offset(at * s.q_rank * 2);
+                sc.gemm.codes(
+                    gpu,
+                    qn,
+                    codes.offset(at * s.q_rank),
+                    scales.offset(at * (s.q_rank / 32)),
+                    kept,
+                    s.q_rank,
+                    stream,
+                )?;
+            }
+            for (base, bytes) in [
+                (codes, s.q_rank),
+                (scales, s.q_rank / 32),
+                (slot, HEAD_DIM * 2),
+            ] {
+                gather_rows(gpu, comm, held, o, base, recv, bytes, stream)?;
+            }
+        } else if let Some(o) = own {
+            for (base, bytes) in [(sc.q_low_normed, s.q_rank * 2), (slot, HEAD_DIM * 2)] {
+                gather_rows(gpu, comm, held, o, base, recv, bytes, stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One group's all-to-all of `o_low` codes + scales to each rank's owned rows.
+    pub(super) fn codes_home_group(
+        &self,
+        comm: Option<&dyn CommBackend>,
+        own: Owned,
+        sent: Sent,
+        rows: usize,
+        group: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        let Some(comm) = comm else {
+            return Ok(false);
+        };
+        let (sc, part) = (&self.shared.scratch, self.shared.held.first);
+        let plane = |at: usize, row_bytes: usize| {
+            let at = at + group * rows * row_bytes;
+            spark_comm::AllToAllPlane {
+                src: sc.o_low.offset(part * sent.bytes + at).0,
+                src_stride: (own.each * row_bytes) as i64,
+                dst: sc.o_low.offset(at + own.first * row_bytes).0,
+                dst_stride: sent.bytes as i64,
+                rows: own.each,
+                row_bytes,
+                pitch: row_bytes,
+            }
+        };
+        let planes = [plane(0, sent.piece), plane(sent.scales, sent.piece / 32)];
+        comm.all_to_all_async(&planes, stream)
+    }
+
+    pub(super) fn codes_home(
+        &self,
+        comm: Option<&dyn CommBackend>,
+        own: Owned,
+        sent: Sent,
+        rows: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        for group in 0..sent.groups {
+            let queued = self.codes_home_group(comm, own, sent, rows, group, stream)?;
+            ensure!(
+                queued || group == 0,
+                "layer {}: the all-to-all took one group's codes and not the next's",
+                self.index
+            );
+            if !queued {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

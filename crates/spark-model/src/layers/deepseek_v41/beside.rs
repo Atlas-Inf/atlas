@@ -20,10 +20,14 @@ use spark_runtime::gpu::GpuBackend;
 pub const SENDS: usize = 4;
 
 pub struct Beside {
+    /// High-priority stream for latency-critical collectives (`all_reduce_bf16`).
     stream: u64,
+    /// Normal-priority background stream for router-independent overlap work
+    /// (e.g. `moe_shared_up_mx` beside `route_and_union_l3`).
+    bg_stream: u64,
     /// Recorded on the batch's stream when a send's bytes are ready.
     ready: [u64; SENDS],
-    /// Recorded on this stream when a send's gathers are done.
+    /// Recorded on the auxiliary stream when a send's work is done.
     done: [u64; SENDS],
     /// Recorded on the batch's stream where the host reads what it has made
     /// so far ([`Beside::made`]).
@@ -46,11 +50,47 @@ impl Beside {
             // and behind a long launch's waiting blocks they start as it
             // ends.
             stream: gpu.create_stream_ahead()?,
+            bg_stream: gpu.create_stream()?,
             ready: events()?,
             done: events()?,
             made: gpu.create_event()?,
             uploaded: gpu.create_event()?,
         })
+    }
+
+    /// Fork normal-priority background work (e.g. shared expert up projection)
+    /// onto `bg_stream` at slot `at`, rejoined via [`Self::brought`].
+    pub fn send_bg(
+        &self,
+        gpu: &dyn GpuBackend,
+        at: usize,
+        stream: u64,
+        work: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(at < SENDS, "deepseek_v41: bg send {at} of {SENDS}");
+        gpu.record_event(self.ready[at], stream)?;
+        gpu.stream_wait_event(self.bg_stream, self.ready[at])?;
+        work(self.bg_stream)?;
+        gpu.record_event(self.done[at], self.bg_stream)
+    }
+
+    /// Launch a fused producer on `stream` and its concurrent collective on
+    /// `self.stream` from the exact same `ready[at]` ordering point.
+    pub fn send_fused(
+        &self,
+        gpu: &dyn GpuBackend,
+        at: usize,
+        stream: u64,
+        produce: impl FnOnce() -> Result<()>,
+        collect: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(at < SENDS, "deepseek_v41: fused send {at} of {SENDS}");
+        gpu.record_event(self.ready[at], stream)?;
+        gpu.stream_wait_event(self.stream, self.ready[at])?;
+        produce()?;
+        let res = collect(self.stream);
+        gpu.record_event(self.done[at], self.stream)?;
+        res
     }
 
     /// The auxiliary high-priority stream for overlapped collectives and copies.

@@ -21,9 +21,10 @@
 
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 
@@ -80,6 +81,7 @@ type FetchFn = fn(&RowSource<'_>, &ArenaPtrs, &mut AlignedBlock, u64, u32) -> Re
 /// `run` does not return until every claimed fault has finished.
 struct Batch {
     faults: Vec<Fault>,
+    total_tasks: usize,
     rows: usize,
     scales: Option<usize>,
     next: AtomicUsize,
@@ -98,27 +100,71 @@ impl Batch {
         };
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(f) = self.faults.get(i) else {
+            if i >= self.total_tasks {
                 return;
-            };
-            let r = catch_unwind(AssertUnwindSafe(|| fetch(src, &ptrs, bounce, f.id, f.slot)))
-                .unwrap_or_else(|p| {
-                    let msg = p
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| p.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("non-string payload");
-                    Err(anyhow!("NgramRowCache: read row {} panicked: {msg}", f.id))
-                });
-            if let Err(e) = r {
-                let mut g = self.error.lock().expect("fault pool error mutex");
-                if g.is_none() {
-                    *g = Some(e);
+            }
+            if let Some(f) = self.faults.get(i) {
+                let r = catch_unwind(AssertUnwindSafe(|| fetch(src, &ptrs, bounce, f.id, f.slot)))
+                    .unwrap_or_else(|p| {
+                        let msg = p
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("non-string payload");
+                        Err(anyhow!("NgramRowCache: read row {} panicked: {msg}", f.id))
+                    });
+                if let Err(e) = r {
+                    let mut g = self.error.lock().expect("fault pool error mutex");
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
                 }
+            } else {
+                // NVMe interrupt-coalescing pad read (rounds 1..7 decode reads
+                // up to 8 so Samsung PM9C1a completes in ~70 us instead of 200 us).
+                let block_off = src.base_offset - (src.base_offset % super::BLOCK as u64);
+                let _ = atlas_tier::pio::read_at_least_at(src.file, bounce.blocks(1), block_off, 1);
             }
             self.finished.fetch_add(1, Ordering::Release);
         }
     }
+}
+
+pub(super) fn read_batch_pad() -> usize {
+    if cfg!(test) {
+        return 0;
+    }
+    static PAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAD.get_or_init(|| {
+        std::env::var("ATLAS_PLE_READ_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
+}
+
+fn spin_workers() -> usize {
+    if cfg!(test) {
+        return 0;
+    }
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("ATLAS_PLE_FAULT_SPIN_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn spin_window() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("ATLAS_PLE_FAULT_SPIN_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100)
+    });
+    Duration::from_millis(ms)
 }
 
 #[derive(Default)]
@@ -132,6 +178,7 @@ struct Slot {
 struct Shared {
     src: OwnedSource,
     fetch: FetchFn,
+    generation: AtomicU64,
     slot: Mutex<Slot>,
     wake: Condvar,
     /// Signalled by the worker that finishes a batch's last fault.
@@ -157,7 +204,7 @@ pub(super) fn pool_enabled() -> bool {
 fn spawn_worker(i: usize, sh: Arc<Shared>) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(format!("ple-fault-{i}"))
-        .spawn(move || worker(&sh))
+        .spawn(move || worker(i, &sh))
 }
 
 impl FaultPool {
@@ -237,6 +284,7 @@ impl FaultPool {
             shared: Arc::new(Shared {
                 src,
                 fetch,
+                generation: AtomicU64::new(0),
                 slot: Mutex::new(Slot::default()),
                 wake: Condvar::new(),
                 done: Condvar::new(),
@@ -254,6 +302,12 @@ impl FaultPool {
     /// too. Returns the first error after the WHOLE batch has settled, so no
     /// worker still writes the arena once this returns.
     pub(super) fn run(&self, faults: &[Fault], ptrs: &ArenaPtrs) -> Result<()> {
+        let pad = read_batch_pad();
+        let total_tasks = if pad > 1 && self.shared.src.segments.is_none() && faults.len() < pad {
+            pad
+        } else {
+            faults.len()
+        };
         let batch = Arc::new(Batch {
             faults: faults
                 .iter()
@@ -262,6 +316,7 @@ impl FaultPool {
                     slot: f.slot,
                 })
                 .collect(),
+            total_tasks,
             rows: ptrs.rows as usize,
             scales: ptrs.scales.map(|p| p as usize),
             next: AtomicUsize::new(0),
@@ -272,14 +327,22 @@ impl FaultPool {
             let mut s = self.shared.slot.lock().expect("fault pool mutex");
             s.generation += 1;
             s.batch = Some(batch.clone());
+            self.shared
+                .generation
+                .store(s.generation, Ordering::Release);
         }
         self.shared.wake.notify_all();
         let src = self.shared.src.view();
         let mut bounce = AlignedBlock::new();
         batch.work(self.shared.fetch, &src, &mut bounce);
-        {
+        if total_tasks <= 64 {
+            while batch.finished.load(Ordering::Acquire) < total_tasks {
+                std::hint::spin_loop();
+            }
+            self.shared.slot.lock().expect("fault pool mutex").batch = None;
+        } else {
             let mut s = self.shared.slot.lock().expect("fault pool mutex");
-            while batch.finished.load(Ordering::Acquire) < faults.len() {
+            while batch.finished.load(Ordering::Acquire) < total_tasks {
                 s = self.shared.done.wait(s).expect("fault pool mutex");
             }
             s.batch = None;
@@ -291,11 +354,20 @@ impl FaultPool {
     }
 }
 
-fn worker(sh: &Shared) {
+fn worker(idx: usize, sh: &Shared) {
     let src = sh.src.view();
     let mut bounce = AlignedBlock::new();
     let mut seen = 0u64;
+    let may_spin = idx < spin_workers();
+    let window = spin_window();
+    let mut last_work: Option<Instant> = None;
     loop {
+        if may_spin && last_work.is_some_and(|t| t.elapsed() < window) {
+            if sh.generation.load(Ordering::Acquire) == seen {
+                std::hint::spin_loop();
+                continue;
+            }
+        }
         let batch = {
             let mut s = sh.slot.lock().expect("fault pool mutex");
             while !s.stop && (s.generation == seen || s.batch.is_none()) {
@@ -308,7 +380,10 @@ fn worker(sh: &Shared) {
             s.batch.clone().expect("checked above")
         };
         batch.work(sh.fetch, &src, &mut bounce);
-        if batch.finished.load(Ordering::Acquire) == batch.faults.len() {
+        if may_spin {
+            last_work = Some(Instant::now());
+        }
+        if batch.finished.load(Ordering::Acquire) == batch.total_tasks {
             // Taking the lock orders this notify after the caller's check.
             let _g = sh.slot.lock().expect("fault pool mutex");
             sh.done.notify_all();
@@ -319,6 +394,7 @@ fn worker(sh: &Shared) {
 impl Drop for FaultPool {
     fn drop(&mut self) {
         self.shared.slot.lock().expect("fault pool mutex").stop = true;
+        self.shared.generation.fetch_add(1, Ordering::Release);
         self.shared.wake.notify_all();
         for w in self.workers.drain(..) {
             let _ = w.join();

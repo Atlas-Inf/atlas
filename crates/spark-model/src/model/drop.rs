@@ -30,6 +30,7 @@ use crate::weight_map::{DenseWeight, MtpWeights, QuantizedWeight};
 impl Drop for TransformerModel {
     fn drop(&mut self) {
         self.dsv41_pieces.clear(self.gpu.as_ref());
+        self.dsv41_multi_pieces.clear(self.gpu.as_ref());
         self.drop_pinned_staging();
         // The SSM spill tier's reusable staging blob is page-locked host memory
         // owned by the snapshot pool, which holds no `gpu` handle of its own —

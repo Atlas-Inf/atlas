@@ -115,6 +115,19 @@ impl GemmScratch {
         })
     }
 
+    /// Raw scratch pointers `(q, sf)` for fused producers (`dsv41_hc_site_rows`).
+    pub fn act_ptrs(&self) -> (DevicePtr, DevicePtr) {
+        (self.q, self.sf)
+    }
+
+    /// Operand already populated in `(self.q, self.sf)` by a fused producer.
+    pub fn act(&self) -> MxAct {
+        MxAct {
+            q: self.q,
+            sf: self.sf,
+        }
+    }
+
     /// `rows` rows of `k` values of `x`, rounded to FP8, as a GEMM operand.
     /// It holds until the next call.
     pub fn quantize(
@@ -303,6 +316,9 @@ pub struct GemmWeights {
     /// A part's rows of wo_b: the parts held, or every part where the
     /// rank keeps wo_b whole (`AttentionWeights::wo_b_whole`).
     pub wo_b: [Option<MxW8a8>; PARTS],
+    /// A part's columns of wo_b (`[hidden, (o_groups/4) * o_rank]`): lets
+    /// multi-seq verify (`R >= 17`) run ONE `all_reduce_bf16` instead of 2 gathers.
+    pub wo_b_columns: [Option<MxW8a8>; PARTS],
     /// A part's rows of the shared expert's w1, w3 and w2.
     pub shared: [Option<[MxW8a8; 3]>; PARTS],
     /// The mixing weights of the attention's site and the FFN's, each as
@@ -367,6 +383,7 @@ impl GemmWeights {
             wq_b: [None; PARTS],
             wo_a: vec![None; s.o_groups],
             wo_b: [None; PARTS],
+            wo_b_columns: [None; PARTS],
             shared: [None; PARTS],
             hc: [split(gpu, s, &w.hc_attn)?, split(gpu, s, &w.hc_ffn)?],
         };
@@ -379,6 +396,10 @@ impl GemmWeights {
             }
             if !a.wo_b_whole {
                 out.wo_b[at] = Some(part(&a.wo_b, at)?);
+            }
+            if let Some(cols) = a.wo_b_columns[at] {
+                out.wo_b_columns[at] =
+                    Some(operand(gpu, cols, s.hidden, groups * s.o_rank, stream)?);
             }
             let shared_w2 = w.moe.shared_w2[at].context("a held part of shared_w2 columns")?;
             out.shared[at] = Some([

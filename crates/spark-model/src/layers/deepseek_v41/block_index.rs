@@ -30,34 +30,30 @@ pub(super) enum Chosen {
 }
 
 impl Block {
-    /// The indexer's queries for `count` tokens of the batch, from its row
-    /// `first` at `position`, in `scratch.index_q` and
-    /// `scratch.index_weights`; and how many compressed positions the last
-    /// of them sees.
+    /// Compute indexer queries + head weights for `count` rows from `first`
+    /// with device rotary positions `pos_dev` (`[count]` u32) into `sc.index_q` / `index_weights`.
     #[allow(clippy::too_many_arguments)]
-    fn index_queries(
+    fn index_queries_with_pos(
         &self,
         gpu: &dyn GpuBackend,
         w: &IndexerWeights,
         first: usize,
         count: usize,
-        position: usize,
+        pos_dev: DevicePtr,
         comm: Option<&dyn CommBackend>,
         pre_quantized: bool,
         stream: u64,
-    ) -> Result<Queries> {
+    ) -> Result<()> {
         let (s, k, sc) = (
             &self.shared.shape,
             &self.shared.kernels,
             &self.shared.scratch,
         );
-        let stride = visible_groups(position + count - 1, self.ratio);
         ensure!(
-            stride <= sc.max_groups && count <= sc.score_rows,
-            "layer {}: {count} queries over {stride} compressed positions, room for {} over {}",
+            count <= sc.score_rows,
+            "layer {}: {count} index queries > {}",
             self.index,
-            sc.score_rows,
-            sc.max_groups
+            sc.score_rows
         );
         ensure!(
             w.wq_b.n == s.index_heads * INDEX_DIM && w.wq_b.k == s.q_rank,
@@ -65,51 +61,45 @@ impl Block {
             w.wq_b.n,
             w.wq_b.k
         );
-        // The query heads: projected from the query's FP8 form, rotated,
-        // rounded to FP4.
         let q_low = sc.q_low_normed.offset(first * s.q_rank * 2);
-        let gemm = self.gemm.as_ref().filter(|_| count >= GEMM_ROWS);
-        match gemm.and_then(|g| g.index_wq_b.as_ref()) {
-            Some(wq) => {
-                let x = Input::rows(q_low, s.q_rank);
-                sc.gemm.project(gpu, x, wq, sc.index_q, count, stream)?
+        let done = match self.l1_for(count) {
+            Some(l1) => {
+                self.project_index_wq_b_l1(gpu, l1, first, count, comm, pre_quantized, stream)?
             }
-            None => {
-                let done = match self.l1_for(count) {
-                    Some(l1) => self.project_index_wq_b_l1(
-                        gpu,
-                        l1,
-                        first,
-                        count,
-                        comm,
-                        pre_quantized,
-                        stream,
-                    )?,
-                    None => false,
-                };
-                if !done {
-                    parts::project_rows(
-                        gpu,
-                        k.parts.fp8_q,
-                        q_low,
-                        w.wq_b.w.data,
-                        w.wq_b.w.scales,
-                        sc.index_q,
-                        2,
-                        w.wq_b.n,
-                        count,
-                        w.wq_b.n,
-                        w.wq_b.k,
-                        stream,
-                    )?;
-                }
+            None => false,
+        };
+        if !done {
+            let gemm = self.gemm.as_ref().filter(|_| count >= GEMM_ROWS);
+            match gemm.and_then(|g| g.index_wq_b.as_ref()) {
+                Some(wq) => sc.gemm.project(
+                    gpu,
+                    Input::rows(q_low, s.q_rank),
+                    wq,
+                    sc.index_q,
+                    count,
+                    stream,
+                )?,
+                None => parts::project_rows(
+                    gpu,
+                    k.parts.fp8_q,
+                    q_low,
+                    w.wq_b.w.data,
+                    w.wq_b.w.scales,
+                    sc.index_q,
+                    2,
+                    w.wq_b.n,
+                    count,
+                    w.wq_b.n,
+                    w.wq_b.k,
+                    stream,
+                )?,
             }
         }
         ops::rotate(
             gpu,
             k.cache.rotate,
             sc.index_q,
-            sc.positions.offset(position * 4),
+            pos_dev,
             self.freqs,
             count,
             s.index_heads,
@@ -126,7 +116,6 @@ impl Block {
             Fp4Scale::PowerOfTwoPer32,
             stream,
         )?;
-        // A weight per head, from the attention's input.
         self.project_f32(
             gpu,
             sc.normed.offset(first * s.hidden * 2),
@@ -143,6 +132,71 @@ impl Block {
             sc.index_weights_f32,
             sc.index_weights,
             count * s.index_heads,
+            stream,
+        )
+    }
+
+    /// Precompute indexer queries + head weights ONCE across all `r_total` ragged
+    /// multi-seq rows using `pos_dev` staged by `front_multi_rows`, eliminating
+    /// `(n - 1)` redundant `index_wq_b` sweeps and RDMA gathers per indexer layer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn precompute_index_queries_multi(
+        &self,
+        gpu: &dyn GpuBackend,
+        r_total: usize,
+        pos_dev: DevicePtr,
+        ks: &[usize],
+        start_positions: &[usize],
+        comm: Option<&dyn CommBackend>,
+        pre_quantized: bool,
+        stream: u64,
+    ) -> Result<bool> {
+        let Some(w) = self.weights.indexer.as_ref() else {
+            return Ok(false);
+        };
+        let (s, sc) = (&self.shared.shape, &self.shared.scratch);
+        if self.gemm.is_none() || r_total > sc.score_rows || ks.len() < 2 {
+            return Ok(false);
+        }
+        if !(0..ks.len())
+            .any(|i| visible_groups(start_positions[i] + ks[i] - 1, self.ratio) > s.index_topk)
+        {
+            return Ok(false);
+        }
+        self.index_queries_with_pos(gpu, w, 0, r_total, pos_dev, comm, pre_quantized, stream)?;
+        Ok(true)
+    }
+
+    /// Indexer queries for `count` contiguous rows from `first` at `position`.
+    #[allow(clippy::too_many_arguments)]
+    fn index_queries(
+        &self,
+        gpu: &dyn GpuBackend,
+        w: &IndexerWeights,
+        first: usize,
+        count: usize,
+        position: usize,
+        comm: Option<&dyn CommBackend>,
+        pre_quantized: bool,
+        stream: u64,
+    ) -> Result<Queries> {
+        let sc = &self.shared.scratch;
+        let stride = visible_groups(position + count - 1, self.ratio);
+        ensure!(
+            stride <= sc.max_groups && count <= sc.score_rows,
+            "layer {}: {count} queries over {stride} compressed positions, room for {} over {}",
+            self.index,
+            sc.score_rows,
+            sc.max_groups
+        );
+        self.index_queries_with_pos(
+            gpu,
+            w,
+            first,
+            count,
+            sc.positions.offset(position * 4),
+            comm,
+            pre_quantized,
             stream,
         )?;
         Ok(Queries {
@@ -256,6 +310,7 @@ impl Block {
             rows,
             true,
             q_pre_quantized,
+            false,
             state,
             position,
             comm,
@@ -274,6 +329,7 @@ impl Block {
         src_row: usize,
         rows: usize,
         q_pre_quantized: bool,
+        precomputed_queries: bool,
         state: &SeqState,
         position: usize,
         comm: Option<&dyn CommBackend>,
@@ -287,6 +343,7 @@ impl Block {
             rows,
             false,
             q_pre_quantized,
+            precomputed_queries,
             state,
             position,
             comm,
@@ -304,6 +361,7 @@ impl Block {
         rows: usize,
         single_seq: bool,
         q_pre_quantized: bool,
+        precomputed_queries: bool,
         state: &SeqState,
         position: usize,
         comm: Option<&dyn CommBackend>,
@@ -321,13 +379,8 @@ impl Block {
         if handoff.rows.len() < row + rows {
             handoff.rows.resize_with(row + rows, Default::default);
         }
-        // A batch's choices stay on the device, a row of a table each; and
-        // so do a row's alone where batches take the GEMMs, which is every
-        // decode step of a served model. A row alone otherwise, as the tests
-        // of one layer run it, is chosen for on the host, where they can
-        // hand it a choice.
+        // Device choices stay on device; single-row non-GEMM unit tests stay on host.
         let on_device = rows > 1 || self.gemm.is_some();
-        // Rows gathered a part each fill whole parts.
         let room = row + own.map_or(rows, |own| rows.max(own.each * PARTS));
         let table = match on_device {
             false => DevicePtr::NULL,
@@ -335,18 +388,27 @@ impl Block {
                 .table(gpu, room, topk, stream)?
                 .offset(row * topk * 4),
         };
-        // And so do the blocks the candidate source leaves the index layers
-        // after it to choose from.
+        // Candidate blocks for subsequent index layers (rebased at `flag_base`
+        // so CED tail passes at high `row` use `rows` rows, not `row + rows`).
         let flags = match (self.candidates, s.candidate_block_size) {
             (Candidates::None, _) | (_, 0) => None,
             _ if !on_device => None,
-            (_, block) => {
+            (cand, block) => {
+                if cand == Candidates::Source {
+                    handoff.flag_base = handoff.flag_base.min(row);
+                }
+                let base = if handoff.flag_base == usize::MAX {
+                    0
+                } else {
+                    handoff.flag_base
+                };
+                let flag_row = row.saturating_sub(base);
+                let flag_room = flag_row + own.map_or(rows, |o| rows.max(o.each * PARTS));
                 let cols = sc.max_groups.div_ceil(block);
-                Some(Flags {
-                    flags: handoff.flags(gpu, room, cols, stream)?.offset(row * cols),
-                    cols,
-                    block,
-                })
+                let flags = handoff
+                    .flags(gpu, flag_room, cols, stream)?
+                    .offset(flag_row * cols);
+                Some(Flags { flags, cols, block })
             }
         };
         if let Some(held) = &state.compressed {
@@ -438,22 +500,45 @@ impl Block {
         let idx_comm = comm.filter(|_| own.is_none());
         for first in mine.clone().step_by(sc.score_rows) {
             let count = (mine.end - first).min(sc.score_rows);
-            let queries = self.index_queries(
-                gpu,
-                w,
-                src_row + first,
-                count,
-                position + first,
-                idx_comm,
-                q_pre_quantized,
-                stream,
-            )?;
+            let (queries, q_ptr, w_ptr) = if precomputed_queries {
+                let stride = visible_groups(position + first + count - 1, self.ratio);
+                ensure!(
+                    stride <= sc.max_groups,
+                    "layer {}: stride {stride} > {}",
+                    self.index,
+                    sc.max_groups
+                );
+                (
+                    Queries {
+                        count,
+                        position: position + first,
+                        ratio: self.ratio,
+                        stride,
+                    },
+                    sc.index_q
+                        .offset((src_row + first) * s.index_heads * INDEX_DIM * 2),
+                    sc.index_weights
+                        .offset((src_row + first) * s.index_heads * 2),
+                )
+            } else {
+                let queries = self.index_queries(
+                    gpu,
+                    w,
+                    src_row + first,
+                    count,
+                    position + first,
+                    idx_comm,
+                    q_pre_quantized,
+                    stream,
+                )?;
+                (queries, sc.index_q, sc.index_weights)
+            };
             index::score_rows_tc(
                 gpu,
                 k.index.score_tc,
-                sc.index_q,
+                q_ptr,
                 index_keys,
-                sc.index_weights,
+                w_ptr,
                 sc.scores_f32,
                 s.index_heads,
                 queries,

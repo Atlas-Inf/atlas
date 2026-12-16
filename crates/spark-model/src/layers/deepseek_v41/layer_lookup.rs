@@ -10,6 +10,8 @@ use spark_runtime::gpu::DevicePtr;
 use super::super::block::SeqState;
 use super::super::engram::ENGRAM_ROWS;
 use super::super::engram_table::{ENGRAM_DEAD, EngramTable};
+use super::super::owned::Owned;
+use super::super::parts::PARTS;
 use super::super::profile;
 use super::{Ahead, Layer, Lookup};
 use crate::layer::ForwardContext;
@@ -99,10 +101,16 @@ impl Layer {
     ) -> Result<()> {
         self.remember(&ahead.token_map, row, rows, state, position, ctx, stream)?;
         for table in &ahead.tables {
-            let ids = (position..position + rows)
-                .flat_map(|at| Self::ids(table, state, at)[ahead.columns.clone()].to_vec())
-                .collect();
-            ahead.prefetcher.ask(table, ids);
+            // Chunk large prefills into `ENGRAM_ROWS` jobs so the prefetcher
+            // releases `rows.lock()` after each chunk instead of blocking chunk 0
+            // behind a 32K-token NVMe fault batch.
+            for first in (0..rows).step_by(ENGRAM_ROWS) {
+                let end = (first + ENGRAM_ROWS).min(rows);
+                let ids = (position + first..position + end)
+                    .flat_map(|at| Self::ids(table, state, at)[ahead.columns.clone()].to_vec())
+                    .collect();
+                ahead.prefetcher.ask(table, ids);
+            }
         }
         Ok(())
     }
@@ -118,6 +126,7 @@ impl Layer {
         streams: DevicePtr,
         state: &mut SeqState,
         position: usize,
+        own: Option<Owned>,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
@@ -128,6 +137,55 @@ impl Layer {
         let shape = &self.block.shared.shape;
         let (held, per) = (lookup.engram.columns(), lookup.engram.per_part());
         let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
+        let engram_held = lookup.engram.held();
+        if let Some(o) = own.filter(|o| {
+            comm.is_some()
+                && engram_held.count == 1
+                && rows.is_multiple_of(PARTS)
+                && o.each * PARTS == rows
+        }) {
+            let per_rank = ENGRAM_ROWS / PARTS;
+            for c in (0..o.each).step_by(per_rank) {
+                let take = (o.each - c).min(per_rank);
+                let batch_tokens = take * PARTS;
+                let mut ids = Vec::with_capacity(batch_tokens);
+                for p in 0..PARTS {
+                    let base = p * o.each + c;
+                    for r in 0..take {
+                        ids.push(Self::ids(&lookup.table, state, position + base + r));
+                    }
+                }
+                let found = profile::stage(ctx.gpu, stream, "engram rows", || {
+                    lookup.table.find(ctx.gpu, &ids, held.clone(), per, stream)
+                })?;
+                let oc = Owned {
+                    first: engram_held.first * take,
+                    count: take,
+                    each: take,
+                };
+                let chunk_token_ids = ctx.token_ids.map(|p| p.offset((row + o.first + c) * 4));
+                let ev = lookup.table.read_done_event();
+                profile::stage(ctx.gpu, stream, "engram", || {
+                    lookup.engram.apply_owned_with_event(
+                        ctx.gpu,
+                        &self.block.shared.scratch.gemm,
+                        found.rows,
+                        found.scales,
+                        found.row_slots,
+                        found.scale_slots,
+                        streams.offset((o.first + c) * shape.hc.copies * shape.hidden * 2),
+                        chunk_token_ids,
+                        batch_tokens,
+                        Some(oc),
+                        comm,
+                        Some(ev),
+                        stream,
+                    )
+                })?;
+                lookup.table.defer_done();
+            }
+            return Ok(());
+        }
         for first in (0..rows).step_by(ENGRAM_ROWS) {
             let tokens = (rows - first).min(ENGRAM_ROWS);
             let ids: Vec<Vec<u64>> = (first..first + tokens)
@@ -294,15 +352,18 @@ impl Layer {
             row0 += k;
         }
         for table in &ahead.tables {
-            let mut ids = Vec::with_capacity(r_total * ahead.columns.len());
+            let cols = ahead.columns.len();
+            let mut all_ids = Vec::with_capacity(r_total * cols);
             for (i, st) in states.iter().enumerate() {
                 for j in 0..ks[i] {
-                    ids.extend_from_slice(
+                    all_ids.extend_from_slice(
                         &Self::ids(table, st, start_positions[i] + j)[ahead.columns.clone()],
                     );
                 }
             }
-            ahead.prefetcher.ask(table, ids);
+            for chunk in all_ids.chunks(ENGRAM_ROWS * cols) {
+                ahead.prefetcher.ask(table, chunk.to_vec());
+            }
         }
         Ok(())
     }
@@ -345,10 +406,6 @@ impl Layer {
                 row0 += k;
             }
         }
-        ensure!(
-            r_total <= ENGRAM_ROWS,
-            "Engram multi_rows: {r_total} > {ENGRAM_ROWS}"
-        );
         let (held, per) = (lookup.engram.columns(), lookup.engram.per_part());
         let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
         let mut ids = Vec::with_capacity(r_total);
@@ -357,27 +414,38 @@ impl Layer {
                 ids.push(Self::ids(&lookup.table, st, start_positions[i] + j));
             }
         }
-        let found = profile::stage(ctx.gpu, stream, "engram rows", || {
-            lookup.table.find(ctx.gpu, &ids, held, per, stream)
-        })?;
-        let ev = lookup.table.read_done_event();
-        profile::stage(ctx.gpu, stream, "engram", || {
-            lookup.engram.apply_with_event(
-                ctx.gpu,
-                &self.block.shared.scratch.gemm,
-                found.rows,
-                found.scales,
-                found.row_slots,
-                found.scale_slots,
-                streams,
-                None,
-                r_total,
-                comm,
-                Some(ev),
-                stream,
-            )
-        })?;
-        lookup.table.defer_done();
+        let s = &self.block.shared.shape;
+        let row_bytes = s.hc.copies * s.hidden * 2;
+        for first in (0..r_total).step_by(ENGRAM_ROWS) {
+            let count = (r_total - first).min(ENGRAM_ROWS);
+            let found = profile::stage(ctx.gpu, stream, "engram rows", || {
+                lookup.table.find(
+                    ctx.gpu,
+                    &ids[first..first + count],
+                    held.clone(),
+                    per,
+                    stream,
+                )
+            })?;
+            let ev = lookup.table.read_done_event();
+            profile::stage(ctx.gpu, stream, "engram", || {
+                lookup.engram.apply_with_event(
+                    ctx.gpu,
+                    &self.block.shared.scratch.gemm,
+                    found.rows,
+                    found.scales,
+                    found.row_slots,
+                    found.scale_slots,
+                    streams.offset(first * row_bytes),
+                    None,
+                    count,
+                    comm,
+                    Some(ev),
+                    stream,
+                )
+            })?;
+            lookup.table.defer_done();
+        }
         Ok(())
     }
 }

@@ -13,6 +13,7 @@ use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
+pub use super::head_bound::HeadFp6;
 use super::head_bound::row_bounds;
 use super::l3::{self, L3Kernels};
 use super::parts::{self, Held, PARTS, PartKernels};
@@ -38,8 +39,13 @@ const LOAD_ROWS: usize = 2048;
 struct HeadKernels {
     coarse: KernelHandle,
     coarse_l1: KernelHandle,
+    coarse_l1_wide: KernelHandle,
     low: KernelHandle,
     keep: KernelHandle,
+    fp6_act: KernelHandle,
+    fp6_screen: KernelHandle,
+    fp6_screen_wide: KernelHandle,
+    fp6_keep: KernelHandle,
     exact: KernelHandle,
     pick: KernelHandle,
 }
@@ -54,7 +60,13 @@ pub struct HeadPick {
     head: DevicePtr,
     copy: Mxfp8Weight,
     copy_l1: Option<Slice>,
-    /// `[held, n]` FP32: a token's bound.
+    /// Shared MXFP6 E2M3 table + exact Cauchy-Schwarz bounds (131 MB/rank).
+    fp6: Option<HeadFp6>,
+    /// 2x residual MXFP8 activation scratch (`[ROWS * 2, hidden]` + scales + norms).
+    fp6_act_q: DevicePtr,
+    fp6_act_sf: DevicePtr,
+    fp6_norms: DevicePtr,
+    /// `[held, n]` FP32: a token's bound (unused when `fp6` is active).
     bound: DevicePtr,
     /// `[held, ROWS, n]`: a row's coarse logits (FP32) and kept tokens.
     coarse: DevicePtr,
@@ -71,8 +83,7 @@ pub struct HeadPick {
 
 impl HeadPick {
     /// `head` and `copy` are the rows of the parts `held`, `n` tokens a
-    /// part: the bound of every one of them is computed here, on the host,
-    /// from the bytes on the device.
+    /// part: builds `HeadFp6` on SM121 when no shared table is supplied.
     pub fn load(
         gpu: &dyn GpuBackend,
         head: DevicePtr,
@@ -81,51 +92,93 @@ impl HeadPick {
         n: usize,
         hidden: usize,
     ) -> Result<Self> {
+        Self::load_with_fp6(gpu, head, copy, held, n, hidden, None)
+    }
+
+    /// Like [`Self::load`], optionally reusing a `HeadFp6` already quantized by `Draft`.
+    pub fn load_with_fp6(
+        gpu: &dyn GpuBackend,
+        head: DevicePtr,
+        copy: Mxfp8Weight,
+        held: Held,
+        n: usize,
+        hidden: usize,
+        shared_fp6: Option<HeadFp6>,
+    ) -> Result<Self> {
         ensure!(
             !copy.tiled && hidden.is_multiple_of(32) && n.is_multiple_of(16),
             "deepseek_v41: the head's pick over {n} tokens a part of {hidden} values"
         );
         let rows = held.count * n;
-        gpu.synchronize(gpu.default_stream())?;
-        let mut bounds = Vec::with_capacity(rows);
-        let (mut w, mut codes, mut scales) = (Vec::new(), Vec::new(), Vec::new());
-        for first in (0..rows).step_by(LOAD_ROWS) {
-            let some = (rows - first).min(LOAD_ROWS);
-            w.resize(some * hidden * 2, 0u8);
-            codes.resize(some * hidden, 0u8);
-            scales.resize(some * hidden / 32, 0u8);
-            gpu.copy_d2h(head.offset(first * hidden * 2), &mut w)?;
-            gpu.copy_d2h(copy.data.offset(first * hidden), &mut codes)?;
-            gpu.copy_d2h(copy.scales.offset(first * hidden / 32), &mut scales)?;
-            let w: Vec<u16> = w
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect();
-            bounds.extend(row_bounds(&w, &codes, &scales, hidden));
-        }
-        let bound = gpu.alloc(rows * 4)?;
-        let bytes: Vec<u8> = bounds.iter().flat_map(|b| b.to_le_bytes()).collect();
-        gpu.copy_h2d(&bytes, bound)?;
+        let stream = gpu.default_stream();
+        gpu.synchronize(stream)?;
         let of = |name: &str| gpu.kernel("dsv41_head", name);
         let l3_k = L3Kernels::load(gpu)?;
-        let stream = gpu.default_stream();
-        let copy_l1 = if l3::enabled() && n.is_multiple_of(8) && hidden.is_multiple_of(64) {
-            let src = Slice {
-                data: copy.data,
-                scales: copy.scales,
-            };
-            let tiled = l3::alloc_l1_fp8(gpu, &l3_k, src, rows, hidden, stream)?;
-            gpu.synchronize(stream)?;
-            Some(tiled)
+        let fp6 = if let Some(shared) = shared_fp6 {
+            Some(shared)
+        } else if l3::enabled() && n.is_multiple_of(16) && hidden.is_multiple_of(64) {
+            Some(HeadFp6::build(gpu, head, rows, hidden, stream)?)
         } else {
             None
+        };
+        let (fp6_act_q, fp6_act_sf, fp6_norms, bound, copy_l1) = if fp6.is_some() {
+            (
+                gpu.alloc(ROWS * 2 * hidden)?,
+                gpu.alloc(ROWS * 2 * (hidden / 32))?,
+                gpu.alloc(ROWS * 8)?,
+                DevicePtr::NULL,
+                None,
+            )
+        } else {
+            let mut bounds = Vec::with_capacity(rows);
+            let (mut w, mut codes, mut scales) = (Vec::new(), Vec::new(), Vec::new());
+            for first in (0..rows).step_by(LOAD_ROWS) {
+                let some = (rows - first).min(LOAD_ROWS);
+                w.resize(some * hidden * 2, 0u8);
+                codes.resize(some * hidden, 0u8);
+                scales.resize(some * hidden / 32, 0u8);
+                gpu.copy_d2h(head.offset(first * hidden * 2), &mut w)?;
+                gpu.copy_d2h(copy.data.offset(first * hidden), &mut codes)?;
+                gpu.copy_d2h(copy.scales.offset(first * hidden / 32), &mut scales)?;
+                let w: Vec<u16> = w
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                bounds.extend(row_bounds(&w, &codes, &scales, hidden));
+            }
+            let bound = gpu.alloc(rows * 4)?;
+            let bytes: Vec<u8> = bounds.iter().flat_map(|b| b.to_le_bytes()).collect();
+            gpu.copy_h2d(&bytes, bound)?;
+            let copy_l1 = if l3::enabled() && n.is_multiple_of(8) && hidden.is_multiple_of(64) {
+                let src = Slice {
+                    data: copy.data,
+                    scales: copy.scales,
+                };
+                let tiled = l3::alloc_l1_fp8(gpu, &l3_k, src, rows, hidden, stream)?;
+                gpu.synchronize(stream)?;
+                Some(tiled)
+            } else {
+                None
+            };
+            (
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                bound,
+                copy_l1,
+            )
         };
         Ok(Self {
             kernels: HeadKernels {
                 coarse: PartKernels::load(gpu)?.fp8_f32_staged,
                 coarse_l1: l3_k.fp8_gemv_bf16_l1,
+                coarse_l1_wide: l3_k.fp8_gemv_bf16_l1_wide,
                 low: of("dsv41_head_low")?,
                 keep: of("dsv41_head_keep")?,
+                fp6_act: of("dsv41_head_act_2x_mx")?,
+                fp6_screen: of("dsv41_head_fp6_screen")?,
+                fp6_screen_wide: of("dsv41_head_fp6_screen_wide")?,
+                fp6_keep: of("dsv41_head_fp6_keep")?,
                 exact: of("dsv41_head_exact")?,
                 pick: of("dsv41_head_pick")?,
             },
@@ -135,6 +188,10 @@ impl HeadPick {
             head,
             copy,
             copy_l1,
+            fp6,
+            fp6_act_q,
+            fp6_act_sf,
+            fp6_norms,
             bound,
             coarse: gpu.alloc(held.count * ROWS * n * 4)?,
             list: gpu.alloc(held.count * ROWS * n * 4)?,
@@ -174,72 +231,148 @@ impl HeadPick {
                 self.count.offset(i * ROWS * 4),
             )
         };
-        let low_bytes = rows * 8;
+        let low_bytes = if self.fp6.is_some() {
+            rows * 4
+        } else {
+            rows * 8
+        };
         let found_bytes = rows * BLOCKS * 8;
-        for (i, part) in self.held.range().enumerate() {
-            let (coarse, bound, _, count) = own(i);
-            let at = i * n * hidden;
-            if let Some(l1) = self.copy_l1 {
-                for start in (0..rows).step_by(l3::L3_DECODE_MAX_M) {
-                    let m = (rows - start).min(l3::L3_DECODE_MAX_M);
-                    KernelLaunch::new(gpu, k.coarse_l1)
-                        .grid([(n / 8) as u32, 1, 1])
+        if let Some(fp6) = self.fp6 {
+            KernelLaunch::new(gpu, k.fp6_act)
+                .grid([rows32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(self.fp6_act_q)
+                .arg_ptr(self.fp6_act_sf)
+                .arg_ptr(self.fp6_norms)
+                .arg_ptr(self.low)
+                .arg_ptr(self.count)
+                .arg_u32(rows32)
+                .arg_u32(hidden32)
+                .arg_u32(self.held.first as u32)
+                .arg_u32(self.held.count as u32)
+                .arg_u32(ROWS as u32)
+                .launch(stream)?;
+            let part_tiles = (n / 16) * (hidden / 64);
+            let grid_x = (n / 16) as u32;
+            for (i, part) in self.held.range().enumerate() {
+                let (coarse, _, _, _) = own(i);
+                let w_lo = fp6.lo.offset(i * part_tiles * 512);
+                let w_hi = fp6.hi.offset(i * part_tiles * 256);
+                let w_sf = fp6.sf.offset(i * part_tiles * 32);
+                let b_part = fp6.bounds.offset(i * n * 8);
+                for start in (0..rows).step_by(32) {
+                    let m = (rows - start).min(32);
+                    let kern = if m <= 8 {
+                        k.fp6_screen
+                    } else {
+                        k.fp6_screen_wide
+                    };
+                    KernelLaunch::new(gpu, kern)
+                        .grid([grid_x, 1, 1])
                         .block([128, 1, 1])
-                        .arg_ptr(x.offset(start * hidden * 2))
-                        .arg_ptr(l1.data.offset(at))
-                        .arg_ptr(l1.scales.offset(at / 32))
+                        .arg_ptr(self.fp6_act_q.offset(start * 2 * hidden))
+                        .arg_ptr(self.fp6_act_sf.offset(start * 2 * (hidden / 32)))
+                        .arg_ptr(w_lo)
+                        .arg_ptr(w_hi)
+                        .arg_ptr(w_sf)
+                        .arg_ptr(b_part)
+                        .arg_ptr(self.fp6_norms.offset(start * 8))
                         .arg_ptr(coarse.offset(start * n * 4))
+                        .arg_ptr(self.low.offset((part * rows + start) * 4))
                         .arg_u32(m as u32)
                         .arg_u32(n32)
                         .arg_u32(hidden32)
-                        .arg_u32(n32)
                         .launch(stream)?;
                 }
-            } else {
-                parts::project_rows(
-                    gpu,
-                    k.coarse,
-                    x,
-                    self.copy.data.offset(at),
-                    self.copy.scales.offset(at / 32),
-                    coarse,
-                    4,
-                    n,
-                    rows,
-                    n,
-                    hidden,
-                    stream,
-                )?;
             }
-            KernelLaunch::new(gpu, k.low)
-                .grid([rows32, 1, 1])
-                .block([SCAN, 1, 1])
-                .arg_ptr(x)
-                .arg_ptr(coarse)
-                .arg_ptr(bound)
-                .arg_ptr(self.low.offset(part * low_bytes))
-                .arg_ptr(count)
-                .arg_u32(n32)
-                .arg_u32(hidden32)
-                .launch(stream)?;
+        } else {
+            for (i, part) in self.held.range().enumerate() {
+                let (coarse, bound, _, count) = own(i);
+                let at = i * n * hidden;
+                if let Some(l1) = self.copy_l1 {
+                    for start in (0..rows).step_by(64) {
+                        let m = (rows - start).min(64);
+                        let (kern, grid_x) = if m <= l3::L3_DECODE_MAX_M {
+                            (k.coarse_l1, n.div_ceil(16) as u32)
+                        } else {
+                            (k.coarse_l1_wide, (n / 8) as u32)
+                        };
+                        KernelLaunch::new(gpu, kern)
+                            .grid([grid_x, 1, 1])
+                            .block([128, 1, 1])
+                            .arg_ptr(x.offset(start * hidden * 2))
+                            .arg_ptr(l1.data.offset(at))
+                            .arg_ptr(l1.scales.offset(at / 32))
+                            .arg_ptr(coarse.offset(start * n * 4))
+                            .arg_u32(m as u32)
+                            .arg_u32(n32)
+                            .arg_u32(hidden32)
+                            .arg_u32(n32)
+                            .launch(stream)?;
+                    }
+                } else {
+                    parts::project_rows(
+                        gpu,
+                        k.coarse,
+                        x,
+                        self.copy.data.offset(at),
+                        self.copy.scales.offset(at / 32),
+                        coarse,
+                        4,
+                        n,
+                        rows,
+                        n,
+                        hidden,
+                        stream,
+                    )?;
+                }
+                KernelLaunch::new(gpu, k.low)
+                    .grid([rows32, 1, 1])
+                    .block([SCAN, 1, 1])
+                    .arg_ptr(x)
+                    .arg_ptr(coarse)
+                    .arg_ptr(bound)
+                    .arg_ptr(self.low.offset(part * low_bytes))
+                    .arg_ptr(count)
+                    .arg_u32(n32)
+                    .arg_u32(hidden32)
+                    .launch(stream)?;
+            }
         }
         parts::gather(
             gpu, comm, self.held, self.low, self.recv, low_bytes, low_bytes, stream,
         )?;
         for (i, part) in self.held.range().enumerate() {
             let (coarse, bound, list, count) = own(i);
-            KernelLaunch::new(gpu, k.keep)
-                .grid([rows32, 1, 1])
-                .block([SCAN, 1, 1])
-                .arg_ptr(coarse)
-                .arg_ptr(bound)
-                .arg_ptr(self.low)
-                .arg_ptr(list)
-                .arg_ptr(count)
-                .arg_u32(n32)
-                .arg_u32(PARTS as u32)
-                .arg_u32(rows32)
-                .launch(stream)?;
+            if let Some(fp6) = self.fp6 {
+                KernelLaunch::new(gpu, k.fp6_keep)
+                    .grid([rows32, 1, 1])
+                    .block([SCAN, 1, 1])
+                    .arg_ptr(coarse)
+                    .arg_ptr(fp6.bounds.offset(i * n * 8))
+                    .arg_ptr(self.fp6_norms)
+                    .arg_ptr(self.low)
+                    .arg_ptr(list)
+                    .arg_ptr(count)
+                    .arg_u32(n32)
+                    .arg_u32(PARTS as u32)
+                    .arg_u32(rows32)
+                    .launch(stream)?;
+            } else {
+                KernelLaunch::new(gpu, k.keep)
+                    .grid([rows32, 1, 1])
+                    .block([SCAN, 1, 1])
+                    .arg_ptr(coarse)
+                    .arg_ptr(bound)
+                    .arg_ptr(self.low)
+                    .arg_ptr(list)
+                    .arg_ptr(count)
+                    .arg_u32(n32)
+                    .arg_u32(PARTS as u32)
+                    .arg_u32(rows32)
+                    .launch(stream)?;
+            }
             KernelLaunch::new(gpu, k.exact)
                 .grid([BLOCKS as u32, rows32, 1])
                 .block([256, 1, 1])
@@ -281,6 +414,11 @@ impl HeadPick {
 }
 
 impl HeadPick {
+    /// Device buffer `[ROWS]` u32 holding the last pick's argmax token IDs.
+    pub fn picked(&self) -> DevicePtr {
+        self.picked
+    }
+
     /// How many tokens each of the last pick's `rows` rows kept, over the
     /// parts held: what the head itself was read for. Waits for the stream.
     pub fn kept(&self, gpu: &dyn GpuBackend, rows: usize) -> Result<Vec<u32>> {

@@ -35,6 +35,9 @@ pub struct HcKernels {
     site_sums_warp: KernelHandle,
     site_sums_v4: KernelHandle,
     site_finish: KernelHandle,
+    prep_mx: KernelHandle,
+    mix_fast: KernelHandle,
+    mix_finish_fast: KernelHandle,
     site_rows: KernelHandle,
     mix_rows: KernelHandle,
 }
@@ -54,6 +57,9 @@ impl HcKernels {
             site_sums_warp: kernel("dsv41_hc_site_sums_warp")?,
             site_sums_v4: kernel("dsv41_hc_site_sums_v4")?,
             site_finish: kernel("dsv41_hc_site_finish")?,
+            prep_mx: kernel("dsv41_hc_prep_mx")?,
+            mix_fast: kernel("dsv41_hc_mix_fast")?,
+            mix_finish_fast: kernel("dsv41_hc_mix_finish_fast")?,
             site_rows: kernel("dsv41_hc_site_rows")?,
             mix_rows: kernel("dsv41_hc_mix_rows")?,
         })
@@ -91,7 +97,9 @@ impl HcShape {
 
     /// Bytes of scratch for mix partial sums (room for 1-warp CTAs up to 16 tokens).
     pub fn partials(&self, tokens: usize) -> usize {
-        let blocks = (tokens * self.blocks() as usize).max(tokens.min(16) * (self.hidden / 32));
+        let blocks = (tokens * self.blocks() as usize)
+            .max(tokens.min(16) * (self.hidden / 32))
+            .max(tokens.min(64) * (self.hidden / 128));
         blocks * MIX_SUMS * 4
     }
 
@@ -223,8 +231,13 @@ pub fn expand_parts(
     tokens: usize,
     stream: u64,
 ) -> Result<()> {
+    let grid_x = if shape.hidden.is_multiple_of(32) && shape.copies <= 4 {
+        div_ceil((shape.hidden / 8) as u32, THREADS)
+    } else {
+        shape.blocks()
+    };
     KernelLaunch::new(gpu, kernel)
-        .grid(shape.grid(tokens))
+        .grid([grid_x, tokens as u32, 1])
         .block([THREADS, 1, 1])
         .arg_ptr(x.parts)
         .arg_ptr(streams)
@@ -312,7 +325,7 @@ pub fn site_mx(
         parts: DevicePtr::NULL,
         rows: 0,
     });
-    let use_v4 = tokens <= 16 && shape.hidden.is_multiple_of(128) && shape.copies == 4;
+    let use_v4 = tokens <= 16 && shape.hidden.is_multiple_of(64) && shape.copies == 4;
     let use_warp = !use_v4 && tokens <= 16;
     let partial_mode: u32 = if use_v4 {
         2
@@ -324,8 +337,8 @@ pub fn site_mx(
     let (kern, grid, blk) = if use_v4 {
         (
             kernels.site_sums_v4,
-            [(shape.hidden / 128) as u32, 6, div_ceil(tokens as u32, 8)],
-            128,
+            [(shape.hidden / 64) as u32, 1, div_ceil(tokens as u32, 8)],
+            256,
         )
     } else if use_warp {
         (
@@ -390,37 +403,8 @@ pub fn mix_rows(copies: usize) -> usize {
     (2 + copies) * copies
 }
 
-/// A site's `fn_` (FP32, as `words` of `[rows, columns]`) as three BF16
-/// matrices that add up to it, one after another: BF16 bits of `[3 * rows,
-/// columns]`. An FP32 value is its eight leading bits, the next eight and
-/// the last, each a BF16 value, so a BF16 GEMM against the three multiplies
-/// what the FP32 weights would. `None` if some value is not such a sum (one
-/// too near the smallest FP32 can hold).
-pub fn split_fn(words: &[f32]) -> Option<Vec<u16>> {
-    use atlas_core::numeric::f32_to_bf16;
-    let widen = |bits: u16| f32::from_bits(u32::from(bits) << 16);
-    let mut out = vec![0u16; 3 * words.len()];
-    for (i, &w) in words.iter().enumerate() {
-        let mut rest = w;
-        let mut sum = 0.0f32;
-        for share in 0..3 {
-            let bits = f32_to_bf16(rest);
-            out[share * words.len() + i] = bits;
-            rest -= widen(bits);
-            sum += widen(bits);
-        }
-        if rest != 0.0 || sum != w {
-            return None;
-        }
-    }
-    Some(out)
-}
-
-/// [`site`] for a batch: the same site with the mix as a GEMM against
-/// `split` (the site's `fn_` as [`split_fn`] leaves it, on the device).
-/// `sums` is scratch of `[tokens, 3 * mix_rows]` FP32, and `out.partials` of
-/// `[tokens, MIX_SUMS]`. The collapse, the norm and its rounding are
-/// [`site`]'s value for value; the mix's FP32 sums have another order.
+/// [`site`] for a batch with the mix as a GEMM against `split`. Optional `mx`
+/// `(gemm_q, gemm_sf, raw_sf, inner_pad)` emits MXFP8 codes/scales directly.
 #[allow(clippy::too_many_arguments)]
 pub fn site_rows(
     gpu: &dyn GpuBackend,
@@ -437,6 +421,7 @@ pub fn site_rows(
     norm_weight: DevicePtr,
     out: SiteOut,
     sums: DevicePtr,
+    mx: Option<(DevicePtr, DevicePtr, DevicePtr, usize)>,
     tokens: usize,
     stream: u64,
 ) -> Result<()> {
@@ -446,15 +431,24 @@ pub fn site_rows(
         "dsv41_hc_site_rows: hidden {}",
         shape.hidden
     );
-    // The sublayer before into the stream, and the stream collapsed, in one
-    // pass over it; then the mix's GEMM over the stream that leaves.
     let (parts, part_rows) = match before {
         Some(before) => (before.parts, before.rows),
         None => (DevicePtr::NULL, 0),
     };
+    let (gemm_q, gemm_sf, raw_sf, inner_pad) =
+        mx.unwrap_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, 0));
+    let blk = if shape.copies == 4
+        && shape.hidden.is_multiple_of(32)
+        && (shape.hidden / 8) <= 640
+        && (shape.hidden / 8).is_multiple_of(32)
+    {
+        (shape.hidden / 8) as u32
+    } else {
+        FINISH_THREADS
+    };
     KernelLaunch::new(gpu, kernels.site_rows)
         .grid([tokens as u32, 1, 1])
-        .block([FINISH_THREADS, 1, 1])
+        .block([blk, 1, 1])
         .arg_ptr(streams)
         .arg_ptr(parts)
         .arg_ptr(post)
@@ -469,6 +463,10 @@ pub fn site_rows(
         .arg_u32(shape.hidden as u32)
         .arg_u32(shape.copies as u32)
         .arg_f32(shape.norm_eps)
+        .arg_ptr(gemm_q)
+        .arg_ptr(gemm_sf)
+        .arg_ptr(raw_sf)
+        .arg_u32(inner_pad as u32)
         .launch(stream)?;
     let (m, n) = (tokens as u32, 3 * mix_rows(shape.copies) as u32);
     let k = (shape.copies * shape.hidden) as u32;
@@ -493,7 +491,7 @@ pub fn site_rows(
 
 #[path = "hc_start.rs"]
 mod hc_start;
-pub use hc_start::start;
+pub use hc_start::{mix_fast, prep_mx, split_fn, start};
 
 #[cfg(test)]
 #[path = "hc_test_gpu.rs"]

@@ -8,31 +8,84 @@ use anyhow::{Context, Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::KernelLaunch;
 
+use super::super::block::Candidates;
 use super::super::cache_recipe::{WINDOW, visible_groups};
 use super::super::hc;
 use super::super::index;
-use super::super::ops::{self, HEAD_DIM, Turn};
+use super::super::moe;
+use super::super::ops::{self, Fp4Scale, HEAD_DIM, Turn};
 use super::super::state::{KEPT_ROWS, SeqState};
 use super::Layer;
 use crate::layer::{ForwardContext, LayerState};
 
+/// Device pointers and bucket widths defining a piecewise CUDA-graph run.
+#[derive(Clone, Copy)]
+pub(crate) struct GraphRunParams {
+    pub(crate) compressed: DevicePtr,
+    pub(crate) index_keys: DevicePtr,
+    pub(crate) table: DevicePtr,
+    pub(crate) flags: DevicePtr,
+    pub(crate) keys_bucket: usize,
+    pub(crate) stride_bucket: usize,
+}
+
 impl Layer {
-    /// Whether this layer can participate in a piecewise CUDA graph for `rows`.
-    pub(crate) fn is_graph_capturable(&self, rows: usize) -> bool {
+    /// Compression ratio of this layer (`0` for window-only layers).
+    pub(crate) fn ratio(&self) -> usize {
+        self.block.ratio
+    }
+
+    /// Whether this layer carries an indexer (`24, 28, 32, 36` in 1214).
+    pub(crate) fn has_indexer(&self) -> bool {
+        self.block.weights.indexer.is_some()
+    }
+
+    /// Whether this layer can fold the previous layer's deferred MoE
+    /// `expand_parts` into its own `site_prep_mx`.
+    pub(crate) fn can_accept_deferred_expand(&self, rows: usize) -> bool {
+        self.target.is_none() && self.block.can_async_hc(rows, None)
+    }
+
+    /// Whether this layer can participate in a piecewise CUDA graph for `rows`
+    /// at `position`. Indexer-only layers (`24, 28, 32, 36`) stay inside the
+    /// `[21..40)` 19-layer graph at ALL context lengths (passthrough when
+    /// `visible <= index_topk`, device-meta `score_tc_dev` + `choose_dev` past it).
+    pub(crate) fn is_graph_capturable(&self, rows: usize, position: usize) -> bool {
+        if self.block.ratio == 0 {
+            return false;
+        }
+        let (s, sc) = (&self.block.shared.shape, &self.block.shared.scratch);
+        let visible = visible_groups(position + rows.saturating_sub(1), self.block.ratio);
+        let indexer_ok = self.block.weights.indexer.is_none()
+            || (self.block.candidates != Candidates::Source
+                && (visible <= s.index_topk
+                    || (rows <= sc.score_rows
+                        && visible <= sc.max_groups
+                        && s.index_heads.is_multiple_of(2)
+                        && s.index_heads <= 32
+                        && self
+                            .block
+                            .weights
+                            .l1
+                            .as_ref()
+                            .is_some_and(|l1| l1.index_wq_b.is_some()))));
         !self.first
             && self.ahead.is_none()
             && self.lookup.is_none()
             && self.block.weights.compressor.is_none()
-            && self.block.weights.indexer.is_none()
+            && indexer_ok
             && self.block.ratio > 0
             && self.block.gemm.is_some()
             && self.block.l1_for(rows).is_some()
             && self.block.can_moe_l3(rows)
     }
 
-    /// Unique allocation ID of `state`'s `SeqState` (for graph keys / eviction).
-    pub(crate) fn seq_id_of(state: &dyn LayerState) -> Option<u64> {
-        state.as_any().downcast_ref::<SeqState>().map(|s| s.seq_id)
+    /// Window device pointer of `state`'s `SeqState` (for graph pointer-identity hashing).
+    pub(crate) fn window_ptr_of(state: &dyn LayerState) -> Option<u64> {
+        state
+            .as_any()
+            .downcast_ref::<SeqState>()
+            .map(|s| s.window.0)
     }
 
     /// Current `swa_floor` of `state`'s `SeqState`.
@@ -70,26 +123,49 @@ impl Layer {
         gpu.copy_h2d_async(&meta, sc.step_meta, stream)
     }
 
-    /// Pointers and 64-key-bucket width that define a graphed run starting at
-    /// this layer: `(compressed_ptr, table_ptr, keys_bucket)`.
+    /// Pointers and bucket widths that define a graphed run starting at this layer.
     pub(crate) fn graph_run_params(
         &self,
         position: usize,
         rows: usize,
-    ) -> Option<(DevicePtr, DevicePtr, usize)> {
-        let s = &self.block.shared.shape;
+        has_reader_indexer: bool,
+    ) -> Option<GraphRunParams> {
         let handoff = self.block.shared.handoff.lock().expect("handoff");
         if handoff.rows.len() < rows {
             return None;
         }
         let compressed = handoff.rows[rows - 1].compressed;
+        let index_keys = handoff.rows[rows - 1].index_keys;
         let table = handoff.table_ptr();
+        let flags = handoff.flags_ptr();
         if compressed.is_null() || table.is_null() {
             return None;
         }
-        let most = visible_groups(position + rows - 1, self.block.ratio).min(s.index_topk);
-        let keys_bucket = (WINDOW + most).next_multiple_of(512).min(ops::MAX_KEYS);
-        Some((compressed, table, keys_bucket))
+        let (s, sc) = (&self.block.shared.shape, &self.block.shared.scratch);
+        let visible = visible_groups(position + rows - 1, self.block.ratio);
+        let most = visible.min(s.index_topk);
+        let keys = WINDOW + most;
+        // Two-bucket strategy (256 for short prompts/concurrency, 640 past 256 keys):
+        // halves Split-K combine work on short requests with at most 1 extra capture.
+        let keys_bucket = if keys <= 256 { 256 } else { ops::MAX_KEYS };
+        let stride_bucket = if has_reader_indexer && visible > s.index_topk {
+            if index_keys.is_null()
+                || (s.candidate_block_size > 0 && (flags.is_null() || handoff.flag_base != 0))
+            {
+                return None;
+            }
+            visible.next_power_of_two().max(1024).min(sc.max_groups)
+        } else {
+            0
+        };
+        Some(GraphRunParams {
+            compressed,
+            index_keys,
+            table,
+            flags,
+            keys_bucket,
+            stride_bucket,
+        })
     }
 
     /// Host-side per-step bookkeeping for one graphed layer (runs on every step,
@@ -118,19 +194,20 @@ impl Layer {
 
     /// Pure-GPU forward for one capturable layer: ZERO host scalars (`position`
     /// and `swa_floor` come from `sc.step_positions`/`sc.step_meta`), ZERO host
-    /// syncs or mutations.
+    /// syncs or mutations. Returns whether MoE `expand_parts` was deferred to
+    /// the next layer's `site_prep_mx`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_graphed(
         &self,
         hidden: DevicePtr,
         rows: usize,
-        keys_bucket: usize,
+        run: GraphRunParams,
+        prev_moe_expand: bool,
+        defer_expand: bool,
         state: &dyn LayerState,
-        compressed: DevicePtr,
-        table: DevicePtr,
         ctx: &ForwardContext,
         stream: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (gpu, shared) = (ctx.gpu, &self.block.shared);
         let (s, k, sc, w) = (
             &shared.shape,
@@ -149,18 +226,25 @@ impl Layer {
         if let Some(target) = &self.target {
             target.take_dev(gpu, s, streams, sc.step_positions, rows, state, stream)?;
         }
-        self.block.site(
-            gpu,
-            &w.hc_attn,
-            None,
-            rows,
-            streams,
-            pre,
-            sc.site_pre,
-            w.attn.norm,
-            None,
-            stream,
-        )?;
+        let async_hc = self.block.can_async_hc(rows, None);
+        if async_hc {
+            let before = prev_moe_expand.then(|| self.block.moe_parts(rows));
+            self.block
+                .site_prep_mx(gpu, before, rows, streams, pre, w.attn.norm, stream)?;
+        } else {
+            self.block.site(
+                gpu,
+                &w.hc_attn,
+                None,
+                rows,
+                streams,
+                pre,
+                sc.site_pre,
+                w.attn.norm,
+                None,
+                stream,
+            )?;
+        }
         let l1 = self
             .block
             .l1_for(rows)
@@ -185,7 +269,7 @@ impl Layer {
             k.cache.front,
             sc.q_low,
             w.attn.q_norm,
-            sc.q_low_normed,
+            DevicePtr::NULL,
             sc.key,
             w.attn.kv_norm,
             slot,
@@ -210,12 +294,91 @@ impl Layer {
                 .arg_u32(keep as u32)
                 .launch(stream)?;
         }
+        if let Some(iw) = &w.indexer
+            && run.stride_bucket > 0
+        {
+            self.block
+                .project_index_wq_b_l1(gpu, l1, 0, rows, comm, true, stream)?;
+            ops::rotate(
+                gpu,
+                k.cache.rotate,
+                sc.index_q,
+                sc.step_positions,
+                self.block.freqs,
+                rows,
+                s.index_heads,
+                index::INDEX_DIM,
+                s.rope,
+                false,
+                stream,
+            )?;
+            ops::fp4_quant_dequant(
+                gpu,
+                k.cache.fp4_quant_dequant,
+                sc.index_q,
+                rows * s.index_heads * index::INDEX_DIM,
+                Fp4Scale::PowerOfTwoPer32,
+                stream,
+            )?;
+            self.block.project_f32(
+                gpu,
+                sc.normed,
+                iw.head_weights,
+                sc.index_weights_f32,
+                rows,
+                s.index_heads,
+                s.hidden,
+                stream,
+            )?;
+            moe::round_bf16(
+                gpu,
+                k.moe.round_bf16,
+                sc.index_weights_f32,
+                sc.index_weights,
+                rows * s.index_heads,
+                stream,
+            )?;
+            index::score_rows_tc_dev(
+                gpu,
+                k.index.score_tc_dev,
+                sc.index_q,
+                run.index_keys,
+                sc.index_weights,
+                sc.scores_f32,
+                s.index_heads,
+                rows,
+                run.stride_bucket,
+                self.block.ratio,
+                sc.step_meta,
+                index::head_weight_scale(s.index_heads),
+                stream,
+            )?;
+            let among = (self.block.candidates == Candidates::Reader && s.candidate_block_size > 0)
+                .then(|| index::Flags {
+                    flags: run.flags,
+                    cols: sc.max_groups.div_ceil(s.candidate_block_size),
+                    block: s.candidate_block_size,
+                });
+            index::choose_rows_dev(
+                gpu,
+                k.index.choose_dev,
+                sc.scores_f32,
+                run.table,
+                s.index_topk,
+                rows,
+                run.stride_bucket,
+                self.block.ratio,
+                sc.step_meta,
+                among,
+                stream,
+            )?;
+        }
         index::attn_index_dev(
             gpu,
             k.index.attn_index_dev,
-            table,
+            run.table,
             sc.idx,
-            keys_bucket,
+            run.keys_bucket,
             s.index_topk,
             sc.step_meta,
             rows,
@@ -226,15 +389,23 @@ impl Layer {
             gpu,
             rows,
             window,
-            compressed,
-            keys_bucket,
+            run.compressed,
+            run.keys_bucket,
             turn,
             comm,
             None,
+            async_hc.then_some(streams),
             stream,
         )?;
-        self.block
-            .finish(gpu, rows, streams, pre, None, comm, None, stream)?;
+        let deferred = async_hc && defer_expand && !self.last;
+        if async_hc {
+            self.block.finish_overlapped_with_defer(
+                gpu, rows, streams, pre, None, comm, deferred, stream,
+            )?;
+        } else {
+            self.block
+                .finish(gpu, rows, streams, pre, None, comm, None, stream)?;
+        }
         if self.last {
             hc::collapse(
                 gpu,
@@ -247,6 +418,6 @@ impl Layer {
                 stream,
             )?;
         }
-        Ok(())
+        Ok(deferred)
     }
 }

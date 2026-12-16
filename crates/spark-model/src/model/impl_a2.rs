@@ -636,6 +636,7 @@ impl TransformerModel {
                 self.ep_worker_apply_verdict(seq, &[t0, t1, t2, t3], num_accepted)?;
             }
             0xFFFFFFF5 => self.ep_worker_generic_verify(seq, stream)?,
+            0xFFFFFFF9 => self.ep_worker_tree_verify(seq)?,
             token => {
                 // Regular decode. A verify commit may still be in flight on
                 // the secondary stream: the head orders its decode after it

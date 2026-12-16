@@ -5,9 +5,10 @@
 //! of hidden activations (`inner_parts`). Each rank computes its local column
 //! contribution across all 4 output stripes and reduces once via BF16 AllReduce.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use spark_comm::CommBackend;
 use spark_runtime::gpu::GpuBackend;
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::block::Block;
 use super::moe_gemm::{Act, ExpertGemm, Runs, Sent};
@@ -48,7 +49,7 @@ impl Block {
                 .as_ref()
                 .context("a held part of the shared expert")
         };
-        let inner = |part: usize| sc.inner_parts.offset(part * sent.bytes);
+        let inner = |part: usize| sc.inner_parts.offset((part - held.first) * sent.bytes);
         let whole = runs.whole();
 
         // 1. Way in: compute each held part's local hidden activations (no gather!).
@@ -123,6 +124,7 @@ impl Block {
                     .coded(gpu, shared_codes, shared_scales, rows, part_rows, stream)?;
             w2.gemm(shared_act, sc.shared_out, rows, stream)?;
             let accumulate = part > held.first;
+            let row_bytes = part_n * 2;
             for stripe in 0..PARTS {
                 let y = sc.moe_out.offset(stripe * stripe_bytes);
                 big.project_out(
@@ -136,6 +138,55 @@ impl Block {
                     stripe,
                     stream,
                 )?;
+                let quarter = stripe_bytes / PARTS;
+                let fused = if can_overlap && part == last_part && use_rs && !accumulate {
+                    // Channel 0 fused producer must be stream-ordered after prior
+                    // collectives; `project_out` above overlapped with `stripe - 1`.
+                    if stripe > 0 {
+                        sc.beside.brought(gpu, stripe - 1, stream)?;
+                    }
+                    comm.expect("comm")
+                        .rs_fused_begin(y.0, quarter as i64, quarter, row_bytes)?
+                } else {
+                    None
+                };
+                if let Some(fused) = fused {
+                    ensure!(
+                        fused.piece_bytes.is_multiple_of(row_bytes),
+                        "dsv41_pairs_sum_rs_fused: piece {} not multiple of row {row_bytes}",
+                        fused.piece_bytes
+                    );
+                    let plan_words = fused.plan.words();
+                    let comm_ref = comm.expect("comm");
+                    sc.beside.send_fused(
+                        gpu,
+                        stripe,
+                        stream,
+                        || {
+                            KernelLaunch::new(gpu, big.pairs_sum_rs_fused)
+                                .grid([96, 1, 1])
+                                .block([256, 1, 1])
+                                .arg_ptr(big.pair_out)
+                                .arg_ptr(big.pair_of)
+                                .arg_ptr(sc.shared_out)
+                                .arg_ptr(y)
+                                .arg_u32(s.top_k as u32)
+                                .arg_u32(part_n as u32)
+                                .arg_u32(s.hidden as u32)
+                                .arg_u32((stripe * part_n) as u32)
+                                .arg_words(plan_words)
+                                .launch(stream)
+                        },
+                        |s| {
+                            ensure!(
+                                comm_ref.reduce_scatter_fused_async(&fused, s)?,
+                                "deepseek_v41: reduce_scatter_fused_async refused after begin"
+                            );
+                            Ok(())
+                        },
+                    )?;
+                    continue;
+                }
                 big.sum(
                     gpu,
                     sc.shared_out,
@@ -151,14 +202,13 @@ impl Block {
                 if can_overlap && part == last_part {
                     sc.beside.send(gpu, stripe, stream, |s| {
                         if use_rs {
-                            let quarter = stripe_bytes / PARTS;
                             let ok = comm.expect("comm").reduce_scatter_async(
                                 y.0,
                                 quarter as i64,
                                 quarter,
                                 s,
                             )?;
-                            anyhow::ensure!(
+                            ensure!(
                                 ok,
                                 "deepseek_v41: reduce_scatter_async refused after supports check"
                             );

@@ -86,26 +86,33 @@ pub fn aux_budget_bytes(mb: usize, slots_switch: bool, slots: usize, per_token: 
 /// what the pool takes. Returns the bytes to reserve out of the KV budget.
 pub(crate) fn install(pool: &SsmSnapshotPool, per_token: usize) -> usize {
     let slots = pool.num_slots;
-    let budget = aux_budget_bytes(
+    let explicit_budget = aux_budget_bytes(
         snapshot_aux_mb(),
         snapshot_slots_requested().is_some(),
         slots,
         per_token,
     );
+    // Models with large per-token aux blobs (e.g. DeepSeek-V4.1 compressed KV
+    // at 6400 B/tok) can otherwise accumulate 7+ GiB of host Marconi snapshots
+    // on unified-memory GB10 and push the host into swap during 64K-262K runs.
+    let budget = if explicit_budget == 0 && slots > 0 && per_token >= 2048 {
+        1024 << 20
+    } else {
+        explicit_budget
+    };
     BUDGET.store(budget, Ordering::Relaxed);
     if slots > 0 && (budget > 0 || snapshot_slots_requested().is_some()) {
         let slot = pool.num_ssm_layers * (pool.h_bytes + pool.conv_bytes) + pool.hidden_bytes;
         let mib = |b: usize| b as f64 / (1u64 << 20) as f64;
         tracing::info!(
-            "SSM snapshot pool (ATLAS_QWEN4EXP_SNAPSHOT_SLOTS): {slots} slots x {:.1} MiB \
-             GPU state = {:.2} GiB, out of the KV budget; host aux budget {:.0} MiB \
-             ({per_token} B/token), reserved out of the KV budget too",
+            "SSM snapshot pool: {slots} slots x {:.1} MiB GPU state = {:.2} GiB; \
+             host aux budget {:.0} MiB ({per_token} B/token)",
             mib(slot),
             mib(slots * slot) / 1024.0,
             mib(budget),
         );
     }
-    budget
+    explicit_budget
 }
 
 /// The budget in force (bytes; 0 = unbounded).

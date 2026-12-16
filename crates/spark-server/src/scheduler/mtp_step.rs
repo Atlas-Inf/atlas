@@ -204,7 +204,7 @@ pub fn step_mtp(
     // `one_forward::plan_verify` (grammarless sequences at their own depth,
     // decode rows where the model verifies them, D-Cut).
     if active.len() > 1 {
-        tracing::info!(
+        tracing::debug!(
             "DFLASH WIDTH n_active={} verify={} boot={} ladder_nd={}",
             active.len(),
             verify_idxs.len(),
@@ -343,6 +343,10 @@ pub fn step_mtp(
         verify_ctx,
         dflash_verify_raw_argmax,
     );
+    let single_active = active.len() == 1;
+    let dsv41_tree = single_active
+        && model.dflash_tree_supported()
+        && spark_model::speculative::draft_tree::rows_lever() >= 2;
     for &idx in &serial_idxs {
         let a = &mut active[idx];
         crate::scheduler::copy_drafts::mtp::begin_verify(model, sched, a);
@@ -394,6 +398,7 @@ pub fn step_mtp(
             || glm_repaired_narrow
             || (native_mtp && drafts.len() >= 2)
             || drafts.len() >= 4
+            || dsv41_tree
             || crate::scheduler::dflash_conf_width::is_copy(&conf)
         {
             step_verify_dflash(
