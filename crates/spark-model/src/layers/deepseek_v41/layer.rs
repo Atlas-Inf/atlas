@@ -178,6 +178,7 @@ impl TransformerLayer for Layer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        self.drain_retired(state, ctx.gpu, stream)?;
         self.run(hidden, 1, state, seq_len, ctx, stream)
     }
 
@@ -195,6 +196,7 @@ impl TransformerLayer for Layer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        self.drain_retired(state, ctx.gpu, stream)?;
         self.run(hidden, num_tokens, state, seq_len, ctx, stream)
     }
 
@@ -237,6 +239,7 @@ impl TransformerLayer for Layer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        self.drain_retired(state, ctx.gpu, stream)?;
         let width = self.block.shared.shape.hidden * 2;
         let batch = self.block.shared.scratch.rows;
         if self.first {
@@ -392,6 +395,7 @@ impl TransformerLayer for Layer {
         if active_seqs == 0 {
             return Ok(());
         }
+        self.drain_retired_slice(&mut states[..active_seqs], ctx.gpu, stream)?;
         if active_seqs == 1 {
             return self.run(hidden, 1, states[0], seq_lens[0], ctx, stream);
         }
@@ -429,6 +433,7 @@ impl TransformerLayer for Layer {
         if num_rows == 0 || seq_states.is_empty() {
             return Ok(());
         }
+        self.drain_retired_slice(seq_states, ctx.gpu, stream)?;
         if seq_states.len() == 1 {
             return self.run(hidden, num_rows, seq_states[0], seq_lens[0], ctx, stream);
         }
@@ -446,10 +451,11 @@ impl TransformerLayer for Layer {
     }
 
     fn aux_bytes_per_token(&self) -> usize {
-        match self.compresses {
+        let kv = match self.compresses {
             0 => 0,
-            ratio => 2 * (HEAD_DIM + INDEX_DIM) * 2 / ratio,
-        }
+            ratio => (HEAD_DIM + INDEX_DIM) * 2 / ratio,
+        };
+        kv + usize::from(self.lookup.is_some()) * 4
     }
 }
 

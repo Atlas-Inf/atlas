@@ -169,6 +169,7 @@ impl GroupedScratch {
     pub fn alloc(
         gpu: &dyn GpuBackend,
         rows: usize,
+        gate_up_rows: usize,
         top_k: usize,
         experts: usize,
         part_rows: usize,
@@ -176,6 +177,7 @@ impl GroupedScratch {
         // The shared expert's rows follow the pairs where a few rows take it
         // beside the routed experts.
         let (pairs, all) = (rows * top_k, rows * (top_k + 1));
+        let gate_up_all = gate_up_rows * (top_k + 1);
         Ok(Self {
             // An expert's run ends in at most one tile that is not full; and
             // a few rows sorted on the device have a tile a pair.
@@ -183,7 +185,7 @@ impl GroupedScratch {
             row_of: gpu.alloc(pairs * 4)?,
             out_row: gpu.alloc(all * 4)?,
             weights: gpu.alloc(all * 4)?,
-            gate_up: gpu.alloc(all * 2 * part_rows * 2)?,
+            gate_up: gpu.alloc(gate_up_all * 2 * part_rows * 2)?,
         })
     }
 

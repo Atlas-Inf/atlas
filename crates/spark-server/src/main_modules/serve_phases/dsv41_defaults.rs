@@ -21,6 +21,10 @@ const COMMON: &[Lever] = &[
     ("ATLAS_MARCONI_EXACT", "1"),
     ("ATLAS_EXACT_DIRECT", "1"),
     ("ATLAS_MARCONI_PREFILL_ONLY", "1"),
+    ("ATLAS_GLM_PC_EVICT", "1"),
+    ("ATLAS_GLM_PC_BRANCH", "1"),
+    ("ATLAS_GLM_PC_BRANCH_MIN", "2048"),
+    ("ATLAS_MAX_BODY_BYTES", "268435456"),
     ("ATLAS_DECODE_SHARE_MAX_CHUNK", "8192"),
     ("ATLAS_DECODE_TIME_SHARE", "0.03"),
     ("ATLAS_PREFILL_BURST", "1"),
@@ -143,6 +147,10 @@ mod tests {
         assert_eq!(map["ATLAS_MTP_DCUT_RATIO"], "0.75");
         assert_eq!(map["ATLAS_DECODE_SHARE_MAX_CHUNK"], "8192");
         assert_eq!(map["ATLAS_PREFILL_CODISPATCH"], "1");
+        assert_eq!(map["ATLAS_GLM_PC_EVICT"], "1");
+        assert_eq!(map["ATLAS_GLM_PC_BRANCH"], "1");
+        assert_eq!(map["ATLAS_GLM_PC_BRANCH_MIN"], "2048");
+        assert_eq!(map["ATLAS_MAX_BODY_BYTES"], "268435456");
     }
 
     #[test]
@@ -173,5 +181,28 @@ mod tests {
         assert_eq!(kept_n, 1);
         assert_eq!(env["ATLAS_DFLASH_TREE"], "0");
         assert_eq!(env["ATLAS_MTP_K_LADDER"], "1:5,2:5,4:5,8:5,16:2");
+    }
+
+    #[test]
+    fn dsv41_tool_max_tokens_and_timeout_defaults_preserve_explicit_overrides() {
+        use crate::cli::{
+            DEFAULT_DSV41_TOOL_MAX_TOKENS, DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_TOOL_MAX_TOKENS,
+            resolve_request_timeout, resolve_tool_max_tokens,
+        };
+        assert_eq!(
+            resolve_tool_max_tokens(None, "deepseek_v41"),
+            DEFAULT_DSV41_TOOL_MAX_TOKENS
+        );
+        assert_eq!(resolve_tool_max_tokens(Some(4096), "deepseek_v41"), 4096);
+        assert_eq!(
+            resolve_tool_max_tokens(None, "qwen3_next"),
+            DEFAULT_TOOL_MAX_TOKENS
+        );
+        assert_eq!(resolve_request_timeout(None, "deepseek_v41"), 0);
+        assert_eq!(resolve_request_timeout(Some(120), "deepseek_v41"), 120);
+        assert_eq!(
+            resolve_request_timeout(None, "qwen3_next"),
+            DEFAULT_REQUEST_TIMEOUT_SECS
+        );
     }
 }

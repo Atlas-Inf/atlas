@@ -53,6 +53,18 @@ pub struct CompressedKeys {
     pub(super) kept_score: DevicePtr,
 }
 
+/// Maximum geometric jump when growing compressed key buffers (groups per
+/// growth step). Doubles up to 32K groups, then grows in 32K-group chunks so
+/// 256K–1M contexts don't over-allocate 2× capacity.
+const MAX_GROW_STEP: usize = 32_768;
+
+/// Next capacity for `CompressedKeys` when `groups` exceeds `current`.
+pub(super) fn next_compressed_capacity(current: usize, groups: usize) -> usize {
+    let doubled = current.saturating_mul(2);
+    let stepped = current.saturating_add(MAX_GROW_STEP);
+    groups.max(doubled.min(stepped))
+}
+
 impl CompressedKeys {
     /// Room for `groups` groups, keeping the ones held.
     pub(super) fn reserve(
@@ -66,7 +78,7 @@ impl CompressedKeys {
         }
         // Kernels still running may be writing the buffers being copied.
         gpu.synchronize(stream)?;
-        let capacity = groups.max(2 * self.capacity);
+        let capacity = next_compressed_capacity(self.capacity, groups);
         for (buffer, width) in [
             (&mut self.keys, HEAD_DIM),
             (&mut self.index_keys, INDEX_DIM),
@@ -233,6 +245,22 @@ impl SeqState {
             history: Vec::new(),
             draft: None,
         }
+    }
+
+    /// Free retired compressed-key buffers from prior passes once no `RowHandoff`
+    /// in flight can still reference them. Fast-path O(1) when empty.
+    pub(super) fn drain_retired(&mut self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        let Some(c) = &mut self.compressed else {
+            return Ok(());
+        };
+        if c.retired.is_empty() {
+            return Ok(());
+        }
+        gpu.synchronize(stream)?;
+        for p in c.retired.drain(..) {
+            gpu.free(p)?;
+        }
+        Ok(())
     }
 
     /// Clear per-sequence state while keeping GPU buffers and `seq_id` alive

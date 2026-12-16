@@ -13,8 +13,12 @@ mod precision_policy;
 
 /// GLM keeps its mHC highway BF16 (`ATLAS_GLM_HC_BF16=1`, the storage vLLM
 /// serves) on both canonical target lanes, DFlash and strict native MTP;
+/// DeepSeek-V4.1's `dsv41_hc` kernels always read and write a BF16 highway;
 /// every other model and lane stays FP32.
 pub fn hc_bf16_for(model_type: &str) -> bool {
+    if model_type == "deepseek_v41" {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     model_type == "glm5_next"
         && precision_policy::bf16_highway(

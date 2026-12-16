@@ -7,7 +7,8 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 
 use super::beside::Beside;
-use super::cache_recipe::{WINDOW, rope_freqs};
+use super::cache_recipe::WINDOW;
+pub use super::cache_recipe::ladder;
 use super::gemm::GemmScratch;
 use super::hc::{HcKernels, HcShape};
 use super::index::{INDEX_DIM, IndexKernels};
@@ -310,10 +311,23 @@ impl Scratch {
             _ => None,
         };
         let has_expert_gemm = expert_gemm.is_some();
+        let gu_rows = expert_gemm
+            .as_ref()
+            .filter(|_| rows > ROWS)
+            .map_or(rows, |b| {
+                b.from.max(super::moe_grouped::DEVICE_ROWS).min(rows)
+            });
         Ok(Self {
             rows,
             word: gpu.alloc(64)?,
-            grouped: GroupedScratch::alloc(gpu, rows, s.top_k, s.experts, s.inter / PARTS)?,
+            grouped: GroupedScratch::alloc(
+                gpu,
+                rows,
+                gu_rows,
+                s.top_k,
+                s.experts,
+                s.inter / PARTS,
+            )?,
             shared_gate_up: bf16(rows * 2 * s.inter / PARTS)?,
             gemm: GemmScratch::alloc(gpu, rows, s.hidden.max(s.o_groups * s.o_rank))?,
             shared_out: bf16(rows * s.hidden)?,
@@ -352,8 +366,7 @@ impl Scratch {
             multi_meta_bank: std::sync::atomic::AtomicUsize::new(0),
             max_positions,
             attended: bf16(rows * (s.heads / PARTS * held.count * HEAD_DIM))?,
-            // For large prefill allocations (`rows >= 2048`), `dsv41_attn_batch_tc`
-            // never uses `attn_records` (`queries >= 64`); capping at 64 frees ~1.3 GB at 32K.
+            // Skip `attn_records` past 64 rows at prefill sizes (`dsv41_attn_batch_tc` ignores it).
             attn_records: gpu.alloc(attn_records(
                 if rows >= 2048 { 64 } else { rows },
                 s.heads / PARTS * held.count,
@@ -384,11 +397,14 @@ impl Scratch {
                 .alloc(held.count * (s.o_groups / PARTS) * Self::attn_scale_bytes(s, rows))?,
             beside: Beside::alloc(gpu)?,
             gather_recv: {
-                let flags = if s.candidate_block_size > 0 {
-                    rows * max_groups.div_ceil(s.candidate_block_size)
+                let flag_rows = if super::tail::ced_enabled() {
+                    rows.min(WINDOW)
                 } else {
-                    0
+                    rows
                 };
+                let flags = (s.candidate_block_size > 0)
+                    .then(|| flag_rows * max_groups.div_ceil(s.candidate_block_size))
+                    .unwrap_or(0);
                 let wide_part = if held.count == 1 && has_expert_gemm {
                     s.o_groups * s.o_rank
                 } else {
@@ -472,27 +488,4 @@ impl Scratch {
             .load(std::sync::atomic::Ordering::Acquire);
         self.stage_multi_meta_bank(gpu, 1, layer_idx, sub_slot, bytes, stream)
     }
-}
-
-/// A rotary ladder on the device: `[rope / 2]` FP32 radians per position,
-/// YaRN-scaled from `original` positions when that is not 0.
-pub fn ladder(
-    gpu: &dyn GpuBackend,
-    config: &ModelConfig,
-    rope: usize,
-    original: usize,
-    theta: f64,
-) -> Result<DevicePtr> {
-    let freqs = rope_freqs(
-        rope,
-        original,
-        theta as f32,
-        config.yarn_factor,
-        config.yarn_beta_fast,
-        config.yarn_beta_slow,
-    );
-    let bytes: Vec<u8> = freqs.iter().flat_map(|f| f.to_le_bytes()).collect();
-    let p = gpu.alloc(bytes.len())?;
-    gpu.copy_h2d(&bytes, p)?;
-    Ok(p)
 }

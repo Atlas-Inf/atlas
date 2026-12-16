@@ -44,6 +44,12 @@ use super::types::TransformerModel;
 /// Default aux depth a slot is budgeted for (tokens).
 pub const DEFAULT_AUX_TOKENS: usize = 32 * 1024;
 
+/// Default host aux budget (bytes) for models with large per-token aux blobs
+/// (`per_token >= 2048`, e.g. DeepSeek-V4.1 at 3,208 B/tok where a full 1M
+/// checkpoint is ~3.21 GiB). Holds a full 1M frontier + concurrent subagent
+/// checkpoints without thrashing, while staying bounded on 128 GB GB10.
+pub const DEFAULT_LARGE_AUX_BUDGET_BYTES: usize = 4096 << 20;
+
 /// The aux budget in force (bytes; 0 = unbounded, base).
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
@@ -93,10 +99,11 @@ pub(crate) fn install(pool: &SsmSnapshotPool, per_token: usize) -> usize {
         per_token,
     );
     // Models with large per-token aux blobs (e.g. DeepSeek-V4.1 compressed KV
-    // at 6400 B/tok) can otherwise accumulate 7+ GiB of host Marconi snapshots
-    // on unified-memory GB10 and push the host into swap during 64K-262K runs.
+    // at ~3,208 B/tok) can otherwise accumulate unbounded host Marconi snapshots
+    // on unified-memory GB10; cap at 4 GiB by default (large enough to retain a
+    // full 1M frontier + subagents without thrashing).
     let budget = if explicit_budget == 0 && slots > 0 && per_token >= 2048 {
-        1024 << 20
+        DEFAULT_LARGE_AUX_BUDGET_BYTES
     } else {
         explicit_budget
     };
@@ -198,5 +205,12 @@ mod tests {
         // No budget: a freed slot keeps its buffers.
         trim_freed(&mut map, 2);
         assert!(map.contains_key(&2));
+    }
+
+    #[test]
+    fn large_per_token_aux_default_budget_covers_1m_dsv41_checkpoint() {
+        let dsv41_1m_bytes = 1_048_576 * 3_208;
+        assert!(DEFAULT_LARGE_AUX_BUDGET_BYTES > dsv41_1m_bytes);
+        assert_eq!(DEFAULT_LARGE_AUX_BUDGET_BYTES, 4096 << 20);
     }
 }

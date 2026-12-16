@@ -1548,11 +1548,17 @@ pub(crate) fn load_model(
         glm_tool_boundary: tokenizer_limits.glm_tool_boundary,
         inkling_markers,
         think_start_token_id: think_start_token,
-        tool_max_tokens: args.tool_max_tokens,
+        tool_max_tokens: crate::cli::resolve_tool_max_tokens(
+            args.tool_max_tokens,
+            &config.model_type,
+        ),
         sampling_presets,
         tool_call_start_token_id: tool_call_start_token,
         auto_compact_threshold: args.auto_compact,
-        request_timeout: args.request_timeout,
+        request_timeout: crate::cli::resolve_request_timeout(
+            args.request_timeout,
+            &config.model_type,
+        ),
         // Behavior and effective_context from MODEL.toml, embedded at build time.
         effective_context: 0, // TODO: embed effective_context in TargetPtxSet
         behavior: {

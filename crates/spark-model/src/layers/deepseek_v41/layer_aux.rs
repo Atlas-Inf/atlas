@@ -22,6 +22,36 @@ const WINDOW_BYTES: usize = WINDOW * HEAD_DIM * 2;
 const MAGIC: [u8; 4] = *b"DV41";
 
 impl Layer {
+    pub(super) fn drain_retired(
+        &self,
+        state: &mut dyn LayerState,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        if self.compresses > 0
+            && let Some(st) = state.as_any_mut().downcast_mut::<SeqState>()
+        {
+            st.drain_retired(gpu, stream)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain_retired_slice<'a, 'b: 'a>(
+        &self,
+        states: &'a mut [&'b mut (dyn LayerState + 'static)],
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        if self.compresses > 0 {
+            for s in states.iter_mut() {
+                if let Some(st) = s.as_any_mut().downcast_mut::<SeqState>() {
+                    st.drain_retired(gpu, stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn snapshot_aux_inner(
         &self,
         state: &dyn LayerState,
@@ -56,8 +86,13 @@ impl Layer {
             0
         };
 
+        let needed = 4 + 8 + WINDOW_BYTES + 1 + comp_meta + comp_data + 8 + hist_b;
         buf.clear();
-        buf.reserve(4 + 8 + WINDOW_BYTES + 1 + comp_meta + comp_data + 8 + hist_b);
+        if buf.capacity() < needed {
+            buf.reserve_exact(needed);
+        } else if buf.capacity() > needed + needed / 4 {
+            buf.shrink_to(needed);
+        }
         buf.extend_from_slice(&MAGIC);
         buf.extend_from_slice(&(st.len as u64).to_le_bytes());
 
@@ -159,5 +194,31 @@ impl Layer {
             draft.lock().expect("draft sequence").reset();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::state::next_compressed_capacity;
+    use super::*;
+
+    #[test]
+    fn compressed_capacity_grows_bounded_above_32k_groups() {
+        assert_eq!(next_compressed_capacity(4096, 4097), 8192);
+        assert_eq!(next_compressed_capacity(16384, 16385), 32768);
+        assert_eq!(next_compressed_capacity(32768, 32769), 65536);
+        assert_eq!(next_compressed_capacity(65536, 65537), 98304);
+        assert_eq!(next_compressed_capacity(262_144, 295_000), 295_000);
+        assert_eq!(next_compressed_capacity(262_144, 270_000), 294_912);
+    }
+
+    #[test]
+    fn dsv41_true_aux_bytes_per_token_matches_compressed_kv_and_engram() {
+        // Key sources [2, 8, 14, 20] with ratios [2, 2, 2, 1] + 2 Engram layers.
+        let per_group = (HEAD_DIM + INDEX_DIM) * 2;
+        let kv_total: usize = [2usize, 2, 2, 1].iter().map(|&r| per_group / r).sum();
+        let engram_total = 2 * 4;
+        assert_eq!(kv_total, 3200);
+        assert_eq!(kv_total + engram_total, 3208);
     }
 }

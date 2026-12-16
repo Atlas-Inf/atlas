@@ -13,6 +13,34 @@ use std::path::PathBuf;
 /// the single place it is defined.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u32 = 300;
 
+/// Default for `--tool-max-tokens` when omitted (standard models).
+pub const DEFAULT_TOOL_MAX_TOKENS: usize = 8192;
+
+/// Default for `--tool-max-tokens` on DeepSeek-V4.1-Flash when omitted:
+/// reasoning + tool turns routinely exceed 8192 tokens (32K–65K).
+pub const DEFAULT_DSV41_TOOL_MAX_TOKENS: usize = 65536;
+
+/// Resolve `--tool-max-tokens` with model-aware fallback when omitted.
+pub fn resolve_tool_max_tokens(cli: Option<usize>, model_type: &str) -> usize {
+    cli.unwrap_or(if model_type == "deepseek_v41" {
+        DEFAULT_DSV41_TOOL_MAX_TOKENS
+    } else {
+        DEFAULT_TOOL_MAX_TOKENS
+    })
+}
+
+/// Resolve `--request-timeout` with model-aware fallback when omitted.
+/// DeepSeek-V4.1-Flash supports 1M contexts and 32K–65K reasoning/tool turns
+/// where a 300s hard server cut aborts healthy requests; `0` disables the
+/// server deadline unless `--request-timeout` or per-request `timeout` is set.
+pub fn resolve_request_timeout(cli: Option<u32>, model_type: &str) -> u32 {
+    cli.unwrap_or(if model_type == "deepseek_v41" {
+        0
+    } else {
+        DEFAULT_REQUEST_TIMEOUT_SECS
+    })
+}
+
 /// Engine fallback for `--num-drafts` when neither the flag nor MODEL.toml
 /// `[behavior].default_num_drafts` provides a value. Named per PCND: the
 /// CLI → MODEL.toml → engine precedence is resolved explicitly in
@@ -786,9 +814,10 @@ pub struct ServeArgs {
     /// Maximum output tokens per tool-calling request. Caps max_tokens from the
     /// client when tools are active to prevent unbounded generation if the model
     /// doesn't emit a </tool_call> stop token. Must be high enough for Write
-    /// tool calls with large file content. Default 8192.
-    #[arg(long, default_value_t = 8192)]
-    pub tool_max_tokens: usize,
+    /// tool calls with large file content. Defaults to 65536 on DeepSeek-V4.1
+    /// and 8192 on other models.
+    #[arg(long)]
+    pub tool_max_tokens: Option<usize>,
 
     /// Number of SSM state snapshot slots for Marconi prefix caching.
     /// Each slot stores SSM h_state + conv_state for all SSM layers,
@@ -913,9 +942,11 @@ pub struct ServeArgs {
     /// `finish_reason="timeout"` (never "length") plus a WARN log naming
     /// the slot, elapsed time and tokens emitted — a truncation must never
     /// look like a normal completion. `0` disables the deadline entirely.
-    /// Overridable per request via the OpenAI `timeout` field.
-    #[arg(long, default_value_t = DEFAULT_REQUEST_TIMEOUT_SECS)]
-    pub request_timeout: u32,
+    /// Overridable per request via the OpenAI `timeout` field. Defaults to
+    /// `0` on DeepSeek-V4.1 (1M-context reasoning/tool turns) and 300s on
+    /// other models.
+    #[arg(long)]
+    pub request_timeout: Option<u32>,
 
     /// Enable per-kernel profiling: sync + time each operation within layers.
     /// Disables CUDA graphs for accurate per-op timing. Adds ~10% overhead.
