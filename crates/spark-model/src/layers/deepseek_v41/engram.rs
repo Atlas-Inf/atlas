@@ -37,9 +37,20 @@ use crate::layers::ops::MxW8a8;
 pub const ENGRAM_DIM: usize = 256;
 /// Values of a row under one scale.
 pub const ENGRAM_SCALE_GROUP: usize = 32;
-/// Tokens one lookup takes: their rows are held in memory together (2048 rows
-/// gives 4x larger wkv GEMMs while keeping raw-FP8 gather under 3.3 MiB/part).
+/// Tokens one lookup takes by default (2048 rows fits dedicated Engram scratch).
 pub const ENGRAM_ROWS: usize = 2048;
+/// Larger prefill lookup chunk when reusing dead attention scratch (`sc.q`/`sc.attended`).
+pub const ENGRAM_PREFILL_ROWS: usize = 8192;
+
+/// Optional external scratch buffers for [`Engram::apply_owned_with_event`].
+#[derive(Clone, Copy)]
+pub struct EngramBufs {
+    pub values: DevicePtr,
+    pub kv: DevicePtr,
+    pub gather_recv: DevicePtr,
+    pub act_q: DevicePtr,
+    pub act_sf: DevicePtr,
+}
 
 /// An Engram layer's weights, apart from its table.
 pub struct EngramWeights {
@@ -47,10 +58,10 @@ pub struct EngramWeights {
     /// per copy, then the value. And the same as GEMM operands.
     pub wkv: Parted,
     pub wkv_l1: Parted,
-    gemm: [Option<MxW8a8>; PARTS],
+    pub(super) gemm: [Option<MxW8a8>; PARTS],
     /// Rows of `wkv`, and its columns.
     pub rows: usize,
-    k: usize,
+    pub(super) k: usize,
     /// `[copies, hidden]` FP32: `q_weight * k_weight`, which the reference
     /// only ever uses as that product.
     pub weight: DevicePtr,
@@ -202,13 +213,7 @@ impl Engram {
         self.weights.columns / PARTS
     }
 
-    /// Add the lookups of `tokens` tokens into their streams (`[tokens,
-    /// copies, hidden]` BF16, in place). The rows their hash ids name are
-    /// rows `row_slots` of `rows` (256 FP8 values a row) and rows
-    /// `scale_slots` of `scales` (8 E8M0 scales a row). The slots are u32,
-    /// `[tokens, columns / PARTS]` for each part this rank holds, one part
-    /// after another. `comm` reaches the ranks that hold the other parts,
-    /// and `scratch` is where a batch's values are rounded for a GEMM.
+    /// Add `tokens` Engram lookups into `streams` (`[tokens, copies, hidden]` BF16).
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
@@ -224,7 +229,7 @@ impl Engram {
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
-        self.apply_with_event(
+        self.apply_owned_with_event(
             gpu,
             scratch,
             rows,
@@ -234,14 +239,15 @@ impl Engram {
             streams,
             token_ids,
             tokens,
+            None,
+            None,
             comm,
             None,
             stream,
         )
     }
 
-    /// Like [`Self::apply`], optionally recording `after_rows` on `stream`
-    /// immediately after `engram_rows` finishes reading the pinned cache slots.
+    /// Like [`Self::apply`], recording `after_rows` once `engram_rows` reads slots.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_with_event(
         &self,
@@ -269,15 +275,15 @@ impl Engram {
             token_ids,
             tokens,
             None,
+            None,
             comm,
             after_rows,
             stream,
         )
     }
 
-    /// Like [`Self::apply_with_event`], optionally sending `kv` only to row
-    /// owners via `owned::to_owners` and gating only this rank's `owned.count`
-    /// rows of `streams` (1/4 RDMA + 1/4 DRAM traffic during CED prefill).
+    /// Like [`Self::apply_with_event`], routing `kv` to row owners via `owned::to_owners`
+    /// and optionally reusing external scratch buffers (`ext`) up to [`ENGRAM_PREFILL_ROWS`].
     #[allow(clippy::too_many_arguments)]
     pub fn apply_owned_with_event(
         &self,
@@ -291,12 +297,25 @@ impl Engram {
         token_ids: Option<DevicePtr>,
         tokens: usize,
         owned: Option<Owned>,
+        ext: Option<EngramBufs>,
         comm: Option<&dyn CommBackend>,
         after_rows: Option<u64>,
         stream: u64,
     ) -> Result<()> {
         let (k, w, s) = (&self.kernels, &self.weights, &self.shape);
-        ensure!(tokens <= ENGRAM_ROWS, "Engram: {tokens} tokens at once");
+        let cap = if ext.is_some() {
+            ENGRAM_PREFILL_ROWS
+        } else {
+            ENGRAM_ROWS
+        };
+        ensure!(tokens <= cap, "Engram: {tokens} tokens at once");
+        let b = ext.unwrap_or(EngramBufs {
+            values: self.values,
+            kv: self.kv,
+            gather_recv: self.gather_recv,
+            act_q: self.act_q,
+            act_sf: self.act_sf,
+        });
         let per = self.per_part();
         let (width, part_n) = (per * ENGRAM_DIM, w.rows / PARTS);
         let use_l1 = (1..=L3_WIDE_L1_MAX_M).contains(&tokens)
@@ -318,7 +337,7 @@ impl Engram {
                     scales,
                     row_slots.offset(slots),
                     scale_slots.offset(slots),
-                    self.values.offset(part * raw_bytes),
+                    b.values.offset(part * raw_bytes),
                     tokens * per,
                     stream,
                 )?;
@@ -330,8 +349,8 @@ impl Engram {
                 gpu,
                 comm,
                 self.held,
-                self.values,
-                self.gather_recv,
+                b.values,
+                b.gather_recv,
                 raw_bytes,
                 raw_bytes,
                 stream,
@@ -339,9 +358,9 @@ impl Engram {
             side::engram_unpack_fp8(
                 gpu,
                 k.side.engram_unpack_fp8,
-                self.values,
-                self.act_q,
-                self.act_sf,
+                b.values,
+                b.act_q,
+                b.act_sf,
                 tokens,
                 per,
                 stream,
@@ -358,7 +377,7 @@ impl Engram {
                     scales,
                     row_slots.offset(slots),
                     scale_slots.offset(slots),
-                    self.values.offset(part * tokens * width * 2),
+                    b.values.offset(part * tokens * width * 2),
                     tokens * per,
                     stream,
                 )?;
@@ -371,22 +390,22 @@ impl Engram {
                 gpu,
                 comm,
                 self.held,
-                self.values,
-                self.gather_recv,
+                b.values,
+                b.gather_recv,
                 values,
                 values,
                 stream,
             )?;
         }
         for part in self.held.range() {
-            let out = self.kv.offset(part * tokens * part_n * 2);
+            let out = b.kv.offset(part * tokens * part_n * 2);
             if use_l1 {
                 let w_l1 = w.wkv_l1[part].context("held L1 Engram wkv")?;
                 l3::fp8_gemv_mx(
                     gpu,
                     &k.l3,
-                    self.act_q,
-                    self.act_sf,
+                    b.act_q,
+                    b.act_sf,
                     w_l1,
                     out,
                     tokens,
@@ -398,13 +417,13 @@ impl Engram {
                 )?;
             } else if use_gemm {
                 let operand = w.gemm[part].as_ref().context("held GEMM Engram wkv")?;
-                let act = scratch.coded(gpu, self.act_q, self.act_sf, tokens, w.k, stream)?;
+                let act = scratch.coded(gpu, b.act_q, b.act_sf, tokens, w.k, stream)?;
                 operand.gemm(act, out, tokens, stream)?;
             } else {
                 parts::project_pieces(
                     gpu,
                     k.parts.fp8_pieces_q,
-                    self.values,
+                    b.values,
                     w.wkv[part].context("a held part of the Engram projection")?,
                     out,
                     part_n,
@@ -424,8 +443,8 @@ impl Engram {
                 comm,
                 self.held,
                 oc,
-                self.kv,
-                self.gather_recv,
+                b.kv,
+                b.gather_recv,
                 tokens,
                 part_n * 2,
                 stream,
@@ -434,7 +453,7 @@ impl Engram {
                 gpu,
                 k.side.engram_gate,
                 streams,
-                self.kv,
+                b.kv,
                 w.weight,
                 token_ids.unwrap_or(DevicePtr::NULL),
                 s.image_token_id,
@@ -451,8 +470,8 @@ impl Engram {
                 gpu,
                 comm,
                 self.held,
-                self.kv,
-                self.gather_recv,
+                b.kv,
+                b.gather_recv,
                 projected,
                 projected,
                 stream,
@@ -461,7 +480,7 @@ impl Engram {
                 gpu,
                 k.side.engram_gate,
                 streams,
-                self.kv,
+                b.kv,
                 w.weight,
                 token_ids.unwrap_or(DevicePtr::NULL),
                 s.image_token_id,

@@ -189,13 +189,13 @@ struct PmW1Work {
 };
 
 #define PM_MAX_EXPERTS 384u
-#define PM_BAND_M 10928u
-#define PM_MAX_BANDS 6u
+#define PM_BAND_M 16384u
+#define PM_MAX_BANDS 4u
 // meta[32] layout:
 //   [0]      = total W1W3 work items
-//   [1..6]   = W2 tile counts for bands 0..5
+//   [1..4]   = W2 tile counts for bands 0..3
 //   [7]      = total pairs
-//   [8..31]  = 24 zero-initialized W2 work counters (4 stripes x 6 bands)
+//   [8..31]  = 24 zero-initialized W2 work counters (up to 6 stripe slots x 4 bands)
 #define PM_META_WORDS 32u
 
 static __device__ __forceinline__ unsigned int pm_warp_scan(unsigned int x) {
@@ -1087,4 +1087,545 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_banded(
             __syncthreads();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Wave 5A: 2-Band (16,384) Fused `shared_w2` + Routed W2 Persistent Kernel
+// ---------------------------------------------------------------------------
+// Runs `shared_w2` (128x256 FP8xFP8, K=576, 9 steps of 64) as the ticket-0
+// persistent prefix directly into L2-pinned `out_fp32_band`, eliminating the
+// separate `w2.gemm` launch and 670 MB/layer `shared_out` DRAM round-trip.
+// Supports arbitrary `(col_base, nt_count, part_n)` for Stripe-3 sub-striping.
+
+static __device__ __forceinline__ void pm_mma_fp8_c(
+    float (&d)[4], const unsigned int (&a)[4], unsigned int b0, unsigned int b1,
+    unsigned int sa, unsigned int sb) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+        ".f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,%12}, %13, {%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b0), "r"(b1),
+          "r"(sa), "n"((unsigned short)0), "n"((unsigned short)0),
+          "r"(sb), "n"((unsigned short)0), "n"((unsigned short)0));
+}
+
+extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_fused(
+    const unsigned char* __restrict__ act_codes,
+    const unsigned char* __restrict__ act_sf,
+    const int* __restrict__ row_of,
+    const unsigned char* __restrict__ slot_of,
+    const unsigned char* __restrict__ slab,
+    const PmTile* __restrict__ tiles,
+    const unsigned int* __restrict__ d_num_tiles,
+    unsigned int* __restrict__ work_ctr,
+    const unsigned char* __restrict__ sh_act_codes,
+    const unsigned char* __restrict__ sh_act_sf,
+    const unsigned char* __restrict__ sh_w2_data,
+    const unsigned char* __restrict__ sh_w2_sf,
+    float* __restrict__ out_fp32_band,
+    unsigned int* __restrict__ ticket_band,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned long long slab_stride,
+    unsigned int w2_data_off,
+    unsigned int w2_sf_off,
+    unsigned int col_base,
+    unsigned int nt_count,
+    unsigned int tok_base,
+    unsigned int band_rows,
+    unsigned int part_n,
+    unsigned int top_k) {
+    extern __shared__ __align__(16) unsigned char sm_w2f[];
+    const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm_w2f);
+    __shared__ unsigned int sm_tile_id;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned int g = lane >> 2;
+    const unsigned int t = lane & 3u;
+    const unsigned int mw = warp >> 3;
+    const unsigned int nw = warp & 7u;
+    const unsigned int wm = mw * 64u;
+    const unsigned int wn = nw * 32u;
+
+    const unsigned int n_tiles = *d_num_tiles;
+    const unsigned int n_sh_mtiles = (band_rows + W2_M_TILE - 1u) >> 7;
+    const unsigned int nt_stride_tasks = n_sh_mtiles + n_tiles;
+    const unsigned int total_work = nt_count * nt_stride_tasks;
+    if (total_work == 0u) return;
+
+    const uint64_t ef = pm_evict_first();
+    const uint64_t el = pm_evict_last();
+
+    unsigned int* sm_sfa = reinterpret_cast<unsigned int*>(sm_w2f + W2_OFF_SFA);
+    unsigned int* sm_sfb = reinterpret_cast<unsigned int*>(sm_w2f + W2_OFF_SFB);
+    unsigned int* sm_tok = reinterpret_cast<unsigned int*>(sm_w2f + W2_OFF_TOK);
+    unsigned char* sm_slt = sm_w2f + W2_OFF_SLT;
+    float* sm_out = reinterpret_cast<float*>(sm_w2f);
+    const unsigned int tk_span = top_k + 1u;
+
+    while (true) {
+        if (tid == 0u) sm_tile_id = atomicAdd(work_ctr, 1u);
+        __syncthreads();
+        const unsigned int tile_id = sm_tile_id;
+        if (tile_id >= total_work) break;
+
+        const unsigned int nt_loc = tile_id / nt_stride_tasks;
+        const unsigned int loc_t = tile_id - nt_loc * nt_stride_tasks;
+        const unsigned int col_in_stripe = nt_loc * W2_N_TILE;
+        const unsigned int col_global = col_base + col_in_stripe;
+        const unsigned int tk_base = nt_loc * tk_span;
+
+        if (loc_t < n_sh_mtiles) {
+            const unsigned int row0 = loc_t * W2_M_TILE;
+            const unsigned int m_valid = min(W2_M_TILE, band_rows - row0);
+            const unsigned int sh_a_stage = W2_M_TILE * 64u;
+            const unsigned int sh_b_off = 2u * sh_a_stage;
+            const unsigned int sh_b_stage = W2_N_TILE * 64u;
+
+            const unsigned int r_end = min(W2_M_TILE, (m_valid + 15u) & ~15u);
+            for (unsigned int u = tid + m_valid * 4u; u < r_end * 4u; u += 512u) {
+                const unsigned int mr = u >> 2, c16 = u & 3u, sw = c16 ^ (mr & 3u);
+                reinterpret_cast<uint4*>(sm_w2f)[mr * 4u + sw] = make_uint4(0u, 0u, 0u, 0u);
+                reinterpret_cast<uint4*>(sm_w2f + sh_a_stage)[mr * 4u + sw] =
+                    make_uint4(0u, 0u, 0u, 0u);
+            }
+
+            auto issue_sh = [&](unsigned int st, unsigned int ks64) {
+                const unsigned int dstA = sm_at + st * sh_a_stage;
+                const unsigned int dstB = sm_at + sh_b_off + st * sh_b_stage;
+                const unsigned int mr = tid >> 2, c16 = tid & 3u;
+                if (mr < m_valid) {
+                    pm_cp16(
+                        dstA + mr * 64u + ((c16 ^ (mr & 3u)) << 4),
+                        sh_act_codes + (size_t)(tok_base + row0 + mr) * W2_K_DIM + ks64 * 64u
+                            + (c16 << 4));
+                }
+                #pragma unroll
+                for (unsigned int it = 0u; it < 2u; ++it) {
+                    const unsigned int u = it * 512u + tid;
+                    const unsigned int ln = u >> 2, bc = u & 3u;
+                    pm_cp16(
+                        dstB + ln * 64u + ((bc ^ (ln & 3u)) << 4),
+                        sh_w2_data + (size_t)(col_global + ln) * W2_K_DIM + ks64 * 64u + (bc << 4));
+                }
+                pm_cp_commit();
+            };
+
+            issue_sh(0u, 0u);
+            if (tid < 8u) {
+                const unsigned char* p0 = sh_w2_sf + (size_t)(col_global + tid * 32u) * W2_K_BLKS;
+                #pragma unroll
+                for (unsigned int ks = 0u; ks < 5u; ++ks) {
+                    const unsigned char* p = p0 + ks * 4u;
+                    const unsigned int lo16 =
+                        (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(p));
+                    const unsigned int hi16 = (ks < 4u)
+                        ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(p + 2u))
+                        : 0x7F7Fu;
+                    sm_sfb[ks * 8u + tid] = lo16 | (hi16 << 16);
+                }
+            } else if (tid >= 256u && tid < 384u) {
+                const unsigned int r = tid - 256u;
+                if (r < m_valid) {
+                    const unsigned char* p0 =
+                        sh_act_sf + (size_t)(tok_base + row0 + r) * W2_K_BLKS;
+                    #pragma unroll
+                    for (unsigned int ks = 0u; ks < 5u; ++ks) {
+                        const unsigned char* p = p0 + ks * 4u;
+                        const unsigned int lo16 =
+                            (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(p));
+                        const unsigned int hi16 = (ks < 4u)
+                            ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(p + 2u))
+                            : 0x7F7Fu;
+                        sm_sfa[ks * W2_M_TILE + r] = lo16 | (hi16 << 16);
+                    }
+                } else {
+                    #pragma unroll
+                    for (unsigned int ks = 0u; ks < 5u; ++ks) sm_sfa[ks * W2_M_TILE + r] = 0x7F7F7F7Fu;
+                }
+            }
+
+            float acc[4][4][4];
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi)
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
+
+            const bool warp_active = (m_valid > wm);
+            const unsigned int a_lr = lane & 15u, a_lc = lane >> 4;
+            const unsigned int b_lr = (lane & 7u) + ((lane & 16u) ? 8u : 0u);
+            const unsigned int b_lc = (lane >> 3) & 1u;
+
+            pm_cp_wait0();
+            __syncthreads();
+            unsigned int cur = 0u;
+            #pragma unroll 1
+            for (unsigned int ks64 = 0u; ks64 < 9u; ++ks64) {
+                const unsigned int nxt = cur ^ 1u;
+                if (ks64 + 1u < 9u) issue_sh(nxt, ks64 + 1u);
+                if (warp_active) {
+                    const unsigned int a_st = sm_at + cur * sh_a_stage;
+                    const unsigned int b_st = sm_at + sh_b_off + cur * sh_b_stage;
+                    const unsigned int ks128 = ks64 >> 1;
+                    const unsigned int half_sh = (ks64 & 1u) * 16u;
+                    const unsigned int sfb_pk = sm_sfb[ks128 * 8u + nw];
+                    const unsigned int as_off = g + 8u * (t & 1u);
+                    #pragma unroll
+                    for (unsigned int kb = 0u; kb < 2u; ++kb) {
+                        const unsigned int sh_b = half_sh + kb * 8u;
+                        const unsigned int sb = (sfb_pk >> sh_b) & 0xFFu;
+                        unsigned int b0[4], b1[4];
+                        const unsigned int br0 = wn + b_lr, br1 = wn + 16u + b_lr;
+                        const unsigned int bc = kb * 2u + b_lc;
+                        pm_ldmatrix_x4(b0, b_st + br0 * 64u + ((bc ^ (br0 & 3u)) << 4));
+                        pm_ldmatrix_x4(b1, b_st + br1 * 64u + ((bc ^ (br1 & 3u)) << 4));
+                        #pragma unroll
+                        for (unsigned int mi = 0u; mi < 4u; ++mi) {
+                            const unsigned int ar = wm + mi * 16u + a_lr, ac = kb * 2u + a_lc;
+                            unsigned int a[4];
+                            pm_ldmatrix_x4(a, a_st + ar * 64u + ((ac ^ (ar & 3u)) << 4));
+                            const unsigned int sa =
+                                (sm_sfa[ks128 * W2_M_TILE + wm + mi * 16u + as_off] >> sh_b) & 0xFFu;
+                            pm_mma_fp8_c(acc[mi][0], a, b0[0], b0[1], sa, sb);
+                            pm_mma_fp8_c(acc[mi][1], a, b0[2], b0[3], sa, sb);
+                            pm_mma_fp8_c(acc[mi][2], a, b1[0], b1[1], sa, sb);
+                            pm_mma_fp8_c(acc[mi][3], a, b1[2], b1[3], sa, sb);
+                        }
+                    }
+                }
+                if (ks64 + 1u < 9u) {
+                    pm_cp_wait0();
+                    __syncthreads();
+                }
+                cur = nxt;
+            }
+            __syncthreads();
+
+            for (unsigned int c_idx = 0u; c_idx < 2u; ++c_idx) {
+                const unsigned int r_base = c_idx * 64u;
+                const unsigned int chunk_valid =
+                    (m_valid > r_base) ? min(64u, m_valid - r_base) : 0u;
+                if (chunk_valid == 0u) break;
+                if (mw == c_idx) {
+                    #pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) {
+                        const unsigned int lr0 = (unsigned int)mi * 16u + g, lr1 = lr0 + 8u;
+                        #pragma unroll
+                        for (int ni = 0; ni < 4; ++ni) {
+                            const unsigned int lc = wn + (unsigned int)ni * 8u + 2u * t;
+                            const unsigned int c4 = lc >> 2, sub = lc & 3u;
+                            if (lr0 < chunk_valid) {
+                                *reinterpret_cast<float2*>(
+                                    &sm_out[lr0 * W2_N_TILE + w2_out_vec(lr0, c4) * 4u + sub]) =
+                                    make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                            }
+                            if (lr1 < chunk_valid) {
+                                *reinterpret_cast<float2*>(
+                                    &sm_out[lr1 * W2_N_TILE + w2_out_vec(lr1, c4) * 4u + sub]) =
+                                    make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+                #pragma unroll
+                for (unsigned int rs = 0u; rs < 4u; ++rs) {
+                    const unsigned int lr = warp + rs * 16u;
+                    if (lr >= chunk_valid) continue;
+                    const unsigned int tok_l = row0 + r_base + lr;
+                    if (tk_base != 0u) {
+                        if (lane == 0u) {
+                            int sp = 0;
+                            while (pm_ld_acquire_u32(ticket_band + tok_l) != tk_base) {
+                                if (++sp > 4) __nanosleep(32u);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    float4* acc_f4 =
+                        reinterpret_cast<float4*>(out_fp32_band + (size_t)tok_l * W2_N_TILE);
+                    const float4* sm_f4 =
+                        reinterpret_cast<const float4*>(sm_out + lr * W2_N_TILE);
+                    pm_st_f4_cg_pol(acc_f4 + lane, sm_f4[w2_out_vec(lr, lane)], el);
+                    pm_st_f4_cg_pol(acc_f4 + lane + 32u, sm_f4[w2_out_vec(lr, lane + 32u)], el);
+                }
+                pm_fence_gpu();
+                __syncwarp();
+                if (lane < 4u) {
+                    const unsigned int lr = warp + lane * 16u;
+                    if (lr < chunk_valid) {
+                        pm_st_release_u32(ticket_band + row0 + r_base + lr, tk_base + 1u);
+                    }
+                }
+                __syncthreads();
+            }
+            continue;
+        }
+
+        const unsigned int wt = loc_t - n_sh_mtiles;
+        const PmTile tile = tiles[wt];
+        const unsigned int m_valid = tile.count;
+        const unsigned int n16_base = col_global >> 4;
+        const unsigned char* act_base = act_codes + (size_t)tile.first * W2_K_DIM;
+        const unsigned char* expert = slab + (size_t)tile.expert * slab_stride;
+        const unsigned char* w2_base =
+            expert + w2_data_off + (size_t)n16_base * W2_N_KP * 512ull;
+        const unsigned char* s2_base =
+            expert + w2_sf_off + (size_t)n16_base * W2_N_KP * 32ull;
+
+        const unsigned int r_end = min(W2_M_TILE, (m_valid + 15u) & ~15u);
+        for (unsigned int u = tid + m_valid * 8u; u < r_end * 8u; u += 512u) {
+            const unsigned int mr = u >> 3, c16 = u & 7u, sw = c16 ^ (mr & 7u);
+            reinterpret_cast<uint4*>(sm_w2f + W2_OFF_A)[mr * 8u + sw] = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(sm_w2f + W2_OFF_A + W2_A_STAGE)[mr * 8u + sw] =
+                make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        auto load_full = [&](unsigned int st, unsigned int ks) {
+            const unsigned int a_mr0 = tid >> 3, a_c = tid & 7u, a_mr1 = a_mr0 + 64u;
+            const unsigned int k_off = ks << 7;
+            uint4 r0 = (a_mr0 < m_valid)
+                ? pm_ld_ef_u4(act_base + (size_t)a_mr0 * W2_K_DIM + k_off + (a_c << 4), ef)
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint4 r1 = (a_mr1 < m_valid)
+                ? pm_ld_ef_u4(act_base + (size_t)a_mr1 * W2_K_DIM + k_off + (a_c << 4), ef)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const unsigned int b_ln0 = tid >> 6, b_off = tid & 63u, b_ln1 = b_ln0 + 8u;
+            const size_t w_k_off = (size_t)(ks << 1) * 512ull;
+            uint4 b0 = pm_ld_ef_u4(
+                w2_base + (size_t)b_ln0 * W2_N_KP * 512ull + w_k_off + (b_off << 4), ef);
+            uint4 b1 = pm_ld_ef_u4(
+                w2_base + (size_t)b_ln1 * W2_N_KP * 512ull + w_k_off + (b_off << 4), ef);
+            if (a_mr0 < m_valid) {
+                *reinterpret_cast<uint4*>(
+                    sm_w2f + W2_OFF_A + st * W2_A_STAGE + a_mr0 * 128u + ((a_c ^ (a_mr0 & 7u)) << 4)) = r0;
+            }
+            if (a_mr1 < m_valid) {
+                *reinterpret_cast<uint4*>(
+                    sm_w2f + W2_OFF_A + st * W2_A_STAGE + a_mr1 * 128u + ((a_c ^ (a_mr1 & 7u)) << 4)) = r1;
+            }
+            *reinterpret_cast<uint4*>(
+                sm_w2f + W2_OFF_B + st * W2_B_STAGE + b_ln0 * 1024u + (b_off << 4)) = b0;
+            *reinterpret_cast<uint4*>(
+                sm_w2f + W2_OFF_B + st * W2_B_STAGE + b_ln1 * 1024u + (b_off << 4)) = b1;
+            if (ks == 0u && tid < 288u) {
+                *reinterpret_cast<uint4*>(sm_w2f + W2_OFF_SFB + (tid << 4)) =
+                    pm_ld_ef_u4(s2_base + (tid << 4), ef);
+            }
+        };
+
+        auto load_half = [&](unsigned int st) {
+            const unsigned int a_mr_h = tid >> 2, a_c_h = tid & 3u;
+            const unsigned int b_ln_h = tid >> 5, b_off_h = tid & 31u;
+            if (a_mr_h < m_valid) {
+                *reinterpret_cast<uint4*>(
+                    sm_w2f + W2_OFF_A + st * W2_A_STAGE + a_mr_h * 128u + ((a_c_h ^ (a_mr_h & 7u)) << 4)) =
+                    pm_ld_ef_u4(act_base + (size_t)a_mr_h * W2_K_DIM + 512u + (a_c_h << 4), ef);
+            }
+            *reinterpret_cast<uint4*>(
+                sm_w2f + W2_OFF_B + st * W2_B_STAGE + b_ln_h * 1024u + (b_off_h << 4)) =
+                pm_ld_ef_u4(w2_base + (size_t)b_ln_h * W2_N_KP * 512ull + 8ull * 512ull + (b_off_h << 4), ef);
+        };
+
+        load_full(0u, 0u);
+        if (tid < m_valid) {
+            sm_tok[tid] = (unsigned int)__ldg(row_of + tile.first + tid) - tok_base;
+            sm_slt[tid] = __ldg(slot_of + tile.first + tid);
+        }
+        if (tid >= 384u) {
+            const unsigned int r = tid - 384u;
+            if (r < m_valid) {
+                const unsigned char* p0 = act_sf + (size_t)(tile.first + r) * W2_K_BLKS;
+                #pragma unroll
+                for (unsigned int ks = 0u; ks < 5u; ++ks) {
+                    const unsigned char* p = p0 + ks * 4u;
+                    const unsigned int lo16 =
+                        (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(p));
+                    const unsigned int hi16 = (ks < 4u)
+                        ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(p + 2u))
+                        : 0x7F7Fu;
+                    sm_sfa[ks * W2_M_TILE + r] = lo16 | (hi16 << 16);
+                }
+            } else {
+                #pragma unroll
+                for (unsigned int ks = 0u; ks < 5u; ++ks) sm_sfa[ks * W2_M_TILE + r] = 0x7F7F7F7Fu;
+            }
+        }
+
+        float acc[4][4][4];
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
+
+        const bool warp_active = (m_valid > wm);
+        auto run_step = [&](unsigned int st, unsigned int ks, bool is_full) {
+            if (!warp_active) return;
+            const unsigned int a_st = sm_at + W2_OFF_A + st * W2_A_STAGE;
+            const unsigned char* b_st = sm_w2f + W2_OFF_B + st * W2_B_STAGE + nw * 2048u;
+            const unsigned int as_off = g + 8u * (t & 1u);
+            const unsigned int sa0 = sm_sfa[ks * W2_M_TILE + wm + 0u + as_off];
+            const unsigned int sa1 = sm_sfa[ks * W2_M_TILE + wm + 16u + as_off];
+            const unsigned int sa2 = sm_sfa[ks * W2_M_TILE + wm + 32u + as_off];
+            const unsigned int sa3 = sm_sfa[ks * W2_M_TILE + wm + 48u + as_off];
+            w2_compute_kp<0, 1>(acc, a_st, b_st, sm_sfb, sa0, sa1, sa2, sa3, wm, nw, ks, lane, g);
+            if (is_full) {
+                w2_compute_kp<2, 3>(acc, a_st, b_st, sm_sfb, sa0, sa1, sa2, sa3, wm, nw, ks, lane, g);
+            }
+        };
+
+        __syncthreads();
+        load_full(1u, 1u); run_step(0u, 0u, true);  __syncthreads();
+        load_full(0u, 2u); run_step(1u, 1u, true);  __syncthreads();
+        load_full(1u, 3u); run_step(0u, 2u, true);  __syncthreads();
+        load_half(0u);     run_step(1u, 3u, true);  __syncthreads();
+        run_step(0u, 4u, false);                    __syncthreads();
+
+        const bool is_last_nt = (nt_loc + 1u == nt_count);
+        const unsigned int last_slot = top_k - 1u;
+
+        for (unsigned int c_idx = 0u; c_idx < 2u; ++c_idx) {
+            const unsigned int r_base = c_idx * 64u;
+            const unsigned int chunk_valid =
+                (m_valid > r_base) ? min(64u, m_valid - r_base) : 0u;
+            if (chunk_valid == 0u) break;
+
+            if (mw == c_idx) {
+                #pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    const unsigned int lr0 = (unsigned int)mi * 16u + g;
+                    const unsigned int lr1 = lr0 + 8u;
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const unsigned int lc = wn + (unsigned int)ni * 8u + 2u * t;
+                        const unsigned int c4 = lc >> 2, sub = lc & 3u;
+                        if (lr0 < chunk_valid) {
+                            *reinterpret_cast<float2*>(
+                                &sm_out[lr0 * W2_N_TILE + w2_out_vec(lr0, c4) * 4u + sub]) =
+                                make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                        }
+                        if (lr1 < chunk_valid) {
+                            *reinterpret_cast<float2*>(
+                                &sm_out[lr1 * W2_N_TILE + w2_out_vec(lr1, c4) * 4u + sub]) =
+                                make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            unsigned int rem_mask = 0u;
+            #pragma unroll
+            for (unsigned int rs = 0u; rs < 4u; ++rs) {
+                if (warp + rs * 16u < chunk_valid) rem_mask |= (1u << rs);
+            }
+            unsigned int my_tok = 0u, my_slt = 0u;
+            unsigned int* my_tptr = nullptr;
+            if (lane < 4u && ((rem_mask >> lane) & 1u)) {
+                const unsigned int lr = warp + lane * 16u;
+                my_tok = sm_tok[r_base + lr];
+                my_slt = (unsigned int)sm_slt[r_base + lr];
+                my_tptr = ticket_band + my_tok;
+            }
+
+            int empty_sweeps = 0;
+            while (rem_mask != 0u) {
+                bool ready = false;
+                if (lane < 4u && ((rem_mask >> lane) & 1u)) {
+                    const unsigned int expected = tk_base + my_slt + 1u;
+                    ready = (pm_ld_acquire_u32(my_tptr) == expected);
+                }
+                const unsigned int ready_mask = __ballot_sync(0xffffffffu, ready) & 0xFu;
+                if (ready_mask == 0u) {
+                    ++empty_sweeps;
+                    if (empty_sweeps > 8) __nanosleep(64u);
+                    else if (empty_sweeps > 2) __nanosleep(32u);
+                    continue;
+                }
+                empty_sweeps = 0;
+                rem_mask &= ~ready_mask;
+                unsigned int rel_mask = 0u;
+                #pragma unroll
+                for (unsigned int rs = 0u; rs < 4u; ++rs) {
+                    if ((ready_mask & (1u << rs)) == 0u) continue;
+                    const unsigned int lr = warp + rs * 16u;
+                    const unsigned int tok_l = sm_tok[r_base + lr];
+                    const unsigned int slt = (unsigned int)sm_slt[r_base + lr];
+                    float4* acc_f4 =
+                        reinterpret_cast<float4*>(out_fp32_band + (size_t)tok_l * W2_N_TILE);
+                    const float4* sm_f4 =
+                        reinterpret_cast<const float4*>(sm_out + lr * W2_N_TILE);
+                    const uint64_t rpol = (slt == last_slot && is_last_nt) ? ef : el;
+                    float4 a0 = pm_ld_f4_cg_pol(acc_f4 + lane, rpol);
+                    float4 a1 = pm_ld_f4_cg_pol(acc_f4 + lane + 32u, rpol);
+                    const float4 v0 = sm_f4[w2_out_vec(lr, lane)];
+                    const float4 v1 = sm_f4[w2_out_vec(lr, lane + 32u)];
+                    a0.x = __fadd_rn(a0.x, v0.x); a0.y = __fadd_rn(a0.y, v0.y);
+                    a0.z = __fadd_rn(a0.z, v0.z); a0.w = __fadd_rn(a0.w, v0.w);
+                    a1.x = __fadd_rn(a1.x, v1.x); a1.y = __fadd_rn(a1.y, v1.y);
+                    a1.z = __fadd_rn(a1.z, v1.z); a1.w = __fadd_rn(a1.w, v1.w);
+                    if (slt < last_slot) {
+                        rel_mask |= (1u << rs);
+                        pm_st_f4_cg_pol(acc_f4 + lane, a0, el);
+                        pm_st_f4_cg_pol(acc_f4 + lane + 32u, a1, el);
+                    } else {
+                        const size_t tok_g = (size_t)tok_base + tok_l;
+                        uint2* dst4 = reinterpret_cast<uint2*>(
+                            y_out + tok_g * part_n + col_in_stripe);
+                        uint2 r0 = make_uint2(pm_pack2(a0.x, a0.y), pm_pack2(a0.z, a0.w));
+                        uint2 r1 = make_uint2(pm_pack2(a1.x, a1.y), pm_pack2(a1.z, a1.w));
+                        pm_st_u2_pol(dst4 + lane, r0, ef);
+                        pm_st_u2_pol(dst4 + lane + 32u, r1, ef);
+                        if (is_last_nt) {
+                            __syncwarp();
+                            if (lane < 8u) {
+                                pm_discard_l2_128b(
+                                    reinterpret_cast<unsigned char*>(acc_f4) + lane * 128u);
+                            }
+                            if (lane == 0u) ticket_band[tok_l] = 0u;
+                        } else {
+                            rel_mask |= (1u << rs);
+                        }
+                    }
+                }
+                if (rel_mask != 0u) {
+                    pm_fence_gpu();
+                    __syncwarp();
+                    if (lane < 4u && ((rel_mask >> lane) & 1u)) {
+                        pm_st_release_u32(my_tptr, tk_base + my_slt + 2u);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Repack owned rows of Stripe 0's three RS sub-stripes ([256], [512], [512] BF16)
+// into contiguous `[own_count, 1280]` BF16 at `dst`. Grid: (own_count, 1, 1), Block: (160, 1, 1).
+extern "C" __global__ void __launch_bounds__(160) dsv41_prefill_moe_repack3(
+    const uint4* __restrict__ s0,
+    const uint4* __restrict__ s1,
+    const uint4* __restrict__ s2,
+    uint4* __restrict__ dst,
+    unsigned int own_count) {
+    const unsigned int r = blockIdx.x;
+    const unsigned int c = threadIdx.x; // 0..159 (160 x 8 BF16 = 1280 BF16)
+    if (r >= own_count) return;
+    uint4 v;
+    if (c < 32u) {
+        v = s0[(size_t)r * 32u + c];
+    } else if (c < 96u) {
+        v = s1[(size_t)r * 64u + (c - 32u)];
+    } else {
+        v = s2[(size_t)r * 64u + (c - 96u)];
+    }
+    dst[(size_t)r * 160u + c] = v;
 }

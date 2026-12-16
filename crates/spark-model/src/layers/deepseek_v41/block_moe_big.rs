@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, ensure};
 use spark_comm::CommBackend;
-use spark_runtime::gpu::GpuBackend;
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::block::Block;
@@ -231,6 +231,21 @@ impl Block {
         Ok(())
     }
 
+    /// Whether this block can run the 100% GPU-planned L2-banded fast prefill MoE.
+    pub(super) fn can_fast_prefill_moe(&self, rows: usize) -> bool {
+        let sc = &self.shared.scratch;
+        let has_l3 = self
+            .shared
+            .held
+            .range()
+            .all(|part| self.weights.moe.experts[part].is_some_and(|slab| slab.l3));
+        has_l3
+            && self.gemm.is_some()
+            && sc.expert_gemm.as_ref().is_some_and(|big| {
+                rows >= big.from && big.prefill.as_ref().is_some_and(|p| p.supports_rows(rows))
+            })
+    }
+
     /// Fast GPU-planned, banded L2-resident prefill MoE on L3 slabs:
     /// zero CPU planning/D2H sync, 96x192x128 W1W3, and 10.67 MiB L2-pinned W2
     /// (eliminates the 504 MiB `pair_out` intermediate round-trip).
@@ -323,8 +338,100 @@ impl Block {
         let quarter = stripe_bytes / PARTS;
 
         let began = profile::begin(gpu, stream)?;
+        let use_fused = held.count == 1 && s.hidden == 5120 && w.shared_w2[held.first].is_some();
+        let sub_stripe0 = use_fused
+            && use_rs
+            && part_n == 1280
+            && own.is_some_and(|o| {
+                o.count == o.each
+                    && comm.is_some_and(|c| c.supports_reduce_scatter_async(o.each * 256 * 2))
+            });
+        let last_send = if sub_stripe0 { 5 } else { PARTS - 1 };
+        let send_rs = |slot: usize, buf: DevicePtr, qbytes: usize, st_bytes: usize| -> Result<()> {
+            sc.beside.send(gpu, slot, stream, |s| {
+                if use_rs {
+                    let ok = comm.expect("comm").reduce_scatter_async(
+                        buf.0,
+                        qbytes as i64,
+                        qbytes,
+                        s,
+                    )?;
+                    ensure!(
+                        ok,
+                        "deepseek_v41: reduce_scatter_async refused after supports check"
+                    );
+                    Ok(())
+                } else {
+                    parts::all_reduce_bf16(comm, held, buf, st_bytes, s)
+                }
+            })
+        };
         gpu.set_l2_persist_window(stream, prefill.band_ptr(), prefill.band_pin_bytes(rows))?;
         let w2_res = (|| -> Result<()> {
+            if use_fused {
+                let part = held.first;
+                let slab = slab(part)?;
+                let sh_w2 = w.shared_w2[part].context("held shared_w2")?;
+                let sh_codes = inner(part).offset(sent.shared);
+                let sh_scales = sh_codes.offset(rows * part_rows);
+                for stripe in 0..PARTS {
+                    if stripe == 0 && sub_stripe0 {
+                        let o = own.expect("sub_stripe0 implies own");
+                        // Start RS after the first 256 cols (~1.1 ms) instead of waiting
+                        // 5.5 ms for all 1280 cols, shifting the entire RS pipeline 4.4 ms earlier!
+                        let specs = [
+                            (0usize, 1usize, 256usize, 0usize, 0usize),
+                            (256, 2, 512, rows * 256 * 2, 1),
+                            (768, 2, 512, rows * 768 * 2, 2),
+                        ];
+                        for (col_base, nt_cnt, pn, off_bytes, slot) in specs {
+                            let y = sc.shared_out.offset(off_bytes);
+                            prefill.w2_sub_stripe_fused(
+                                gpu,
+                                &slab,
+                                inner(part),
+                                inner(part).offset(sent.scales),
+                                sh_codes,
+                                sh_scales,
+                                sh_w2,
+                                y,
+                                rows,
+                                s.top_k,
+                                col_base,
+                                nt_cnt,
+                                pn,
+                                slot,
+                                stream,
+                            )?;
+                            send_rs(slot, y, o.each * pn * 2, rows * pn * 2)?;
+                        }
+                        continue;
+                    }
+                    let slot = if sub_stripe0 { stripe + 2 } else { stripe };
+                    let y = sc.moe_out.offset(stripe * stripe_bytes);
+                    prefill.w2_sub_stripe_fused(
+                        gpu,
+                        &slab,
+                        inner(part),
+                        inner(part).offset(sent.scales),
+                        sh_codes,
+                        sh_scales,
+                        sh_w2,
+                        y,
+                        rows,
+                        s.top_k,
+                        stripe * part_n,
+                        part_n / 256,
+                        part_n,
+                        slot,
+                        stream,
+                    )?;
+                    if can_overlap {
+                        send_rs(slot, y, quarter, stripe_bytes)?;
+                    }
+                }
+                return Ok(());
+            }
             for part in held.range() {
                 if part > held.first {
                     prefill.reset_w2_counters(gpu, stream)?;
@@ -355,23 +462,7 @@ impl Block {
                         stream,
                     )?;
                     if can_overlap && part == last_part {
-                        sc.beside.send(gpu, stripe, stream, |s| {
-                            if use_rs {
-                                let ok = comm.expect("comm").reduce_scatter_async(
-                                    y.0,
-                                    quarter as i64,
-                                    quarter,
-                                    s,
-                                )?;
-                                ensure!(
-                                    ok,
-                                    "deepseek_v41: reduce_scatter_async refused after supports check"
-                                );
-                                Ok(())
-                            } else {
-                                parts::all_reduce_bf16(comm, held, y, stripe_bytes, s)
-                            }
-                        })?;
+                        send_rs(stripe, y, quarter, stripe_bytes)?;
                     }
                 }
             }
@@ -384,7 +475,16 @@ impl Block {
         // 3. Wait for the overlapped per-stripe collectives to finish.
         if can_overlap {
             return profile::stage(gpu, stream, "allreduce", || {
-                sc.beside.brought(gpu, PARTS - 1, stream)
+                sc.beside.brought(gpu, last_send, stream)?;
+                if sub_stripe0 {
+                    let o = own.expect("sub_stripe0 implies own");
+                    let s0 = sc.shared_out.offset(o.first * 256 * 2);
+                    let s1 = sc.shared_out.offset(rows * 256 * 2 + o.first * 512 * 2);
+                    let s2 = sc.shared_out.offset(rows * 768 * 2 + o.first * 512 * 2);
+                    let dst = sc.moe_out.offset(o.first * part_n * 2);
+                    prefill.repack_stripe3(gpu, s0, s1, s2, dst, o.count, stream)?;
+                }
+                Ok(())
             });
         }
         Ok(())

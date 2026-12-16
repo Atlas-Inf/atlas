@@ -19,7 +19,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 use spark_storage::NgramRowCache;
 
-use super::engram::{ENGRAM_DIM, ENGRAM_ROWS, ENGRAM_SCALE_GROUP};
+use super::engram::{ENGRAM_DIM, ENGRAM_PREFILL_ROWS, ENGRAM_SCALE_GROUP};
 use super::seen::Seen;
 
 /// Default rows of a table kept in memory: 256 MiB of values per Engram layer
@@ -255,7 +255,7 @@ impl EngramTable {
         rows.start_keepalive(KEEPALIVE_PERIOD, KEEPALIVE_IDLE)
             .context("Engram table: NVMe keepalive")?;
         Ok(Self {
-            slots: Seen::alloc(gpu, 4 * ENGRAM_ROWS * hash.columns() * 4)?,
+            slots: Seen::alloc(gpu, 4 * ENGRAM_PREFILL_ROWS * hash.columns() * 4)?,
             read_done: [gpu.create_event()?, gpu.create_event()?],
             hash,
             rows: Mutex::new(rows),
@@ -279,7 +279,7 @@ impl EngramTable {
         stream: u64,
     ) -> Result<Found> {
         ensure!(
-            rows.len() <= ENGRAM_ROWS && per > 0,
+            rows.len() <= ENGRAM_PREFILL_ROWS && per > 0,
             "Engram table: {} tokens at once",
             rows.len()
         );
@@ -352,9 +352,9 @@ impl EngramTable {
                 })?
             }
         };
-        let bank_bytes = 2 * ENGRAM_ROWS * self.hash.columns() * 4;
+        let bank_bytes = 2 * ENGRAM_PREFILL_ROWS * self.hash.columns() * 4;
         let bank_off = bank * bank_bytes;
-        let scale_off = ENGRAM_ROWS * self.hash.columns() * 4;
+        let scale_off = ENGRAM_PREFILL_ROWS * self.hash.columns() * 4;
         for (slots, off) in [(&row_slots, bank_off), (&scale_slots, bank_off + scale_off)] {
             let bytes: Vec<u8> = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
             self.slots.write(gpu, off, &bytes, stream)?;

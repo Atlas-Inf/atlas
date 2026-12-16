@@ -16,13 +16,13 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use super::l3;
 use super::parts::PARTS;
 use super::shape::Shape;
-use super::weights::ExpertSlab;
+use super::weights::{ExpertSlab, Slice};
 
 /// Tokens per L2-resident FP32 band (`PM_BAND_M` in `dsv41_prefill_moe.cu`).
-/// `10928 * 256 * 4 = 10.67 MiB`; 3 exact bands cover `32784` tokens.
-pub const PM_BAND_M: usize = 10_928;
+/// `16384 * 256 * 4 = 16.0 MiB`; 2 exact bands cover `32768` tokens.
+pub const PM_BAND_M: usize = 16_384;
 /// Maximum supported bands (`PM_MAX_BANDS` in `dsv41_prefill_moe.cu`).
-pub const PM_MAX_BANDS: usize = 6;
+pub const PM_MAX_BANDS: usize = 4;
 /// Maximum batch rows covered by `PM_MAX_BANDS`.
 pub const PM_MAX_ROWS: usize = PM_BAND_M * PM_MAX_BANDS;
 /// Maximum routed experts supported by shared histogram (`PM_MAX_EXPERTS`).
@@ -50,6 +50,8 @@ pub struct PrefillMoe {
     scatter: KernelHandle,
     w1w3: KernelHandle,
     w2_banded: KernelHandle,
+    w2_fused: KernelHandle,
+    repack3: KernelHandle,
     counts: DevicePtr,
     cursors: DevicePtr,
     w1_work: DevicePtr,
@@ -111,6 +113,8 @@ impl PrefillMoe {
             scatter: gpu.kernel(MODULE, "dsv41_prefill_moe_scatter")?,
             w1w3: gpu.kernel(MODULE, "dsv41_mxg_w1w3_96x192")?,
             w2_banded: gpu.kernel(MODULE, "dsv41_mxg_w2_banded")?,
+            w2_fused: gpu.kernel(MODULE, "dsv41_mxg_w2_fused")?,
+            repack3: gpu.kernel(MODULE, "dsv41_prefill_moe_repack3")?,
             counts,
             cursors,
             w1_work,
@@ -309,5 +313,91 @@ impl PrefillMoe {
                 .launch(stream)?;
         }
         Ok(())
+    }
+
+    /// Launch 2-band fused `shared_w2` + routed L3 `W2` for `nt_count` 256-col
+    /// tiles starting at `col_base` into `[rows, part_n]` BF16 at `y_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w2_sub_stripe_fused(
+        &self,
+        gpu: &dyn GpuBackend,
+        slab: &ExpertSlab,
+        act_codes: DevicePtr,
+        act_sf: DevicePtr,
+        sh_act_codes: DevicePtr,
+        sh_act_sf: DevicePtr,
+        sh_w2: Slice,
+        y_out: DevicePtr,
+        rows: usize,
+        top_k: usize,
+        col_base: usize,
+        nt_count: usize,
+        part_n: usize,
+        ctr_slot: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let (data, scales) = slab.layout();
+        let w2_off = (2 * (data + scales)) as u32;
+        let num_bands = Self::num_bands(rows);
+        for b in 0..num_bands {
+            let tok_base = b * PM_BAND_M;
+            let band_rows = (rows - tok_base).min(PM_BAND_M);
+            let tiles_b = self.w2_tiles.offset(b * self.w2_tile_stride * 12);
+            let n_tiles_b = self.meta.offset((1 + b) * 4);
+            let work_ctr = self.meta.offset((8 + ctr_slot * PM_MAX_BANDS + b) * 4);
+            KernelLaunch::new(gpu, self.w2_fused)
+                .grid([W2_GRID, 1, 1])
+                .block([512, 1, 1])
+                .shared_mem(W2_SHARED)
+                .arg_ptr(act_codes)
+                .arg_ptr(act_sf)
+                .arg_ptr(self.row_of)
+                .arg_ptr(self.slot_of)
+                .arg_ptr(slab.base)
+                .arg_ptr(tiles_b)
+                .arg_ptr(n_tiles_b)
+                .arg_ptr(work_ctr)
+                .arg_ptr(sh_act_codes)
+                .arg_ptr(sh_act_sf)
+                .arg_ptr(sh_w2.data)
+                .arg_ptr(sh_w2.scales)
+                .arg_ptr(self.out_fp32_band)
+                .arg_ptr(self.ticket_band)
+                .arg_ptr(y_out)
+                .arg_u64(slab.stride() as u64)
+                .arg_u32(w2_off)
+                .arg_u32(w2_off + data as u32)
+                .arg_u32(col_base as u32)
+                .arg_u32(nt_count as u32)
+                .arg_u32(tok_base as u32)
+                .arg_u32(band_rows as u32)
+                .arg_u32(part_n as u32)
+                .arg_u32(top_k as u32)
+                .launch(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Repack owned rows of Stripe 3's three sub-stripes (`512 + 512 + 256` cols)
+    /// into contiguous `[own_count, 1280]` BF16 at `dst`.
+    pub fn repack_stripe3(
+        &self,
+        gpu: &dyn GpuBackend,
+        s0: DevicePtr,
+        s1: DevicePtr,
+        s2: DevicePtr,
+        dst: DevicePtr,
+        own_count: usize,
+        stream: u64,
+    ) -> Result<()> {
+        KernelLaunch::new(gpu, self.repack3)
+            .grid([own_count as u32, 1, 1])
+            .block([160, 1, 1])
+            .arg_ptr(s0)
+            .arg_ptr(s1)
+            .arg_ptr(s2)
+            .arg_ptr(dst)
+            .arg_u32(own_count as u32)
+            .launch(stream)
     }
 }

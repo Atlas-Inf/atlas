@@ -19,6 +19,7 @@ mod block_moe_big;
 mod block_multi_rows;
 mod block_multi_seq;
 mod block_out;
+mod block_pipe;
 mod block_site;
 pub mod cache_recipe;
 pub mod cqsp64;

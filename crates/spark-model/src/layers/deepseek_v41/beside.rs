@@ -17,7 +17,7 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::GpuBackend;
 
 /// The sends one batch may have in flight or unread at a time.
-pub const SENDS: usize = 4;
+pub const SENDS: usize = 8;
 
 pub struct Beside {
     /// High-priority stream for latency-critical collectives (`all_reduce_bf16`).

@@ -152,6 +152,7 @@ impl Block {
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
         skip_compress: bool,
+        run_output_proj: bool,
         stream: u64,
     ) -> Result<()> {
         let (sc, w) = (&self.shared.scratch, &self.weights);
@@ -213,6 +214,7 @@ impl Block {
                 o,
                 skip_compress,
                 pre_q,
+                run_output_proj,
                 stream,
             );
         }
@@ -363,6 +365,35 @@ impl Block {
             )?;
             return self.finish_overlapped(gpu, rows, streams, pre, token_ids, comm, stream);
         }
+        if let Some(o) = own
+            && self.can_pipe_cqsp64_moe(rows, own, comm)
+        {
+            self.attend(
+                gpu,
+                row,
+                rows,
+                streams,
+                pre,
+                state,
+                position,
+                comm,
+                own,
+                skip_compress,
+                false,
+                stream,
+            )?;
+            return self.finish_cqsp64_pipelined(
+                gpu,
+                rows,
+                streams,
+                pre,
+                token_ids,
+                comm,
+                o,
+                defer_expand,
+                stream,
+            );
+        }
         self.attend(
             gpu,
             row,
@@ -374,6 +405,7 @@ impl Block {
             comm,
             own,
             skip_compress,
+            true,
             stream,
         )?;
         self.finish_with_defer(

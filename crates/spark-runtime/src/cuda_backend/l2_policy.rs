@@ -25,9 +25,10 @@ const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: u32 = 1;
 const CU_ACCESS_PROPERTY_STREAMING: u32 = 1;
 #[cfg(not(atlas_scale))]
 const CU_ACCESS_PROPERTY_PERSISTING: u32 = 2;
-/// GB10 hardware maximum persisting L2 partition (18 MiB).
+/// GB10 safe persisting L2 partition ceiling (13 MiB; >=14 MiB hits a 3.6x L2 cliff
+/// across non-persisting kernels in the same CUDA context).
 #[cfg(not(atlas_scale))]
-const MAX_PERSIST_BYTES: usize = 18 * 1024 * 1024;
+const MAX_PERSIST_BYTES: usize = 13 * 1024 * 1024;
 
 #[cfg(not(atlas_scale))]
 static CURRENT_LIMIT: AtomicUsize = AtomicUsize::new(0);
@@ -73,14 +74,19 @@ pub(super) fn set_window(stream: u64, ptr: DevicePtr, bytes: usize, capturing: b
                 CURRENT_LIMIT.fetch_max(want, Ordering::Relaxed);
             }
         }
+        let win_bytes = bytes.min(18 * 1024 * 1024);
         let attr = CuStreamAttrAccessPolicy {
             base_ptr: if want > 0 {
                 ptr.0 as *mut c_void
             } else {
                 std::ptr::null_mut()
             },
-            num_bytes: want,
-            hit_ratio: if want > 0 { 1.0 } else { 0.0 },
+            num_bytes: win_bytes,
+            hit_ratio: if want > 0 && win_bytes > 0 {
+                (want as f32 / win_bytes as f32).min(1.0)
+            } else {
+                0.0
+            },
             hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
             miss_prop: CU_ACCESS_PROPERTY_STREAMING,
             _pad: [0u32; 9],

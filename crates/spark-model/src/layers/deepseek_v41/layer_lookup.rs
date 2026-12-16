@@ -8,8 +8,11 @@ use anyhow::{Context, Result, ensure};
 use spark_runtime::gpu::DevicePtr;
 
 use super::super::block::SeqState;
-use super::super::engram::ENGRAM_ROWS;
+use super::super::engram::{
+    ENGRAM_DIM, ENGRAM_PREFILL_ROWS, ENGRAM_ROWS, ENGRAM_SCALE_GROUP, EngramBufs,
+};
 use super::super::engram_table::{ENGRAM_DEAD, EngramTable};
+use super::super::ops::HEAD_DIM;
 use super::super::owned::Owned;
 use super::super::parts::PARTS;
 use super::super::profile;
@@ -144,7 +147,41 @@ impl Layer {
                 && rows.is_multiple_of(PARTS)
                 && o.each * PARTS == rows
         }) {
-            let per_rank = ENGRAM_ROWS / PARTS;
+            let sc = &self.block.shared.scratch;
+            let w = &lookup.engram.weights;
+            let q_cap =
+                sc.rows * (shape.heads / PARTS * self.block.shared.held.count * HEAD_DIM) * 2;
+            let a256 = |n: usize| (n + 255) & !255;
+            let rec_b = ENGRAM_DIM + ENGRAM_DIM / ENGRAM_SCALE_GROUP;
+            let raw_all = ENGRAM_PREFILL_ROWS * w.columns * rec_b;
+            let act_q_b = ENGRAM_PREFILL_ROWS * w.k;
+            let act_sf_b = ENGRAM_PREFILL_ROWS * (w.k / 32);
+            let q_need = a256(raw_all) + a256(act_q_b) + a256(act_sf_b) + raw_all;
+            let kv_need = ENGRAM_PREFILL_ROWS * w.rows * 2;
+            let use_big = rows > ENGRAM_ROWS
+                && w.gemm[engram_held.first].is_some()
+                && q_need <= q_cap
+                && kv_need <= q_cap
+                && comm.is_some_and(|c| c.supports_gather_async(raw_all / PARTS));
+            let (chunk_rows, ext) = if use_big {
+                let b_values = sc.q;
+                let b_act_q = b_values.offset(a256(raw_all));
+                let b_act_sf = b_act_q.offset(a256(act_q_b));
+                let b_recv = b_act_sf.offset(a256(act_sf_b));
+                (
+                    ENGRAM_PREFILL_ROWS,
+                    Some(EngramBufs {
+                        values: b_values,
+                        kv: sc.attended,
+                        gather_recv: b_recv,
+                        act_q: b_act_q,
+                        act_sf: b_act_sf,
+                    }),
+                )
+            } else {
+                (ENGRAM_ROWS, None)
+            };
+            let per_rank = chunk_rows / PARTS;
             for c in (0..o.each).step_by(per_rank) {
                 let take = (o.each - c).min(per_rank);
                 let batch_tokens = take * PARTS;
@@ -177,6 +214,7 @@ impl Layer {
                         chunk_token_ids,
                         batch_tokens,
                         Some(oc),
+                        ext,
                         comm,
                         Some(ev),
                         stream,

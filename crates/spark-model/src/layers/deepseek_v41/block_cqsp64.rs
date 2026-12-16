@@ -79,6 +79,7 @@ impl Block {
         own: Owned,
         skip_compress: bool,
         pre_quantized: bool,
+        run_output_proj: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w) = (
@@ -199,6 +200,9 @@ impl Block {
         }
         cq.commit_win_ring(gpu, sc.chunk_keys, state.window, position, rows, stream)?;
         profile::end(gpu, stream, "sparse attention", began)?;
+        if !run_output_proj {
+            return Ok(());
+        }
 
         let began = profile::begin(gpu, stream)?;
         for group in 0..CQ_GROUPS {
