@@ -34,6 +34,7 @@ pub mod hc;
 pub mod head;
 pub mod head_bound;
 pub mod index;
+pub mod index_prefill;
 pub mod index_recipe;
 pub mod l3;
 pub mod l3_wide;

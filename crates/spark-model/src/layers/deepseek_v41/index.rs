@@ -32,6 +32,7 @@ pub struct IndexKernels {
     pub attn_index_dev: KernelHandle,
     pub attn_index_multi: KernelHandle,
     pub attn_index_tree: KernelHandle,
+    pub prefill: Option<super::index_prefill::PrefillIndexKernels>,
 }
 
 impl IndexKernels {
@@ -50,6 +51,7 @@ impl IndexKernels {
             attn_index_dev: gpu.kernel("dsv41_choose", "dsv41_attn_index_dev")?,
             attn_index_multi: gpu.kernel("dsv41_choose", "dsv41_attn_index_multi")?,
             attn_index_tree: gpu.kernel("dsv41_choose", "dsv41_attn_index_tree")?,
+            prefill: super::index_prefill::PrefillIndexKernels::try_load(gpu)?,
         })
     }
 }

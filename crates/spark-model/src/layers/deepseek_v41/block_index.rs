@@ -498,7 +498,21 @@ impl Block {
             None => scored..rows,
         };
         let idx_comm = comm.filter(|_| own.is_none());
-        for first in mine.clone().step_by(sc.score_rows) {
+        let prefill_done = self.try_prefill_index(
+            gpu,
+            w,
+            index_keys,
+            table,
+            src_row,
+            position,
+            mine.clone(),
+            source,
+            among,
+            single_seq,
+            precomputed_queries,
+            stream,
+        )?;
+        for first in if prefill_done { 0..0 } else { mine.clone() }.step_by(sc.score_rows) {
             let count = (mine.end - first).min(sc.score_rows);
             let (queries, q_ptr, w_ptr) = if precomputed_queries {
                 let stride = visible_groups(position + first + count - 1, self.ratio);
