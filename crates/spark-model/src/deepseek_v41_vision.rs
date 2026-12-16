@@ -21,7 +21,10 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
-/// Requests may carry several images; `buf_out` holds this many max-token ones.
+/// Minimum multi-image capacity for `buf_out` when `max_batch_tokens` is small
+/// or unset (e.g. standalone unit tests); production serves size `buf_out` to
+/// cover any prefill chunk of up to `config.max_batch_tokens` tokens plus two
+/// boundary-straddling max-size images (`required_output_rows`).
 const OUT_IMAGES: usize = 8;
 const VIS_THREADS: u32 = 256;
 
@@ -87,11 +90,24 @@ pub struct DeepseekV41VisionTower {
     /// `image_start` / `image_newline` / `image_end` delimiters).
     pub buf_out: DevicePtr,
     pub out_hidden_size: usize,
-    max_image_tokens: usize,
+    out_rows: usize,
     downsample: usize,
 }
 
 impl DeepseekV41VisionTower {
+    /// Merged rows `buf_out` must hold so any prefill chunk of up to
+    /// `max_batch_tokens` tokens (plus up to two boundary-straddling max-size
+    /// images) fits without tripping `vision_limits::worst_chunk_rows`. Keeps
+    /// the historical `OUT_IMAGES * max_image_tokens` floor when
+    /// `max_batch_tokens` is small or unset (`0`).
+    pub fn required_output_rows(max_image_tokens: usize, max_batch_tokens: usize) -> usize {
+        let min_rows = OUT_IMAGES.saturating_mul(max_image_tokens);
+        if max_batch_tokens == 0 {
+            return min_rows;
+        }
+        min_rows.max(max_batch_tokens.saturating_add(max_image_tokens.saturating_mul(2)))
+    }
+
     pub fn new(store: &WeightStore, config: &ModelConfig, gpu: &dyn GpuBackend) -> Result<Self> {
         let v = config
             .vision
@@ -156,7 +172,7 @@ impl DeepseekV41VisionTower {
 
         let max_image_tokens = dv.max_image_tokens;
         let p_max = max_image_tokens * downsample * downsample;
-        let out_rows = OUT_IMAGES * max_image_tokens;
+        let out_rows = Self::required_output_rows(max_image_tokens, config.max_batch_tokens);
         let mlp_up_elems = (p_max * 2 * inter)
             .max(max_image_tokens * aligner_in)
             .max(max_image_tokens * out_hidden);
@@ -228,7 +244,7 @@ impl DeepseekV41VisionTower {
             }),
             buf_out: gpu.alloc(out_rows * out_hidden * 2)?,
             out_hidden_size: out_hidden,
-            max_image_tokens,
+            out_rows,
             downsample,
         })
     }
@@ -248,7 +264,7 @@ impl DeepseekV41VisionTower {
             .context("deepseek_v41 vision config missing")?;
         let out_hidden = config.hidden_size;
         let max_image_tokens = dv.max_image_tokens;
-        let out_rows = OUT_IMAGES * max_image_tokens;
+        let out_rows = Self::required_output_rows(max_image_tokens, config.max_batch_tokens);
         tracing::info!(
             "DeepSeek-V4.1 Vision Tower (worker receive-only): out_rows={}, out_hidden={} (~{} MiB)",
             out_rows,
@@ -259,14 +275,14 @@ impl DeepseekV41VisionTower {
             enc: None,
             buf_out: gpu.alloc(out_rows * out_hidden * 2)?,
             out_hidden_size: out_hidden,
-            max_image_tokens,
+            out_rows,
             downsample: v.spatial_merge_size,
         })
     }
 
     /// Maximum total prompt image-span rows `buf_out` holds per encode.
     pub fn output_rows(&self) -> usize {
-        OUT_IMAGES * self.max_image_tokens
+        self.out_rows
     }
 
     /// Encode every `(pixels, grid_h, grid_w)` into `buf_out` in order.
@@ -416,3 +432,7 @@ mod encode;
 #[cfg(test)]
 #[path = "deepseek_v41_vision/test_gpu.rs"]
 mod test_gpu;
+
+#[cfg(test)]
+#[path = "deepseek_v41_vision/window_tests.rs"]
+mod window_tests;
