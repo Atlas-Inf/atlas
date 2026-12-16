@@ -169,7 +169,7 @@ impl Block {
 
     /// Indexer queries for `count` contiguous rows from `first` at `position`.
     #[allow(clippy::too_many_arguments)]
-    fn index_queries(
+    pub(super) fn index_queries(
         &self,
         gpu: &dyn GpuBackend,
         w: &IndexerWeights,
@@ -510,6 +510,7 @@ impl Block {
             among,
             single_seq,
             precomputed_queries,
+            super::l3::L3_WIDE_L1_MAX_M + 1,
             stream,
         )?;
         for first in if prefill_done { 0..0 } else { mine.clone() }.step_by(sc.score_rows) {

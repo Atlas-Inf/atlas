@@ -296,6 +296,7 @@ impl Block {
         let (first, groups) = (position / ratio, (carried + rows) / ratio);
         let open = carried + rows - groups * ratio;
         held.reserve(gpu, first + groups, stream)?;
+        held.fp4_valid = held.fp4_valid.min(first);
         let held = &*held;
         let projections = [
             (

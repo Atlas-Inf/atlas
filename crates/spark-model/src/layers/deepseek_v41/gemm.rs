@@ -311,6 +311,8 @@ pub struct GemmWeights {
     /// An index source's query heads, whole.
     pub index_wq_b: Option<MxW8a8>,
     pub wq_b: [Option<MxW8a8>; PARTS],
+    /// Whole 64-head `wq_b` on encoder layers L0..L19 for Token-Owner CQSP-64.
+    pub wq_b_whole: Option<MxW8a8>,
     /// One group's block of wo_a each.
     pub wo_a: Vec<Option<MxW8a8>>,
     /// A part's rows of wo_b: the parts held, or every part where the
@@ -381,6 +383,7 @@ impl GemmWeights {
                 None => None,
             },
             wq_b: [None; PARTS],
+            wq_b_whole: None,
             wo_a: vec![None; s.o_groups],
             wo_b: [None; PARTS],
             wo_b_columns: [None; PARTS],
@@ -411,6 +414,15 @@ impl GemmWeights {
         if a.wo_b_whole {
             for at in 0..PARTS {
                 out.wo_b[at] = Some(part(&a.wo_b, at)?);
+            }
+        }
+        if a.enc_cqsp64 {
+            out.wq_b_whole = Some(whole(&a.wq_b)?);
+            for group in 0..s.o_groups {
+                if out.wo_a[group].is_none() {
+                    let rows = a.wo_a.rows_from(group * s.o_rank);
+                    out.wo_a[group] = Some(operand(gpu, rows, s.o_rank, a.wo_a.k, stream)?);
+                }
             }
         }
         Ok(out)

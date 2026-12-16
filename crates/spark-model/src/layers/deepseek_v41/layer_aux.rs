@@ -209,6 +209,7 @@ impl Layer {
                     crate::layers::aux_d2h::copy_h2d_pinned(gpu, slice, ptr, stream)?;
                 }
             }
+            c.fp4_valid = 0;
         }
         let hist_len = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap()) as usize;
         let hist_bytes = take(&mut cur, hist_len * 4)?;

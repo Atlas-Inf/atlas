@@ -18,7 +18,6 @@ use super::block::Block;
 use super::cache_recipe::visible_groups;
 use super::gemm::{GEMM_ROWS, Input};
 use super::index::{Flags, INDEX_DIM, head_weight_scale};
-use super::l3::L3_WIDE_L1_MAX_M;
 use super::moe;
 use super::ops::{self, HEAD_DIM};
 use super::parts::{self, PARTS};
@@ -191,6 +190,7 @@ impl Block {
         among: Option<Flags>,
         single_seq: bool,
         precomputed_queries: bool,
+        min_rows: usize,
         stream: u64,
     ) -> Result<bool> {
         let (s, k, sc) = (
@@ -203,7 +203,7 @@ impl Block {
         };
         if !single_seq
             || precomputed_queries
-            || mine.len() <= L3_WIDE_L1_MAX_M
+            || mine.len() < min_rows
             || s.index_heads != PI_HEADS
             || s.index_topk != PI_TOPK
             || source.is_some_and(|f| f.block != 8)

@@ -115,6 +115,7 @@ impl Shape {
 #[derive(Clone, Copy)]
 pub struct BlockKernels {
     pub cache: Kernels,
+    pub cqsp64: Option<super::cqsp64::Cqsp64Kernels>,
     pub hc: HcKernels,
     pub index: IndexKernels,
     pub l3: L3Kernels,
@@ -128,6 +129,7 @@ impl BlockKernels {
     pub fn load(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             cache: Kernels::load(gpu)?,
+            cqsp64: super::cqsp64::Cqsp64Kernels::try_load(gpu)?,
             hc: HcKernels::load(gpu)?,
             index: IndexKernels::load(gpu)?,
             l3: L3Kernels::load(gpu)?,

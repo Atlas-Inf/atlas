@@ -35,6 +35,11 @@ pub(crate) fn freed_state_generation() -> u64 {
 pub struct CompressedKeys {
     /// `[capacity, 512]` BF16, one row a completed group.
     pub keys: DevicePtr,
+    /// `[capacity, 288]` packed FP4 E4M3-per-16 compressed keys (for CQSP-64).
+    /// Allocated only when `ratio > 1` (encoder key sources).
+    pub keys_fp4: DevicePtr,
+    /// Leading groups in `keys_fp4` synced with `keys`.
+    pub fp4_valid: usize,
     /// `[capacity, 128]` BF16: what the indexer scores each group by.
     pub index_keys: DevicePtr,
     pub capacity: usize,
@@ -87,6 +92,13 @@ impl CompressedKeys {
             gpu.copy_d2d(*buffer, grown, self.capacity * width * 2)?;
             self.retired.push(std::mem::replace(buffer, grown));
         }
+        if !self.keys_fp4.is_null() {
+            let stride = super::cqsp64::CQ_FP4_KV_BYTES;
+            let grown = gpu.alloc(capacity * stride)?;
+            gpu.copy_d2d(self.keys_fp4, grown, self.capacity * stride)?;
+            self.retired
+                .push(std::mem::replace(&mut self.keys_fp4, grown));
+        }
         self.capacity = capacity;
         Ok(())
     }
@@ -134,6 +146,12 @@ impl SeqState {
                 let capacity = (positions / ratio).max(1);
                 Some(CompressedKeys {
                     keys: gpu.alloc(capacity * HEAD_DIM * 2)?,
+                    keys_fp4: if ratio > 1 {
+                        gpu.alloc(capacity * super::cqsp64::CQ_FP4_KV_BYTES)?
+                    } else {
+                        DevicePtr::NULL
+                    },
+                    fp4_valid: 0,
                     index_keys: gpu.alloc(capacity * INDEX_DIM * 2)?,
                     capacity,
                     retired: Vec::new(),
@@ -187,7 +205,8 @@ impl SeqState {
         );
         self.taken_back = Some((first, accepted, rows));
         let end = first + accepted;
-        if let Some(c) = self.compressed.as_ref().filter(|_| ratio > 1) {
+        if let Some(c) = self.compressed.as_mut().filter(|_| ratio > 1) {
+            c.fp4_valid = c.fp4_valid.min(end / ratio);
             // The pools start at the group that was open before the batch.
             let (start, open) = (first - first % ratio, end % ratio);
             let (at, bytes) = ((end - open - start) * HEAD_DIM * 4, open * HEAD_DIM * 4);
@@ -276,6 +295,7 @@ impl SeqState {
         self.swa_floor = 0;
         self.history.clear();
         if let Some(c) = &mut self.compressed {
+            c.fp4_valid = 0;
             for p in c.retired.drain(..) {
                 gpu.free(p)?;
             }
@@ -299,6 +319,9 @@ impl SeqState {
             draft.lock().expect("draft sequence").free(gpu)?;
         }
         if let Some(c) = self.compressed.take() {
+            if !c.keys_fp4.is_null() {
+                gpu.free(c.keys_fp4)?;
+            }
             let kept = [c.kept_kv, c.kept_score];
             for p in [c.keys, c.index_keys, c.kv_state, c.score_state]
                 .into_iter()
@@ -329,6 +352,7 @@ impl LayerState for SeqState {
 pub(super) struct RowHandoff {
     /// The latest key source's compressed keys and index keys.
     pub(super) compressed: DevicePtr,
+    pub(super) compressed_fp4: DevicePtr,
     pub(super) index_keys: DevicePtr,
     /// The compressed positions the latest index source chose for the row's
     /// query, in ascending order.
@@ -342,6 +366,7 @@ impl Default for RowHandoff {
     fn default() -> Self {
         Self {
             compressed: DevicePtr::NULL,
+            compressed_fp4: DevicePtr::NULL,
             index_keys: DevicePtr::NULL,
             chosen: Vec::new(),
             candidates: Vec::new(),

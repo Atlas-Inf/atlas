@@ -124,6 +124,9 @@ pub struct AttentionWeights {
     /// prefill batch's rows out, where a rank projects the rows it keeps
     /// through every part (`Block::attend_keys`), 32 MB a layer more.
     pub wo_b_whole: bool,
+    /// `wq_b` and `wo_a` are also whole on encoder layers L0..L19 so each rank
+    /// runs Token-Owner CQSP-64 attention over all 64 heads on its owned rows.
+    pub enc_cqsp64: bool,
     /// wo_b again for a few rows, by its columns: a part is every row's
     /// values of the low-rank output that part computes.
     pub wo_b_columns: Parted,
@@ -357,14 +360,24 @@ impl BlockWeights {
         stream: u64,
     ) -> Result<Self> {
         let bf16 = |name: &str| tensor(store, &format!("{layer}.{name}"), WeightDtype::BF16);
+        let enc_cqsp64 = wo_b_whole
+            && held.count < PARTS
+            && !super::cqsp64::disabled_by_env()
+            && gpu.ships_kernel("dsv41_prefill_cqsp64", "dsv41_cqsp64_attn_csa2");
         let attn = AttentionWeights {
             norm: bf16("attn_norm.weight")?,
             q_norm: bf16("attn.q_norm.weight")?,
             kv_norm: bf16("attn.kv_norm.weight")?,
             wq_a: fp8(store, gpu, &format!("{layer}.attn.wq_a"))?,
-            wq_b: fp8_held(store, gpu, &format!("{layer}.attn.wq_b"), held)?,
+            wq_b: match enc_cqsp64 {
+                true => fp8(store, gpu, &format!("{layer}.attn.wq_b"))?,
+                false => fp8_held(store, gpu, &format!("{layer}.attn.wq_b"), held)?,
+            },
             wkv: fp8(store, gpu, &format!("{layer}.attn.wkv"))?,
-            wo_a: fp8_held(store, gpu, &format!("{layer}.attn.wo_a"), held)?,
+            wo_a: match enc_cqsp64 {
+                true => fp8(store, gpu, &format!("{layer}.attn.wo_a"))?,
+                false => fp8_held(store, gpu, &format!("{layer}.attn.wo_a"), held)?,
+            },
             wo_b_columns: {
                 let name = format!("{layer}.attn.wo_b");
                 fp8_columns(store, gpu, kernels, &name, held, stream)?
@@ -374,6 +387,7 @@ impl BlockWeights {
                 false => fp8_held(store, gpu, &format!("{layer}.attn.wo_b"), held)?,
             },
             wo_b_whole: wo_b_whole || held.count == PARTS,
+            enc_cqsp64,
             sink: tensor(store, &format!("{layer}.attn.attn_sink"), WeightDtype::FP32)?,
         };
         let compressor = match compress_ratio {

@@ -199,6 +199,23 @@ impl Block {
             own,
             stream,
         )?;
+        let pre_q = fused_mx || (own.is_none() && self.l1_for(rows).is_some());
+        if let Some(o) = own
+            && self.can_enc_cqsp64(rows, own)
+        {
+            return self.attention_enc_cqsp64(
+                gpu,
+                row,
+                rows,
+                state,
+                position,
+                comm,
+                o,
+                skip_compress,
+                pre_q,
+                stream,
+            );
+        }
         self.attention_mx(
             gpu,
             row,
@@ -208,7 +225,7 @@ impl Block {
             comm,
             own,
             skip_compress,
-            fused_mx || (own.is_none() && self.l1_for(rows).is_some()),
+            pre_q,
             None,
             stream,
         )
