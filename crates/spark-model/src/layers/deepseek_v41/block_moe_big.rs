@@ -230,4 +230,163 @@ impl Block {
         }
         Ok(())
     }
+
+    /// Fast GPU-planned, banded L2-resident prefill MoE on L3 slabs:
+    /// zero CPU planning/D2H sync, 96x192x128 W1W3, and 10.67 MiB L2-pinned W2
+    /// (eliminates the 504 MiB `pair_out` intermediate round-trip).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn experts_prefill_fast(
+        &self,
+        gpu: &dyn GpuBackend,
+        big: &ExpertGemm,
+        rows: usize,
+        comm: Option<&dyn CommBackend>,
+        own: Option<Owned>,
+        stream: u64,
+    ) -> Result<()> {
+        let (s, k, sc, w) = (
+            &self.shared.shape,
+            &self.shared.kernels,
+            &self.shared.scratch,
+            &self.weights.moe,
+        );
+        let prefill = big.prefill.as_ref().context("fast prefill MoE buffers")?;
+        let held = self.shared.held;
+        let (part_rows, part_n, pairs) = (s.inter / PARTS, s.hidden / PARTS, rows * s.top_k);
+        let sent = Sent::new(pairs, rows, part_rows);
+        let slab = |part: usize| w.experts[part].context("a held part of the routed experts");
+        let gemm = self.gemm.as_ref().context("the GEMM operands")?;
+        let shared = |part: usize| {
+            gemm.shared[part]
+                .as_ref()
+                .context("a held part of the shared expert")
+        };
+        let inner = |part: usize| sc.inner_parts.offset((part - held.first) * sent.bytes);
+
+        // 1. 100% GPU multi-band expert plan + W1W3 + shared expert gate/up.
+        let began = profile::begin(gpu, stream)?;
+        prefill.plan(
+            gpu, sc.chosen, sc.weights, rows, s.top_k, s.experts, part_rows, stream,
+        )?;
+        let (codes, scales) = big.input();
+        for part in held.range() {
+            prefill.w1w3(
+                gpu,
+                &slab(part)?,
+                codes,
+                scales,
+                inner(part),
+                inner(part).offset(sent.scales),
+                rows,
+                s.top_k,
+                s.experts,
+                part_rows,
+                s.hidden,
+                s.swiglu_limit,
+                stream,
+            )?;
+            let [w1, w3, _] = shared(part)?;
+            let act = sc.gemm.coded(gpu, codes, scales, rows, s.hidden, stream)?;
+            let up = sc.shared_gate_up.offset(rows * part_rows * 2);
+            w1.gemm(act, sc.shared_gate_up, rows, stream)?;
+            w3.gemm(act, up, rows, stream)?;
+            let gate_up = GateUp {
+                base: sc.shared_gate_up,
+                up_offset: rows * part_rows,
+                row_stride: part_rows,
+            };
+            let to = inner(part).offset(sent.shared);
+            moe_grouped::activate_codes(
+                gpu,
+                &k.moe,
+                gate_up,
+                spark_runtime::gpu::DevicePtr::NULL,
+                to,
+                to.offset(rows * part_rows),
+                rows,
+                part_rows,
+                s.swiglu_limit,
+                stream,
+            )?;
+        }
+        profile::end(gpu, stream, "experts in", began)?;
+
+        // 2. Banded L2-resident W2 per output stripe with overlapped collectives.
+        let stripe_bytes = rows * part_n * 2;
+        let can_overlap = comm.is_some() && held.count < PARTS;
+        let use_rs = can_overlap
+            && own.is_some_and(|o| {
+                held.count == 1 && rows.is_multiple_of(PARTS) && o.each * PARTS == rows
+            })
+            && comm.is_some_and(|c| c.supports_reduce_scatter_async(stripe_bytes / PARTS));
+        let last_part = held.first + held.count - 1;
+        let quarter = stripe_bytes / PARTS;
+
+        let began = profile::begin(gpu, stream)?;
+        gpu.set_l2_persist_window(stream, prefill.band_ptr(), prefill.band_pin_bytes(rows))?;
+        let w2_res = (|| -> Result<()> {
+            for part in held.range() {
+                if part > held.first {
+                    prefill.reset_w2_counters(gpu, stream)?;
+                }
+                let slab = slab(part)?;
+                let [_, _, w2] = shared(part)?;
+                let shared_codes = inner(part).offset(sent.shared);
+                let shared_scales = shared_codes.offset(rows * part_rows);
+                let shared_act =
+                    sc.gemm
+                        .coded(gpu, shared_codes, shared_scales, rows, part_rows, stream)?;
+                w2.gemm(shared_act, sc.shared_out, rows, stream)?;
+                let accumulate = part > held.first;
+                for stripe in 0..PARTS {
+                    let y = sc.moe_out.offset(stripe * stripe_bytes);
+                    prefill.w2_stripe(
+                        gpu,
+                        &slab,
+                        inner(part),
+                        inner(part).offset(sent.scales),
+                        sc.shared_out,
+                        y,
+                        rows,
+                        s.top_k,
+                        s.hidden,
+                        stripe,
+                        accumulate,
+                        stream,
+                    )?;
+                    if can_overlap && part == last_part {
+                        sc.beside.send(gpu, stripe, stream, |s| {
+                            if use_rs {
+                                let ok = comm.expect("comm").reduce_scatter_async(
+                                    y.0,
+                                    quarter as i64,
+                                    quarter,
+                                    s,
+                                )?;
+                                ensure!(
+                                    ok,
+                                    "deepseek_v41: reduce_scatter_async refused after supports check"
+                                );
+                                Ok(())
+                            } else {
+                                parts::all_reduce_bf16(comm, held, y, stripe_bytes, s)
+                            }
+                        })?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = gpu.set_l2_persist_window(stream, spark_runtime::gpu::DevicePtr::NULL, 0);
+        w2_res?;
+        profile::end(gpu, stream, "experts out", began)?;
+
+        // 3. Wait for the overlapped per-stripe collectives to finish.
+        if can_overlap {
+            return profile::stage(gpu, stream, "allreduce", || {
+                sc.beside.brought(gpu, PARTS - 1, stream)
+            });
+        }
+        Ok(())
+    }
 }

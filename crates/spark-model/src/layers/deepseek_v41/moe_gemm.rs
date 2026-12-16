@@ -24,6 +24,7 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::l3::{self, L3_DECODE_MAX_M, MXG_L3_SHARED};
 use super::moe_grouped::Plan;
+use super::moe_prefill::PrefillMoe;
 use super::parts::PARTS;
 use super::shape::Shape;
 use super::weights::ExpertSlab;
@@ -177,6 +178,8 @@ pub struct ExpertGemm {
     pub(super) pair_of: DevicePtr,
     /// `[pairs, hidden / PARTS]` BF16 stripe output in pair order.
     pub(super) pair_out: DevicePtr,
+    /// Fast GPU-planned, L2-banded prefill MoE path on L3 slabs.
+    pub(super) prefill: Option<PrefillMoe>,
     /// The fewest rows of a batch this takes.
     pub from: usize,
     /// Kept for span tests (`moe_spans.rs`).
@@ -200,7 +203,12 @@ impl ExpertGemm {
         );
         // An expert's run ends in at most one tile that is not full.
         let max_tiles = s.experts + pairs / TILE;
-        let pair_out = gpu.alloc(pairs * part_n * 2)?;
+        let prefill = PrefillMoe::try_alloc(gpu, s, rows)?;
+        let pair_out = if prefill.is_some() && rows > 4096 {
+            DevicePtr::NULL
+        } else {
+            gpu.alloc(pairs * part_n * 2)?
+        };
         Ok(Self {
             quant: gpu.kernel("dsv41_mx", "dsv41_mx_quant")?,
             multiply: gpu.kernel("dsv41_mxg", "dsv41_mxg")?,
@@ -213,6 +221,7 @@ impl ExpertGemm {
             tiles: gpu.alloc(max_tiles * 3 * 4)?,
             pair_of: gpu.alloc(pairs * 4)?,
             pair_out,
+            prefill,
             from: expert_gemm_rows(),
             first_span: spans::first_span(),
             pairs,

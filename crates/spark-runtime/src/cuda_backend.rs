@@ -21,6 +21,7 @@ mod gpu_impl;
 pub use gpu_impl::{configure_pdl, pdl_enabled};
 mod gpu_impl_graph;
 mod host_staging;
+mod l2_policy;
 mod meminfo;
 pub(crate) use meminfo::unified_free;
 use meminfo::{system_available_memory_bytes, system_meminfo_bytes};

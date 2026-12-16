@@ -148,6 +148,8 @@ impl Block {
         let coded = sc.expert_gemm.as_ref().filter(|big| {
             self.gemm.is_some() && rows >= big.from && (has_l3 || rows > moe_grouped::DEVICE_ROWS)
         });
+        let fast_prefill = has_l3
+            && coded.is_some_and(|big| big.prefill.as_ref().is_some_and(|p| p.supports_rows(rows)));
         if let Some(big) = coded.filter(|_| !pre_quantized) {
             let x = sc.quantized.offset(at * s.hidden * 2);
             big.round_rows(gpu, x, at, kept, s.hidden, stream)?;
@@ -161,7 +163,9 @@ impl Block {
             rows_of(sc.weights, s.top_k * 4)?;
             // The host plans a batch from its routing, and reads that from
             // here, while the stream brings the input.
-            sc.beside.made(gpu, stream)?;
+            if !fast_prefill {
+                sc.beside.made(gpu, stream)?;
+            }
             match coded.map(ExpertGemm::input) {
                 // Half the bytes of the values.
                 Some((codes, scales)) => {
@@ -170,6 +174,10 @@ impl Block {
                 }
                 None => rows_of(sc.quantized, s.hidden * 2)?,
             }
+        }
+        if fast_prefill {
+            let big = coded.expect("fast_prefill implies coded");
+            return self.experts_prefill_fast(gpu, big, rows, comm, own, stream);
         }
         // One slot per chosen expert, then the shared expert's.
         let slots = s.top_k + 1;

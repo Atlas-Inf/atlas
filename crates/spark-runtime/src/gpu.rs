@@ -231,6 +231,13 @@ pub trait GpuBackend: Send + Sync {
         false
     }
 
+    /// Hint the GPU L2 cache to persist `[ptr, ptr + bytes)` on `stream`
+    /// (`bytes == 0` clears the window). Best-effort no-op on backends without
+    /// L2 persistence or during graph capture.
+    fn set_l2_persist_window(&self, _stream: u64, _ptr: DevicePtr, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Synchronize a CUDA stream (blocks until all work completes).
     fn synchronize(&self, stream: u64) -> Result<()>;
 
