@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 
 use super::preprocess::role;
 
-/// One image in the prompt. The vision path replaces it with the image's
-/// tokens; text may not spell it.
+/// One image in the prompt. Real image blocks emit this as an `allow_special`
+/// control span (`IMAGE_BLOCK_MARKER`) so the vision path replaces token 129264
+/// with patch embeddings; literal occurrences in text/tool results go through
+/// `allow_special = false` (`plain_tokenizer`) as ordinary BPE tokens.
 pub(super) const IMAGE: &str = "<｜deepseek_image｜>";
 
 /// Internal tag placed on image-placeholder blocks created by
@@ -59,19 +61,12 @@ pub(super) fn push_assistant_content(
     }
 }
 
-/// Before any merging: refuse text that spells the image token, and lower
-/// OpenAI's `developer` role to the system message V4.1 accepts anywhere.
+/// Before any merging: lower OpenAI's `developer` role to the system message
+/// V4.1 accepts anywhere. Literal occurrences of `IMAGE` in plain text/tool
+/// results are kept intact and encoded via `allow_special = false` data
+/// segments (`plain_tokenizer`), so they never collide with real image blocks.
 pub(super) fn prepare(messages: &mut [Value]) -> Result<()> {
     for message in messages {
-        for field in ["content", "reasoning_content"] {
-            if message
-                .get(field)
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.contains(IMAGE))
-            {
-                bail!("DeepSeek-V4.1 message {field} contains the image token '{IMAGE}'");
-            }
-        }
         if role(message) == Some("developer") {
             message["role"] = json!("system");
         }
@@ -147,12 +142,10 @@ fn replace_image_blocks(blocks: &mut [Value]) -> Result<()> {
                 }
             }
             Some("text") => {
-                if block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| text.contains(IMAGE))
-                {
-                    bail!("DeepSeek-V4.1 text block contains the image token '{IMAGE}'");
+                // Strip any client-supplied internal marker so literal text
+                // blocks can never emit an `allow_special` image token.
+                if let Some(obj) = block.as_object_mut() {
+                    obj.remove(IMAGE_BLOCK_MARKER);
                 }
             }
             _ => {}

@@ -133,15 +133,43 @@ fn reasoning_effort_is_a_budget_from_1_to_100() {
 }
 
 #[test]
-fn text_may_not_spell_the_image_token_and_an_image_needs_a_source() {
+fn literal_image_token_stays_plain_data_and_an_image_needs_a_source() {
     for messages in [
-        json!([{"role": "user", "content": "see <｜deepseek_image｜>"}]),
-        json!([{"role": "assistant", "content": "", "reasoning_content": "<｜deepseek_image｜>"}]),
-        json!([{"role": "user", "content": [{"type": "text", "text": "<｜deepseek_image｜>"}]}]),
         json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": ""}}]}]),
         json!([{"role": "user", "content": [{"type": "image"}]}]),
     ] {
         assert!(chat(messages.clone()).is_err(), "{messages}");
+    }
+    for messages in [
+        json!([{"role": "user", "content": "see <｜deepseek_image｜>"}]),
+        json!([{"role": "assistant", "content": "", "reasoning_content": "<｜deepseek_image｜>"}]),
+        json!([{"role": "user", "content": [{"type": "text", "text": "<｜deepseek_image｜>", "_v41_image": true}]}]),
+        json!([
+            {"role": "user", "content": "fetch"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "web_fetch", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "docs mention <｜deepseek_image｜>"},
+        ]),
+    ] {
+        let segs = encode_segments(
+            Dialect::V41,
+            messages.as_array().unwrap(),
+            None,
+            true,
+            Some("75"),
+        )
+        .unwrap_or_else(|e| panic!("literal image token in text must succeed: {e} for {messages}"));
+        assert!(
+            segs.iter()
+                .all(|s| !(s.allow_special && s.text.contains("<｜deepseek_image｜>"))),
+            "literal image token must never land in an allow_special segment: {segs:?}"
+        );
+        assert!(
+            segs.iter()
+                .any(|s| !s.allow_special && s.text.contains("<｜deepseek_image｜>")),
+            "literal image token must be preserved as plain data: {segs:?}"
+        );
     }
 }
 
