@@ -22,6 +22,39 @@ const WINDOW_BYTES: usize = WINDOW * HEAD_DIM * 2;
 const MAGIC: [u8; 4] = *b"DV41";
 
 impl Layer {
+    pub(super) fn recycle_or_free_state(
+        &self,
+        gpu: &dyn GpuBackend,
+        state: &mut dyn LayerState,
+    ) -> Result<()> {
+        const MAX_POOL: usize = 8;
+        const MAX_LARGE_POOL: usize = 4;
+        const SMALL_REUSE_GROUPS: usize = 8192;
+        const MAX_REUSE_GROUPS: usize = 65_536;
+        let Some(state) = state.as_any_mut().downcast_mut::<SeqState>() else {
+            return Ok(());
+        };
+        let cap = state.compressed.as_ref().map_or(0, |c| c.capacity);
+        if !state.window.is_null() && cap <= MAX_REUSE_GROUPS {
+            let mut pool = self.state_pool.lock().expect("state pool");
+            let large_count = pool
+                .iter()
+                .filter(|s| {
+                    s.compressed
+                        .as_ref()
+                        .is_some_and(|c| c.capacity > SMALL_REUSE_GROUPS)
+                })
+                .count();
+            if pool.len() < MAX_POOL && (cap <= SMALL_REUSE_GROUPS || large_count < MAX_LARGE_POOL)
+            {
+                state.reset_for_reuse(gpu)?;
+                pool.push(std::mem::replace(state, SeqState::empty()));
+                return Ok(());
+            }
+        }
+        state.free(gpu)
+    }
+
     pub(super) fn drain_retired(
         &self,
         state: &mut dyn LayerState,

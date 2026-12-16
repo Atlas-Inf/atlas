@@ -234,11 +234,7 @@ impl TransformerModel {
             }
             means_ptrs.push(mp);
         }
-        static SEEN_FREED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let freed_gen = crate::layers::deepseek_v41::state::freed_state_generation();
-        if SEEN_FREED_GEN.swap(freed_gen, std::sync::atomic::Ordering::AcqRel) != freed_gen {
-            self.dsv41_pieces.clear(self.gpu.as_ref());
-        }
+        self.sync_dsv41_freed_gen();
         let rows = plan.rows;
         let key: Dsv41PieceKey = (
             win_hash,

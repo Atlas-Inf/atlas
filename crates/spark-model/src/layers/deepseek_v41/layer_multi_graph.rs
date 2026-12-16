@@ -19,67 +19,10 @@ use super::super::index;
 use super::super::l3::L3_WIDE_L1_MAX_M;
 use super::super::ops::{HEAD_DIM, MAX_KEYS};
 use super::super::parts::PARTS;
+use super::super::seen::MultiMetaLayout;
 use super::super::state::{KEPT_ROWS, SeqState};
 use super::Layer;
 use crate::layer::{ForwardContext, LayerState};
-
-/// Fixed byte offsets inside bank 0 of `Scratch::multi_meta` for one layer.
-#[derive(Clone, Copy)]
-struct MultiMetaLayout {
-    r_total: usize,
-    n: usize,
-}
-
-impl MultiMetaLayout {
-    fn front_pos_off(self) -> usize {
-        self.r_total * 8
-    }
-    fn unroll_run_off(self) -> usize {
-        self.n * 8
-    }
-    fn unroll_kept_off(self) -> usize {
-        self.n * 16
-    }
-    fn unroll_ro_off(self) -> usize {
-        self.n * 24
-    }
-    fn unroll_pos_off(self) -> usize {
-        self.n * 28
-    }
-    fn unroll_kr_off(self) -> usize {
-        self.n * 32
-    }
-    fn unroll_kp_off(self) -> usize {
-        self.n * 36
-    }
-    fn attn_kb_off(self) -> usize {
-        self.r_total * 8
-    }
-    fn attn_ch_off(self) -> usize {
-        self.r_total * 16
-    }
-    fn attn_rk_off(self) -> usize {
-        self.r_total * 16 + self.n * 8
-    }
-    fn attn_pos_off(self) -> usize {
-        self.r_total * 20 + self.n * 8
-    }
-    fn attn_sp_off(self) -> usize {
-        self.r_total * 24 + self.n * 8
-    }
-    fn attn_fl_off(self) -> usize {
-        self.r_total * 24 + self.n * 12
-    }
-    fn attn_rs_off(self) -> usize {
-        self.r_total * 24 + self.n * 16
-    }
-    fn attn_rl_off(self) -> usize {
-        self.r_total * 28 + self.n * 16
-    }
-    fn attn_rr_off(self) -> usize {
-        self.r_total * 32 + self.n * 16
-    }
-}
 
 impl Layer {
     /// Whether this layer can participate in a multi-sequence piecewise CUDA
@@ -188,6 +131,33 @@ impl Layer {
         let handoff = self.block.shared.handoff.lock().expect("handoff");
         handoff.rows.len() >= r_total
             && (0..ks.len()).all(|i| !handoff.rows[off[i] + ks[i] - 1].compressed.is_null())
+    }
+
+    /// Synchronize prior bank-0 graph execution before overwriting `layers`' slots.
+    pub(crate) fn prepare_multi_graph_meta(
+        &self,
+        gpu: &dyn GpuBackend,
+        layers: std::ops::Range<usize>,
+        stream: u64,
+    ) -> Result<()> {
+        self.block
+            .shared
+            .scratch
+            .multi_meta
+            .prepare_bank0(gpu, layers, stream)
+    }
+
+    /// Record completion of a bank-0 graphed run on `stream`.
+    pub(crate) fn mark_multi_graph_meta_launched(
+        &self,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        self.block
+            .shared
+            .scratch
+            .multi_meta
+            .mark_bank0_launched(gpu, stream)
     }
 
     /// Pre-graph host prep for one multi-seq graphed layer: restore rolled-back

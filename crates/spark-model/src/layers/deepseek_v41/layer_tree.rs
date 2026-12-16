@@ -185,7 +185,7 @@ impl Layer {
         }
         gpu.copy_h2d_async(&pos_bytes[..plan.rows * 4], sc.step_positions, stream)?;
         let bytes = plan.meta_bytes(swa_floor);
-        sc.stage_multi_meta(gpu, 0, 0, &bytes, stream)
+        sc.stage_multi_meta(gpu, 47, 0, &bytes, stream)
     }
 
     /// Stage accepted pre-order row indices `path[0..L]` into `sc.step_positions`.

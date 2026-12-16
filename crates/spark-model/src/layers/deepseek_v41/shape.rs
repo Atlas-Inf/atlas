@@ -206,11 +206,9 @@ pub struct Scratch {
     /// uploaded once before graph replay so graphed kernels take no position scalar.
     pub(super) step_positions: DevicePtr,
     pub(super) step_meta: DevicePtr,
-    /// Double-buffered page-locked per-layer metadata (`2 * 48 * 3 * 8192` B) for
-    /// zero-copy `front_multi_rows`, `unroll_windows_multi`, `attn_index_multi`,
-    /// and `dsv41_attn_batch_multi_tc` (eliminates pageable H2D stalls!).
-    pub(super) multi_meta: super::seen::Seen,
-    multi_meta_bank: std::sync::atomic::AtomicUsize,
+    /// Race-free per-layer metadata staging (`bank0` event-gated zero-copy for
+    /// graphed multi-seq; `eager` stream-ordered H2D for eager/tree/draft calls).
+    pub(super) multi_meta: super::seen::MultiMeta,
     pub(super) max_positions: usize,
     pub(super) attended: DevicePtr,
     /// What the attention keeps of one part's heads between its launches.
@@ -362,8 +360,7 @@ impl Scratch {
             },
             step_positions: f32s(128)?,
             step_meta: f32s(4)?,
-            multi_meta: super::seen::Seen::alloc(gpu, 2 * 48 * 3 * 8192)?,
-            multi_meta_bank: std::sync::atomic::AtomicUsize::new(0),
+            multi_meta: super::seen::MultiMeta::alloc(gpu)?,
             max_positions,
             attended: bf16(rows * (s.heads / PARTS * held.count * HEAD_DIM))?,
             // Skip `attn_records` past 64 rows at prefill sizes (`dsv41_attn_batch_tc` ignores it).
@@ -440,52 +437,42 @@ impl Scratch {
         })
     }
 
-    /// Flip double-buffer bank at layer 0 so consecutive steps never alias metadata.
-    pub(super) fn flip_multi_meta_bank(&self) {
-        self.multi_meta_bank
-            .fetch_xor(1, std::sync::atomic::Ordering::AcqRel);
+    /// Legacy hook retained for multi-seq step boundaries (`MultiMeta` uses
+    /// event-gated bank 0 for graphs and stream-ordered H2D for eager calls).
+    pub(super) fn flip_multi_meta_bank(&self) {}
+
+    /// Fixed device pointer of bank-0 slot `(layer_idx % 48, sub_slot)`.
+    pub(super) fn multi_meta_ptr(&self, bank: usize, layer: usize, sub: usize) -> DevicePtr {
+        debug_assert_eq!(bank, 0, "multi_meta_ptr only addresses bank 0");
+        self.multi_meta.ptr_bank0(layer, sub)
     }
 
-    /// Fixed device pointer of slot `(bank, layer_idx % 48, sub_slot)`.
-    pub(super) fn multi_meta_ptr(
-        &self,
-        bank: usize,
-        layer_idx: usize,
-        sub_slot: usize,
-    ) -> DevicePtr {
-        let off = (((bank & 1) * 48 + (layer_idx % 48)) * 3 + sub_slot) * 8192;
-        self.multi_meta.at.offset(off)
-    }
-
-    /// Stage `bytes` into an explicit bank/slot of page-locked `multi_meta`.
+    /// Stage `bytes` into an explicit bank/slot of `multi_meta`.
     pub(super) fn stage_multi_meta_bank(
         &self,
         gpu: &dyn GpuBackend,
         bank: usize,
-        layer_idx: usize,
-        sub_slot: usize,
+        layer: usize,
+        sub: usize,
         bytes: &[u8],
         stream: u64,
     ) -> Result<DevicePtr> {
-        let off = (((bank & 1) * 48 + (layer_idx % 48)) * 3 + sub_slot) * 8192;
-        self.multi_meta.write(gpu, off, bytes, stream)?;
-        Ok(self.multi_meta.at.offset(off))
+        if bank == 0 {
+            self.multi_meta.stage_bank0(gpu, layer, sub, bytes, stream)
+        } else {
+            self.multi_meta.stage_eager(gpu, layer, sub, bytes, stream)
+        }
     }
 
-    /// Stage `bytes` into disjoint page-locked slot `(bank=1, layer_idx % 48, sub_slot)`
-    /// (`sub_slot` in `0..3`, 8 KiB each) for eager multi-seq layers (bank 0 is
-    /// reserved for pointer-independent multi-seq CUDA graphs).
+    /// Stage `bytes` via stream-ordered H2D for eager/tree/draft callers.
     pub(super) fn stage_multi_meta(
         &self,
         gpu: &dyn GpuBackend,
-        layer_idx: usize,
-        sub_slot: usize,
+        layer: usize,
+        sub: usize,
         bytes: &[u8],
         stream: u64,
     ) -> Result<DevicePtr> {
-        let _ = self
-            .multi_meta_bank
-            .load(std::sync::atomic::Ordering::Acquire);
-        self.stage_multi_meta_bank(gpu, 1, layer_idx, sub_slot, bytes, stream)
+        self.multi_meta.stage_eager(gpu, layer, sub, bytes, stream)
     }
 }

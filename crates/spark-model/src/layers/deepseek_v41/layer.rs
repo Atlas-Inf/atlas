@@ -329,26 +329,7 @@ impl TransformerLayer for Layer {
     }
 
     fn free_state(&self, gpu: &dyn GpuBackend, state: &mut dyn LayerState) -> Result<()> {
-        const MAX_POOL: usize = 8;
-        const MAX_REUSE_GROUPS: usize = 8192;
-        match state.as_any_mut().downcast_mut::<SeqState>() {
-            Some(state) => {
-                let small_enough = state
-                    .compressed
-                    .as_ref()
-                    .is_none_or(|c| c.capacity <= MAX_REUSE_GROUPS);
-                if !state.window.is_null() && small_enough {
-                    let mut pool = self.state_pool.lock().expect("state pool");
-                    if pool.len() < MAX_POOL {
-                        state.reset_for_reuse(gpu)?;
-                        pool.push(std::mem::replace(state, SeqState::empty()));
-                        return Ok(());
-                    }
-                }
-                state.free(gpu)
-            }
-            None => Ok(()),
-        }
+        self.recycle_or_free_state(gpu, state)
     }
 
     fn decode_graph_unsupported(&self) -> bool {

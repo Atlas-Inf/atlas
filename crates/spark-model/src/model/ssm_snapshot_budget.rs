@@ -119,7 +119,7 @@ pub(crate) fn install(pool: &SsmSnapshotPool, per_token: usize) -> usize {
             mib(budget),
         );
     }
-    explicit_budget
+    budget
 }
 
 /// The budget in force (bytes; 0 = unbounded).
@@ -212,5 +212,8 @@ mod tests {
         let dsv41_1m_bytes = 1_048_576 * 3_208;
         assert!(DEFAULT_LARGE_AUX_BUDGET_BYTES > dsv41_1m_bytes);
         assert_eq!(DEFAULT_LARGE_AUX_BUDGET_BYTES, 4096 << 20);
+        let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
+        let pool = SsmSnapshotPool::new(16, 0, 0, 0, 0, 0, 0, true, &gpu).unwrap();
+        assert_eq!(install(&pool, 3_208), DEFAULT_LARGE_AUX_BUDGET_BYTES);
     }
 }

@@ -32,7 +32,7 @@ pub(crate) fn new_cache() -> Pieces<Dsv41PieceKey> {
     let budget = std::env::var("ATLAS_DSV41_GRAPH_MAX_GRAPHS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1024);
+        .unwrap_or(512);
     Pieces::new(
         "dsv41",
         "(seq, layer, rows, keys, compressed, table)",
@@ -43,10 +43,14 @@ pub(crate) fn new_cache() -> Pieces<Dsv41PieceKey> {
 
 /// Pointer-independent multi-seq piecewise graph cache for `C = 2..=16`.
 pub(crate) fn new_multi_cache() -> Pieces<Dsv41MultiPieceKey> {
+    let budget = std::env::var("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     Pieces::new(
         "dsv41_multi",
         "(run, r_total, n, keys, k_gt_1, pending)",
-        2048,
+        budget,
         true,
     )
 }
@@ -151,11 +155,7 @@ impl TransformerModel {
         }
         // Evict stale graphs only if any `SeqState` actually freed GPU memory
         // (recycled pooled states keep identical device pointers and live graphs).
-        static SEEN_FREED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let freed_gen = crate::layers::deepseek_v41::state::freed_state_generation();
-        if SEEN_FREED_GEN.swap(freed_gen, std::sync::atomic::Ordering::AcqRel) != freed_gen {
-            self.dsv41_pieces.clear(self.gpu.as_ref());
-        }
+        self.sync_dsv41_freed_gen();
         let mut seq_key = seq_key;
         if run.stride_bucket > 0 {
             seq_key ^= run.index_keys.0;
@@ -199,6 +199,16 @@ impl TransformerModel {
                 Ok(())
             })?;
         Ok(true)
+    }
+
+    /// Clear `dsv41_pieces` at most once per `FREED_STATE_GEN` increment
+    /// (shared across linear and tree graph paths to prevent double clears).
+    pub(in crate::model) fn sync_dsv41_freed_gen(&self) {
+        static SEEN_FREED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let freed_gen = crate::layers::deepseek_v41::state::freed_state_generation();
+        if SEEN_FREED_GEN.swap(freed_gen, std::sync::atomic::Ordering::AcqRel) != freed_gen {
+            self.dsv41_pieces.clear(self.gpu.as_ref());
+        }
     }
 
     /// Evict every DeepSeek-V4.1 piecewise CUDA graph if any sequence state
@@ -255,6 +265,7 @@ impl TransformerModel {
         {
             return Ok(false);
         }
+        first.prepare_multi_graph_meta(self.gpu.as_ref(), layer_idx..end, stream)?;
         for li in layer_idx..end {
             let l = self.dsv41_layer(li).expect("checked capturable");
             let mut refs: Vec<&mut (dyn crate::layer::LayerState + 'static)> = seqs
@@ -310,6 +321,7 @@ impl TransformerModel {
                 }
                 Ok(())
             })?;
+        first.mark_multi_graph_meta_launched(self.gpu.as_ref(), stream)?;
         Ok(true)
     }
 }
