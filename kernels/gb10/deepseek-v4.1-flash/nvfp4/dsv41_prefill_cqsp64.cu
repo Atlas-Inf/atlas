@@ -1081,3 +1081,298 @@ extern "C" __global__ __launch_bounds__(256, 1) void dsv41_cqsp64_attn_csa2(
         codes_out, code_stride, sfs_out, sf_stride, inner_pad,
         softmax_scale, m_sp, chunk_pos, own_first, swa_floor, ratio, rope);
 }
+
+// ---------------------------------------------------------------------------
+// 7. Grouped CQSP-64 `wo_a` (`8 x [q_rows, 4096] x [256, 4096]^T`) with fused
+//    BF16-rounded MXFP8 + cuBLASLt-swizzled scale output for `wo_b_whole`.
+//    Tile: M=64, N=128, K=128, 256 threads (2 M-warps x 4 N-warps), 50,688 B SMEM
+//    (2 blocks/SM on GB10). `blockIdx.x = nt (0..1)` is inner so both N-tiles
+//    share each 64x4096 A tile hot in L2.
+// ---------------------------------------------------------------------------
+#define CQ_WA_M 64u
+#define CQ_WA_N 128u
+#define CQ_WA_K 128u
+#define CQ_WA_A_ST (CQ_WA_M * CQ_WA_K)
+#define CQ_WA_B_ST (CQ_WA_N * CQ_WA_K)
+#define CQ_WA_OFF_A 0u
+#define CQ_WA_OFF_B (2u * CQ_WA_A_ST)
+#define CQ_WA_OFF_SFA (CQ_WA_OFF_B + 2u * CQ_WA_B_ST)
+#define CQ_WA_OFF_SFB (CQ_WA_OFF_SFA + 512u)
+
+static __device__ __forceinline__ void cq_ldmatrix_x4(unsigned int (&r)[4], unsigned int addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+
+static __device__ __forceinline__ void cq_ldmatrix_x2(unsigned int (&r)[2], unsigned int addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+}
+
+template <unsigned short AID, unsigned short BID>
+static __device__ __forceinline__ void cq_mma_fp8(
+    float (&d)[4], const unsigned int (&a)[4], unsigned int b0, unsigned int b1,
+    unsigned int sfa, unsigned int sfb) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,0}, %12, {%13,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b0), "r"(b1),
+          "r"(sfa), "n"(AID), "r"(sfb), "n"(BID));
+}
+
+static __device__ __forceinline__ unsigned char cq_woa_ue8m0(float amax) {
+    const float q = fmaxf(amax, 448.0f * 0x1p-126f) * (1.0f / 448.0f);
+    const unsigned int bits = __float_as_uint(q);
+    int exp = (int)((bits >> 23) & 0xffu);
+    if ((bits & 0x7fffffu) != 0u && exp < 254) ++exp;
+    if (exp < 1) exp = 1;
+    if (exp > 254) exp = 254;
+    return (unsigned char)exp;
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void dsv41_cqsp64_wo_a_grouped(
+    const unsigned char* __restrict__ a_codes_base,
+    const unsigned char* __restrict__ a_sfs_base,
+    const unsigned char* __restrict__ w_data_base,
+    const unsigned char* __restrict__ w_sfs_base,
+    unsigned char* __restrict__ out_q,
+    unsigned char* __restrict__ out_sf,
+    unsigned int q_local,
+    unsigned int q_rows,
+    unsigned long long code_stride,
+    unsigned long long sf_stride) {
+    const unsigned int nt = blockIdx.x;   // 0..1 (inner for L2 reuse of A)
+    const unsigned int m0 = blockIdx.y * CQ_WA_M;
+    const unsigned int grp = blockIdx.z;  // 0..7
+    if (m0 >= q_rows) return;
+    const unsigned int m_valid = min(CQ_WA_M, q_rows - m0);
+
+    extern __shared__ __align__(16) unsigned char sm[];
+    const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm);
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned int g = lane >> 2;
+    const unsigned int t = lane & 3u;
+    const unsigned int mw = warp >> 2;
+    const unsigned int nw = warp & 3u;
+    const unsigned int wm = mw * 32u;
+    const unsigned int wn = nw * 32u;
+
+    const unsigned char* a_grp =
+        a_codes_base + (size_t)grp * code_stride + (size_t)(q_local + m0) * 4096ull;
+    const unsigned char* sf_grp = a_sfs_base + (size_t)grp * sf_stride;
+    const unsigned int n0 = grp * 256u + nt * CQ_WA_N;
+    const unsigned char* w_grp = w_data_base + (size_t)n0 * 4096ull;
+    const unsigned char* ws_grp = w_sfs_base + (size_t)n0 * 128ull;
+
+    if (m_valid < CQ_WA_M) {
+        for (unsigned int u = tid + m_valid * 8u; u < CQ_WA_M * 8u; u += 256u) {
+            const unsigned int mr = u >> 3, c = u & 7u, sw = c ^ (mr & 7u);
+            reinterpret_cast<uint4*>(sm + CQ_WA_OFF_A)[mr * 8u + sw] = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(sm + CQ_WA_OFF_A + CQ_WA_A_ST)[mr * 8u + sw] =
+                make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    auto issue = [&](unsigned int st, unsigned int ks) {
+        const unsigned int a_dst = sm_at + CQ_WA_OFF_A + st * CQ_WA_A_ST;
+        const unsigned int b_dst = sm_at + CQ_WA_OFF_B + st * CQ_WA_B_ST;
+        const unsigned int k_off = ks << 7;
+        #pragma unroll
+        for (unsigned int it = 0u; it < 2u; ++it) {
+            const unsigned int u = it * 256u + tid;
+            const unsigned int mr = u >> 3, c = u & 7u;
+            if (mr < m_valid) {
+                asm volatile(
+                    "cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n"
+                    :: "r"(a_dst + mr * 128u + ((c ^ (mr & 7u)) << 4)),
+                       "l"(a_grp + (size_t)mr * 4096ull + k_off + (c << 4))
+                    : "memory");
+            }
+        }
+        #pragma unroll
+        for (unsigned int it = 0u; it < 4u; ++it) {
+            const unsigned int u = it * 256u + tid;
+            const unsigned int nr = u >> 3, c = u & 7u;
+            asm volatile(
+                "cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n"
+                :: "r"(b_dst + nr * 128u + ((c ^ (nr & 7u)) << 4)),
+                   "l"(w_grp + (size_t)nr * 4096ull + k_off + (c << 4))
+                : "memory");
+        }
+        cq_cp_commit();
+        unsigned int* sfa_st = reinterpret_cast<unsigned int*>(sm + CQ_WA_OFF_SFA + st * 256u);
+        unsigned int* sfb_st = reinterpret_cast<unsigned int*>(sm + CQ_WA_OFF_SFB + st * 512u);
+        if (tid < CQ_WA_M) {
+            if (tid < m_valid) {
+                const unsigned int gm = q_local + m0 + tid;
+                sfa_st[tid] = *reinterpret_cast<const unsigned int*>(
+                    sf_grp + mx_sf_offset(gm, ks << 2, 128u));
+            } else {
+                sfa_st[tid] = 0x7F7F7F7Fu;
+            }
+        } else if (tid >= 128u) {
+            const unsigned int nr = tid - 128u;
+            sfb_st[nr] = *reinterpret_cast<const unsigned int*>(
+                ws_grp + (size_t)nr * 128ull + (ks << 2));
+        }
+    };
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
+
+    issue(0u, 0u);
+    cq_cp_wait0();
+    __syncthreads();
+
+    const unsigned int a_lr = lane & 15u, a_lc = lane >> 4;
+    const unsigned int b_lr = lane & 7u, b_lc = (lane >> 3) & 1u;
+    const unsigned int as_off = g + 8u * (t & 1u);
+    unsigned int cur = 0u;
+
+    #pragma unroll 1
+    for (unsigned int ks = 0u; ks < 32u; ++ks) {
+        const unsigned int nxt = cur ^ 1u;
+        if (ks + 1u < 32u) issue(nxt, ks + 1u);
+
+        const unsigned int a_st = sm_at + CQ_WA_OFF_A + cur * CQ_WA_A_ST;
+        const unsigned int b_st = sm_at + CQ_WA_OFF_B + cur * CQ_WA_B_ST;
+        const unsigned int* sfa_st =
+            reinterpret_cast<const unsigned int*>(sm + CQ_WA_OFF_SFA + cur * 256u);
+        const unsigned int* sfb_st =
+            reinterpret_cast<const unsigned int*>(sm + CQ_WA_OFF_SFB + cur * 512u);
+
+        const unsigned int sa0 = sfa_st[wm + 0u + as_off];
+        const unsigned int sa1 = sfa_st[wm + 16u + as_off];
+        const unsigned int sb0 = sfb_st[wn + 0u + g];
+        const unsigned int sb1 = sfb_st[wn + 8u + g];
+        const unsigned int sb2 = sfb_st[wn + 16u + g];
+        const unsigned int sb3 = sfb_st[wn + 24u + g];
+
+        #pragma unroll
+        for (unsigned int k32 = 0u; k32 < 4u; ++k32) {
+            unsigned int a0[4], a1[4];
+            const unsigned int r0 = wm + 0u + a_lr;
+            const unsigned int r1 = wm + 16u + a_lr;
+            cq_ldmatrix_x4(a0, a_st + r0 * 128u + (((k32 * 2u + a_lc) ^ (r0 & 7u)) << 4));
+            cq_ldmatrix_x4(a1, a_st + r1 * 128u + (((k32 * 2u + a_lc) ^ (r1 & 7u)) << 4));
+
+            unsigned int b0[2], b1[2], b2[2], b3[2];
+            const unsigned int c0 = wn + 0u + b_lr;
+            const unsigned int c1 = wn + 8u + b_lr;
+            const unsigned int c2 = wn + 16u + b_lr;
+            const unsigned int c3 = wn + 24u + b_lr;
+            cq_ldmatrix_x2(b0, b_st + c0 * 128u + (((k32 * 2u + b_lc) ^ (c0 & 7u)) << 4));
+            cq_ldmatrix_x2(b1, b_st + c1 * 128u + (((k32 * 2u + b_lc) ^ (c1 & 7u)) << 4));
+            cq_ldmatrix_x2(b2, b_st + c2 * 128u + (((k32 * 2u + b_lc) ^ (c2 & 7u)) << 4));
+            cq_ldmatrix_x2(b3, b_st + c3 * 128u + (((k32 * 2u + b_lc) ^ (c3 & 7u)) << 4));
+
+            if (k32 == 0u) {
+                cq_mma_fp8<0, 0>(acc[0][0], a0, b0[0], b0[1], sa0, sb0);
+                cq_mma_fp8<0, 0>(acc[1][0], a1, b0[0], b0[1], sa1, sb0);
+                cq_mma_fp8<0, 0>(acc[0][1], a0, b1[0], b1[1], sa0, sb1);
+                cq_mma_fp8<0, 0>(acc[1][1], a1, b1[0], b1[1], sa1, sb1);
+                cq_mma_fp8<0, 0>(acc[0][2], a0, b2[0], b2[1], sa0, sb2);
+                cq_mma_fp8<0, 0>(acc[1][2], a1, b2[0], b2[1], sa1, sb2);
+                cq_mma_fp8<0, 0>(acc[0][3], a0, b3[0], b3[1], sa0, sb3);
+                cq_mma_fp8<0, 0>(acc[1][3], a1, b3[0], b3[1], sa1, sb3);
+            } else if (k32 == 1u) {
+                cq_mma_fp8<1, 1>(acc[0][0], a0, b0[0], b0[1], sa0, sb0);
+                cq_mma_fp8<1, 1>(acc[1][0], a1, b0[0], b0[1], sa1, sb0);
+                cq_mma_fp8<1, 1>(acc[0][1], a0, b1[0], b1[1], sa0, sb1);
+                cq_mma_fp8<1, 1>(acc[1][1], a1, b1[0], b1[1], sa1, sb1);
+                cq_mma_fp8<1, 1>(acc[0][2], a0, b2[0], b2[1], sa0, sb2);
+                cq_mma_fp8<1, 1>(acc[1][2], a1, b2[0], b2[1], sa1, sb2);
+                cq_mma_fp8<1, 1>(acc[0][3], a0, b3[0], b3[1], sa0, sb3);
+                cq_mma_fp8<1, 1>(acc[1][3], a1, b3[0], b3[1], sa1, sb3);
+            } else if (k32 == 2u) {
+                cq_mma_fp8<2, 2>(acc[0][0], a0, b0[0], b0[1], sa0, sb0);
+                cq_mma_fp8<2, 2>(acc[1][0], a1, b0[0], b0[1], sa1, sb0);
+                cq_mma_fp8<2, 2>(acc[0][1], a0, b1[0], b1[1], sa0, sb1);
+                cq_mma_fp8<2, 2>(acc[1][1], a1, b1[0], b1[1], sa1, sb1);
+                cq_mma_fp8<2, 2>(acc[0][2], a0, b2[0], b2[1], sa0, sb2);
+                cq_mma_fp8<2, 2>(acc[1][2], a1, b2[0], b2[1], sa1, sb2);
+                cq_mma_fp8<2, 2>(acc[0][3], a0, b3[0], b3[1], sa0, sb3);
+                cq_mma_fp8<2, 2>(acc[1][3], a1, b3[0], b3[1], sa1, sb3);
+            } else {
+                cq_mma_fp8<3, 3>(acc[0][0], a0, b0[0], b0[1], sa0, sb0);
+                cq_mma_fp8<3, 3>(acc[1][0], a1, b0[0], b0[1], sa1, sb0);
+                cq_mma_fp8<3, 3>(acc[0][1], a0, b1[0], b1[1], sa0, sb1);
+                cq_mma_fp8<3, 3>(acc[1][1], a1, b1[0], b1[1], sa1, sb1);
+                cq_mma_fp8<3, 3>(acc[0][2], a0, b2[0], b2[1], sa0, sb2);
+                cq_mma_fp8<3, 3>(acc[1][2], a1, b2[0], b2[1], sa1, sb2);
+                cq_mma_fp8<3, 3>(acc[0][3], a0, b3[0], b3[1], sa0, sb3);
+                cq_mma_fp8<3, 3>(acc[1][3], a1, b3[0], b3[1], sa1, sb3);
+            }
+        }
+
+        cur = nxt;
+        if (ks + 1u < 32u) {
+            cq_cp_wait0();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    const unsigned int blk_out = (n0 + wn) >> 5;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const unsigned int r_lo = wm + mi * 16u + g;
+        const unsigned int r_hi = r_lo + 8u;
+        float vlo[8], vhi[8];
+        float alo = 0.0f, ahi = 0.0f;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            vlo[2 * ni + 0] = __bfloat162float(__float2bfloat16(acc[mi][ni][0]));
+            vlo[2 * ni + 1] = __bfloat162float(__float2bfloat16(acc[mi][ni][1]));
+            vhi[2 * ni + 0] = __bfloat162float(__float2bfloat16(acc[mi][ni][2]));
+            vhi[2 * ni + 1] = __bfloat162float(__float2bfloat16(acc[mi][ni][3]));
+            alo = fmaxf(alo, fmaxf(fabsf(vlo[2 * ni]), fabsf(vlo[2 * ni + 1])));
+            ahi = fmaxf(ahi, fmaxf(fabsf(vhi[2 * ni]), fabsf(vhi[2 * ni + 1])));
+        }
+        alo = fmaxf(alo, __shfl_xor_sync(0xffffffffu, alo, 1));
+        alo = fmaxf(alo, __shfl_xor_sync(0xffffffffu, alo, 2));
+        ahi = fmaxf(ahi, __shfl_xor_sync(0xffffffffu, ahi, 1));
+        ahi = fmaxf(ahi, __shfl_xor_sync(0xffffffffu, ahi, 2));
+        const unsigned char slo = cq_woa_ue8m0(alo);
+        const unsigned char shi = cq_woa_ue8m0(ahi);
+        const float ilo = cq_ue8m0_inv(slo);
+        const float ihi = cq_ue8m0_inv(shi);
+
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const unsigned int col = wn + ni * 8u + 2u * t;
+            sm[r_lo * 128u + col + 0] =
+                (unsigned char)__nv_cvt_float_to_fp8(vlo[2 * ni] * ilo, __NV_SATFINITE, __NV_E4M3);
+            sm[r_lo * 128u + col + 1] = (unsigned char)__nv_cvt_float_to_fp8(
+                vlo[2 * ni + 1] * ilo, __NV_SATFINITE, __NV_E4M3);
+            sm[r_hi * 128u + col + 0] =
+                (unsigned char)__nv_cvt_float_to_fp8(vhi[2 * ni] * ihi, __NV_SATFINITE, __NV_E4M3);
+            sm[r_hi * 128u + col + 1] = (unsigned char)__nv_cvt_float_to_fp8(
+                vhi[2 * ni + 1] * ihi, __NV_SATFINITE, __NV_E4M3);
+        }
+        if (t == 0u) {
+            if (r_lo < m_valid) out_sf[mx_sf_offset(m0 + r_lo, blk_out, 64u)] = slo;
+            if (r_hi < m_valid) out_sf[mx_sf_offset(m0 + r_hi, blk_out, 64u)] = shi;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int it = 0u; it < 2u; ++it) {
+        const unsigned int u = it * 256u + tid;
+        const unsigned int mr = u >> 3, c16 = u & 7u;
+        if (mr < m_valid) {
+            const uint4 v = reinterpret_cast<const uint4*>(sm)[u];
+            cq_st_cs_u4(
+                reinterpret_cast<uint4*>(out_q + (size_t)(m0 + mr) * 2048ull + n0 + (c16 << 4)), v);
+        }
+    }
+}

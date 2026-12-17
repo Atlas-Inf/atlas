@@ -1453,7 +1453,7 @@ extern "C" __global__ void __launch_bounds__(640) dsv41_hc_prep_mx(
     unsigned int hc,
     unsigned int part_rows,
     float norm_eps) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const unsigned int t = blockIdx.x, n8 = H >> 3;
     const unsigned int part_n8 = n8 >> 2;
@@ -2015,10 +2015,10 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_hc_site_rows_fused(
                 unsigned int out_cp[4];
                 if (xp4) {
                     const unsigned int i8 = (d_blk << 3) + c8;
-                    const unsigned int p = i8 / part_n8;
-                    const unsigned int pi = i8 - p * part_n8;
-                    const uint4 x8 =
-                        dsv41_hc_ld_u4_ef(xp4 + ((size_t)p * part_rows + gm_u) * part_n8 + pi);
+                    const size_t x_idx = (part_rows == 0u)
+                        ? ((size_t)gm_u * (H >> 3) + i8)
+                        : (((size_t)(i8 / part_n8) * part_rows + gm_u) * part_n8 + (i8 % part_n8));
+                    const uint4 x8 = dsv41_hc_ld_u4_ef(xp4 + x_idx);
                     const unsigned int x_arr[4] = {x8.x, x8.y, x8.z, x8.w};
                     unsigned int out_st[4][4];
                     #pragma unroll

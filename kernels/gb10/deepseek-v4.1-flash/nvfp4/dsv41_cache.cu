@@ -102,7 +102,7 @@ extern "C" __global__ void dsv41_window_unroll(
     unsigned int position,
     unsigned int rows,
     unsigned int keep) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= DSV41_RING * DSV41_KEY_QUADS) return;
     const unsigned int e = i / DSV41_KEY_QUADS, q = i % DSV41_KEY_QUADS;
@@ -125,7 +125,7 @@ extern "C" __global__ void dsv41_window_unroll_dev(
     const unsigned int* __restrict__ pos_ptr,
     unsigned int rows,
     unsigned int keep) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= DSV41_RING * DSV41_KEY_QUADS) return;
     const unsigned int position = *pos_ptr;
@@ -152,7 +152,7 @@ extern "C" __global__ void dsv41_window_unroll_multi(
     const unsigned int* __restrict__ positions,
     const unsigned int* __restrict__ k_rows_arr,
     const unsigned int* __restrict__ keep_arr) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int s = blockIdx.y;
     const unsigned int rows = k_rows_arr[s];
     if (rows <= 1u) return;
@@ -205,7 +205,7 @@ extern "C" __global__ void dsv41_window_unroll_tree(
     uint4* __restrict__ kept,
     const unsigned int* __restrict__ positions,
     unsigned int rows) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= DSV41_RING * DSV41_KEY_QUADS) return;
     const unsigned int position = positions[0];

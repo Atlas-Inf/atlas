@@ -191,12 +191,12 @@ struct PmW1Work {
 #define PM_MAX_EXPERTS 384u
 #define PM_BAND_M 10928u
 #define PM_MAX_BANDS 4u
-// meta[32] layout:
+// meta[48] layout:
 //   [0]      = total W1W3 work items
 //   [1..4]   = W2 tile counts for bands 0..3
 //   [7]      = total pairs
-//   [8..31]  = 24 zero-initialized W2 work counters (up to 6 stripe slots x 4 bands)
-#define PM_META_WORDS 32u
+//   [8..39]  = 32 zero-initialized W2 work counters (up to 8 stripe slots x 4 bands)
+#define PM_META_WORDS 48u
 
 static __device__ __forceinline__ unsigned int pm_warp_scan(unsigned int x) {
     const unsigned int lane = threadIdx.x & 31u;
@@ -1626,6 +1626,28 @@ extern "C" __global__ void __launch_bounds__(160) dsv41_prefill_moe_repack3(
         v = s1[(size_t)r * 64u + (c - 32u)];
     } else {
         v = s2[(size_t)r * 64u + (c - 96u)];
+    }
+    dst[(size_t)r * 160u + c] = v;
+}
+
+// Repack owned rows of Stripe 3's three RS sub-stripes ([512], [512], [256] BF16)
+// into contiguous `[own_count, 1280]` BF16 at `dst`. Grid: (own_count, 1, 1), Block: (160, 1, 1).
+extern "C" __global__ void __launch_bounds__(160) dsv41_prefill_moe_repack3_tail(
+    const uint4* __restrict__ s0,
+    const uint4* __restrict__ s1,
+    const uint4* __restrict__ s2,
+    uint4* __restrict__ dst,
+    unsigned int own_count) {
+    const unsigned int r = blockIdx.x;
+    const unsigned int c = threadIdx.x; // 0..159 (160 x 8 BF16 = 1280 BF16)
+    if (r >= own_count) return;
+    uint4 v;
+    if (c < 64u) {
+        v = s0[(size_t)r * 64u + c];
+    } else if (c < 128u) {
+        v = s1[(size_t)r * 64u + (c - 64u)];
+    } else {
+        v = s2[(size_t)r * 32u + (c - 128u)];
     }
     dst[(size_t)r * 160u + c] = v;
 }

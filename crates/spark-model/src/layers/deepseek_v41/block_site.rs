@@ -4,15 +4,19 @@
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::block::Block;
+use super::cache_recipe::WINDOW;
 use super::gemm::GEMM_ROWS;
 use super::hc::{self, HcSite, SiteOut, SublayerParts};
 use super::l3::L3_WIDE_L1_MAX_M;
 use super::moe_grouped;
+use super::ops::HEAD_DIM;
 use super::owned::Owned;
 use super::parts::PARTS;
 use super::profile;
+use super::state::{KEPT_ROWS, SeqState};
 use crate::layers::ops::mx_lt_inner_pad;
 
 impl Block {
@@ -86,7 +90,11 @@ impl Block {
         );
         let (post, comb) = (sc.post.offset(mix), sc.comb.offset(mix * s.hc.copies));
         let before = before.map(|b| SublayerParts {
-            parts: b.parts.offset(row / PARTS),
+            parts: if b.rows == 0 {
+                b.parts
+            } else {
+                b.parts.offset(row / PARTS)
+            },
             rows: b.rows,
         });
         let split = self
@@ -162,13 +170,10 @@ impl Block {
         };
         profile::stage(gpu, stream, "site", || match split {
             Some(split) if s.hc.copies == 4 && s.hc.hidden.is_multiple_of(64) => {
-                let hc_sums_bytes = sc.rows * 3 * hc::mix_rows(s.hc.copies) * 4;
-                let tile_bytes = 16 * s.hc.hidden * 2;
-                let (x_scratch, x_scratch_bytes) = if hc_sums_bytes >= tile_bytes {
-                    (sc.hc_sums, hc_sums_bytes)
-                } else {
-                    (sc.x, sc.rows * s.hc.hidden * 2)
-                };
+                // `sc.x` is unused whenever `out.collapsed` is null (all non-compressor
+                // prefill layers and FFN sites), giving full 96-CTA (2 blocks/SM) scratch
+                // instead of `sc.hc_sums`'s 57-CTA (48+9 wave tail) cap.
+                let (x_scratch, x_scratch_bytes) = (sc.x, sc.rows * s.hc.hidden * 2);
                 hc::site_rows_fused(
                     gpu,
                     &k.hc,
@@ -385,5 +390,93 @@ impl Block {
             })?;
         }
         Ok(false)
+    }
+
+    /// Unroll sliding-window ring keys into `scratch.chunk_keys`.
+    pub(super) fn unroll_window(
+        &self,
+        gpu: &dyn GpuBackend,
+        state: &SeqState,
+        position: usize,
+        rows: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let k = &self.shared.kernels.cache;
+        let keep = if rows <= KEPT_ROWS { rows } else { 0 };
+        KernelLaunch::new(gpu, k.window_unroll)
+            .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(state.window)
+            .arg_ptr(self.shared.scratch.chunk_keys)
+            .arg_ptr(state.kept_window)
+            .arg_u32(position as u32)
+            .arg_u32(rows as u32)
+            .arg_u32(keep as u32)
+            .launch(stream)
+    }
+
+    /// Fused key copy + window unroll for all `n` sequences in ONE launch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unroll_windows_multi(
+        &self,
+        gpu: &dyn GpuBackend,
+        states: &mut [&mut SeqState],
+        ks: &[usize],
+        off: &[usize],
+        start_positions: &[usize],
+        slot_stride: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let (k, sc, n) = (
+            &self.shared.kernels.cache,
+            &self.shared.scratch,
+            states.len(),
+        );
+        for i in 0..n {
+            states[i].kept =
+                (ks[i] > 1 && ks[i] <= KEPT_ROWS).then_some((start_positions[i], ks[i]));
+        }
+        if !ks.iter().any(|&kr| kr > 1) {
+            return Ok(());
+        }
+        let mut meta = Vec::with_capacity(n * 40);
+        meta.extend(states.iter().flat_map(|st| st.window.0.to_le_bytes()));
+        let run_off = meta.len();
+        meta.extend((0..n).flat_map(|i| {
+            sc.chunk_keys
+                .offset(i * slot_stride * HEAD_DIM * 2)
+                .0
+                .to_le_bytes()
+        }));
+        let kept_off = meta.len();
+        meta.extend(states.iter().flat_map(|st| st.kept_window.0.to_le_bytes()));
+        let ro_off = meta.len();
+        meta.extend(off[..n].iter().flat_map(|&r0| (r0 as u32).to_le_bytes()));
+        let pos_off = meta.len();
+        meta.extend(
+            start_positions
+                .iter()
+                .flat_map(|&p| (p as u32).to_le_bytes()),
+        );
+        let kr_off = meta.len();
+        meta.extend(ks.iter().flat_map(|&kr| (kr as u32).to_le_bytes()));
+        let kp_off = meta.len();
+        meta.extend(
+            ks.iter()
+                .flat_map(|&kr| (if kr <= KEPT_ROWS { kr } else { 0 } as u32).to_le_bytes()),
+        );
+        let m = sc.stage_multi_meta(gpu, self.index, 1, &meta, stream)?;
+        KernelLaunch::new(gpu, k.window_unroll_multi)
+            .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, n as u32, 1])
+            .block([256, 1, 1])
+            .arg_ptr(m)
+            .arg_ptr(m.offset(run_off))
+            .arg_ptr(m.offset(kept_off))
+            .arg_ptr(sc.key)
+            .arg_ptr(m.offset(ro_off))
+            .arg_ptr(m.offset(pos_off))
+            .arg_ptr(m.offset(kr_off))
+            .arg_ptr(m.offset(kp_off))
+            .launch(stream)
     }
 }

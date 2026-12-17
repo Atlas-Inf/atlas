@@ -83,7 +83,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
     const unsigned int* __restrict__ positions,
     const float* __restrict__ freqs,
     unsigned int rope) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int groups = h / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
     const unsigned int t = threadIdx.x;
@@ -657,7 +657,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
     const unsigned int* __restrict__ positions,
     const float* __restrict__ freqs,
     unsigned int rope) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int groups = h / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
     const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
@@ -1089,7 +1089,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_tc(
     const unsigned int* __restrict__ positions,
     const float* __restrict__ freqs,
     unsigned int rope) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int query = blockIdx.y / (h / DSV41_GROUP);
     dsv41_attn_splitk_tc_core(
         q, keys_a, keys_b, idx + (size_t)query * k, records, h, k, split, scale,
@@ -1113,7 +1113,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_multi_tc(
     const unsigned int* __restrict__ positions,
     const float* __restrict__ freqs,
     unsigned int rope) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int query = blockIdx.y / (h / DSV41_GROUP);
     dsv41_attn_splitk_tc_core(
         q, keys_a_ptrs[query], keys_b_ptrs[query], idx + (size_t)query * idx_stride,
@@ -1134,7 +1134,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_splitk_combine(
     const unsigned int* __restrict__ positions,
     const float* __restrict__ freqs,
     unsigned int rope) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int groups = h / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
     const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;

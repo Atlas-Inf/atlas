@@ -38,10 +38,10 @@ fn l2pf_cfg() -> L2pfCfg {
     static CFG: OnceLock<L2pfCfg> = OnceLock::new();
     *CFG.get_or_init(|| {
         let def = L2pfCfg {
-            qk_gather: 256,
-            sparse_attn: 320,
-            attn_ar: 256,
-            ffn_ar: 320,
+            qk_gather: 0,
+            sparse_attn: 0,
+            attn_ar: 0,
+            ffn_ar: 0,
             ns_chunk: 64,
         };
         let raw = std::env::var("ATLAS_DSV41_L2PF").ok();

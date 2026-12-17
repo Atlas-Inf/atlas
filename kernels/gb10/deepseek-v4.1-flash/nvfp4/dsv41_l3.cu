@@ -317,7 +317,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_act_quant_mx(
     unsigned char* __restrict__ scales,
     unsigned int M,
     unsigned int K) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int total_blocks = M * (K >> 5);
@@ -504,7 +504,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_fp8_gemv_mx(
     unsigned int K,
     unsigned int out_stride,
     unsigned int out_mode) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[8][16][8];
     const unsigned int n8 = blockIdx.x;
     if (n8 >= (N >> 3)) return;
@@ -543,7 +543,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_mx_w4(
     unsigned int K,
     unsigned int out_stride,
     unsigned int out_mode) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[4][16][8];
     const unsigned int n8 = blockIdx.x;
     if (n8 >= (N >> 3)) return;
@@ -583,7 +583,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_mx_n32(
     unsigned int K,
     unsigned int out_stride,
     unsigned int out_mode) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int n32 = blockIdx.x;
     if (n32 >= (N >> 5)) return;
     const unsigned int warp = threadIdx.x >> 5;
@@ -676,7 +676,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_mx_w4_n16(
     unsigned int K,
     unsigned int out_stride,
     unsigned int out_mode) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[4][16][16];
     const unsigned int n16 = blockIdx.x;
     if (n16 >= (N >> 4)) return;
@@ -772,7 +772,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_fp8_gemv_two_mx(
     unsigned int K,
     unsigned int stride_a,
     unsigned int stride_b) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[8][16][8];
     const unsigned int na8 = na >> 3;
     const bool is_b = blockIdx.x >= na8;
@@ -813,7 +813,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_two_mx_ks3(
     unsigned int K,
     unsigned int stride_a,
     unsigned int stride_b) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[4][16][8];
     __shared__ int is_last;
     const unsigned int na8 = na >> 3, blk = blockIdx.x, ks = blockIdx.y;
@@ -1027,7 +1027,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) dsv41_fp8_gemv_groups_mx_q(
     unsigned int groups,
     unsigned int n,
     unsigned int k) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[4][16][32];
     const unsigned int blk32 = blockIdx.x, grp = blockIdx.y;
     if (blk32 >= (n >> 5) || grp >= groups) return;
@@ -1124,7 +1124,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_groups_mx_q_
     unsigned int groups,
     unsigned int n,
     unsigned int k) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[16][32];
     __shared__ int is_last;
     const unsigned int blk32 = blockIdx.x, grp = blockIdx.y, ks = blockIdx.z;
@@ -1395,7 +1395,7 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_fp8_gemm_mx_wide(
     unsigned int K,
     unsigned int out_stride,
     unsigned int out_mode) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[4][16][8];
     const unsigned int n8 = blockIdx.x;
     if (n8 >= (N >> 3) || M == 0u || M > 64u) return;
@@ -1515,7 +1515,7 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_fp8_gemm_groups_mx_q_wid
     unsigned int groups,
     unsigned int n,
     unsigned int k) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[16][32];
     __shared__ int is_last;
     const unsigned int blk32 = blockIdx.x, grp = blockIdx.y, ks = blockIdx.z;
@@ -2060,8 +2060,11 @@ static __device__ __forceinline__ unsigned long long dsv41_pack_pick_key(float v
 
 template <int C>
 static __device__ __forceinline__ void dsv41_pick_topk_warp(
-    const float* __restrict__ s,
+    const float* __restrict__ score,
     const float* __restrict__ sb,
+    unsigned int r,
+    unsigned int M,
+    unsigned int part_e,
     unsigned int lane,
     unsigned int experts,
     unsigned int top_k,
@@ -2069,10 +2072,23 @@ static __device__ __forceinline__ void dsv41_pick_topk_warp(
     float& my_sc) {
     float sv[C];
     unsigned long long keys[C];
+    const float* s_row = score + (size_t)r * experts;
     #pragma unroll
     for (int c = 0; c < C; ++c) {
         const unsigned int e = lane + ((unsigned int)c << 5);
-        const float sc = (e < experts) ? __ldg(s + e) : 0.0f;
+        float sc = 0.0f;
+        if (e < experts) {
+            if (part_e == 0u) {
+                sc = __ldg(s_row + e);
+            } else {
+                unsigned int p = 0u, le = e;
+                while (le >= part_e) {
+                    le -= part_e;
+                    ++p;
+                }
+                sc = __ldg(score + ((size_t)p * M + r) * part_e + le);
+            }
+        }
         sv[c] = sc;
         keys[c] = (e < experts) ? dsv41_pack_pick_key(sc + sb[e], e) : 0ull;
     }
@@ -2120,8 +2136,9 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_pick_union(
     unsigned int M,
     unsigned int experts,
     unsigned int top_k,
-    float route_scale) {
-    atlas_pdl_enter();
+    float route_scale,
+    unsigned int part_e) {
+    atlas_pdl_enter_serial();
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5, lane = tid & 31u;
     __shared__ float s_b_def[512];
@@ -2144,17 +2161,16 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_pick_union(
     __syncthreads();
 
     for (unsigned int r = warp; r < M; r += 8u) {
-        const float* s = score + (size_t)r * experts;
         const bool use_vl = check_vl && (token_ids[r] == image_token_id);
         const float* sb = use_vl ? s_b_vl : s_b_def;
         unsigned int my_e;
         float my_sc;
         if (experts <= 128u) {
-            dsv41_pick_topk_warp<4>(s, sb, lane, experts, top_k, my_e, my_sc);
+            dsv41_pick_topk_warp<4>(score, sb, r, M, part_e, lane, experts, top_k, my_e, my_sc);
         } else if (experts <= 384u) {
-            dsv41_pick_topk_warp<12>(s, sb, lane, experts, top_k, my_e, my_sc);
+            dsv41_pick_topk_warp<12>(score, sb, r, M, part_e, lane, experts, top_k, my_e, my_sc);
         } else {
-            dsv41_pick_topk_warp<16>(s, sb, lane, experts, top_k, my_e, my_sc);
+            dsv41_pick_topk_warp<16>(score, sb, r, M, part_e, lane, experts, top_k, my_e, my_sc);
         }
         // Lanes 0..top_k-1 hold the picked (my_e, my_sc) in parallel.
         float sum = (lane < top_k) ? my_sc : 0.0f;
@@ -2261,7 +2277,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_moe_up_mx(
     float limit,
     const unsigned char* __restrict__ scale_code,
     unsigned int code_mat_stride) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const bool shared_only = (slab == nullptr);
     const bool routed_only = (sw1_l1 == nullptr);
     const bool is_shared = shared_only || (!routed_only && blockIdx.y == 0u);
@@ -2784,7 +2800,7 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
     unsigned int out_f32,
     const unsigned char* __restrict__ scale_code,
     unsigned int code_mat_stride) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int tid = threadIdx.x;
     const unsigned int kp = tid >> 5, lane = tid & 31u;
     const unsigned int g = lane >> 2, t = lane & 3u;
@@ -2838,8 +2854,8 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
                 auto ld2 = [&](unsigned int idx, uint4& w0, uint4& w1) {
                     const unsigned char* w2p =
                         slab + (size_t)s_exp[base_ai + idx] * slab_stride + w2_off;
-                    w0 = l3_ld_v4_ca(w2p + t0 * 512ull + lane * 16u);
-                    w1 = l3_ld_v4_ca(w2p + t1 * 512ull + lane * 16u);
+                    w0 = l3_ld_v4(w2p + t0 * 512ull + lane * 16u);
+                    w1 = l3_ld_v4(w2p + t1 * 512ull + lane * 16u);
                 };
                 uint4 w0c, w1c;
                 ld2(0u, w0c, w1c);
@@ -2903,8 +2919,8 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
             auto ld2 = [&](unsigned int ai, uint4& w0, unsigned int& s0, uint4& w1,
                            unsigned int& s1) {
                 const unsigned char* w2p = slab + (size_t)s_exp[ai] * slab_stride + w2_off;
-                w0 = l3_ld_v4_ca(w2p + t0 * 512ull + lane * 16u);
-                w1 = l3_ld_v4_ca(w2p + t1 * 512ull + lane * 16u);
+                w0 = l3_ld_v4(w2p + t0 * 512ull + lane * 16u);
+                w1 = l3_ld_v4(w2p + t1 * 512ull + lane * 16u);
                 s0 = l3_ld_u32_ca(w2p + slab_data + t0 * 32ull + g * 4u);
                 s1 = l3_ld_u32_ca(w2p + slab_data + t1 * 32ull + g * 4u);
             };
@@ -3414,7 +3430,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_unpack_qk_parts(
     unsigned int M,
     unsigned int qa_part,
     unsigned int kv_part) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int qa8 = qa_part >> 3;
     const unsigned int kv8 = kv_part >> 3;
     const unsigned int part8 = qa8 + kv8;
@@ -4362,7 +4378,7 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_wide_mx(
     unsigned int slab_scales,
     const unsigned char* __restrict__ scale_code,
     unsigned int code_mat_stride) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int tid = threadIdx.x;
     const unsigned int kp = tid >> 5, lane = tid & 31u;
     const unsigned int g = lane >> 2, t = lane & 3u;

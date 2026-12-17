@@ -318,6 +318,8 @@ pub struct GemmWeights {
     /// A part's rows of wo_b: the parts held, or every part where the
     /// rank keeps wo_b whole (`AttentionWeights::wo_b_whole`).
     pub wo_b: [Option<MxW8a8>; PARTS],
+    /// Whole `[5120, 2048]` `wo_b` on encoder layers L0..L19 for 1-GEMM CQSP-64 output.
+    pub wo_b_whole: Option<MxW8a8>,
     /// A part's columns of wo_b (`[hidden, (o_groups/4) * o_rank]`): lets
     /// multi-seq verify (`R >= 17`) run ONE `all_reduce_bf16` instead of 2 gathers.
     pub wo_b_columns: [Option<MxW8a8>; PARTS],
@@ -391,6 +393,7 @@ impl GemmWeights {
             wq_b_whole: None,
             wo_a: vec![None; s.o_groups],
             wo_b: [None; PARTS],
+            wo_b_whole: None,
             wo_b_columns: [None; PARTS],
             shared: [None; PARTS],
             hc: [split(gpu, s, &w.hc_attn)?, split(gpu, s, &w.hc_ffn)?],
@@ -423,6 +426,9 @@ impl GemmWeights {
         }
         if a.enc_cqsp64 {
             out.wq_b_whole = Some(whole(&a.wq_b)?);
+            if a.wo_b_whole {
+                out.wo_b_whole = Some(whole(&a.wo_b)?);
+            }
             for group in 0..s.o_groups {
                 if out.wo_a[group].is_none() {
                     let rows = a.wo_a.rows_from(group * s.o_rank);

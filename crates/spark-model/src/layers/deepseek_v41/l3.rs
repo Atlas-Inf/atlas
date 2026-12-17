@@ -449,15 +449,16 @@ pub fn fp8_gemv_groups_mx_q(
         .launch(stream)
 }
 
-pub use super::l3_wide::rows_to_parts;
+pub use super::l3_wide::{
+    build_scale_code, rows_to_parts, scale_code_enabled, scale_code_mat_stride,
+};
 
 #[path = "l3_moe.rs"]
 mod moe_ops;
 pub use moe_ops::{
-    build_scale_code, fp8_gemv_groups_mx, fp8_gemv_groups_mx_q_ks4, fp8_gemv_two_mx_ks3,
-    moe_decode_mx, moe_decode_mx_ready, moe_decode_mx_ready_split, moe_pick_union,
-    moe_shared_up_mx, route_and_union_l3, scale_code_enabled, scale_code_mat_stride,
-    unpack_qk_parts,
+    fp8_gemv_groups_mx, fp8_gemv_groups_mx_q_ks4, fp8_gemv_two_mx_ks3, moe_decode_mx,
+    moe_decode_mx_ready, moe_decode_mx_ready_split, moe_pick_union, moe_shared_up_mx,
+    route_and_union_l3, route_scores_l3, unpack_qk_parts,
 };
 
 #[cfg(test)]

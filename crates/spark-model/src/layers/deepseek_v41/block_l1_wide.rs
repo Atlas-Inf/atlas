@@ -5,106 +5,15 @@
 use anyhow::{Context, Result};
 use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
-use spark_runtime::kernel_args::KernelLaunch;
 
 use super::block::Block;
-use super::cache_recipe::WINDOW;
 use super::hc::{self, SiteOut, SublayerParts};
 use super::l3::{self, GemvOutMode, L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
-use super::ops::HEAD_DIM;
 use super::owned::Owned;
 use super::parts::{self, PARTS};
 use super::profile;
-use super::state::{KEPT_ROWS, SeqState};
 
 impl Block {
-    /// Unroll sliding-window ring keys into `scratch.chunk_keys`.
-    pub(super) fn unroll_window(
-        &self,
-        gpu: &dyn GpuBackend,
-        state: &SeqState,
-        position: usize,
-        rows: usize,
-        stream: u64,
-    ) -> Result<()> {
-        let k = &self.shared.kernels.cache;
-        let keep = if rows <= KEPT_ROWS { rows } else { 0 };
-        KernelLaunch::new(gpu, k.window_unroll)
-            .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(state.window)
-            .arg_ptr(self.shared.scratch.chunk_keys)
-            .arg_ptr(state.kept_window)
-            .arg_u32(position as u32)
-            .arg_u32(rows as u32)
-            .arg_u32(keep as u32)
-            .launch(stream)
-    }
-
-    /// Fused key copy + window unroll for all `n` sequences in ONE launch.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn unroll_windows_multi(
-        &self,
-        gpu: &dyn GpuBackend,
-        states: &mut [&mut SeqState],
-        ks: &[usize],
-        off: &[usize],
-        start_positions: &[usize],
-        slot_stride: usize,
-        stream: u64,
-    ) -> Result<()> {
-        let (k, sc, n) = (
-            &self.shared.kernels.cache,
-            &self.shared.scratch,
-            states.len(),
-        );
-        for i in 0..n {
-            states[i].kept =
-                (ks[i] > 1 && ks[i] <= KEPT_ROWS).then_some((start_positions[i], ks[i]));
-        }
-        if !ks.iter().any(|&kr| kr > 1) {
-            return Ok(());
-        }
-        let mut meta = Vec::with_capacity(n * 40);
-        meta.extend(states.iter().flat_map(|st| st.window.0.to_le_bytes()));
-        let run_off = meta.len();
-        meta.extend((0..n).flat_map(|i| {
-            sc.chunk_keys
-                .offset(i * slot_stride * HEAD_DIM * 2)
-                .0
-                .to_le_bytes()
-        }));
-        let kept_off = meta.len();
-        meta.extend(states.iter().flat_map(|st| st.kept_window.0.to_le_bytes()));
-        let ro_off = meta.len();
-        meta.extend(off[..n].iter().flat_map(|&r0| (r0 as u32).to_le_bytes()));
-        let pos_off = meta.len();
-        meta.extend(
-            start_positions
-                .iter()
-                .flat_map(|&p| (p as u32).to_le_bytes()),
-        );
-        let kr_off = meta.len();
-        meta.extend(ks.iter().flat_map(|&kr| (kr as u32).to_le_bytes()));
-        let kp_off = meta.len();
-        meta.extend(
-            ks.iter()
-                .flat_map(|&kr| (if kr <= KEPT_ROWS { kr } else { 0 } as u32).to_le_bytes()),
-        );
-        let m = sc.stage_multi_meta(gpu, self.index, 1, &meta, stream)?;
-        KernelLaunch::new(gpu, k.window_unroll_multi)
-            .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, n as u32, 1])
-            .block([256, 1, 1])
-            .arg_ptr(m)
-            .arg_ptr(m.offset(run_off))
-            .arg_ptr(m.offset(kept_off))
-            .arg_ptr(sc.key)
-            .arg_ptr(m.offset(ro_off))
-            .arg_ptr(m.offset(pos_off))
-            .arg_ptr(m.offset(kr_off))
-            .arg_ptr(m.offset(kp_off))
-            .launch(stream)
-    }
     /// Whether this block can run off-critical-path `hc_mix_fast` + `l2pf`
     /// overlapped with attention and MoE RDMA `all_reduce_bf16`.
     pub(super) fn can_async_hc(&self, rows: usize, own: Option<Owned>) -> bool {
@@ -240,8 +149,9 @@ impl Block {
         Ok(())
     }
 
-    /// Full SM121 L3 MoE decode/verify step (`1 <= rows <= 16`): overlaps
-    /// shared expert `w1/w3` on `bg_stream` with router `scores + pick_union`.
+    /// Full SM121 L3 MoE decode/verify step (`1 <= rows <= 16`): TP-splits the
+    /// router gate (1/4 bytes/rank) and hides `gather(scores) + moe_pick_union`
+    /// on `sc.beside.stream` behind uncontended `moe_shared_up_mx` on `stream`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn moe_l3_step(
         &self,
@@ -253,6 +163,7 @@ impl Block {
         async_hc_ffn: Option<(DevicePtr, DevicePtr)>,
         stream: u64,
     ) -> Result<()> {
+        static SPLIT_ROUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let (s, k, sc, w, held) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -261,44 +172,104 @@ impl Block {
             self.shared.held,
         );
         let l1 = self.weights.l1.as_ref();
-        // Keep shared expert fused inside `dsv41_moe_up_mx` (blockIdx.y == 0):
-        // running it on a separate `bg_stream` caused DRAM/L2 contention at
-        // M=1..6 and tail spill past routed experts at M=7..8.
-        let overlap_shared = false;
-        if overlap_shared {
-            let shared = l1
-                .and_then(|l| l.shared[held.first])
-                .context("held L1 shared expert")?;
-            sc.beside.send_bg(gpu, 2, stream, |bg| {
-                l3::moe_shared_up_mx(gpu, &k.l3, &sc.l3, shared, rows, s, bg)
-            })?;
-        }
         let bias_vl = w.bias_vl.unwrap_or(DevicePtr::NULL);
         let gate_l2 = l1.and_then(|l| l.gate_l2);
-        profile::stage(gpu, stream, "route", || {
-            l3::route_and_union_l3(
-                gpu,
-                &k.moe,
-                &k.l3,
-                &sc.l3,
-                sc.normed,
-                w.gate,
-                gate_l2,
-                w.bias,
-                bias_vl,
-                row_token_ids,
-                sc.route_scores,
-                rows,
-                s,
-                stream,
-            )
-        })?;
+        let part_e = s.experts / PARTS;
+        let part_bytes = rows * part_e * 4;
+        let split_shared = *SPLIT_ROUTE
+            .get_or_init(|| std::env::var_os("ATLAS_DSV41_NO_SPLIT_ROUTE").is_none())
+            && held.count == 1
+            && !l3::exact_f32_reduce()
+            && s.experts.is_multiple_of(PARTS * 8)
+            && comm.is_some_and(|c| c.supports_gather_async(part_bytes))
+            && l1.and_then(|l| l.shared[held.first]).is_some();
+        let mut act_ready = pre_quantized;
+        if split_shared {
+            let part = held.first;
+            let shared = l1.and_then(|l| l.shared[part]).context("L1 shared")?;
+            if !act_ready {
+                l3::act_quant_mx(
+                    gpu,
+                    &k.l3,
+                    sc.normed,
+                    sc.l3.act_q,
+                    sc.l3.act_sf,
+                    rows,
+                    s.hidden,
+                    stream,
+                )?;
+                act_ready = true;
+            }
+            let gate_off = part * part_e * s.hidden * 2;
+            let my_scores = sc.route_scores.offset(part * part_bytes);
+            profile::stage(gpu, stream, "route", || {
+                l3::route_scores_l3(
+                    gpu,
+                    &k.moe,
+                    sc.normed,
+                    w.gate.offset(gate_off),
+                    gate_l2.map(|g| g.offset(gate_off)),
+                    my_scores,
+                    rows,
+                    part_e,
+                    s.hidden,
+                    stream,
+                )?;
+                sc.beside.send(gpu, 2, stream, |bs| {
+                    parts::gather(
+                        gpu,
+                        comm,
+                        held,
+                        sc.route_scores,
+                        sc.gather_recv,
+                        part_bytes,
+                        part_bytes,
+                        bs,
+                    )?;
+                    l3::moe_pick_union(
+                        gpu,
+                        &k.l3,
+                        &sc.l3,
+                        sc.route_scores,
+                        w.bias,
+                        bias_vl,
+                        row_token_ids,
+                        s.image_token_id,
+                        rows,
+                        part_e,
+                        s,
+                        bs,
+                    )
+                })?;
+                l3::moe_shared_up_mx(gpu, &k.l3, &sc.l3, shared, rows, s, stream)?;
+                sc.beside.brought(gpu, 2, stream)
+            })?;
+        } else {
+            profile::stage(gpu, stream, "route", || {
+                l3::route_and_union_l3(
+                    gpu,
+                    &k.moe,
+                    &k.l3,
+                    &sc.l3,
+                    sc.normed,
+                    w.gate,
+                    gate_l2,
+                    w.bias,
+                    bias_vl,
+                    row_token_ids,
+                    sc.route_scores,
+                    rows,
+                    s,
+                    stream,
+                )
+            })?;
+        }
         self.moe_l3_decode(
             gpu,
             rows,
             comm,
-            pre_quantized,
-            overlap_shared,
+            act_ready,
+            split_shared,
             async_hc_ffn,
             stream,
         )

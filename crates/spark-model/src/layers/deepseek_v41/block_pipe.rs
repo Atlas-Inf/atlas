@@ -11,6 +11,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use super::block::Block;
 use super::cqsp64::{CQ_GROUP_HEADS, CQ_GROUPS};
 use super::gemm::{GEMM_ROWS, Input};
+use super::hc::SublayerParts;
 use super::moe;
 use super::ops::HEAD_DIM;
 use super::owned::Owned;
@@ -23,11 +24,20 @@ const fn align256(n: usize) -> usize {
     (n + 255) & !255
 }
 
-const PIPE_QUARTERS: usize = 4;
+/// Slice count for pipelined CQSP-64 output + FFN site + MoE input AllGather.
+/// 8 eighths (1024 rows each at 32K, fitting `beside::SENDS = 8`) halves both the
+/// initial pre-gather latency and the final exposed AllGather tail vs 4 quarters.
+fn pipe_slices(each: usize) -> usize {
+    if each >= 2048 && ((each / 8) & !127) >= 256 {
+        8
+    } else {
+        4
+    }
+}
 
 impl Block {
     /// Whether this encoder block can pipeline `wo_a -> wo_b -> site(ffn) -> route`
-    /// in 4 quarters overlapped with async MoE input AllGather on `sc.beside`.
+    /// in slices overlapped with async MoE input AllGather on `sc.beside`.
     pub(super) fn can_pipe_cqsp64_moe(
         &self,
         rows: usize,
@@ -45,19 +55,20 @@ impl Block {
         {
             return false;
         }
-        let q0 = (o.each / PIPE_QUARTERS) & !127;
-        let q3 = o.each.saturating_sub(3 * q0);
-        if q0 < GEMM_ROWS || q3 < GEMM_ROWS || !q3.is_multiple_of(2) {
+        let slices = pipe_slices(o.each);
+        let q0 = (o.each / slices) & !127;
+        let q_last = o.each.saturating_sub((slices - 1) * q0);
+        if q0 < GEMM_ROWS || q_last < GEMM_ROWS || !q_last.is_multiple_of(2) {
             return false;
         }
         comm.is_some_and(|c| {
             c.supports_gather_async(q0 * self.shared.shape.hidden)
-                && c.supports_gather_async(q3 * self.shared.shape.hidden)
+                && c.supports_gather_async(q_last * self.shared.shape.hidden)
         })
     }
 
-    /// Execute `wo_a -> wo_b -> site(hc_ffn) -> route` in 4 quarters, launching
-    /// each quarter's in-place AllGather (`codes`, `scales`, `chosen`, `weights`)
+    /// Execute `wo_a -> wo_b -> site(hc_ffn) -> route` in overlapped slices, launching
+    /// each slice's in-place AllGather (`codes`, `scales`, `chosen`, `weights`)
     /// on `sc.beside` immediately, then run `experts_prefill_fast`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_cqsp64_pipelined(
@@ -83,7 +94,8 @@ impl Block {
         let big = sc.expert_gemm.as_ref().context("pipe cqsp64 expert_gemm")?;
         let (in_codes, in_scales) = big.input();
         let kept = own.count;
-        let q0 = (own.each / PIPE_QUARTERS) & !127;
+        let slices = pipe_slices(own.each);
+        let q0 = (own.each / slices) & !127;
         let group_in = CQ_GROUP_HEADS * HEAD_DIM;
         let code_stride = kept * group_in;
         let sf_stride = mx_lt_scale_bytes(kept, group_in);
@@ -92,11 +104,15 @@ impl Block {
         let part_n = s.hidden / PARTS;
         let bias_vl = w.moe.bias_vl.unwrap_or(DevicePtr::NULL);
         let gate_l2 = w.l1.as_ref().and_then(|l1| l1.gate_l2);
+        let can_wo_a_grouped =
+            k.cqsp64.is_some() && s.o_groups == CQ_GROUPS && s.o_rank == 256 && group_in == 4096;
+        let use_wo_b_whole =
+            g.wo_b_whole.is_some() && s.hc.copies == 4 && s.hidden.is_multiple_of(64);
 
-        for q in 0..PIPE_QUARTERS {
+        for q in 0..slices {
             let q_local = q * q0;
-            let q_rows = if q + 1 == PIPE_QUARTERS {
-                own.each - 3 * q0
+            let q_rows = if q + 1 == slices {
+                own.each - (slices - 1) * q0
             } else {
                 q0
             };
@@ -104,32 +120,65 @@ impl Block {
             let sf_off = mx_lt_scale_bytes(q_local, group_in);
 
             let began = profile::begin(gpu, stream)?;
-            for group in 0..CQ_GROUPS {
-                let block = g.wo_a[group].as_ref().context("pipe wo_a group")?;
-                let act = MxAct {
-                    q: codes_base.offset(group * code_stride + q_local * group_in),
-                    sf: sfs_base.offset(group * sf_stride + sf_off),
+            let act =
+                if can_wo_a_grouped && q_local.is_multiple_of(128) && q_rows.is_multiple_of(128) {
+                    let cq = k.cqsp64.expect("checked cqsp64");
+                    let (act_q, act_sf) = sc.gemm.act_ptrs();
+                    cq.wo_a_grouped(
+                        gpu,
+                        codes_base,
+                        sfs_base,
+                        w.attn.wo_a.w.data,
+                        w.attn.wo_a.w.scales,
+                        act_q,
+                        act_sf,
+                        q_local,
+                        q_rows,
+                        code_stride,
+                        sf_stride,
+                        stream,
+                    )?;
+                    MxAct {
+                        q: act_q,
+                        sf: act_sf,
+                    }
+                } else {
+                    for group in 0..CQ_GROUPS {
+                        let block = g.wo_a[group].as_ref().context("pipe wo_a group")?;
+                        let act = MxAct {
+                            q: codes_base.offset(group * code_stride + q_local * group_in),
+                            sf: sfs_base.offset(group * sf_stride + sf_off),
+                        };
+                        block.gemm(
+                            act,
+                            sc.o_low.offset(group * q_rows * s.o_rank * 2),
+                            q_rows,
+                            stream,
+                        )?;
+                    }
+                    let low_in = Input {
+                        x: sc.o_low,
+                        stride: s.o_rank,
+                        piece: s.o_rank,
+                        piece_stride: q_rows * s.o_rank,
+                    };
+                    sc.gemm
+                        .quantize(gpu, low_in, q_rows, CQ_GROUPS * s.o_rank, stream)?
                 };
-                block.gemm(
-                    act,
-                    sc.o_low.offset(group * q_rows * s.o_rank * 2),
-                    q_rows,
-                    stream,
-                )?;
-            }
-            let low_in = Input {
-                x: sc.o_low,
-                stride: s.o_rank,
-                piece: s.o_rank,
-                piece_stride: q_rows * s.o_rank,
+            let ffn_before = if use_wo_b_whole {
+                let wb = g.wo_b_whole.as_ref().expect("checked wo_b_whole");
+                wb.gemm(act, sc.attn_out, q_rows, stream)?;
+                SublayerParts {
+                    parts: sc.attn_out,
+                    rows: 0,
+                }
+            } else {
+                for (part, block) in g.wo_b.iter().flatten().enumerate() {
+                    let out = sc.attn_out.offset((part * rows + q_global) * part_n * 2);
+                    block.gemm(act, out, q_rows, stream)?;
+                }
+                self.attention_parts(rows)
             };
-            let act = sc
-                .gemm
-                .quantize(gpu, low_in, q_rows, CQ_GROUPS * s.o_rank, stream)?;
-            for (part, block) in g.wo_b.iter().flatten().enumerate() {
-                let out = sc.attn_out.offset((part * rows + q_global) * part_n * 2);
-                block.gemm(act, out, q_rows, stream)?;
-            }
             profile::end(gpu, stream, "output projections", began)?;
 
             let own_q = Owned {
@@ -142,7 +191,7 @@ impl Block {
                 &w.hc_ffn,
                 true,
                 true,
-                Some(self.attention_parts(rows)),
+                Some(ffn_before),
                 rows,
                 streams,
                 sc.site_pre,
@@ -209,7 +258,7 @@ impl Block {
             })?;
         }
 
-        sc.beside.brought(gpu, PIPE_QUARTERS - 1, stream)?;
+        sc.beside.brought(gpu, slices - 1, stream)?;
         self.experts_prefill_fast(gpu, big, rows, comm, Some(own), stream)?;
         if defer_expand && self.gemm.is_some() && own.count >= GEMM_ROWS {
             self.shared.handoff.lock().expect("handoff").pending_expand = Some(PendingExpand {

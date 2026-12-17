@@ -429,7 +429,7 @@ extern "C" __global__ void dsv41_attn_index(
     unsigned int rows,
     unsigned int ring,
     unsigned int swa_floor) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * keys) return;
     const unsigned int r = (unsigned int)(i / keys), j = (unsigned int)(i % keys);
@@ -459,7 +459,7 @@ extern "C" __global__ void dsv41_attn_index_dev(
     const unsigned int* __restrict__ meta,
     unsigned int rows,
     unsigned int ring) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * keys) return;
     const unsigned int position = meta[0];
@@ -497,7 +497,7 @@ extern "C" __global__ void dsv41_attn_index_multi(
     unsigned int r_total,
     unsigned int max_keys,
     unsigned int topk) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)r_total * max_keys) return;
     const unsigned int r = (unsigned int)(i / max_keys);
@@ -547,7 +547,7 @@ extern "C" __global__ void dsv41_attn_index_tree(
     unsigned int rows,
     unsigned int is_ratio1,
     unsigned int max_tg) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * keys) return;
     const unsigned int r = (unsigned int)(i / keys), j = (unsigned int)(i % keys);

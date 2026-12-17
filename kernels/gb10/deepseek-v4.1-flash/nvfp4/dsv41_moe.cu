@@ -198,7 +198,7 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_moe_scores_vec_bf16(
     unsigned int H,
     unsigned int experts,
     unsigned int T) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int e = blockIdx.x;
     if (e >= experts) return;
     const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
@@ -278,7 +278,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_scores_tc(
     unsigned int H,
     unsigned int experts,
     unsigned int T) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const __nv_bfloat16* gate = reinterpret_cast<const __nv_bfloat16*>(gate_bytes);
     const unsigned int e0 = blockIdx.x * 8u;
     if (e0 >= experts) return;
@@ -355,7 +355,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_scores_tc_tiled(
     unsigned int H,
     unsigned int experts,
     unsigned int T) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int n8 = blockIdx.x;
     const unsigned int e0 = n8 << 3;
     if (e0 >= experts) return;

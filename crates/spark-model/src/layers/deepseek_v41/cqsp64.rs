@@ -18,6 +18,7 @@ pub const CQ_WIN_BYTES: usize = 528;
 pub const CQ_FP4_KV_BYTES: usize = 288;
 pub const CQ_PAIR_BYTES: usize = 356;
 const CQ_SMEM_BYTES: u32 = 100_928;
+const CQ_WOA_SMEM_BYTES: u32 = 50_688;
 const CQ_SWA_GRID: u32 = 48;
 
 pub fn disabled_by_env() -> bool {
@@ -35,6 +36,7 @@ pub struct Cqsp64Kernels {
     pack_bf16_to_fp4: KernelHandle,
     attn_swa: KernelHandle,
     attn_csa2: KernelHandle,
+    wo_a_grouped: KernelHandle,
 }
 
 impl Cqsp64Kernels {
@@ -50,6 +52,7 @@ impl Cqsp64Kernels {
             pack_bf16_to_fp4: gpu.kernel(MODULE, "dsv41_cqsp64_pack_bf16_to_fp4")?,
             attn_swa: gpu.kernel(MODULE, "dsv41_cqsp64_attn_swa")?,
             attn_csa2: gpu.kernel(MODULE, "dsv41_cqsp64_attn_csa2")?,
+            wo_a_grouped: gpu.kernel(MODULE, "dsv41_cqsp64_wo_a_grouped")?,
         }))
     }
 
@@ -229,6 +232,41 @@ impl Cqsp64Kernels {
             .arg_u32(a.swa_floor as u32)
             .arg_u32(ratio as u32)
             .arg_u32(a.rope as u32)
+            .launch(stream)
+    }
+
+    /// Grouped 8-group `wo_a` (`[q_rows, 4096] x [256, 4096]^T -> [q_rows, 2048]`
+    /// MXFP8 + cuBLASLt-swizzled scales directly into `out_q`/`out_sf`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wo_a_grouped(
+        self,
+        gpu: &dyn GpuBackend,
+        a_codes_base: DevicePtr,
+        a_sfs_base: DevicePtr,
+        w_data_base: DevicePtr,
+        w_sfs_base: DevicePtr,
+        out_q: DevicePtr,
+        out_sf: DevicePtr,
+        q_local: usize,
+        q_rows: usize,
+        code_stride: usize,
+        sf_stride: usize,
+        stream: u64,
+    ) -> Result<()> {
+        KernelLaunch::new(gpu, self.wo_a_grouped)
+            .grid([2, div_ceil(q_rows as u32, 64), CQ_GROUPS as u32])
+            .block([256, 1, 1])
+            .shared_mem(CQ_WOA_SMEM_BYTES)
+            .arg_ptr(a_codes_base)
+            .arg_ptr(a_sfs_base)
+            .arg_ptr(w_data_base)
+            .arg_ptr(w_sfs_base)
+            .arg_ptr(out_q)
+            .arg_ptr(out_sf)
+            .arg_u32(q_local as u32)
+            .arg_u32(q_rows as u32)
+            .arg_u64(code_stride as u64)
+            .arg_u64(sf_stride as u64)
             .launch(stream)
     }
 }

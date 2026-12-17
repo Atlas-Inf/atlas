@@ -62,22 +62,6 @@ impl Beside {
         })
     }
 
-    /// Fork normal-priority background work (e.g. shared expert up projection)
-    /// onto `bg_stream` at slot `at`, rejoined via [`Self::brought`].
-    pub fn send_bg(
-        &self,
-        gpu: &dyn GpuBackend,
-        at: usize,
-        stream: u64,
-        work: impl FnOnce(u64) -> Result<()>,
-    ) -> Result<()> {
-        ensure!(at < SENDS, "deepseek_v41: bg send {at} of {SENDS}");
-        gpu.record_event(self.ready[at], stream)?;
-        gpu.stream_wait_event(self.bg_stream, self.ready[at])?;
-        work(self.bg_stream)?;
-        gpu.record_event(self.done[at], self.bg_stream)
-    }
-
     /// Fork fire-and-forget work (e.g. `dsv41_l2pf`) onto `bg_stream` at slot `at`
     /// without stalling `stream`; rejoined once via [`Self::join_bg_if_dirty`]
     /// before any CUDA graph boundary or step end.

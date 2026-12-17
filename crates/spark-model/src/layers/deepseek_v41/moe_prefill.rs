@@ -29,7 +29,7 @@ pub const PM_MAX_ROWS: usize = PM_BAND_M * PM_MAX_BANDS;
 /// Maximum routed experts supported by shared histogram (`PM_MAX_EXPERTS`).
 const PM_MAX_EXPERTS: usize = 384;
 /// Words in `meta` (`PM_META_WORDS` in `dsv41_prefill_moe.cu`).
-const PM_META_WORDS: usize = 32;
+const PM_META_WORDS: usize = 48;
 /// Dynamic shared memory for `dsv41_mxg_w1w3_96x192` and `dsv41_mxg_w2_banded`.
 const W1_SHARED: u32 = 78_336;
 const W2_SHARED: u32 = 73_728;
@@ -53,6 +53,7 @@ pub struct PrefillMoe {
     w2_banded: KernelHandle,
     w2_fused: KernelHandle,
     repack3: KernelHandle,
+    repack3_tail: KernelHandle,
     counts: DevicePtr,
     cursors: DevicePtr,
     w1_work: DevicePtr,
@@ -116,6 +117,7 @@ impl PrefillMoe {
             w2_banded: gpu.kernel(MODULE, "dsv41_mxg_w2_banded")?,
             w2_fused: gpu.kernel(MODULE, "dsv41_mxg_w2_fused")?,
             repack3: gpu.kernel(MODULE, "dsv41_prefill_moe_repack3")?,
+            repack3_tail: gpu.kernel(MODULE, "dsv41_prefill_moe_repack3_tail")?,
             counts,
             cursors,
             w1_work,
@@ -379,19 +381,53 @@ impl PrefillMoe {
         Ok(())
     }
 
-    /// Repack owned rows of Stripe 3's three sub-stripes (`512 + 512 + 256` cols)
-    /// into contiguous `[own_count, 1280]` BF16 at `dst`.
-    pub fn repack_stripe3(
+    /// Sub-stripe `(col_base, nt_cnt, pn, off_bytes, slot)` descriptors for
+    /// Stripe 0 (`[256, 512, 512]`, `tail == false`) or Stripe 3 (`[512, 512, 256]`).
+    pub fn sub_stripe_specs(rows: usize, tail: bool) -> [(usize, usize, usize, usize, usize); 3] {
+        if tail {
+            [
+                (3840, 2, 512, 0, 5),
+                (4352, 2, 512, rows * 512 * 2, 6),
+                (4864, 1, 256, rows * 1024 * 2, 7),
+            ]
+        } else {
+            [
+                (0, 1, 256, 0, 0),
+                (256, 2, 512, rows * 256 * 2, 1),
+                (768, 2, 512, rows * 768 * 2, 2),
+            ]
+        }
+    }
+
+    /// Repack owned rows of Stripe 0 (`[256, 512, 512]`, `tail == false`) or
+    /// Stripe 3 (`[512, 512, 256]`, `tail == true`) from `shared_out` into
+    /// contiguous `[own_count, 1280]` BF16 at `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_stripe_owned(
         &self,
         gpu: &dyn GpuBackend,
-        s0: DevicePtr,
-        s1: DevicePtr,
-        s2: DevicePtr,
+        shared_out: DevicePtr,
         dst: DevicePtr,
+        rows: usize,
+        own_first: usize,
         own_count: usize,
+        tail: bool,
         stream: u64,
     ) -> Result<()> {
-        KernelLaunch::new(gpu, self.repack3)
+        let (n0, n1, n2) = if tail {
+            (512, 512, 256)
+        } else {
+            (256, 512, 512)
+        };
+        let s0 = shared_out.offset(own_first * n0 * 2);
+        let s1 = shared_out.offset(rows * n0 * 2 + own_first * n1 * 2);
+        let s2 = shared_out.offset(rows * (n0 + n1) * 2 + own_first * n2 * 2);
+        let kern = if tail {
+            self.repack3_tail
+        } else {
+            self.repack3
+        };
+        KernelLaunch::new(gpu, kern)
             .grid([own_count as u32, 1, 1])
             .block([160, 1, 1])
             .arg_ptr(s0)

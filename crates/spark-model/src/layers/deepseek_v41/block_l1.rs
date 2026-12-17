@@ -423,7 +423,6 @@ impl Block {
             let part = held.first;
             let slab = w.experts[part].context("held L3 expert slab")?;
             let shared = l1.shared[part].context("held L1 shared expert")?;
-            let join = || sc.beside.brought(gpu, 2, stream);
             l3::moe_decode_mx_ready_split(
                 gpu,
                 &k.l3,
@@ -434,7 +433,7 @@ impl Block {
                 rows,
                 s,
                 false,
-                shared_overlapped.then_some(&join as &dyn Fn() -> Result<()>),
+                shared_overlapped,
                 stream,
             )?;
             profile::end(gpu, stream, "experts out", began)?;

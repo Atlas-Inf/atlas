@@ -11,6 +11,55 @@ use super::super::shape::Shape;
 use super::super::weights::{ExpertSlab, Slice};
 use super::{L3_DECODE_MAX_M, L3Kernels, L3Scratch, MAX_ACTIVE_EXPERTS};
 
+/// Compute `experts` router gate scores (`1 <= m <= 16`) into `scores`.
+#[allow(clippy::too_many_arguments)]
+pub fn route_scores_l3(
+    gpu: &dyn GpuBackend,
+    moe_k: &super::super::moe::MoeKernels,
+    x: DevicePtr,
+    gate_row_major: DevicePtr,
+    gate_l2: Option<DevicePtr>,
+    scores: DevicePtr,
+    m: usize,
+    experts: usize,
+    hidden: usize,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        (1..=L3_DECODE_MAX_M).contains(&m)
+            && experts.is_multiple_of(8)
+            && hidden.is_multiple_of(64),
+        "route_scores_l3: m={m} experts={experts} hidden={hidden}"
+    );
+    let (kern, grid_x, blk_x, weight) = if (1..=6).contains(&m) && hidden.is_multiple_of(8) {
+        (
+            moe_k.scores_vec_bf16,
+            experts as u32,
+            128u32,
+            gate_row_major,
+        )
+    } else if let Some(l2) = gate_l2 {
+        (moe_k.scores_tc_tiled, (experts / 8) as u32, 256u32, l2)
+    } else {
+        (
+            moe_k.scores_tc,
+            (experts / 8) as u32,
+            256u32,
+            gate_row_major,
+        )
+    };
+    KernelLaunch::new(gpu, kern)
+        .grid([grid_x, 1, 1])
+        .block([blk_x, 1, 1])
+        .arg_ptr(x)
+        .arg_ptr(weight)
+        .arg_ptr(scores)
+        .arg_u32(hidden as u32)
+        .arg_u32(experts as u32)
+        .arg_u32(m as u32)
+        .launch(stream)
+}
+
 /// Compute router gate scores (`1 <= m <= 16`) followed by fused
 /// `dsv41_moe_pick_union` directly into `sc.moe_union`.
 #[allow(clippy::too_many_arguments)]
@@ -30,41 +79,18 @@ pub fn route_and_union_l3(
     s: &Shape,
     stream: u64,
 ) -> Result<()> {
-    ensure!(
-        (1..=L3_DECODE_MAX_M).contains(&m)
-            && s.experts.is_multiple_of(8)
-            && s.hidden.is_multiple_of(64),
-        "route_and_union_l3: m={m} experts={} hidden={}",
+    route_scores_l3(
+        gpu,
+        moe_k,
+        x,
+        gate_row_major,
+        gate_l2,
+        scores,
+        m,
         s.experts,
-        s.hidden
-    );
-    if (1..=6).contains(&m) && s.hidden.is_multiple_of(8) {
-        KernelLaunch::new(gpu, moe_k.scores_vec_bf16)
-            .grid([s.experts as u32, 1, 1])
-            .block([128, 1, 1])
-            .arg_ptr(x)
-            .arg_ptr(gate_row_major)
-            .arg_ptr(scores)
-            .arg_u32(s.hidden as u32)
-            .arg_u32(s.experts as u32)
-            .arg_u32(m as u32)
-            .launch(stream)?;
-    } else {
-        let (kern, weight) = match gate_l2 {
-            Some(l2) => (moe_k.scores_tc_tiled, l2),
-            None => (moe_k.scores_tc, gate_row_major),
-        };
-        KernelLaunch::new(gpu, kern)
-            .grid([(s.experts / 8) as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(x)
-            .arg_ptr(weight)
-            .arg_ptr(scores)
-            .arg_u32(s.hidden as u32)
-            .arg_u32(s.experts as u32)
-            .arg_u32(m as u32)
-            .launch(stream)?;
-    }
+        s.hidden,
+        stream,
+    )?;
     moe_pick_union(
         gpu,
         k,
@@ -75,12 +101,14 @@ pub fn route_and_union_l3(
         token_ids,
         s.image_token_id,
         m,
+        0,
         s,
         stream,
     )
 }
 
 /// Fused top-k pick + `Dsv41MoeUnion` build in 1 CTA (`1 <= m <= 16`).
+/// `part_e == 0`: contiguous `[m, experts]`; `part_e > 0`: TP-gathered `[PARTS, m, part_e]`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_pick_union(
     gpu: &dyn GpuBackend,
@@ -92,6 +120,7 @@ pub fn moe_pick_union(
     token_ids: DevicePtr,
     image_token_id: u32,
     m: usize,
+    part_e: usize,
     s: &Shape,
     stream: u64,
 ) -> Result<()> {
@@ -114,6 +143,7 @@ pub fn moe_pick_union(
         .arg_u32(s.experts as u32)
         .arg_u32(s.top_k as u32)
         .arg_f32(s.route_scale)
+        .arg_u32(part_e as u32)
         .launch(stream)
 }
 
@@ -189,8 +219,7 @@ pub fn moe_shared_up_mx(
 }
 
 /// SM121 L3 MoE up+SwiGLU+down when `sc.moe_union` is already populated.
-/// When `shared_done` is Some(stream_join), skips shared in `moe_up_mx` and
-/// invokes `shared_done` right before `moe_down_w9_mx`.
+/// When `skip_shared` is true, `shared_q/shared_sf` was already computed on `stream`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_decode_mx_ready(
     gpu: &dyn GpuBackend,
@@ -205,7 +234,7 @@ pub fn moe_decode_mx_ready(
     stream: u64,
 ) -> Result<()> {
     moe_decode_mx_ready_split(
-        gpu, k, sc, slab, shared_l1, out, m, s, out_f32, None, stream,
+        gpu, k, sc, slab, shared_l1, out, m, s, out_f32, false, stream,
     )
 }
 
@@ -220,7 +249,7 @@ pub fn moe_decode_mx_ready_split(
     m: usize,
     s: &Shape,
     out_f32: bool,
-    join_shared: Option<&dyn Fn() -> Result<()>>,
+    skip_shared: bool,
     stream: u64,
 ) -> Result<()> {
     let inter_part = s.inter / PARTS;
@@ -235,14 +264,9 @@ pub fn moe_decode_mx_ready_split(
         s.hidden
     );
     let max_routed = (m * s.top_k).min(s.experts).min(MAX_ACTIVE_EXPERTS);
-    let (grid_y, sw1_d, sw1_s, sw3_d, sw3_s) = if join_shared.is_some() {
-        (
-            max_routed as u32,
-            DevicePtr::NULL,
-            DevicePtr::NULL,
-            DevicePtr::NULL,
-            DevicePtr::NULL,
-        )
+    let null = DevicePtr::NULL;
+    let (grid_y, sw1_d, sw1_s, sw3_d, sw3_s) = if skip_shared {
+        (max_routed as u32, null, null, null, null)
     } else {
         (
             (max_routed + 1) as u32,
@@ -277,9 +301,6 @@ pub fn moe_decode_mx_ready_split(
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
         .launch(stream)?;
-    if let Some(join) = join_shared {
-        join()?;
-    }
     let (down_kern, down_grid, down_blk) = if inter_part == 576 && s.hidden.is_multiple_of(32) {
         (k.moe_down_w9_mx, (s.hidden / 32) as u32, 288u32)
     } else {
@@ -462,50 +483,4 @@ pub fn unpack_qk_parts(
         .arg_u32(qa_part as u32)
         .arg_u32(kv_part as u32)
         .launch(stream)
-}
-
-/// Whether 1-bit lossless E8M0 scale codes for routed L3 experts are enabled
-/// (default ON; disable with `ATLAS_DSV41_NO_SCALECODE=1`).
-pub fn scale_code_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ATLAS_DSV41_NO_SCALECODE").is_none())
-}
-
-/// Aligned byte stride per `(expert, mat)` matrix in a 1-bit scale-code buffer.
-pub fn scale_code_mat_stride(slab_scales: usize) -> usize {
-    let num_tiles = slab_scales >> 5;
-    let codes_bytes = (num_tiles * 4).next_multiple_of(16);
-    let flags_bytes = (num_tiles.div_ceil(32) * 4).next_multiple_of(16);
-    16 + codes_bytes + flags_bytes
-}
-
-/// Allocate and build 1-bit lossless scale codes for all `num_experts * 3`
-/// matrices of an L3 `ExpertSlab` in one GPU launch.
-pub fn build_scale_code(
-    gpu: &dyn GpuBackend,
-    k: &L3Kernels,
-    slab: &ExpertSlab,
-    num_experts: usize,
-    stream: u64,
-) -> Result<(DevicePtr, usize)> {
-    let (slab_data, slab_scales) = slab.layout();
-    ensure!(
-        slab.l3 && slab_scales.is_multiple_of(32),
-        "dsv41_build_scale_code: l3={} scales={slab_scales}",
-        slab.l3
-    );
-    let mat_stride = scale_code_mat_stride(slab_scales);
-    let buf = gpu.alloc(num_experts * 3 * mat_stride)?;
-    KernelLaunch::new(gpu, k.build_scale_code)
-        .grid([(num_experts * 3) as u32, 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(slab.base)
-        .arg_ptr(buf)
-        .arg_u32(num_experts as u32)
-        .arg_u64(slab.stride() as u64)
-        .arg_u32(slab_data as u32)
-        .arg_u32(slab_scales as u32)
-        .arg_u32(mat_stride as u32)
-        .launch(stream)?;
-    Ok((buf, mat_stride))
 }

@@ -403,6 +403,52 @@ pub fn rows_to_parts(
         .launch(stream)
 }
 
+/// Whether 1-bit lossless E8M0 scale codes for routed L3 experts are enabled
+/// (default ON; disable with `ATLAS_DSV41_NO_SCALECODE=1`).
+pub fn scale_code_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ATLAS_DSV41_NO_SCALECODE").is_none())
+}
+
+/// Aligned byte stride per `(expert, mat)` matrix in a 1-bit scale-code buffer.
+pub fn scale_code_mat_stride(slab_scales: usize) -> usize {
+    let num_tiles = slab_scales >> 5;
+    let codes_bytes = (num_tiles * 4).next_multiple_of(16);
+    let flags_bytes = (num_tiles.div_ceil(32) * 4).next_multiple_of(16);
+    16 + codes_bytes + flags_bytes
+}
+
+/// Allocate and build 1-bit lossless scale codes for all `num_experts * 3`
+/// matrices of an L3 `ExpertSlab` in one GPU launch.
+pub fn build_scale_code(
+    gpu: &dyn GpuBackend,
+    k: &L3Kernels,
+    slab: &ExpertSlab,
+    num_experts: usize,
+    stream: u64,
+) -> Result<(DevicePtr, usize)> {
+    let (slab_data, slab_scales) = slab.layout();
+    ensure!(
+        slab.l3 && slab_scales.is_multiple_of(32),
+        "dsv41_build_scale_code: l3={} scales={slab_scales}",
+        slab.l3
+    );
+    let mat_stride = scale_code_mat_stride(slab_scales);
+    let buf = gpu.alloc(num_experts * 3 * mat_stride)?;
+    KernelLaunch::new(gpu, k.build_scale_code)
+        .grid([(num_experts * 3) as u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(slab.base)
+        .arg_ptr(buf)
+        .arg_u32(num_experts as u32)
+        .arg_u64(slab.stride() as u64)
+        .arg_u32(slab_data as u32)
+        .arg_u32(slab_scales as u32)
+        .arg_u32(mat_stride as u32)
+        .launch(stream)?;
+    Ok((buf, mat_stride))
+}
+
 #[cfg(test)]
 #[path = "l3_test_wide_gpu.rs"]
 mod test_wide_gpu;

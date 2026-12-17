@@ -80,7 +80,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
     unsigned char* __restrict__ q_codes,
     unsigned char* __restrict__ q_scales,
     unsigned int window_ring) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int tid = threadIdx.x, t = blockIdx.x;
     q_low += (size_t)t * q_rank;
     key += (size_t)t * DSV41_KEY;
@@ -181,7 +181,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FRONT_THREADS) dsv41_attn_fro
     float eps,
     unsigned char* __restrict__ q_codes,
     unsigned char* __restrict__ q_scales) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     const unsigned int tid = threadIdx.x, t = blockIdx.x;
     q_low += (size_t)t * q_rank;
     key += (size_t)t * DSV41_KEY;

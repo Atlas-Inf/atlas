@@ -339,14 +339,14 @@ impl Block {
 
         let began = profile::begin(gpu, stream)?;
         let use_fused = held.count == 1 && s.hidden == 5120 && w.shared_w2[held.first].is_some();
-        let sub_stripe0 = use_fused
+        let sub_ends = use_fused
             && use_rs
             && part_n == 1280
             && own.is_some_and(|o| {
                 o.count == o.each
                     && comm.is_some_and(|c| c.supports_reduce_scatter_async(o.each * 256 * 2))
             });
-        let last_send = if sub_stripe0 { 5 } else { PARTS - 1 };
+        let last_send = if sub_ends { 7 } else { PARTS - 1 };
         let send_rs = |slot: usize, buf: DevicePtr, qbytes: usize, st_bytes: usize| -> Result<()> {
             sc.beside.send(gpu, slot, stream, |s| {
                 if use_rs {
@@ -366,6 +366,19 @@ impl Block {
                 }
             })
         };
+        let repack = |is_tail: bool, dst: DevicePtr| -> Result<()> {
+            let o = own.expect("sub_ends implies own");
+            prefill.repack_stripe_owned(
+                gpu,
+                sc.shared_out,
+                dst,
+                rows,
+                o.first,
+                o.count,
+                is_tail,
+                stream,
+            )
+        };
         gpu.set_l2_persist_window(stream, prefill.band_ptr(), prefill.band_pin_bytes(rows))?;
         let w2_res = (|| -> Result<()> {
             if use_fused {
@@ -374,41 +387,7 @@ impl Block {
                 let sh_w2 = w.shared_w2[part].context("held shared_w2")?;
                 let sh_codes = inner(part).offset(sent.shared);
                 let sh_scales = sh_codes.offset(rows * part_rows);
-                for stripe in 0..PARTS {
-                    if stripe == 0 && sub_stripe0 {
-                        let o = own.expect("sub_stripe0 implies own");
-                        // Start RS after the first 256 cols (~1.1 ms) instead of waiting
-                        // 5.5 ms for all 1280 cols, shifting the entire RS pipeline 4.4 ms earlier!
-                        let specs = [
-                            (0usize, 1usize, 256usize, 0usize, 0usize),
-                            (256, 2, 512, rows * 256 * 2, 1),
-                            (768, 2, 512, rows * 768 * 2, 2),
-                        ];
-                        for (col_base, nt_cnt, pn, off_bytes, slot) in specs {
-                            let y = sc.shared_out.offset(off_bytes);
-                            prefill.w2_sub_stripe_fused(
-                                gpu,
-                                &slab,
-                                inner(part),
-                                inner(part).offset(sent.scales),
-                                sh_codes,
-                                sh_scales,
-                                sh_w2,
-                                y,
-                                rows,
-                                s.top_k,
-                                col_base,
-                                nt_cnt,
-                                pn,
-                                slot,
-                                stream,
-                            )?;
-                            send_rs(slot, y, o.each * pn * 2, rows * pn * 2)?;
-                        }
-                        continue;
-                    }
-                    let slot = if sub_stripe0 { stripe + 2 } else { stripe };
-                    let y = sc.moe_out.offset(stripe * stripe_bytes);
+                let run_sub = |col_base, nt_cnt, pn, slot, y| {
                     prefill.w2_sub_stripe_fused(
                         gpu,
                         &slab,
@@ -420,12 +399,35 @@ impl Block {
                         y,
                         rows,
                         s.top_k,
-                        stripe * part_n,
-                        part_n / 256,
-                        part_n,
+                        col_base,
+                        nt_cnt,
+                        pn,
                         slot,
                         stream,
-                    )?;
+                    )
+                };
+                for stripe in 0..PARTS {
+                    if sub_ends && (stripe == 0 || stripe + 1 == PARTS) {
+                        let o = own.expect("sub_ends implies own");
+                        let is_tail = stripe + 1 == PARTS;
+                        if is_tail {
+                            // Stripe 0 RS finished ~14 ms ago; repack out of `sc.shared_out`
+                            // so Stripe 3 reuses `sc.shared_out` with zero extra VRAM.
+                            sc.beside.brought(gpu, 2, stream)?;
+                            repack(false, sc.moe_out.offset(o.first * part_n * 2))?;
+                        }
+                        for (col_base, nt_cnt, pn, off_bytes, slot) in
+                            super::moe_prefill::PrefillMoe::sub_stripe_specs(rows, is_tail)
+                        {
+                            let y = sc.shared_out.offset(off_bytes);
+                            run_sub(col_base, nt_cnt, pn, slot, y)?;
+                            send_rs(slot, y, o.each * pn * 2, rows * pn * 2)?;
+                        }
+                        continue;
+                    }
+                    let slot = if sub_ends { stripe + 2 } else { stripe };
+                    let y = sc.moe_out.offset(stripe * stripe_bytes);
+                    run_sub(stripe * part_n, part_n / 256, part_n, slot, y)?;
                     if can_overlap {
                         send_rs(slot, y, quarter, stripe_bytes)?;
                     }
@@ -476,13 +478,13 @@ impl Block {
         if can_overlap {
             return profile::stage(gpu, stream, "allreduce", || {
                 sc.beside.brought(gpu, last_send, stream)?;
-                if sub_stripe0 {
-                    let o = own.expect("sub_stripe0 implies own");
-                    let s0 = sc.shared_out.offset(o.first * 256 * 2);
-                    let s1 = sc.shared_out.offset(rows * 256 * 2 + o.first * 512 * 2);
-                    let s2 = sc.shared_out.offset(rows * 768 * 2 + o.first * 512 * 2);
-                    let dst = sc.moe_out.offset(o.first * part_n * 2);
-                    prefill.repack_stripe3(gpu, s0, s1, s2, dst, o.count, stream)?;
+                if sub_ends {
+                    let o = own.expect("sub_ends implies own");
+                    repack(
+                        true,
+                        sc.moe_out
+                            .offset((PARTS - 1) * stripe_bytes + o.first * part_n * 2),
+                    )?;
                 }
                 Ok(())
             });
