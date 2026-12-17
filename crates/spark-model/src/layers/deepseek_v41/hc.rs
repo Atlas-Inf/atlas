@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! DeepSeek-V4.1 Hyper-Connections (`dsv41_hc.cu`): the mix a site computes
-//! from the stream, the collapse to one vector, and the expansion back; and
-//! [`site`], which is all of a site in two launches.
-//!
-//! A collapse uses the `pre` of the site before it, not its own: see
-//! [`IDENTITY_PRE`] and the kernel file.
+//! DeepSeek-V4.1 Hyper-Connections (`dsv41_hc.cu`).
 
 use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
@@ -39,6 +34,7 @@ pub struct HcKernels {
     mix_fast: KernelHandle,
     mix_finish_fast: KernelHandle,
     site_rows: KernelHandle,
+    pub(super) site_rows_fused: KernelHandle,
     mix_rows: KernelHandle,
 }
 
@@ -61,6 +57,7 @@ impl HcKernels {
             mix_fast: kernel("dsv41_hc_mix_fast")?,
             mix_finish_fast: kernel("dsv41_hc_mix_finish_fast")?,
             site_rows: kernel("dsv41_hc_site_rows")?,
+            site_rows_fused: kernel("dsv41_hc_site_rows_fused")?,
             mix_rows: kernel("dsv41_hc_mix_rows")?,
         })
     }
@@ -491,7 +488,7 @@ pub fn site_rows(
 
 #[path = "hc_start.rs"]
 mod hc_start;
-pub use hc_start::{mix_fast, prep_mx, split_fn, start};
+pub use hc_start::{mix_fast, pack_split_swz, prep_mx, site_rows_fused, split_fn, start};
 
 #[cfg(test)]
 #[path = "hc_test_gpu.rs"]

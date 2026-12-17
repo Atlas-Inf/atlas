@@ -162,6 +162,110 @@ pub fn split_fn(words: &[f32]) -> Option<Vec<u16>> {
     Some(out)
 }
 
+/// Repack [`split_fn`] output (`[3, mix_rows, copies, hidden]`) into the
+/// XOR-swizzled tensor-core layout `[hidden / 64, copies, 3, mix_rows, 64]`
+/// read by `dsv41_hc_site_rows_fused` (`copies == 4`, `mix_rows == 24`,
+/// `hidden % 64 == 0`). Same byte size as `shares`.
+pub fn pack_split_swz(shares: &[u16], copies: usize, hidden: usize) -> Vec<u16> {
+    let mix_rows = (2 + copies) * copies;
+    let n_blks = hidden / 64;
+    let mut out = vec![0u16; shares.len()];
+    let share_stride = mix_rows * copies * hidden;
+    for d_blk in 0..n_blks {
+        for r in 0..copies {
+            for share in 0..3 {
+                for nr in 0..mix_rows {
+                    for c8 in 0..8 {
+                        let swz_c = c8 ^ (nr & 7);
+                        let src =
+                            share * share_stride + (nr * copies + r) * hidden + d_blk * 64 + c8 * 8;
+                        let dst =
+                            (((d_blk * copies + r) * 3 + share) * mix_rows + nr) * 64 + swz_c * 8;
+                        out[dst..dst + 8].copy_from_slice(&shares[src..src + 8]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Launch single-pass super-fused prefill Hyper-Connections site
+/// (`dsv41_hc_site_rows_fused`), replacing `site_rows` + `bf16_gemm_f32out` +
+/// `mix_rows` with zero second DRAM sweep of `streams`.
+#[allow(clippy::too_many_arguments)]
+pub fn site_rows_fused(
+    gpu: &dyn GpuBackend,
+    kernels: &HcKernels,
+    shape: &HcShape,
+    weights: &HcSite,
+    split_swz: DevicePtr,
+    before: Option<SublayerParts>,
+    streams: DevicePtr,
+    pre_in: DevicePtr,
+    pre_out: DevicePtr,
+    post: DevicePtr,
+    comb: DevicePtr,
+    norm_weight: DevicePtr,
+    out: SiteOut,
+    x_scratch: DevicePtr,
+    x_scratch_bytes: usize,
+    mx: Option<(DevicePtr, DevicePtr, DevicePtr, usize)>,
+    tokens: usize,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        shape.copies == 4 && shape.hidden.is_multiple_of(64),
+        "dsv41_hc_site_rows_fused: copies={} hidden={}",
+        shape.copies,
+        shape.hidden
+    );
+    let (parts, part_rows) = match before {
+        Some(b) => (b.parts, b.rows),
+        None => (DevicePtr::NULL, 0),
+    };
+    let (gemm_q, gemm_sf, raw_sf, inner_pad) =
+        mx.unwrap_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, 0));
+    let total_tiles = tokens.div_ceil(16).max(1);
+    let tile_bytes = 16 * shape.hidden * 2;
+    let use_scratch = out.collapsed.is_null();
+    let max_ctas = if use_scratch {
+        (x_scratch_bytes / tile_bytes).clamp(1, 48)
+    } else {
+        48
+    };
+    let grid_x = total_tiles.min(max_ctas) as u32;
+    KernelLaunch::new(gpu, kernels.site_rows_fused)
+        .grid([grid_x, 1, 1])
+        .block([128, 1, 1])
+        .arg_ptr(streams)
+        .arg_ptr(parts)
+        .arg_ptr(split_swz)
+        .arg_ptr(weights.scale)
+        .arg_ptr(weights.base)
+        .arg_ptr(pre_in)
+        .arg_ptr(pre_out)
+        .arg_ptr(post)
+        .arg_ptr(comb)
+        .arg_ptr(norm_weight)
+        .arg_ptr(out.collapsed)
+        .arg_ptr(x_scratch)
+        .arg_ptr(out.normed)
+        .arg_ptr(out.quantized)
+        .arg_ptr(gemm_q)
+        .arg_ptr(gemm_sf)
+        .arg_ptr(raw_sf)
+        .arg_u32(tokens as u32)
+        .arg_u32(shape.hidden as u32)
+        .arg_u32(part_rows as u32)
+        .arg_u32(shape.sinkhorn_iters as u32)
+        .arg_f32(shape.norm_eps)
+        .arg_f32(shape.hc_eps)
+        .arg_u32(inner_pad as u32)
+        .arg_u32(u32::from(use_scratch))
+        .launch(stream)
+}
+
 #[cfg(test)]
 mod split_tests {
     use super::split_fn;

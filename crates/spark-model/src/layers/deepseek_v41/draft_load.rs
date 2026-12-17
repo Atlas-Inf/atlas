@@ -113,6 +113,8 @@ impl Draft {
                     // A draft is checked, not kept: the fast form.
                     tensor_cores: true,
                     shared: shared.clone(),
+                    attn_l2pf: [(DevicePtr::NULL, 0); 4],
+                    ffn_l2pf: [(DevicePtr::NULL, 0); 4],
                     next_l2pf: [(DevicePtr::NULL, 0); 4],
                 })
             })

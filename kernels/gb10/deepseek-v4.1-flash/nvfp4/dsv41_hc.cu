@@ -1748,3 +1748,440 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_hc_mix_finish_fast(
         sinkhorn_iters, norm_eps, hc_eps, hc_scale, hc_base, pre_out + (size_t)t * hc,
         post_out + (size_t)t * hc, comb_out + (size_t)t * hc * hc);
 }
+
+static __device__ __forceinline__ uint4 dsv41_hc_ld_u4_ef(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+static __device__ __forceinline__ void dsv41_hc_st_u4_ef(void* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+static __device__ __forceinline__ void dsv41_hc_cp_async16(void* smem_dst, const void* gmem_src) {
+    const unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+                 :: "r"(addr), "l"(gmem_src)
+                 : "memory");
+}
+
+static __device__ __forceinline__ void dsv41_hc_ldmatrix_x4(
+    unsigned int& r0, unsigned int& r1, unsigned int& r2, unsigned int& r3, const void* smem_ptr) {
+    const unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
+static __device__ __forceinline__ void dsv41_hc_mma_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Single-pass super-fused prefill Hyper-Connections site (`hc == 4`, `H % 64 == 0`):
+// fuses optional `expand_parts` + `collapse` + tensor-core 3xBF16 `hc_fn` mix
+// (ZERO second DRAM sweep of `streams`!) + Warp-16 Sinkhorn-20 + `RMSNorm` +
+// coalesced `uint4` MXFP8 `(gemm_q, gemm_sf, raw_sf)` / optional `quantized`.
+// Persistent grid (<= 48 CTAs), Block 128 (4 warps, M_TILE = 16, K_STEP = 64).
+extern "C" __global__ void __launch_bounds__(128, 2) dsv41_hc_site_rows_fused(
+    __nv_bfloat16* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ x_parts,
+    const uint4* __restrict__ hc_fn_swz,
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    const float* __restrict__ pre_in,
+    float* __restrict__ pre_out,
+    float* __restrict__ post,
+    float* __restrict__ comb,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    __nv_bfloat16* __restrict__ collapsed,
+    __nv_bfloat16* __restrict__ x_scratch,
+    __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ quantized,
+    unsigned char* __restrict__ gemm_q,
+    unsigned char* __restrict__ gemm_sf,
+    unsigned char* __restrict__ raw_sf,
+    unsigned int tokens,
+    unsigned int H,
+    unsigned int part_rows,
+    unsigned int sinkhorn_iters,
+    float norm_eps,
+    float hc_eps,
+    unsigned int inner_pad,
+    unsigned int use_scratch) {
+    constexpr unsigned int M_TILE = 16u;
+    constexpr unsigned int K_STEP = 64u;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int role = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned int g = lane >> 2;
+    const unsigned int t = lane & 3u;
+    const unsigned int wn = role * 8u;
+    const unsigned int row_u = tid >> 3;
+    const unsigned int c8 = tid & 7u;
+    const unsigned int row_swz_u = c8 ^ (row_u & 7u);
+
+    const unsigned int a_row = lane & 15u, a_swz = a_row & 7u, a_c1 = lane >> 4;
+    const unsigned int b_row = wn + (lane & 7u), b_swz = b_row & 7u, b_c3 = (lane >> 3) & 3u;
+
+    __shared__ __align__(16) uint4 smA_u4[4][M_TILE][8];
+    __shared__ __align__(16) uint4 smB_u4[4][3][24][8];
+    __shared__ float sm_comb[M_TILE][16];
+    __shared__ float sm_post[M_TILE][4];
+    __shared__ float sm_pre[M_TILE][4];
+    __shared__ float sm_rsqrt[M_TILE];
+    __shared__ float sm_x_rsqrt[M_TILE];
+
+    const unsigned int n_blks = H >> 6;
+    const unsigned int k_blocks = H >> 5;
+    const unsigned int part_n8 = H >> 5;
+    const unsigned int total_m_tiles = (tokens + M_TILE - 1u) / M_TILE;
+    const uint4* xp4 = x_parts ? reinterpret_cast<const uint4*>(x_parts) : nullptr;
+    uint4* smB_flat = &smB_u4[0][0][0][0];
+    __nv_bfloat16* x_tmp_ptr = use_scratch ? x_scratch : collapsed;
+    const size_t scratch_x_base_u = ((size_t)blockIdx.x * M_TILE + row_u) * H;
+
+    for (unsigned int mt = blockIdx.x; mt < total_m_tiles; mt += gridDim.x) {
+        const unsigned int m_cta = mt * M_TILE;
+        const unsigned int gm_u = m_cta + row_u;
+        if (xp4) {
+            for (unsigned int u = tid; u < M_TILE * 16u; u += 128u) {
+                const unsigned int r = u >> 4, c = u & 15u, gm = m_cta + r;
+                sm_comb[r][c] = (gm < tokens) ? __ldg(comb + (size_t)gm * 16u + c) : 0.0f;
+            }
+            if (tid < M_TILE * 4u) {
+                const unsigned int r = tid >> 2, c = tid & 3u, gm = m_cta + r;
+                sm_post[r][c] = (gm < tokens) ? __ldg(post + (size_t)gm * 4u + c) : 0.0f;
+                sm_pre[r][c] = (gm < tokens) ? __ldg(pre_in + (size_t)gm * 4u + c) : 0.0f;
+            }
+        } else if (tid < M_TILE * 4u) {
+            const unsigned int r = tid >> 2, c = tid & 3u, gm = m_cta + r;
+            sm_pre[r][c] = (gm < tokens) ? __ldg(pre_in + (size_t)gm * 4u + c) : 0.0f;
+        }
+        __syncthreads();
+
+        const float pm0 = sm_pre[row_u][0], pm1 = sm_pre[row_u][1];
+        const float pm2 = sm_pre[row_u][2], pm3 = sm_pre[row_u][3];
+        const size_t h4_base_u = (size_t)gm_u * 4u * H;
+        const size_t x_base_u = (size_t)gm_u * H;
+        const size_t x_tmp_base_u = use_scratch ? scratch_x_base_u : x_base_u;
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        float dm0 = 0.0f, dm1 = 0.0f, dm2 = 0.0f, dm3 = 0.0f;
+        float dl0 = 0.0f, dl1 = 0.0f, dl2 = 0.0f, dl3 = 0.0f;
+        float sq_h4_acc = 0.0f;
+        float sq_x_acc = 0.0f;
+
+        for (unsigned int d_blk = 0u; d_blk < n_blks; ++d_blk) {
+            const uint4* w_blk = hc_fn_swz + (size_t)d_blk * 2304ull;
+            #pragma unroll
+            for (unsigned int u = 0u; u < 18u; ++u) {
+                dsv41_hc_cp_async16(smB_flat + u * 128u + tid, w_blk + u * 128u + tid);
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+            const unsigned int col = (d_blk << 6) + (c8 << 3);
+            if (gm_u < tokens) {
+                const uint4 v0 = dsv41_hc_ld_u4_ef(streams + h4_base_u + 0u * H + col);
+                const uint4 v1 = dsv41_hc_ld_u4_ef(streams + h4_base_u + 1u * H + col);
+                const uint4 v2 = dsv41_hc_ld_u4_ef(streams + h4_base_u + 2u * H + col);
+                const uint4 v3 = dsv41_hc_ld_u4_ef(streams + h4_base_u + 3u * H + col);
+                uint4 sv[4] = {v0, v1, v2, v3};
+                unsigned int out_cp[4];
+                if (xp4) {
+                    const unsigned int i8 = (d_blk << 3) + c8;
+                    const unsigned int p = i8 / part_n8;
+                    const unsigned int pi = i8 - p * part_n8;
+                    const uint4 x8 =
+                        dsv41_hc_ld_u4_ef(xp4 + ((size_t)p * part_rows + gm_u) * part_n8 + pi);
+                    const unsigned int x_arr[4] = {x8.x, x8.y, x8.z, x8.w};
+                    unsigned int out_st[4][4];
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float rv0[4], rv1[4], nv0[4], nv1[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const unsigned int raw =
+                                (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                            dsv41_unpack2(raw, rv0[j], rv1[j]);
+                        }
+                        float xd0, xd1;
+                        dsv41_unpack2(x_arr[q], xd0, xd1);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float m0 = sm_comb[row_u][j] * rv0[0] +
+                                             sm_comb[row_u][4 + j] * rv0[1] +
+                                             sm_comb[row_u][8 + j] * rv0[2] +
+                                             sm_comb[row_u][12 + j] * rv0[3];
+                            const float m1 = sm_comb[row_u][j] * rv1[0] +
+                                             sm_comb[row_u][4 + j] * rv1[1] +
+                                             sm_comb[row_u][8 + j] * rv1[2] +
+                                             sm_comb[row_u][12 + j] * rv1[3];
+                            const unsigned int pk = dsv41_pack2(
+                                sm_post[row_u][j] * xd0 + m0, sm_post[row_u][j] * xd1 + m1);
+                            out_st[j][q] = pk;
+                            dsv41_unpack2(pk, nv0[j], nv1[j]);
+                            sq_h4_acc += nv0[j] * nv0[j] + nv1[j] * nv1[j];
+                        }
+                        const unsigned int cp = dsv41_pack2(
+                            pm0 * nv0[0] + pm1 * nv0[1] + pm2 * nv0[2] + pm3 * nv0[3],
+                            pm0 * nv1[0] + pm1 * nv1[1] + pm2 * nv1[2] + pm3 * nv1[3]);
+                        out_cp[q] = cp;
+                        float cv0, cv1;
+                        dsv41_unpack2(cp, cv0, cv1);
+                        sq_x_acc += cv0 * cv0 + cv1 * cv1;
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint4 st_v =
+                            make_uint4(out_st[j][0], out_st[j][1], out_st[j][2], out_st[j][3]);
+                        dsv41_hc_st_u4_ef(streams + h4_base_u + (size_t)j * H + col, st_v);
+                        smA_u4[j][row_u][row_swz_u] = st_v;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) smA_u4[j][row_u][row_swz_u] = sv[j];
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float v0q[4], v1q[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const unsigned int raw =
+                                (q == 0) ? sv[j].x : (q == 1) ? sv[j].y : (q == 2) ? sv[j].z : sv[j].w;
+                            dsv41_unpack2(raw, v0q[j], v1q[j]);
+                            sq_h4_acc += v0q[j] * v0q[j] + v1q[j] * v1q[j];
+                        }
+                        const unsigned int cp = dsv41_pack2(
+                            pm0 * v0q[0] + pm1 * v0q[1] + pm2 * v0q[2] + pm3 * v0q[3],
+                            pm0 * v1q[0] + pm1 * v1q[1] + pm2 * v1q[2] + pm3 * v1q[3]);
+                        out_cp[q] = cp;
+                        float cv0, cv1;
+                        dsv41_unpack2(cp, cv0, cv1);
+                        sq_x_acc += cv0 * cv0 + cv1 * cv1;
+                    }
+                }
+                const uint4 cp4 = make_uint4(out_cp[0], out_cp[1], out_cp[2], out_cp[3]);
+                *reinterpret_cast<uint4*>(x_tmp_ptr + x_tmp_base_u + col) = cp4;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    smA_u4[j][row_u][row_swz_u] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+
+            if (role < 3u) {
+                #pragma unroll
+                for (unsigned int r = 0u; r < 4u; ++r) {
+                    #pragma unroll
+                    for (unsigned int ks2 = 0u; ks2 < 2u; ++ks2) {
+                        const unsigned int c4 = ks2 * 4u;
+                        unsigned int a0, a1, a2, a3, na0, na1, na2, na3, b0, b1, b2, b3;
+                        dsv41_hc_ldmatrix_x4(a0, a1, a2, a3, &smA_u4[r][a_row][(c4 + a_c1) ^ a_swz]);
+                        dsv41_hc_ldmatrix_x4(
+                            na0, na1, na2, na3, &smA_u4[r][a_row][(c4 + 2u + a_c1) ^ a_swz]);
+                        dsv41_hc_ldmatrix_x4(b0, b1, b2, b3, &smB_u4[r][0][b_row][(c4 + b_c3) ^ b_swz]);
+                        dsv41_hc_mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+                        dsv41_hc_mma_bf16(d0, d1, d2, d3, na0, na1, na2, na3, b2, b3);
+                        dsv41_hc_ldmatrix_x4(b0, b1, b2, b3, &smB_u4[r][1][b_row][(c4 + b_c3) ^ b_swz]);
+                        dsv41_hc_mma_bf16(dm0, dm1, dm2, dm3, a0, a1, a2, a3, b0, b1);
+                        dsv41_hc_mma_bf16(dm0, dm1, dm2, dm3, na0, na1, na2, na3, b2, b3);
+                        dsv41_hc_ldmatrix_x4(b0, b1, b2, b3, &smB_u4[r][2][b_row][(c4 + b_c3) ^ b_swz]);
+                        dsv41_hc_mma_bf16(dl0, dl1, dl2, dl3, a0, a1, a2, a3, b0, b1);
+                        dsv41_hc_mma_bf16(dl0, dl1, dl2, dl3, na0, na1, na2, na3, b2, b3);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (unsigned int off = 4u; off > 0u; off >>= 1) {
+            sq_h4_acc += __shfl_xor_sync(0xffffffffu, sq_h4_acc, off);
+            sq_x_acc += __shfl_xor_sync(0xffffffffu, sq_x_acc, off);
+        }
+        if (c8 == 0u) {
+            sm_rsqrt[row_u] = rsqrtf(sq_h4_acc / (float)(4u * H) + norm_eps);
+            sm_x_rsqrt[row_u] = rsqrtf(sq_x_acc / (float)H + norm_eps);
+        }
+        __syncthreads();
+
+        float* sm_mix = reinterpret_cast<float*>(&smA_u4[0][0][0]);
+        if (role < 3u) {
+            const unsigned int r0 = g, r1 = g + 8u, c0 = wn + t * 2u;
+            const float rs0 = sm_rsqrt[r0], rs1 = sm_rsqrt[r1];
+            sm_mix[r0 * 24u + c0] = ((d0 + dm0) + dl0) * rs0;
+            sm_mix[r0 * 24u + c0 + 1u] = ((d1 + dm1) + dl1) * rs0;
+            sm_mix[r1 * 24u + c0] = ((d2 + dm2) + dl2) * rs1;
+            sm_mix[r1 * 24u + c0 + 1u] = ((d3 + dm3) + dl3) * rs1;
+        }
+        __syncthreads();
+
+        // Fused Warp-16 Sinkhorn-20 across all 16 rows (8 half-warps x 2 passes).
+        {
+            const unsigned int hw_id = tid >> 4;
+            const unsigned int sl = tid & 15u;
+            const unsigned int base_lane = tid & 16u;
+            const unsigned int hmask = base_lane ? 0xffff0000u : 0x0000ffffu;
+            const float sc0 = hc_scale[0], sc1 = hc_scale[1], sc2 = hc_scale[2];
+            const unsigned int r = sl >> 2, c = sl & 3u, r_base = base_lane + (r << 2);
+            #pragma unroll
+            for (unsigned int p = 0u; p < 2u; ++p) {
+                const unsigned int rl = p * 8u + hw_id;
+                const unsigned int gm = m_cta + rl;
+                if (gm < tokens) {
+                    const float* mx = sm_mix + rl * 24u;
+                    if (sl < 4u) {
+                        pre_out[(size_t)gm * 4u + sl] =
+                            dsv41_sigmoid(mx[sl] * sc0 + hc_base[sl]) + hc_eps;
+                        post[(size_t)gm * 4u + sl] =
+                            2.0f * dsv41_sigmoid(mx[4u + sl] * sc1 + hc_base[4u + sl]);
+                    }
+                    float v = mx[8u + sl] * sc2 + hc_base[8u + sl];
+                    const float m0 = __shfl_sync(hmask, v, r_base + 0u);
+                    const float m1 = __shfl_sync(hmask, v, r_base + 1u);
+                    const float m2 = __shfl_sync(hmask, v, r_base + 2u);
+                    const float m3 = __shfl_sync(hmask, v, r_base + 3u);
+                    const float ev = expf(v - fmaxf(fmaxf(m0, m1), fmaxf(m2, m3)));
+                    const float e0 = __shfl_sync(hmask, ev, r_base + 0u);
+                    const float e1 = __shfl_sync(hmask, ev, r_base + 1u);
+                    const float e2 = __shfl_sync(hmask, ev, r_base + 2u);
+                    const float e3 = __shfl_sync(hmask, ev, r_base + 3u);
+                    v = ev / (((e0 + e1) + e2) + e3) + hc_eps;
+                    for (unsigned int round = 0u; round < sinkhorn_iters; ++round) {
+                        if (round > 0u) {
+                            const float r0 = __shfl_sync(hmask, v, r_base + 0u);
+                            const float r1 = __shfl_sync(hmask, v, r_base + 1u);
+                            const float r2 = __shfl_sync(hmask, v, r_base + 2u);
+                            const float r3 = __shfl_sync(hmask, v, r_base + 3u);
+                            v /= ((((r0 + r1) + r2) + r3) + hc_eps);
+                        }
+                        const float c0 = __shfl_sync(hmask, v, base_lane + 0u + c);
+                        const float c1 = __shfl_sync(hmask, v, base_lane + 4u + c);
+                        const float c2 = __shfl_sync(hmask, v, base_lane + 8u + c);
+                        const float c3 = __shfl_sync(hmask, v, base_lane + 12u + c);
+                        v /= ((((c0 + c1) + c2) + c3) + hc_eps);
+                    }
+                    comb[(size_t)gm * 16u + sl] = v;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Pass 2: RMSNorm + coalesced MXFP8 quant / optional BF16 normed & quantized.
+        const float inv_rms = sm_x_rsqrt[row_u];
+        unsigned char* sm_fp8 = reinterpret_cast<unsigned char*>(&smA_u4[0][0][0]);
+        unsigned char* sm_sc = sm_fp8 + 1024u;
+        const bool coal_raw_sf = (raw_sf != nullptr) && ((k_blocks & 15u) == 0u) && (k_blocks <= 448u);
+
+        for (unsigned int d_off = 0u; d_off < H; d_off += K_STEP) {
+            const unsigned int col = d_off + (c8 << 3);
+            float nv[8];
+            unsigned int np_arr[4];
+            float amax = 0.0f;
+            if (gm_u < tokens) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x_tmp_ptr + x_tmp_base_u + col);
+                const uint4 ww = __ldg(reinterpret_cast<const uint4*>(norm_weight + col));
+                const unsigned int xa[4] = {xv.x, xv.y, xv.z, xv.w};
+                const unsigned int wa[4] = {ww.x, ww.y, ww.z, ww.w};
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float xv0, xv1, wv0, wv1;
+                    dsv41_unpack2(xa[q], xv0, xv1);
+                    dsv41_unpack2(wa[q], wv0, wv1);
+                    const unsigned int pair = dsv41_pack2(xv0 * inv_rms * wv0, xv1 * inv_rms * wv1);
+                    np_arr[q] = pair;
+                    dsv41_unpack2(pair, nv[2 * q], nv[2 * q + 1]);
+                    amax = fmaxf(amax, fmaxf(fabsf(nv[2 * q]), fabsf(nv[2 * q + 1])));
+                }
+                if (normed) {
+                    dsv41_hc_st_u4_ef(
+                        normed + x_base_u + col,
+                        make_uint4(np_arr[0], np_arr[1], np_arr[2], np_arr[3]));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            if (gm_u < tokens) {
+                const unsigned char sf_byte = dsv41_fp8_scale_byte(amax);
+                const float inv_s = dsv41_fp8_inv_scale(sf_byte);
+                if (gemm_q) {
+                    const unsigned short p0 = dsv41_cvt_f32x2_e4m3x2(nv[0] * inv_s, nv[1] * inv_s);
+                    const unsigned short p1 = dsv41_cvt_f32x2_e4m3x2(nv[2] * inv_s, nv[3] * inv_s);
+                    const unsigned short p2 = dsv41_cvt_f32x2_e4m3x2(nv[4] * inv_s, nv[5] * inv_s);
+                    const unsigned short p3 = dsv41_cvt_f32x2_e4m3x2(nv[6] * inv_s, nv[7] * inv_s);
+                    *reinterpret_cast<uint2*>(sm_fp8 + row_u * 64u + (c8 << 3)) = make_uint2(
+                        (unsigned int)p0 | ((unsigned int)p1 << 16),
+                        (unsigned int)p2 | ((unsigned int)p3 << 16));
+                    if ((c8 & 3u) == 0u) {
+                        const unsigned int b = (d_off >> 5) + (c8 >> 2);
+                        if (gemm_sf) {
+                            gemm_sf[mx_sf_offset(gm_u, b, inner_pad)] = sf_byte;
+                            if (b + 1u == k_blocks) mx_sf_zero_pad(gemm_sf, gm_u, k_blocks, inner_pad);
+                        }
+                        if (coal_raw_sf) {
+                            sm_sc[row_u * k_blocks + b] = sf_byte;
+                        } else if (raw_sf) {
+                            raw_sf[(size_t)gm_u * k_blocks + b] = sf_byte;
+                        }
+                    }
+                }
+                if (quantized) {
+                    const float sc = __uint_as_float((unsigned int)sf_byte << 23);
+                    auto hw_fp8_bf16 = [&](float v) -> float {
+                        const __nv_fp8_storage_t c =
+                            __nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3);
+                        const __half_raw hr = __nv_cvt_fp8_to_halfraw(c, __NV_E4M3);
+                        return __half2float(__half(hr)) * sc;
+                    };
+                    dsv41_hc_st_u4_ef(
+                        quantized + x_base_u + col,
+                        make_uint4(
+                            dsv41_pack2(hw_fp8_bf16(nv[0]), hw_fp8_bf16(nv[1])),
+                            dsv41_pack2(hw_fp8_bf16(nv[2]), hw_fp8_bf16(nv[3])),
+                            dsv41_pack2(hw_fp8_bf16(nv[4]), hw_fp8_bf16(nv[5])),
+                            dsv41_pack2(hw_fp8_bf16(nv[6]), hw_fp8_bf16(nv[7]))));
+                }
+            }
+            __syncwarp();
+            if (gemm_q && (c8 & 1u) == 0u && gm_u < tokens) {
+                const unsigned int c16 = c8 >> 1;
+                const uint4 f4 = reinterpret_cast<const uint4*>(sm_fp8 + row_u * 64u)[c16];
+                dsv41_hc_st_u4_ef(reinterpret_cast<uint4*>(gemm_q + x_base_u + d_off) + c16, f4);
+            }
+            if (use_scratch && gm_u < tokens && c8 == 0u) {
+                void* xp = static_cast<void*>(x_tmp_ptr + x_tmp_base_u + d_off);
+                if ((reinterpret_cast<unsigned long long>(xp) & 127ull) == 0ull) {
+                    asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(xp) : "memory");
+                }
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+        if (coal_raw_sf) {
+            const unsigned int sc_u4 = k_blocks >> 4;
+            const uint4* sm_sc4 = reinterpret_cast<const uint4*>(sm_sc);
+            for (unsigned int u = tid; u < M_TILE * sc_u4; u += 128u) {
+                const unsigned int r = u / sc_u4;
+                const unsigned int c16 = u - r * sc_u4;
+                const unsigned int gm = m_cta + r;
+                if (gm < tokens) {
+                    dsv41_hc_st_u4_ef(
+                        reinterpret_cast<uint4*>(raw_sf + (size_t)gm * k_blocks) + c16, sm_sc4[u]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}

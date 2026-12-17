@@ -39,6 +39,7 @@ pub mod head_bound;
 pub mod index;
 pub mod index_prefill;
 pub mod index_recipe;
+mod l2pf;
 pub mod l3;
 pub mod l3_wide;
 pub mod layer;

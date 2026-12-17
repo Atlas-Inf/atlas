@@ -161,6 +161,8 @@ pub fn load_layers(
             tensor_cores: gemm.is_some(),
             gemm,
             shared: shared.clone(),
+            attn_l2pf: [(DevicePtr::NULL, 0); 4],
+            ffn_l2pf: [(DevicePtr::NULL, 0); 4],
             next_l2pf: [(DevicePtr::NULL, 0); 4],
         };
         let lookup = match config
@@ -220,12 +222,40 @@ pub fn load_layers(
             state_pool: std::sync::Mutex::new(Vec::new()),
         });
     }
+    let part = held.first;
+    let wqb_bytes = (shape.heads / PARTS) * super::super::ops::HEAD_DIM * shape.q_rank;
+    let woa_bytes = (shape.o_groups / PARTS)
+        * shape.o_rank
+        * (shape.heads / shape.o_groups * super::super::ops::HEAD_DIM);
+    let wob_bytes = shape.hidden * (shape.o_groups / PARTS) * shape.o_rank;
+    let gate_bytes = shape.experts * shape.hidden * 2;
+    let sh_bytes = (shape.inter / PARTS) * shape.hidden;
+    for l in &mut built {
+        if let Some(l1) = l.block.weights.l1.as_ref() {
+            let opt = |s: Option<super::super::weights::Slice>, n| {
+                s.map_or((DevicePtr::NULL, 0), |w| (w.data, n))
+            };
+            l.block.attn_l2pf = [
+                opt(l1.wq_b[part], wqb_bytes),
+                opt(l1.wo_a[part], woa_bytes),
+                opt(l1.wo_b_columns[part], wob_bytes),
+                (DevicePtr::NULL, 0),
+            ];
+            let gate = l1.gate_l2.unwrap_or(l.block.weights.moe.gate);
+            let [s1, s3, s2] = l1.shared[part].map_or([(DevicePtr::NULL, 0); 3], |sh| {
+                [
+                    (sh[0].data, sh_bytes),
+                    (sh[1].data, sh_bytes),
+                    (sh[2].data, sh_bytes),
+                ]
+            });
+            l.block.ffn_l2pf = [(gate, gate_bytes), s1, s3, s2];
+        }
+    }
     for i in 0..built.len().saturating_sub(1) {
         let next = built[i + 1].block.weights.l1.as_ref().map(|l1| {
-            let part = held.first;
             let wqa_bytes = l1.wq_a_rows * shape.hidden;
             let wkv_bytes = l1.wkv_rows * shape.hidden;
-            let wqb_bytes = (shape.heads / PARTS) * super::super::ops::HEAD_DIM * shape.q_rank;
             let wqb = l1.wq_b[part].map_or((DevicePtr::NULL, 0), |w| (w.data, wqb_bytes));
             [
                 (l1.wq_a.data, wqa_bytes),

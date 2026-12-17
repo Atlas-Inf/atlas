@@ -357,7 +357,12 @@ fn split(gpu: &dyn GpuBackend, s: &Shape, site: &HcSite) -> Result<DevicePtr> {
         .collect();
     let shares = hc::split_fn(&words)
         .context("a Hyper-Connection weight is not the sum of three BF16 values")?;
-    let shares: Vec<u8> = shares.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let packed = if s.hc.copies == 4 && s.hidden.is_multiple_of(64) {
+        hc::pack_split_swz(&shares, s.hc.copies, s.hidden)
+    } else {
+        shares
+    };
+    let shares: Vec<u8> = packed.iter().flat_map(|b| b.to_le_bytes()).collect();
     let on_device = gpu.alloc(shares.len())?;
     gpu.copy_h2d(&shares, on_device)?;
     Ok(on_device)

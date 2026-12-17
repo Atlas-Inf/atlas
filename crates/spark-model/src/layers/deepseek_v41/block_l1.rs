@@ -90,16 +90,7 @@ impl Block {
                     stream,
                 )?;
             }
-            parts::gather(
-                gpu,
-                comm,
-                self.shared.held,
-                sc.l3.qk_parts,
-                sc.gather_recv,
-                part_bytes,
-                part_bytes,
-                stream,
-            )?;
+            self.gather_qk_l1(gpu, comm, rows, part_bytes, stream)?;
             l3::unpack_qk_parts(
                 gpu,
                 k,

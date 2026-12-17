@@ -65,6 +65,10 @@ pub struct Block {
     /// block attends a row at a time in the reference's order.
     pub tensor_cores: bool,
     pub shared: Shared,
+    /// This layer's `(wq_b, wo_a, wo_b)` ranges for L2PF during `qk_gather`.
+    pub(super) attn_l2pf: [(DevicePtr, usize); 4],
+    /// This layer's `(gate, shared_w1, shared_w3, shared_w2)` ranges for L2PF during attn AR.
+    pub(super) ffn_l2pf: [(DevicePtr, usize); 4],
     /// Next layer's L1 `(wq_a, wkv, wq_b)` weight ranges for side-stream L2PF.
     pub(super) next_l2pf: [(DevicePtr, usize); 4],
 }

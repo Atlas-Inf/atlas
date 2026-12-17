@@ -129,6 +129,8 @@ pub(crate) fn block(
         gemm: None,
         tensor_cores: false,
         shared,
+        attn_l2pf: [(DevicePtr::NULL, 0); 4],
+        ffn_l2pf: [(DevicePtr::NULL, 0); 4],
         next_l2pf: [(DevicePtr::NULL, 0); 4],
     };
     Ok((block, store))

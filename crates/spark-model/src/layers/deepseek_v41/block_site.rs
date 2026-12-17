@@ -161,6 +161,35 @@ impl Block {
             partials: sc.hc_partials,
         };
         profile::stage(gpu, stream, "site", || match split {
+            Some(split) if s.hc.copies == 4 && s.hc.hidden.is_multiple_of(64) => {
+                let hc_sums_bytes = sc.rows * 3 * hc::mix_rows(s.hc.copies) * 4;
+                let tile_bytes = 16 * s.hc.hidden * 2;
+                let (x_scratch, x_scratch_bytes) = if hc_sums_bytes >= tile_bytes {
+                    (sc.hc_sums, hc_sums_bytes)
+                } else {
+                    (sc.x, sc.rows * s.hc.hidden * 2)
+                };
+                hc::site_rows_fused(
+                    gpu,
+                    &k.hc,
+                    &s.hc,
+                    weights,
+                    split,
+                    before,
+                    streams,
+                    pre_in,
+                    pre_out,
+                    post,
+                    comb,
+                    norm_weight,
+                    out,
+                    x_scratch,
+                    x_scratch_bytes,
+                    site_mx,
+                    rows,
+                    stream,
+                )
+            }
             Some(split) => hc::site_rows(
                 gpu,
                 &k.hc,
