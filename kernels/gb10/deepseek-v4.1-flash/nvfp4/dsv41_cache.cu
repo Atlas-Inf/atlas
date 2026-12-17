@@ -233,3 +233,25 @@ extern "C" __global__ void dsv41_window_commit_tree(
     const unsigned int row = path_rows[d];
     ring[((position + d) % DSV41_RING) * DSV41_KEY_QUADS + q] = kept[row * DSV41_KEY_QUADS + q];
 }
+
+// Batched tree window commit across all `n_layers` layers in one 40-CTA wave.
+// `ptrs[l]` = ring[l], `ptrs[n_layers + l]` = kept[l]. Grid (n_layers), Block 256.
+extern "C" __global__ void dsv41_window_commit_tree_batch(
+    const unsigned long long* __restrict__ ptrs,
+    const unsigned int* __restrict__ path_rows,
+    unsigned int position,
+    unsigned int path_len,
+    unsigned int n_layers) {
+    atlas_pdl_enter();
+    const unsigned int l = blockIdx.x;
+    if (l >= n_layers) return;
+    uint4* __restrict__ ring = reinterpret_cast<uint4*>(ptrs[l]);
+    const uint4* __restrict__ kept = reinterpret_cast<const uint4*>(ptrs[n_layers + l]);
+    const unsigned int total = path_len * DSV41_KEY_QUADS;
+    for (unsigned int i = threadIdx.x; i < total; i += blockDim.x) {
+        const unsigned int d = i / DSV41_KEY_QUADS, q = i % DSV41_KEY_QUADS;
+        const unsigned int row = path_rows[d];
+        ring[((position + d) % DSV41_RING) * DSV41_KEY_QUADS + q] =
+            kept[row * DSV41_KEY_QUADS + q];
+    }
+}

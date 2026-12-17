@@ -58,6 +58,11 @@ impl Draft {
             stream,
         )?;
         gpu.copy_h2d_async(&token.to_le_bytes(), self.buffers.step_token, stream)?;
+        self.stages[0]
+            .shared
+            .scratch
+            .beside
+            .join_bg_if_dirty(gpu, stream)?;
         self.graphs
             .run_with((seq.seq_id, rows), gpu, comm, stream, |c| {
                 self.pass_body_dev(gpu, c, &seq.windows, rows, stream)
@@ -100,6 +105,11 @@ impl Draft {
                 stream,
             )?;
         }
+        self.stages[0]
+            .shared
+            .scratch
+            .beside
+            .join_bg_if_dirty(gpu, stream)?;
         hc::collapse(
             gpu,
             k.hc.collapse,

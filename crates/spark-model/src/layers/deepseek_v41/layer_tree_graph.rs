@@ -8,8 +8,11 @@ use anyhow::{Context, Result};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
+use super::super::block::Candidates;
 use super::super::cache_recipe::WINDOW;
-use super::super::ops::{self, HEAD_DIM, MAX_KEYS, Turn};
+use super::super::index::{self, INDEX_DIM};
+use super::super::moe;
+use super::super::ops::{self, Fp4Scale, HEAD_DIM, MAX_KEYS, Turn};
 use super::super::state::SeqState;
 use super::Layer;
 use super::tree::{
@@ -19,17 +22,23 @@ use super::tree::{
 use crate::layer::{ForwardContext, LayerState};
 use crate::speculative::draft_tree::MAX_ROWS as TREE_MAX_ROWS;
 
-/// Graph-invariant pointers & key bucket for one tree-verify piecewise run.
+/// Graph-invariant pointers & buckets for one tree-verify piecewise run.
 #[derive(Clone, Copy)]
 pub(crate) struct TreeGraphRun {
     pub(crate) compressed: DevicePtr,
+    pub(crate) index_keys: DevicePtr,
     pub(crate) table: DevicePtr,
+    pub(crate) flags: DevicePtr,
     pub(crate) keys_bucket: usize,
+    pub(crate) stride_bucket: usize,
 }
 
 impl Layer {
     /// Whether this layer can join a CUDA-graphed tree-verify run for `plan`.
     pub(crate) fn is_tree_graph_capturable(&self, plan: &Dsv41TreePlan) -> bool {
+        let Some(l1) = self.block.l1_for(plan.rows) else {
+            return false;
+        };
         if self.first
             || self.last
             || self.ahead.is_some()
@@ -37,25 +46,32 @@ impl Layer {
             || self.block.weights.compressor.is_some()
             || self.block.ratio == 0
             || self.block.gemm.is_none()
-            || self.block.l1_for(plan.rows).is_none()
             || !self.block.can_moe_l3(plan.rows)
         {
             return false;
         }
-        let s = &self.block.shared.shape;
+        let (s, sc) = (&self.block.shared.shape, &self.block.shared.scratch);
         let total_visible = if self.block.ratio == 1 {
             plan.r1_prefix + plan.rows
         } else {
             plan.r2_prefix + plan.r2_groups.len()
         };
-        // Passthrough indexer layers (`total_visible <= index_topk`) stay in the graph;
-        // past `index_topk`, indexer layers run eager while non-indexer layers stay graphed.
-        self.block.weights.indexer.is_none() || total_visible <= s.index_topk
+        if self.block.weights.indexer.is_some() && total_visible > s.index_topk {
+            self.block.candidates != Candidates::Source
+                && l1.index_wq_b.is_some()
+                && total_visible <= sc.max_groups
+        } else {
+            true
+        }
     }
 
     /// Resolve graph-invariant run parameters from the upstream compressor/indexer handoff.
-    pub(crate) fn tree_graph_run_params(&self, plan: &Dsv41TreePlan) -> Option<TreeGraphRun> {
-        let s = &self.block.shared.shape;
+    pub(crate) fn tree_graph_run_params(
+        &self,
+        plan: &Dsv41TreePlan,
+        has_reader_indexer: bool,
+    ) -> Option<TreeGraphRun> {
+        let (s, sc) = (&self.block.shared.shape, &self.block.shared.scratch);
         let total_visible = if self.block.ratio == 1 {
             plan.r1_prefix + plan.rows
         } else {
@@ -66,6 +82,7 @@ impl Layer {
             return None;
         }
         let compressed = handoff.rows[plan.rows - 1].compressed;
+        let index_keys = handoff.rows[plan.rows - 1].index_keys;
         if compressed.is_null() {
             return None;
         }
@@ -78,12 +95,33 @@ impl Layer {
             }
             t
         };
+        let use_flags =
+            s.candidate_block_size > 0 && handoff.flag_base == 0 && !handoff.flags_ptr().is_null();
+        let flags = if use_flags {
+            handoff.flags_ptr()
+        } else {
+            DevicePtr::NULL
+        };
         let keys = (WINDOW + total_visible.min(s.index_topk)).min(MAX_KEYS);
         let keys_bucket = if keys <= 256 { 256 } else { MAX_KEYS };
+        let stride_bucket = if has_reader_indexer && total_visible > s.index_topk {
+            if index_keys.is_null() {
+                return None;
+            }
+            total_visible
+                .next_power_of_two()
+                .max(1024)
+                .min(sc.max_groups)
+        } else {
+            0
+        };
         Some(TreeGraphRun {
             compressed,
+            index_keys,
             table,
+            flags,
             keys_bucket,
+            stride_bucket,
         })
     }
 
@@ -188,16 +226,6 @@ impl Layer {
             0,
             stream,
         )?;
-        KernelLaunch::new(gpu, k.cache.window_unroll_tree)
-            .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(state.window)
-            .arg_ptr(sc.chunk_keys)
-            .arg_ptr(state.kept_window)
-            .arg_ptr(sc.step_positions)
-            .arg_u32(rows as u32)
-            .launch(stream)?;
-
         let is_r1 = u32::from(self.block.ratio == 1);
         let (tg_slots_off, tg_mask_off) = if self.block.ratio == 1 {
             (OFF_R1_SLOTS, OFF_R1_MASK)
@@ -209,22 +237,146 @@ impl Layer {
         } else {
             DevicePtr::NULL
         };
-        KernelLaunch::new(gpu, k.index.attn_index_tree)
-            .grid([div_ceil((rows * run.keys_bucket) as u32, 256), 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(run.table)
-            .arg_ptr(sc.idx)
-            .arg_ptr(meta_dev.offset(OFF_DEPTHS))
-            .arg_ptr(meta_dev.offset(OFF_PATH_TABLE))
-            .arg_ptr(tg_slots_ptr)
-            .arg_ptr(meta_dev.offset(tg_mask_off))
-            .arg_ptr(meta_dev.offset(OFF_SCALARS))
-            .arg_u32(run.keys_bucket as u32)
-            .arg_u32(s.index_topk as u32)
-            .arg_u32(rows as u32)
-            .arg_u32(is_r1)
-            .arg_u32(TREE_MAX_ROWS as u32)
-            .launch(stream)?;
+        let launch_unroll = |st: u64| -> Result<()> {
+            KernelLaunch::new(gpu, k.cache.window_unroll_tree)
+                .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(state.window)
+                .arg_ptr(sc.chunk_keys)
+                .arg_ptr(state.kept_window)
+                .arg_ptr(sc.step_positions)
+                .arg_u32(rows as u32)
+                .launch(st)
+        };
+        let launch_idx = |st: u64| -> Result<()> {
+            KernelLaunch::new(gpu, k.index.attn_index_tree)
+                .grid([div_ceil((rows * run.keys_bucket) as u32, 256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(run.table)
+                .arg_ptr(sc.idx)
+                .arg_ptr(meta_dev.offset(OFF_DEPTHS))
+                .arg_ptr(meta_dev.offset(OFF_PATH_TABLE))
+                .arg_ptr(tg_slots_ptr)
+                .arg_ptr(meta_dev.offset(tg_mask_off))
+                .arg_ptr(meta_dev.offset(OFF_SCALARS))
+                .arg_u32(run.keys_bucket as u32)
+                .arg_u32(s.index_topk as u32)
+                .arg_u32(rows as u32)
+                .arg_u32(is_r1)
+                .arg_u32(TREE_MAX_ROWS as u32)
+                .launch(st)
+        };
+        if let Some(iw) = &w.indexer
+            && run.stride_bucket > 0
+        {
+            launch_unroll(stream)?;
+            self.block
+                .project_index_wq_b_l1(gpu, l1, 0, rows, comm, true, stream)?;
+            ops::rotate(
+                gpu,
+                k.cache.rotate,
+                sc.index_q,
+                sc.step_positions,
+                self.block.freqs,
+                rows,
+                s.index_heads,
+                INDEX_DIM,
+                s.rope,
+                false,
+                stream,
+            )?;
+            ops::fp4_quant_dequant(
+                gpu,
+                k.cache.fp4_quant_dequant,
+                sc.index_q,
+                rows * s.index_heads * INDEX_DIM,
+                Fp4Scale::PowerOfTwoPer32,
+                stream,
+            )?;
+            self.block.project_f32(
+                gpu,
+                sc.normed,
+                iw.head_weights,
+                sc.index_weights_f32,
+                rows,
+                s.index_heads,
+                s.hidden,
+                stream,
+            )?;
+            moe::round_bf16(
+                gpu,
+                k.moe.round_bf16,
+                sc.index_weights_f32,
+                sc.index_weights,
+                rows * s.index_heads,
+                stream,
+            )?;
+            let scalars = meta_dev.offset(OFF_SCALARS);
+            KernelLaunch::new(gpu, k.index.score_tc_tree_dev)
+                .grid([
+                    div_ceil(run.stride_bucket as u32, 128),
+                    div_ceil(rows as u32, 4),
+                    1,
+                ])
+                .block([256, 1, 1])
+                .arg_ptr(sc.index_q)
+                .arg_ptr(run.index_keys)
+                .arg_ptr(sc.index_weights)
+                .arg_ptr(sc.scores_f32)
+                .arg_u32(s.index_heads as u32)
+                .arg_u32(run.stride_bucket as u32)
+                .arg_f32(index::head_weight_scale(s.index_heads))
+                .arg_ptr(scalars)
+                .arg_u32(is_r1)
+                .arg_u32(rows as u32)
+                .launch(stream)?;
+            KernelLaunch::new(gpu, k.index.score_tree_mask_dev)
+                .grid([1, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(sc.scores_f32)
+                .arg_ptr(meta_dev.offset(tg_mask_off))
+                .arg_ptr(scalars)
+                .arg_u32(run.stride_bucket as u32)
+                .arg_u32(rows as u32)
+                .arg_u32(is_r1)
+                .launch(stream)?;
+            let use_flags = self.block.candidates == Candidates::Reader
+                && s.candidate_block_size > 0
+                && !run.flags.is_null();
+            let flag_cols = if use_flags {
+                sc.max_groups.div_ceil(s.candidate_block_size) as u32
+            } else {
+                0
+            };
+            KernelLaunch::new(gpu, k.index.choose_tree_dev)
+                .grid([1, rows as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(sc.scores_f32)
+                .arg_ptr(run.table)
+                .arg_u32(run.stride_bucket as u32)
+                .arg_u32(s.index_topk as u32)
+                .arg_ptr(scalars)
+                .arg_u32(is_r1)
+                .arg_u32(rows as u32)
+                .arg_ptr(if use_flags {
+                    run.flags
+                } else {
+                    DevicePtr::NULL
+                })
+                .arg_u32(flag_cols)
+                .arg_u32(if use_flags {
+                    s.candidate_block_size as u32
+                } else {
+                    0
+                })
+                .launch(stream)?;
+            sc.beside.send_idx(gpu, stream, launch_idx)?;
+        } else {
+            sc.beside.send_idx(gpu, stream, |bs| {
+                launch_unroll(bs)?;
+                launch_idx(bs)
+            })?;
+        }
 
         self.block.attend_keys(
             gpu,

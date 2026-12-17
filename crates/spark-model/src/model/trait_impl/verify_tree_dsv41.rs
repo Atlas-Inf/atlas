@@ -220,7 +220,9 @@ impl TransformerModel {
             win_hash ^= wp;
             win_hash = win_hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let Some(run) = first.tree_graph_run_params(plan) else {
+        let has_reader_indexer =
+            (layer_idx..end).any(|li| get_layer(li).is_some_and(|l| l.has_indexer()));
+        let Some(run) = first.tree_graph_run_params(plan, has_reader_indexer) else {
             return Ok(None);
         };
         let mut means_ptrs = Vec::with_capacity(end - layer_idx);
@@ -235,12 +237,18 @@ impl TransformerModel {
             means_ptrs.push(mp);
         }
         self.sync_dsv41_freed_gen();
+        if run.stride_bucket > 0 {
+            win_hash ^= run.index_keys.0;
+            win_hash = win_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            win_hash ^= run.flags.0;
+            win_hash = win_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
         let rows = plan.rows;
         let key: Dsv41PieceKey = (
             win_hash,
             (1usize << 16) | (layer_idx << 8) | end,
             rows,
-            run.keys_bucket,
+            (run.keys_bucket << 24) | run.stride_bucket,
             run.compressed.0,
             run.table.0,
         );
@@ -294,6 +302,14 @@ impl TransformerModel {
             .and_then(|a| a.downcast_ref::<Dsv41Layer>())
             .context("dsv41 tree commit: layer 0 is not DeepSeek-V4.1")?;
         let path_dev = l0.stage_tree_commit_path(self.gpu.as_ref(), path, stream)?;
+        l0.commit_tree_windows_batch(
+            self.gpu.as_ref(),
+            &seq.layer_states,
+            path_dev,
+            p.plan.position,
+            path.len(),
+            stream,
+        )?;
         for (i, layer) in self.layers.iter().enumerate() {
             let dl = layer
                 .as_any()
@@ -303,6 +319,7 @@ impl TransformerModel {
                 &p.plan,
                 path,
                 path_dev,
+                false,
                 seq.layer_states[i].as_mut(),
                 self.gpu.as_ref(),
                 stream,

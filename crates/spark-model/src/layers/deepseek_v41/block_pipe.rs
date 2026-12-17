@@ -35,6 +35,18 @@ fn pipe_slices(each: usize) -> usize {
     }
 }
 
+/// Rows per leading slice (multiple of 128). Rounds UP when all remaining rows
+/// still leave at least `GEMM_ROWS` in the final slice — preventing Marconi's
+/// `8184`-row chunk from dumping `1912` rows (`> 8 MiB` oneshot!) into slice 7.
+fn pipe_slice_rows(each: usize, slices: usize) -> usize {
+    let up = each.div_ceil(slices).div_ceil(128) * 128;
+    if (slices - 1) * up + GEMM_ROWS <= each {
+        up
+    } else {
+        (each / slices) & !127
+    }
+}
+
 impl Block {
     /// Whether this encoder block can pipeline `wo_a -> wo_b -> site(ffn) -> route`
     /// in slices overlapped with async MoE input AllGather on `sc.beside`.
@@ -56,7 +68,7 @@ impl Block {
             return false;
         }
         let slices = pipe_slices(o.each);
-        let q0 = (o.each / slices) & !127;
+        let q0 = pipe_slice_rows(o.each, slices);
         let q_last = o.each.saturating_sub((slices - 1) * q0);
         if q0 < GEMM_ROWS || q_last < GEMM_ROWS || !q_last.is_multiple_of(2) {
             return false;
@@ -95,7 +107,7 @@ impl Block {
         let (in_codes, in_scales) = big.input();
         let kept = own.count;
         let slices = pipe_slices(own.each);
-        let q0 = (own.each / slices) & !127;
+        let q0 = pipe_slice_rows(own.each, slices);
         let group_in = CQ_GROUP_HEADS * HEAD_DIM;
         let code_stride = kept * group_in;
         let sf_stride = mx_lt_scale_bytes(kept, group_in);
@@ -120,51 +132,50 @@ impl Block {
             let sf_off = mx_lt_scale_bytes(q_local, group_in);
 
             let began = profile::begin(gpu, stream)?;
-            let act =
-                if can_wo_a_grouped && q_local.is_multiple_of(128) && q_rows.is_multiple_of(128) {
-                    let cq = k.cqsp64.expect("checked cqsp64");
-                    let (act_q, act_sf) = sc.gemm.act_ptrs();
-                    cq.wo_a_grouped(
-                        gpu,
-                        codes_base,
-                        sfs_base,
-                        w.attn.wo_a.w.data,
-                        w.attn.wo_a.w.scales,
-                        act_q,
-                        act_sf,
-                        q_local,
+            let act = if can_wo_a_grouped && q_local.is_multiple_of(128) {
+                let cq = k.cqsp64.expect("checked cqsp64");
+                let (act_q, act_sf) = sc.gemm.act_ptrs();
+                cq.wo_a_grouped(
+                    gpu,
+                    codes_base,
+                    sfs_base,
+                    w.attn.wo_a.w.data,
+                    w.attn.wo_a.w.scales,
+                    act_q,
+                    act_sf,
+                    q_local,
+                    q_rows,
+                    code_stride,
+                    sf_stride,
+                    stream,
+                )?;
+                MxAct {
+                    q: act_q,
+                    sf: act_sf,
+                }
+            } else {
+                for group in 0..CQ_GROUPS {
+                    let block = g.wo_a[group].as_ref().context("pipe wo_a group")?;
+                    let act = MxAct {
+                        q: codes_base.offset(group * code_stride + q_local * group_in),
+                        sf: sfs_base.offset(group * sf_stride + sf_off),
+                    };
+                    block.gemm(
+                        act,
+                        sc.o_low.offset(group * q_rows * s.o_rank * 2),
                         q_rows,
-                        code_stride,
-                        sf_stride,
                         stream,
                     )?;
-                    MxAct {
-                        q: act_q,
-                        sf: act_sf,
-                    }
-                } else {
-                    for group in 0..CQ_GROUPS {
-                        let block = g.wo_a[group].as_ref().context("pipe wo_a group")?;
-                        let act = MxAct {
-                            q: codes_base.offset(group * code_stride + q_local * group_in),
-                            sf: sfs_base.offset(group * sf_stride + sf_off),
-                        };
-                        block.gemm(
-                            act,
-                            sc.o_low.offset(group * q_rows * s.o_rank * 2),
-                            q_rows,
-                            stream,
-                        )?;
-                    }
-                    let low_in = Input {
-                        x: sc.o_low,
-                        stride: s.o_rank,
-                        piece: s.o_rank,
-                        piece_stride: q_rows * s.o_rank,
-                    };
-                    sc.gemm
-                        .quantize(gpu, low_in, q_rows, CQ_GROUPS * s.o_rank, stream)?
+                }
+                let low_in = Input {
+                    x: sc.o_low,
+                    stride: s.o_rank,
+                    piece: s.o_rank,
+                    piece_stride: q_rows * s.o_rank,
                 };
+                sc.gemm
+                    .quantize(gpu, low_in, q_rows, CQ_GROUPS * s.o_rank, stream)?
+            };
             let ffn_before = if use_wo_b_whole {
                 let wb = g.wo_b_whole.as_ref().expect("checked wo_b_whole");
                 wb.gemm(act, sc.attn_out, q_rows, stream)?;

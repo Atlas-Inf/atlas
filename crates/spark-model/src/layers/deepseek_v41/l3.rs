@@ -74,6 +74,7 @@ pub struct L3Kernels {
     pub moe_union: KernelHandle,
     pub moe_pick_union: KernelHandle,
     pub moe_up_mx: KernelHandle,
+    pub moe_shared_up_ks3: KernelHandle,
     pub moe_down_mx: KernelHandle,
     pub moe_down_w9_mx: KernelHandle,
     pub moe_union_wide: KernelHandle,
@@ -116,6 +117,7 @@ impl L3Kernels {
             moe_union: k("dsv41_moe_union")?,
             moe_pick_union: k("dsv41_moe_pick_union")?,
             moe_up_mx: k("dsv41_moe_up_mx")?,
+            moe_shared_up_ks3: k("dsv41_moe_shared_up_ks3")?,
             moe_down_mx: k("dsv41_moe_down_mx")?,
             moe_down_w9_mx: k("dsv41_moe_down_w9_mx")?,
             moe_union_wide: k("dsv41_moe_union_wide")?,
@@ -338,10 +340,8 @@ pub fn fp8_gemv_mx(
         (1..=L3_DECODE_MAX_M).contains(&m) && n.is_multiple_of(8) && cols.is_multiple_of(64),
         "dsv41_fp8_gemv_mx: m={m} n={n} k={cols}"
     );
-    let (kern, grid_x, block_x) = if n >= 2048 && cols >= 2048 {
+    let (kern, grid_x, block_x) = if n >= 1024 && cols >= 2048 {
         (k.fp8_gemv_mx, (n / 8) as u32, 256u32)
-    } else if n >= 2048 {
-        (k.fp8_gemv_mx_w4, (n / 8) as u32, 128u32)
     } else if cols < 1536 && n.is_multiple_of(16) {
         (k.fp8_gemv_mx_w4_n16, (n / 16) as u32, 128u32)
     } else {

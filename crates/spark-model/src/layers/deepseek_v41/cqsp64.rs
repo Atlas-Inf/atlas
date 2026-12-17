@@ -254,7 +254,7 @@ impl Cqsp64Kernels {
         stream: u64,
     ) -> Result<()> {
         KernelLaunch::new(gpu, self.wo_a_grouped)
-            .grid([2, div_ceil(q_rows as u32, 64), CQ_GROUPS as u32])
+            .grid([2, div_ceil(q_rows as u32, 128) * 2, CQ_GROUPS as u32])
             .block([256, 1, 1])
             .shared_mem(CQ_WOA_SMEM_BYTES)
             .arg_ptr(a_codes_base)

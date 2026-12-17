@@ -177,8 +177,8 @@ pub fn moe_decode_mx(
     moe_decode_mx_ready(gpu, k, sc, slab, shared_l1, out, m, s, out_f32, stream)
 }
 
-/// Launch ONLY the shared expert `w1/w3 + SwiGLU -> shared_q/shared_sf` (18 CTAs,
-/// router-independent) so it can overlap with router `scores` + `moe_pick_union`.
+/// Launch ONLY the shared expert `w1/w3 + SwiGLU -> shared_q/shared_sf` using
+/// K-split=3 (`18 * 3 = 54` CTAs across all 48 SMs), overlapped with split route.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_shared_up_mx(
     gpu: &dyn GpuBackend,
@@ -190,31 +190,32 @@ pub fn moe_shared_up_mx(
     stream: u64,
 ) -> Result<()> {
     let inter_part = s.inter / PARTS;
-    let null = DevicePtr::NULL;
-    KernelLaunch::new(gpu, k.moe_up_mx)
-        .grid([(inter_part / 32) as u32, 1, 1])
+    let blks = inter_part / 32;
+    ensure!(
+        (1..=L3_DECODE_MAX_M).contains(&m)
+            && inter_part.is_multiple_of(32)
+            && s.hidden.is_multiple_of(64)
+            && blks <= 64,
+        "dsv41_moe_shared_up_ks3: m={m} inter_part={inter_part} hidden={}",
+        s.hidden
+    );
+    KernelLaunch::new(gpu, k.moe_shared_up_ks3)
+        .grid([blks as u32, 3, 1])
         .block([128, 1, 1])
         .arg_ptr(sc.act_q)
         .arg_ptr(sc.act_sf)
-        .arg_ptr(null)
-        .arg_ptr(null)
         .arg_ptr(shared_l1[0].data)
         .arg_ptr(shared_l1[0].scales)
         .arg_ptr(shared_l1[1].data)
         .arg_ptr(shared_l1[1].scales)
-        .arg_ptr(sc.inner_q)
-        .arg_ptr(sc.inner_sf)
+        .arg_ptr(sc.ks_partials)
+        .arg_ptr(sc.ks_counters)
         .arg_ptr(sc.shared_q)
         .arg_ptr(sc.shared_sf)
         .arg_u32(m as u32)
         .arg_u32(inter_part as u32)
         .arg_u32(s.hidden as u32)
-        .arg_u64(0)
-        .arg_u32(0)
-        .arg_u32(0)
         .arg_f32(s.swiglu_limit)
-        .arg_ptr(null)
-        .arg_u32(0)
         .launch(stream)
 }
 

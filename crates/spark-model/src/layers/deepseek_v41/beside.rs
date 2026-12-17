@@ -19,15 +19,17 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::GpuBackend;
 
 /// The sends one batch may have in flight or unread at a time.
-pub const SENDS: usize = 8;
+pub const SENDS: usize = 9;
 
 pub struct Beside {
     /// High-priority stream for latency-critical collectives (`all_reduce_bf16`).
     stream: u64,
-    /// Normal-priority background stream for side-stream L2 prefetch (`dsv41_l2pf`).
+    /// High-priority background stream for paced stop-on-arrival L2 prefetch (`dsv41_l2pf`).
     bg_stream: u64,
     /// True whenever `send_bg_async` has queued unjoined work on `bg_stream`.
     bg_dirty: AtomicBool,
+    /// True whenever `send_idx` has queued unjoined window/index work on `stream`.
+    idx_dirty: AtomicBool,
     /// Recorded on the batch's stream when a send's bytes are ready.
     ready: [u64; SENDS],
     /// Recorded on the auxiliary stream when a send's work is done.
@@ -53,8 +55,9 @@ impl Beside {
             // and behind a long launch's waiting blocks they start as it
             // ends.
             stream: gpu.create_stream_ahead()?,
-            bg_stream: gpu.create_stream()?,
+            bg_stream: gpu.create_stream_ahead()?,
             bg_dirty: AtomicBool::new(false),
+            idx_dirty: AtomicBool::new(false),
             ready: events()?,
             done: events()?,
             made: gpu.create_event()?,
@@ -77,6 +80,32 @@ impl Beside {
         gpu.stream_wait_event(self.bg_stream, self.ready[at])?;
         work(self.bg_stream)?;
         self.bg_dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Fork window-unroll + attention-index work onto `self.stream` (slot `SENDS - 2`)
+    /// so it overlaps with `wq_b` on `stream`; joined right before `sparse_attn_mx`
+    /// via [`Self::join_idx_if_dirty`].
+    pub fn send_idx(
+        &self,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+        work: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<()> {
+        let slot = SENDS - 2;
+        gpu.record_event(self.ready[slot], stream)?;
+        gpu.stream_wait_event(self.stream, self.ready[slot])?;
+        work(self.stream)?;
+        gpu.record_event(self.done[slot], self.stream)?;
+        self.idx_dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Join any unjoined [`Self::send_idx`] work back into `stream` (no-op if none).
+    pub fn join_idx_if_dirty(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        if self.idx_dirty.swap(false, Ordering::AcqRel) {
+            gpu.stream_wait_event(stream, self.done[SENDS - 2])?;
+        }
         Ok(())
     }
 

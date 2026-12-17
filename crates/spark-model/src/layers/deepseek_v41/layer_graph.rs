@@ -286,22 +286,40 @@ impl Layer {
             window_ring,
             stream,
         )?;
-        if rows > 1 {
-            let keep = if rows <= KEPT_ROWS { rows } else { 0 };
-            KernelLaunch::new(gpu, k.cache.window_unroll_dev)
-                .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
-                .block([256, 1, 1])
-                .arg_ptr(state.window)
-                .arg_ptr(sc.chunk_keys)
-                .arg_ptr(state.kept_window)
-                .arg_ptr(sc.step_positions)
-                .arg_u32(rows as u32)
-                .arg_u32(keep as u32)
-                .launch(stream)?;
-        }
+        let keep = if rows <= KEPT_ROWS { rows } else { 0 };
+        let launch_unroll = |st: u64| -> Result<()> {
+            if rows > 1 {
+                KernelLaunch::new(gpu, k.cache.window_unroll_dev)
+                    .grid([(WINDOW * HEAD_DIM / 8).div_ceil(256) as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(state.window)
+                    .arg_ptr(sc.chunk_keys)
+                    .arg_ptr(state.kept_window)
+                    .arg_ptr(sc.step_positions)
+                    .arg_u32(rows as u32)
+                    .arg_u32(keep as u32)
+                    .launch(st)?;
+            }
+            Ok(())
+        };
+        let launch_idx = |st: u64| -> Result<()> {
+            index::attn_index_dev(
+                gpu,
+                k.index.attn_index_dev,
+                run.table,
+                sc.idx,
+                run.keys_bucket,
+                s.index_topk,
+                sc.step_meta,
+                rows,
+                rows == 1,
+                st,
+            )
+        };
         if let Some(iw) = &w.indexer
             && run.stride_bucket > 0
         {
+            launch_unroll(stream)?;
             self.block
                 .project_index_wq_b_l1(gpu, l1, 0, rows, comm, true, stream)?;
             ops::rotate(
@@ -377,19 +395,13 @@ impl Layer {
                 among,
                 stream,
             )?;
+            sc.beside.send_idx(gpu, stream, launch_idx)?;
+        } else {
+            sc.beside.send_idx(gpu, stream, |bs| {
+                launch_unroll(bs)?;
+                launch_idx(bs)
+            })?;
         }
-        index::attn_index_dev(
-            gpu,
-            k.index.attn_index_dev,
-            run.table,
-            sc.idx,
-            run.keys_bucket,
-            s.index_topk,
-            sc.step_meta,
-            rows,
-            rows == 1,
-            stream,
-        )?;
         self.block.attend_keys(
             gpu,
             rows,

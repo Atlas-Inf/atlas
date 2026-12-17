@@ -1750,10 +1750,10 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_hc_mix_finish_fast(
 }
 
 // Single-kernel fused FP32 HC mix + Sinkhorn-20 finish for decode/verify
-// (`1 <= T <= 8`, `H % 128 == 0`, `hc == 4`): eliminates the 80/step
-// `dsv41_hc_mix_finish_fast` launches and uses `atlas_pdl_enter_serial()` so it
-// never contends with `wo_b`/`moe_down` for DRAM, running cleanly inside the
-// `all_reduce_bf16` RDMA window. Self-resetting `counter` is CUDA-graph safe.
+// (`1 <= T <= 8`, `H % 128 == 0`, `hc == 4`): `H / 128 = 40` CTAs fit in a
+// single wave on 48 SMs (leaving 8 SMs free for concurrent RDMA + L2PF) with
+// vectorized `uint4` stream loads and 128B-coalesced `4 x float4`
+// `nc.L1::no_allocate` weight reads (~15 us, 100% hidden inside RDMA AR).
 // Grid (H / 128, 1, 1), Block 256 (8 warps).
 extern "C" __global__ void __launch_bounds__(256, 2) dsv41_hc_mix_fused(
     const __nv_bfloat16* __restrict__ streams,
@@ -1779,23 +1779,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_hc_mix_fused(
     if (T == 0u || T > DSV41_HC_BATCH) return;
 
     __shared__ __nv_bfloat16 sm_v[DSV41_HC_BATCH][DSV41_HC_MAX][128];
-    __shared__ float sq_red[4][DSV41_HC_BATCH];
+    __shared__ float sq_red[2][DSV41_HC_BATCH];
     __shared__ float sm_mix[DSV41_HC_BATCH][DSV41_MIX_SUMS];
     __shared__ volatile float sm_comb[DSV41_HC_BATCH][DSV41_HC_MAX * DSV41_HC_MAX];
     __shared__ int is_last;
 
-    if (tid < 128u) {
-        const unsigned int d = col_base + tid;
+    if (warp < 2u) {
+        const unsigned int j = tid >> 4;
+        const unsigned int c8 = tid & 15u;
         for (unsigned int b = 0u; b < T; ++b) {
-            const __nv_bfloat16* st = streams + (size_t)b * hc * H;
-            float s = 0.0f;
-            #pragma unroll
-            for (unsigned int j = 0u; j < 4u; ++j) {
-                const __nv_bfloat16 raw = st[j * H + d];
-                sm_v[b][j][tid] = raw;
-                const float fv = __bfloat162float(raw);
-                s += fv * fv;
-            }
+            const uint4* st4 = reinterpret_cast<const uint4*>(
+                streams + ((size_t)b * hc + j) * H + col_base);
+            const uint4 v = st4[c8];
+            reinterpret_cast<uint4*>(&sm_v[b][j][c8 * 8u])[0] = v;
+            float a0, a1, a2, a3, a4, a5, a6, a7;
+            dsv41_unpack2(v.x, a0, a1);
+            dsv41_unpack2(v.y, a2, a3);
+            dsv41_unpack2(v.z, a4, a5);
+            dsv41_unpack2(v.w, a6, a7);
+            float s = ((a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3)) +
+                      ((a4 * a4 + a5 * a5) + (a6 * a6 + a7 * a7));
             #pragma unroll
             for (unsigned int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
             if (lane == 0u) sq_red[warp][b] = s;
@@ -1804,7 +1807,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_hc_mix_fused(
     __syncthreads();
     if (tid < T) {
         partials[((size_t)tid * n_blocks + blockIdx.x) * DSV41_MIX_SUMS + DSV41_MIX_ROWS] =
-            (sq_red[0][tid] + sq_red[1][tid]) + (sq_red[2][tid] + sq_red[3][tid]);
+            sq_red[0][tid] + sq_red[1][tid];
     }
 
     const unsigned int mix_hc = (2u + hc) * hc;

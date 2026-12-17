@@ -341,6 +341,12 @@ impl Draft {
                 32,
                 true,
             ),
+            tree_tail_graphs: crate::model::verify_pieces::Pieces::new(
+                "dsv41_draft_tail",
+                "rows",
+                8,
+                true,
+            ),
             last_tree: std::sync::Mutex::new(None),
         })
     }

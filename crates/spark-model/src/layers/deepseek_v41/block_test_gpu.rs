@@ -94,7 +94,7 @@ fn blocks_replay_the_reference_token_by_token() -> Result<()> {
                 hand_choice(&block, &role, &theirs, visible_groups(position, ratio));
             }
             block.attend(
-                gpu, 0, 1, streams, pre, &mut state, position, None, None, false, stream,
+                gpu, 0, 1, streams, pre, &mut state, position, None, None, false, true, stream,
             )?;
             attended.extend(download(gpu, block.attention_out(gpu, stream)?, hidden)?);
             // A key is FP4: one rounding step in it is a large step, and

@@ -439,10 +439,10 @@ impl OneShot {
         }
     }
 
-    /// Device `(started_seq, arrived_seq)` pointers (`state[25]`, `state[2]`)
+    /// Device `(finished_seq, arrived_seq)` pointers (`state[0]`, `state[2]`)
     /// updated by `rdma_chain_bf16` for stop-on-arrival L2 prefetch.
     pub(in crate::nccl_backend) fn progress_ptrs(&self) -> (u64, u64) {
-        (self.state + 200, self.state + 16)
+        (self.state, self.state + 16)
     }
 
     /// Why the channel stopped (the kernel trapped or will), if it did.

@@ -1146,11 +1146,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsv41_cqsp64_wo_a_grouped(
     const unsigned int nt = blockIdx.x;   // 0..1 (inner for L2 reuse of A)
     const unsigned int m0 = blockIdx.y * CQ_WA_M;
     const unsigned int grp = blockIdx.z;  // 0..7
-    if (m0 >= q_rows) return;
-    const unsigned int m_valid = min(CQ_WA_M, q_rows - m0);
-
-    extern __shared__ __align__(16) unsigned char sm[];
-    const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm);
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31u;
@@ -1160,11 +1155,30 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsv41_cqsp64_wo_a_grouped(
     const unsigned int nw = warp & 3u;
     const unsigned int wm = mw * 32u;
     const unsigned int wn = nw * 32u;
+    const unsigned int n0 = grp * 256u + nt * CQ_WA_N;
+    if (m0 >= q_rows) {
+        // Pure padding tile for cuBLASLt 128-row swizzled scale layout:
+        // zero all 64 rows x 4 scale blocks owned by this (grp, nt) tile.
+        const unsigned int blk_out = (n0 + wn) >> 5;
+        if (t == 0u) {
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const unsigned int r_lo = wm + mi * 16u + g;
+                const unsigned int r_hi = r_lo + 8u;
+                out_sf[mx_sf_offset(m0 + r_lo, blk_out, 64u)] = 0u;
+                out_sf[mx_sf_offset(m0 + r_hi, blk_out, 64u)] = 0u;
+            }
+        }
+        return;
+    }
+    const unsigned int m_valid = min(CQ_WA_M, q_rows - m0);
+
+    extern __shared__ __align__(16) unsigned char sm[];
+    const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm);
 
     const unsigned char* a_grp =
         a_codes_base + (size_t)grp * code_stride + (size_t)(q_local + m0) * 4096ull;
     const unsigned char* sf_grp = a_sfs_base + (size_t)grp * sf_stride;
-    const unsigned int n0 = grp * 256u + nt * CQ_WA_N;
     const unsigned char* w_grp = w_data_base + (size_t)n0 * 4096ull;
     const unsigned char* ws_grp = w_sfs_base + (size_t)n0 * 128ull;
 
@@ -1360,8 +1374,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsv41_cqsp64_wo_a_grouped(
                 vhi[2 * ni + 1] * ihi, __NV_SATFINITE, __NV_E4M3);
         }
         if (t == 0u) {
-            if (r_lo < m_valid) out_sf[mx_sf_offset(m0 + r_lo, blk_out, 64u)] = slo;
-            if (r_hi < m_valid) out_sf[mx_sf_offset(m0 + r_hi, blk_out, 64u)] = shi;
+            out_sf[mx_sf_offset(m0 + r_lo, blk_out, 64u)] = (r_lo < m_valid) ? slo : 0u;
+            out_sf[mx_sf_offset(m0 + r_hi, blk_out, 64u)] = (r_hi < m_valid) ? shi : 0u;
         }
     }
     __syncthreads();

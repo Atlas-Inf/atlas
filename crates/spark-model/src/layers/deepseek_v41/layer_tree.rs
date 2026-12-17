@@ -32,8 +32,8 @@ pub(super) const OFF_R2_SLOTS: usize = 1088; // 16 * 16 * 4 = 1024 B
 pub(super) const OFF_R2_MASK: usize = 2112; // 16 * 4 = 64 B
 pub(super) const OFF_R1_SLOTS: usize = 2176; // 16 * 16 * 4 = 1024 B
 pub(super) const OFF_R1_MASK: usize = 3200; // 16 * 4 = 64 B
-pub(super) const OFF_SCALARS: usize = 3264; // 4 * 4 = 16 B [pos, swa_floor, r2_pfx, r1_pfx]
-const META_TOTAL: usize = 3280;
+pub(super) const OFF_SCALARS: usize = 3264; // 5 * 4 = 20 B [pos, swa_floor, r2_pfx, r1_pfx, r2_tg]
+const META_TOTAL: usize = 3284;
 
 /// Precomputed per-step plan for one DeepSeek-V4.1 tree verify forward + commit.
 #[derive(Clone, Debug)]
@@ -161,6 +161,7 @@ impl Dsv41TreePlan {
             swa_floor as u32,
             self.r2_prefix as u32,
             self.r1_prefix as u32,
+            self.r2_groups.len() as u32,
         ] {
             buf.extend_from_slice(&v.to_le_bytes());
         }

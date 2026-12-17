@@ -25,12 +25,13 @@ const COMMON: &[Lever] = &[
     ("ATLAS_GLM_PC_BRANCH", "1"),
     ("ATLAS_GLM_PC_BRANCH_MIN", "2048"),
     ("ATLAS_MAX_BODY_BYTES", "268435456"),
-    ("ATLAS_DECODE_SHARE_MAX_CHUNK", "8192"),
-    ("ATLAS_DECODE_TIME_SHARE", "0.03"),
+    ("ATLAS_DECODE_SHARE_MAX_CHUNK", "6144"),
+    ("ATLAS_DECODE_TIME_SHARE", "0.05"),
     ("ATLAS_PREFILL_BURST", "1"),
     ("ATLAS_PREFILL_CODISPATCH", "1"),
     ("ATLAS_PREFILL_CODISPATCH_SETTLE_MS", "3"),
     ("ATLAS_PREFILL_CODISPATCH_WINDOW_MS", "20"),
+    ("ATLAS_PREFILL_QUEUE_FIRST_CHUNK", "1"),
 ];
 
 const SPECULATIVE: &[Lever] = &[
@@ -145,8 +146,10 @@ mod tests {
         assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
         assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:7,2:5,4:5,8:5,16:2");
         assert_eq!(map["ATLAS_MTP_DCUT_RATIO"], "0.75");
-        assert_eq!(map["ATLAS_DECODE_SHARE_MAX_CHUNK"], "8192");
+        assert_eq!(map["ATLAS_DECODE_SHARE_MAX_CHUNK"], "6144");
+        assert_eq!(map["ATLAS_DECODE_TIME_SHARE"], "0.05");
         assert_eq!(map["ATLAS_PREFILL_CODISPATCH"], "1");
+        assert_eq!(map["ATLAS_PREFILL_QUEUE_FIRST_CHUNK"], "1");
         assert_eq!(map["ATLAS_GLM_PC_EVICT"], "1");
         assert_eq!(map["ATLAS_GLM_PC_BRANCH"], "1");
         assert_eq!(map["ATLAS_GLM_PC_BRANCH_MIN"], "2048");

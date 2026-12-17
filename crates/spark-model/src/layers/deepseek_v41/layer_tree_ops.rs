@@ -427,12 +427,53 @@ impl Layer {
         ))
     }
 
+    /// Commit the accepted tree window rows across all `states` in one 40-CTA wave.
+    pub(crate) fn commit_tree_windows_batch(
+        &self,
+        gpu: &dyn GpuBackend,
+        states: &[Box<dyn LayerState>],
+        path_dev: DevicePtr,
+        position: usize,
+        path_len: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let (k, sc) = (&self.block.shared.kernels, &self.block.shared.scratch);
+        let n = states.len();
+        let mut buf = Vec::with_capacity(n * 16);
+        for (i, st) in states.iter().enumerate() {
+            let s = st
+                .as_any()
+                .downcast_ref::<SeqState>()
+                .with_context(|| format!("dsv41 commit_tree_windows_batch: layer {i} mismatch"))?;
+            buf.extend_from_slice(&s.window.0.to_le_bytes());
+        }
+        for (i, st) in states.iter().enumerate() {
+            let s = st
+                .as_any()
+                .downcast_ref::<SeqState>()
+                .with_context(|| format!("dsv41 commit_tree_windows_batch: layer {i} mismatch"))?;
+            buf.extend_from_slice(&s.kept_window.0.to_le_bytes());
+        }
+        let ptrs_dev = sc.stage_multi_meta(gpu, 47, 1, &buf, stream)?;
+        KernelLaunch::new(gpu, k.cache.window_commit_tree_batch)
+            .grid([n as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(ptrs_dev)
+            .arg_ptr(path_dev)
+            .arg_u32(position as u32)
+            .arg_u32(path_len as u32)
+            .arg_u32(n as u32)
+            .launch(stream)
+    }
+
     /// Commit strictly the accepted path `path[0..L]` of a tree verify step on this layer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_tree(
         &self,
         plan: &Dsv41TreePlan,
         path: &[usize],
         path_dev: DevicePtr,
+        commit_window: bool,
         state: &mut dyn LayerState,
         gpu: &dyn GpuBackend,
         stream: u64,
@@ -451,15 +492,17 @@ impl Layer {
             path_len >= 1 && path_len <= plan.rows,
             "dsv41 commit_tree: bad path_len {path_len}"
         );
-        KernelLaunch::new(gpu, k.cache.window_commit_tree)
-            .grid([div_ceil((path_len * (HEAD_DIM / 8)) as u32, 256), 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(state.window)
-            .arg_ptr(state.kept_window)
-            .arg_ptr(path_dev)
-            .arg_u32(plan.position as u32)
-            .arg_u32(path_len as u32)
-            .launch(stream)?;
+        if commit_window {
+            KernelLaunch::new(gpu, k.cache.window_commit_tree)
+                .grid([div_ceil((path_len * (HEAD_DIM / 8)) as u32, 256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(state.window)
+                .arg_ptr(state.kept_window)
+                .arg_ptr(path_dev)
+                .arg_u32(plan.position as u32)
+                .arg_u32(path_len as u32)
+                .launch(stream)?;
+        }
         state.kept = None;
         state.taken_back = None;
         state.len = plan.position + path_len;

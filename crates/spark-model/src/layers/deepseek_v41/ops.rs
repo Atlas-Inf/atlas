@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Launchers for the DeepSeek-V4.1 attention kernels (`dsv41_attn.cu`,
-//! `dsv41_cache.cu`).
+//! Launchers for DeepSeek-V4.1 attention kernels (`dsv41_attn.cu`, `dsv41_cache.cu`).
 
 use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
@@ -12,8 +11,7 @@ use crate::layers::ops::{MxAct, mx_lt_inner_pad};
 
 /// Values in one key, and in one head's query.
 pub const HEAD_DIM: usize = 512;
-/// The most keys one query attends to: the window and the selected
-/// compressed positions.
+/// Max keys one query attends to: window plus selected compressed positions.
 pub const MAX_KEYS: usize = 640;
 
 const THREADS: u32 = 256;
@@ -74,6 +72,7 @@ pub struct Kernels {
     pub window_unroll_multi: KernelHandle,
     pub window_unroll_tree: KernelHandle,
     pub window_commit_tree: KernelHandle,
+    pub window_commit_tree_batch: KernelHandle,
     pub window_restore: KernelHandle,
     pub fp4_quant_dequant: KernelHandle,
 }
@@ -101,6 +100,8 @@ impl Kernels {
             window_unroll_multi: gpu.kernel("dsv41_cache", "dsv41_window_unroll_multi")?,
             window_unroll_tree: gpu.kernel("dsv41_cache", "dsv41_window_unroll_tree")?,
             window_commit_tree: gpu.kernel("dsv41_cache", "dsv41_window_commit_tree")?,
+            window_commit_tree_batch: gpu
+                .kernel("dsv41_cache", "dsv41_window_commit_tree_batch")?,
             window_restore: gpu.kernel("dsv41_cache", "dsv41_window_restore")?,
             fp4_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp4_quant_dequant")?,
         })

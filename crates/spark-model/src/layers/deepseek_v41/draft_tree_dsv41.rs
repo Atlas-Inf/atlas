@@ -142,6 +142,27 @@ pub(super) fn merge_parent_records(
     }
 }
 
+/// Calibrated GB10 L3 tree step cost `(base_ms, new_depth_ms, sibling_ms, hi8_ms)`.
+/// Override via `ATLAS_DFLASH_TREE_COST=base,depth,sib[,hi8]` for rapid A/B sweeps.
+fn tree_cost_model() -> (f64, f64, f64, f64) {
+    static COST: std::sync::OnceLock<(f64, f64, f64, f64)> = std::sync::OnceLock::new();
+    *COST.get_or_init(|| {
+        let def = (20.0, 2.8, 2.2, 3.2);
+        let Ok(raw) = std::env::var("ATLAS_DFLASH_TREE_COST") else {
+            return def;
+        };
+        let vals: Vec<f64> = raw
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .collect();
+        match vals.as_slice() {
+            [b, d, s] if *b > 0.0 => (*b, *d, *s, def.3),
+            [b, d, s, h] if *b > 0.0 => (*b, *d, *s, *h),
+            _ => def,
+        }
+    })
+}
+
 /// Select the throughput-optimal subset of up to `max_rows` nodes in DFS pre-order.
 fn select_optimal_tree(lattice: &[LatticeNode], max_rows: usize) -> DraftTree {
     let cap = max_rows.clamp(2, TREE_MAX_ROWS).min(lattice.len());
@@ -155,25 +176,25 @@ fn select_optimal_tree(lattice: &[LatticeNode], max_rows: usize) -> DraftTree {
             token: n.token,
         });
     }
+    let (base_ms, depth_ms, sib_ms, hi8_ms) = tree_cost_model();
     let mut order = Vec::with_capacity(cap);
     order.push(0usize);
     let (mut exp_tok, mut best_len, mut best_rate, mut cur_ms) =
-        (1.0f64, 1usize, 1.0f64 / 20.5, 20.5f64);
+        (1.0f64, 1usize, 1.0f64 / base_ms, base_ms);
     let mut depth_counts = [0usize; 16];
     depth_counts[0] = 1;
     while order.len() < cap {
         let Some(top) = heap.pop() else { break };
         order.push(top.node);
         exp_tok += top.prob;
-        // Calibrated GB10 L3 step cost: M=1..8 stays in `hi_m == false`; crossing
-        // M=9 enables the second 8-row half-tile (+2.8 ms) and grows unique experts.
+        // Crossing M=9 enables the second 8-row half-tile and grows unique experts.
         if order.len() == 9 {
-            cur_ms += 2.8;
+            cur_ms += hi8_ms;
         }
         cur_ms += if depth_counts[top.depth] == 0 {
-            1.95
+            depth_ms
         } else {
-            1.25
+            sib_ms
         };
         depth_counts[top.depth] += 1;
         let rate = exp_tok / cur_ms;
@@ -431,7 +452,7 @@ impl Draft {
             if d >= 1
                 && frontier
                     .first()
-                    .is_none_or(|&i| lattice[i].path_prob < 0.12)
+                    .is_none_or(|&i| lattice[i].path_prob < 0.14)
             {
                 break;
             }
@@ -449,8 +470,8 @@ impl Draft {
         Ok(chain)
     }
 
-    /// Graph-captured pre-Markov body (`hc::start` -> stages `0..2` -> `collapse`
-    /// -> `norm` -> `act_quant_mx` -> `project_head_l3`).
+    /// Graph-captured fast linear Markov tail (`row 1..rows` + close + confidence)
+    /// when depth-0 `p0 >= 0.85`.
     fn run_linear_tail(
         &self,
         gpu: &dyn GpuBackend,
@@ -466,53 +487,86 @@ impl Draft {
         let logits = |p: usize| b.logits.offset((p - self.held.first) * rows * part_n * 4);
         let winner = |r: usize| b.winners.offset(r * PARTS * 8);
         b.read.write(gpu, 0, &d0_tok.to_le_bytes(), stream)?;
-        for row in 1..rows {
-            let (before, chosen, cnt) = if row == 1 {
-                (DevicePtr::NULL, DevicePtr::NULL, 0)
-            } else {
-                (winner(row - 1), b.drafts.offset((row - 1) * 4), PARTS)
-            };
-            for (i, part) in self.held.range().enumerate() {
-                let (of_row, mine, at) = (
-                    logits(part).offset(row * part_n * 4),
-                    b.found.offset(i * m_bytes),
-                    i * part_n * m.rank,
-                );
-                draft_ops::markov_round_fp8(
+        gpu.copy_h2d_async(&token.to_le_bytes(), b.step_token, stream)?;
+        self.tree_tail_graphs
+            .run_with(rows, gpu, comm, stream, |c| {
+                for row in 1..rows {
+                    let (before, chosen, cnt, tok_ptr) = if row == 1 {
+                        (DevicePtr::NULL, DevicePtr::NULL, 0, b.drafts)
+                    } else {
+                        (
+                            winner(row - 1),
+                            b.drafts.offset((row - 1) * 4),
+                            PARTS,
+                            DevicePtr::NULL,
+                        )
+                    };
+                    for (i, part) in self.held.range().enumerate() {
+                        let (of_row, mine, at) = (
+                            logits(part).offset(row * part_n * 4),
+                            b.found.offset(i * m_bytes),
+                            i * part_n * m.rank,
+                        );
+                        draft_ops::markov_round_fp8_ptr(
+                            gpu,
+                            &self.own,
+                            m,
+                            part,
+                            m_fp8.data.offset(at),
+                            m_fp8.scales.offset(at / 32),
+                            of_row,
+                            before,
+                            mine,
+                            chosen,
+                            cnt,
+                            0,
+                            tok_ptr,
+                            stream,
+                        )?;
+                        draft_ops::markov_reduce(
+                            gpu,
+                            &self.own,
+                            mine,
+                            winner(row).offset(part * 8),
+                            m.candidates(),
+                            stream,
+                        )?;
+                    }
+                    parts::gather(gpu, c, self.held, winner(row), b.recv, 8, 8, stream)?;
+                }
+                let last = b.drafts.offset((rows - 1) * 4);
+                draft_ops::markov_close_count(
                     gpu,
                     &self.own,
                     m,
-                    part,
-                    m_fp8.data.offset(at),
-                    m_fp8.scales.offset(at / 32),
-                    of_row,
-                    before,
-                    mine,
-                    chosen,
-                    cnt,
-                    d0_tok,
+                    winner(rows - 1),
+                    PARTS,
+                    last,
                     stream,
                 )?;
-                draft_ops::markov_reduce(
-                    gpu,
-                    &self.own,
-                    mine,
-                    winner(row).offset(part * 8),
-                    m.candidates(),
-                    stream,
-                )?;
-            }
-            parts::gather(gpu, comm, self.held, winner(row), b.recv, 8, 8, stream)?;
-        }
-        let last = b.drafts.offset((rows - 1) * 4);
-        draft_ops::markov_close_count(gpu, &self.own, m, winner(rows - 1), PARTS, last, stream)?;
-        let Some(conf_w) = self.conf_w else {
+                if let Some(conf_w) = self.conf_w {
+                    draft_ops::draft_confidence_ptr(
+                        gpu,
+                        &self.own,
+                        b.x,
+                        m.embed,
+                        conf_w,
+                        b.drafts,
+                        b.conf,
+                        rows,
+                        0,
+                        b.step_token,
+                        hidden,
+                        m.rank,
+                        m.vocab,
+                        stream,
+                    )?;
+                }
+                Ok(())
+            })?;
+        if self.conf_w.is_none() {
             return Ok(Vec::new());
-        };
-        draft_ops::draft_confidence(
-            gpu, &self.own, b.x, m.embed, conf_w, b.drafts, b.conf, rows, token, hidden, m.rank,
-            m.vocab, stream,
-        )?;
+        }
         let (drafts, mut conf) = self.read(gpu, rows, stream)?;
         let mut drafts: Vec<u32> = drafts.into_iter().take_while(|&t| self.holds(t)).collect();
         conf.truncate(drafts.len());
@@ -544,6 +598,11 @@ impl Draft {
             self.stages[0].shared.scratch.step_positions,
             stream,
         )?;
+        self.stages[0]
+            .shared
+            .scratch
+            .beside
+            .join_bg_if_dirty(gpu, stream)?;
         self.tree_head_graphs
             .run_with((seq.seq_id, rows), gpu, comm, stream, |c| {
                 let (b, k, s) = (&self.buffers, &self.kernels, &self.shape);
@@ -572,6 +631,11 @@ impl Draft {
                         stream,
                     )?;
                 }
+                self.stages[0]
+                    .shared
+                    .scratch
+                    .beside
+                    .join_bg_if_dirty(gpu, stream)?;
                 hc::collapse(
                     gpu,
                     k.hc.collapse,

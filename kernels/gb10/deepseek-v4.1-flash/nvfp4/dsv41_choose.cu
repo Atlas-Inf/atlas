@@ -648,3 +648,69 @@ extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_c
     dsv41_index_choose_impl(
         partial, chosen, stride, topk, n > y ? (n - 1u - y) : 0u, 1u, flags, flag_cols, block);
 }
+
+// Graph-capturable tree-verify indexer kernels reading `[pos, swa_floor, r2_pfx,
+// r1_pfx, r2_tg]` from device `scalars` (`meta_dev + OFF_SCALARS`), keeping reader
+// indexer layers (24, 28, 32, 36) inside the `[21..39)` tree CUDA graph past 512.
+extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_tree_dev(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ keys,
+    const __nv_bfloat16* __restrict__ weights,
+    float* __restrict__ partial,
+    unsigned int heads,
+    unsigned int stride,
+    float weight_scale,
+    const unsigned int* __restrict__ scalars,
+    unsigned int is_r1,
+    unsigned int rows) {
+    atlas_pdl_enter();
+    const unsigned int prefix = is_r1 ? scalars[3] : scalars[2];
+    const unsigned int total_tg = is_r1 ? rows : scalars[4];
+    const unsigned int total_visible = prefix + total_tg;
+    if (blockIdx.x * DSV41_SCORE_KEYS >= total_visible) return;
+    dsv41_index_score_tc_impl(
+        q, keys, weights, partial, heads, stride, weight_scale,
+        total_visible > 0u ? total_visible - 1u : 0u, total_visible, 1u, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tree_mask_dev(
+    float* __restrict__ partial,
+    const unsigned int* __restrict__ tg_masks,
+    const unsigned int* __restrict__ scalars,
+    unsigned int stride,
+    unsigned int rows,
+    unsigned int is_r1) {
+    atlas_pdl_enter();
+    const unsigned int prefix = is_r1 ? scalars[3] : scalars[2];
+    const unsigned int total_tg = is_r1 ? rows : scalars[4];
+    const unsigned int total = rows * total_tg;
+    for (unsigned int i = threadIdx.x; i < total; i += 256u) {
+        const unsigned int r = i / total_tg;
+        const unsigned int tg = i % total_tg;
+        const unsigned int key = prefix + tg;
+        if (key < stride && (tg >= 32u || ((tg_masks[r] >> tg) & 1u) == 0u)) {
+            partial[(size_t)r * stride + key] = -INFINITY;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_choose_tree_dev(
+    const float* __restrict__ partial,
+    int* __restrict__ chosen,
+    unsigned int stride,
+    unsigned int topk,
+    const unsigned int* __restrict__ scalars,
+    unsigned int is_r1,
+    unsigned int rows,
+    const unsigned char* __restrict__ flags,
+    unsigned int flag_cols,
+    unsigned int block) {
+    atlas_pdl_enter();
+    const unsigned int y = blockIdx.y;
+    const unsigned int prefix = is_r1 ? scalars[3] : scalars[2];
+    const unsigned int total_tg = is_r1 ? rows : scalars[4];
+    const unsigned int total_visible = prefix + total_tg;
+    const unsigned int n = total_visible < stride ? total_visible : stride;
+    dsv41_index_choose_impl(
+        partial, chosen, stride, topk, n > y ? (n - 1u - y) : 0u, 1u, flags, flag_cols, block);
+}

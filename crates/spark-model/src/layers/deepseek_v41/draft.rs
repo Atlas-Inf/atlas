@@ -138,6 +138,8 @@ pub struct Draft {
     pub(super) graphs: Pieces<(u64, usize)>,
     /// Per-sequence CUDA graph cache for the pre-Markov tree head body.
     pub(super) tree_head_graphs: Pieces<(u64, usize)>,
+    /// Per-`rows` CUDA graph cache for the fast linear Markov tail (`p0 >= 0.85`).
+    pub(super) tree_tail_graphs: Pieces<usize>,
     /// Stashed dynamic speculative tree from the last single-sequence `propose()`.
     pub(super) last_tree: std::sync::Mutex<Option<crate::speculative::draft_tree::DraftTree>>,
 }

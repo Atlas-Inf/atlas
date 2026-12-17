@@ -387,6 +387,7 @@ impl Block {
             if fuse_wo_a_mx && comm.is_some() {
                 self.prefetch_attn_out(gpu, rows, stream)?;
             }
+            sc.beside.join_idx_if_dirty(gpu, stream)?;
             ops::sparse_attn_mx(
                 gpu,
                 &k.cache,
@@ -413,8 +414,6 @@ impl Block {
             let (low, width) = (part * groups * s.o_rank, groups * s.o_rank);
             let o_low = sc.o_low.offset(part * rows * width * 2);
             match gemm {
-                // A group a GEMM, and a group's rows together: left as the
-                // codes wo_b reads, which are half the bytes to gather.
                 Some(g) => {
                     let sent = Sent::new(rows, groups, s.o_rank);
                     let (to, values) = (sc.o_low.offset(part * sent.bytes), sc.gather_recv);

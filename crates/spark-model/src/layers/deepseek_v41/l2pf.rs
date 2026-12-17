@@ -38,11 +38,11 @@ fn l2pf_cfg() -> L2pfCfg {
     static CFG: OnceLock<L2pfCfg> = OnceLock::new();
     *CFG.get_or_init(|| {
         let def = L2pfCfg {
-            qk_gather: 0,
+            qk_gather: 440,
             sparse_attn: 0,
-            attn_ar: 0,
-            ffn_ar: 0,
-            ns_chunk: 64,
+            attn_ar: 320,
+            ffn_ar: 420,
+            ns_chunk: 41,
         };
         let raw = std::env::var("ATLAS_DSV41_L2PF").ok();
         match raw.as_deref().map(str::trim) {
@@ -168,7 +168,7 @@ impl Block {
         self.shared.scratch.beside.join_bg_if_dirty(gpu, stream)
     }
 
-    /// Prefetch `wo_a` + `wo_b` into L2 on `bg_stream` during `sparse_attn`.
+    /// Prefetch `wo_b` (or `wo_a` + `wo_b` at M=1) into L2 on `bg_stream` during `sparse_attn`.
     pub(super) fn prefetch_attn_out(
         &self,
         gpu: &dyn GpuBackend,
@@ -176,13 +176,22 @@ impl Block {
         stream: u64,
     ) -> Result<()> {
         let cfg = l2pf_cfg();
-        if rows <= L3_DECODE_MAX_M && cfg.sparse_attn > 0 && !self.attn_l2pf[1].0.is_null() {
-            let ranges = [
-                self.attn_l2pf[1],
-                self.attn_l2pf[2],
-                (DevicePtr::NULL, 0),
-                (DevicePtr::NULL, 0),
-            ];
+        if rows <= L3_DECODE_MAX_M && cfg.sparse_attn > 0 && !self.attn_l2pf[2].0.is_null() {
+            let ranges = if rows == 1 {
+                [
+                    self.attn_l2pf[1],
+                    self.attn_l2pf[2],
+                    (DevicePtr::NULL, 0),
+                    (DevicePtr::NULL, 0),
+                ]
+            } else {
+                [
+                    self.attn_l2pf[2],
+                    (DevicePtr::NULL, 0),
+                    (DevicePtr::NULL, 0),
+                    (DevicePtr::NULL, 0),
+                ]
+            };
             self.fork_l2pf_bg(
                 gpu,
                 4,
@@ -213,17 +222,27 @@ impl Block {
         if rows <= L3_DECODE_MAX_M
             && cfg.qk_gather > 0
             && !self.attn_l2pf[0].0.is_null()
-            && let Some((started, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
+            && let Some((finished, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
         {
+            let ranges = if rows == 1 {
+                self.attn_l2pf
+            } else {
+                [
+                    self.attn_l2pf[1],
+                    self.attn_l2pf[2],
+                    self.attn_l2pf[0],
+                    (DevicePtr::NULL, 0),
+                ]
+            };
             self.fork_l2pf_bg(
                 gpu,
                 3,
-                self.attn_l2pf,
+                ranges,
                 cfg.qk_gather,
                 cfg.ns_chunk,
                 DevicePtr(arrived),
-                DevicePtr(started),
-                false,
+                DevicePtr(finished),
+                true,
                 stream,
             )?;
         }
@@ -263,11 +282,19 @@ impl Block {
         let cfg = l2pf_cfg();
         if rows <= L3_DECODE_MAX_M
             && cfg.attn_ar > 0
-            && let Some((started, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
+            && let Some((finished, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
         {
             let mut ranges = self.ffn_l2pf;
-            if rows <= 6 {
-                ranges[0].0 = w.moe.gate;
+            let gate_base = if rows <= 6 {
+                w.moe.gate
+            } else {
+                w.l1.as_ref().and_then(|l| l.gate_l2).unwrap_or(w.moe.gate)
+            };
+            if held.count == 1 && s.experts.is_multiple_of(parts::PARTS) {
+                let part_bytes = (s.experts / parts::PARTS) * s.hidden * 2;
+                ranges[0] = (gate_base.offset(held.first * part_bytes), part_bytes);
+            } else {
+                ranges[0].0 = gate_base;
             }
             self.fork_l2pf_bg(
                 gpu,
@@ -276,8 +303,8 @@ impl Block {
                 cfg.attn_ar,
                 cfg.ns_chunk,
                 DevicePtr(arrived),
-                DevicePtr(started),
-                false,
+                DevicePtr(finished),
+                true,
                 stream,
             )?;
         }
@@ -339,7 +366,7 @@ impl Block {
         let cfg = l2pf_cfg();
         if rows <= L3_DECODE_MAX_M
             && cfg.ffn_ar > 0
-            && let Some((started, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
+            && let Some((finished, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
         {
             self.fork_l2pf_bg(
                 gpu,
@@ -348,8 +375,8 @@ impl Block {
                 cfg.ffn_ar,
                 cfg.ns_chunk,
                 DevicePtr(arrived),
-                DevicePtr(started),
-                false,
+                DevicePtr(finished),
+                true,
                 stream,
             )?;
         }
