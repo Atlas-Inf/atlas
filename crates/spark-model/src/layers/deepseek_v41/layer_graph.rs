@@ -30,6 +30,11 @@ pub(crate) struct GraphRunParams {
 }
 
 impl Layer {
+    /// Join any unjoined side-stream L2 prefetch work into `stream`.
+    pub(crate) fn join_l2pf_bg(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        self.block.join_l2pf_bg(gpu, stream)
+    }
+
     /// Compression ratio of this layer (`0` for window-only layers).
     pub(crate) fn ratio(&self) -> usize {
         self.block.ratio

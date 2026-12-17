@@ -58,6 +58,51 @@ pub fn prep_mx(
         .launch(stream)
 }
 
+/// Single-kernel fused FP32 HC mix + Sinkhorn-20 finish (`1 <= tokens <= 8`):
+/// eliminates the 80/step `mix_finish_fast` launch and avoids PDL DRAM contention
+/// with `wo_b`/`moe_down`, running cleanly inside the `all_reduce_bf16` window.
+#[allow(clippy::too_many_arguments)]
+pub fn mix_fused(
+    gpu: &dyn GpuBackend,
+    kernels: &HcKernels,
+    shape: &HcShape,
+    weights: &HcSite,
+    streams: DevicePtr,
+    partials: DevicePtr,
+    counter: DevicePtr,
+    pre_out: DevicePtr,
+    post: DevicePtr,
+    comb: DevicePtr,
+    tokens: usize,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        shape.hidden.is_multiple_of(128) && shape.copies == 4 && (1..=8).contains(&tokens),
+        "dsv41_hc_mix_fused: hidden={} copies={} tokens={tokens}",
+        shape.hidden,
+        shape.copies
+    );
+    KernelLaunch::new(gpu, kernels.mix_fused)
+        .grid([(shape.hidden / 128) as u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(streams)
+        .arg_ptr(weights.fn_)
+        .arg_ptr(partials)
+        .arg_ptr(counter)
+        .arg_ptr(weights.scale)
+        .arg_ptr(weights.base)
+        .arg_ptr(pre_out)
+        .arg_ptr(post)
+        .arg_ptr(comb)
+        .arg_u32(shape.hidden as u32)
+        .arg_u32(shape.copies as u32)
+        .arg_u32(tokens as u32)
+        .arg_u32(shape.sinkhorn_iters as u32)
+        .arg_f32(shape.norm_eps)
+        .arg_f32(shape.hc_eps)
+        .launch(stream)
+}
+
 /// Off-critical-path single-wave 240 GB/s HC mix (`40` CTAs x `256` threads) +
 /// `1`-warp/token Sinkhorn finish, designed to overlap on `sc.beside`.
 #[allow(clippy::too_many_arguments)]

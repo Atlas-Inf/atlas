@@ -13,6 +13,8 @@
 //! the batch's stream queues its next collective only after waiting for
 //! the last one sent.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Result, ensure};
 use spark_runtime::gpu::GpuBackend;
 
@@ -22,9 +24,10 @@ pub const SENDS: usize = 8;
 pub struct Beside {
     /// High-priority stream for latency-critical collectives (`all_reduce_bf16`).
     stream: u64,
-    /// Normal-priority background stream for router-independent overlap work
-    /// (e.g. `moe_shared_up_mx` beside `route_and_union_l3`).
+    /// Normal-priority background stream for side-stream L2 prefetch (`dsv41_l2pf`).
     bg_stream: u64,
+    /// True whenever `send_bg_async` has queued unjoined work on `bg_stream`.
+    bg_dirty: AtomicBool,
     /// Recorded on the batch's stream when a send's bytes are ready.
     ready: [u64; SENDS],
     /// Recorded on the auxiliary stream when a send's work is done.
@@ -51,6 +54,7 @@ impl Beside {
             // ends.
             stream: gpu.create_stream_ahead()?,
             bg_stream: gpu.create_stream()?,
+            bg_dirty: AtomicBool::new(false),
             ready: events()?,
             done: events()?,
             made: gpu.create_event()?,
@@ -72,6 +76,36 @@ impl Beside {
         gpu.stream_wait_event(self.bg_stream, self.ready[at])?;
         work(self.bg_stream)?;
         gpu.record_event(self.done[at], self.bg_stream)
+    }
+
+    /// Fork fire-and-forget work (e.g. `dsv41_l2pf`) onto `bg_stream` at slot `at`
+    /// without stalling `stream`; rejoined once via [`Self::join_bg_if_dirty`]
+    /// before any CUDA graph boundary or step end.
+    pub fn send_bg_async(
+        &self,
+        gpu: &dyn GpuBackend,
+        at: usize,
+        stream: u64,
+        work: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(at < SENDS, "deepseek_v41: bg async send {at} of {SENDS}");
+        gpu.record_event(self.ready[at], stream)?;
+        gpu.stream_wait_event(self.bg_stream, self.ready[at])?;
+        work(self.bg_stream)?;
+        self.bg_dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Join any unjoined `bg_stream` work back into `stream` (no-op if none was
+    /// forked since the last join, so CUDA graph capture never touches an
+    /// uncaptured stream).
+    pub fn join_bg_if_dirty(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        if self.bg_dirty.swap(false, Ordering::AcqRel) {
+            let slot = SENDS - 1;
+            gpu.record_event(self.done[slot], self.bg_stream)?;
+            gpu.stream_wait_event(stream, self.done[slot])?;
+        }
+        Ok(())
     }
 
     /// Launch a fused producer on `stream` and its concurrent collective on

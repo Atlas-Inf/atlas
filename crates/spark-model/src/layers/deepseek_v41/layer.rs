@@ -146,6 +146,7 @@ impl Layer {
         )?;
         state.len = position + rows;
         if self.last {
+            self.block.join_l2pf_bg(gpu, stream)?;
             self.block.flush_pending_expand(gpu, stream)?;
             hc::collapse(
                 gpu,

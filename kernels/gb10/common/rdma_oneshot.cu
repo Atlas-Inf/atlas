@@ -410,6 +410,10 @@ __device__ __noinline__ void oneshot_gather(
     uint64_t timeout_ns, const unsigned char* src, unsigned char* sbuf, uint32_t sm_stage,
     uint32_t rank, int64_t gather_stride) {
     const uint64_t seq = *(volatile uint64_t*)state + 1;
+    uint64_t* go = state + 2;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 25), "l"(seq) : "memory");
+    }
     const uint32_t part = (((bytes + pieces - 1) / pieces) + 63u) & ~63u;
     auto len_of = [&](uint32_t p) { return min(part, bytes - p * part); };
     const uint32_t tid = threadIdx.x;
@@ -500,6 +504,9 @@ __device__ __noinline__ void oneshot_gather(
         if (tid == 0) {
             oneshot_wait_line(flags + (slot * ONESHOT_ORIGIN_LINES + p) * ONESHOT_FLAG_STRIDE, seq,
                               bytes, poison, timeout_ns);
+            if (blockIdx.x == 0 && item + gridDim.x >= items) {
+                asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(go), "l"(seq) : "memory");
+            }
         }
         __syncthreads();
         oneshot_block_copy(dst + (int64_t)origin * gather_stride + p * part,
@@ -512,6 +519,8 @@ __device__ __noinline__ void oneshot_gather(
         __threadfence();
         if (atomicAdd(done, 1u) == gridDim.x - 1) {
             *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
             *(volatile uint64_t*)state = seq;
         }
     }
@@ -536,6 +545,9 @@ __device__ __forceinline__ void oneshot_run(
     }
     uint64_t* go = state + 2;
     const uint64_t seq = *(volatile uint64_t*)state + 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 25), "l"(seq) : "memory");
+    }
     const uint32_t n = bytes / 2;
     const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = gridDim.x * blockDim.x;
@@ -649,10 +661,8 @@ __device__ __forceinline__ void oneshot_run(
                         }
                         if (seen == 7u) {
                             mode = 0u;
-                            if (gridDim.x > 1) {
-                                asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                                             ::"l"(go), "l"(seq) : "memory");
-                            }
+                            asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                                         ::"l"(go), "l"(seq) : "memory");
                             break;
                         }
                         if (seen & (1u << mate_slot)) {
@@ -711,10 +721,8 @@ __device__ __forceinline__ void oneshot_run(
                                 seen |= 1u << far_hi_slot;
                             }
                             if (seen == 7u) {
-                                if (gridDim.x > 1) {
-                                    asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                                                 ::"l"(go), "l"(seq) : "memory");
-                                }
+                                asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                                             ::"l"(go), "l"(seq) : "memory");
                                 break;
                             }
                         } else if (oneshot_ld_acquire_gpu(go) >= seq ||
@@ -775,7 +783,7 @@ __device__ __forceinline__ void oneshot_run(
                 }
             }
         }
-        if (blockIdx.x == 0 && gridDim.x > 1) {
+        if (blockIdx.x == 0) {
             asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(go), "l"(seq) : "memory");
         }
     }
@@ -796,6 +804,8 @@ __device__ __forceinline__ void oneshot_run(
         __threadfence();
         if (atomicAdd(done, 1u) == gridDim.x - 1) {
             *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
             *(volatile uint64_t*)state = seq;
         }
     }
@@ -1007,6 +1017,8 @@ __device__ __noinline__ void oneshot_rs4(
         __threadfence();
         if (atomicAdd(done, 1u) == gridDim.x - 1) {
             *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
             *(volatile uint64_t*)state = seq;
         }
     }
@@ -1244,6 +1256,8 @@ __device__ __noinline__ void oneshot_rs4_fp8(
         __threadfence();
         if (atomicAdd(done, 1u) == gridDim.x - 1) {
             *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
             *(volatile uint64_t*)state = seq;
         }
     }
@@ -1393,6 +1407,8 @@ __device__ __noinline__ void oneshot_rs4_fused(
         __threadfence();
         if (atomicAdd(done, 1u) == gridDim.x - 1) {
             *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
             *(volatile uint64_t*)state = seq;
         }
     }
@@ -1533,6 +1549,8 @@ __device__ __noinline__ void oneshot_a2a4(
         __threadfence();
         if (atomicAdd(done, 1u) == gridDim.x - 1) {
             *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
             *(volatile uint64_t*)state = seq;
         }
     }

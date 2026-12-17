@@ -206,6 +206,10 @@ impl CommBackend for NcclBackend {
         self.oneshot_channels()
     }
 
+    fn collective_progress_ptrs(&self) -> Option<(u64, u64)> {
+        self.chain_progress_ptrs()
+    }
+
     fn supports_gather_async(&self, bytes: usize) -> bool {
         bytes.is_multiple_of(2) && self.chain_oneshot_max_bytes() > 0
     }

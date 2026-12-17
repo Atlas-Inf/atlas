@@ -171,6 +171,7 @@ impl TransformerModel {
             run.compressed.0,
             run.table.0,
         );
+        first.join_l2pf_bg(self.gpu.as_ref(), stream)?;
         self.dsv41_pieces
             .run_with(key, self.gpu.as_ref(), ctx.comm, stream, |comm| {
                 let ctx = ForwardContext {
@@ -196,6 +197,7 @@ impl TransformerModel {
                         stream,
                     )?;
                 }
+                first.join_l2pf_bg(self.gpu.as_ref(), stream)?;
                 Ok(())
             })?;
         Ok(true)
@@ -297,6 +299,7 @@ impl TransformerModel {
             any_k_gt_1,
             prev_pending,
         );
+        first.join_l2pf_bg(self.gpu.as_ref(), stream)?;
         self.dsv41_multi_pieces
             .run_with(key, self.gpu.as_ref(), ctx.comm, stream, |comm| {
                 let ctx = ForwardContext {
@@ -319,6 +322,7 @@ impl TransformerModel {
                         stream,
                     )?;
                 }
+                first.join_l2pf_bg(self.gpu.as_ref(), stream)?;
                 Ok(())
             })?;
         first.mark_multi_graph_meta_launched(self.gpu.as_ref(), stream)?;

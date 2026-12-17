@@ -276,11 +276,9 @@ impl Block {
         )
     }
 
-    /// The rest of the attention, from the keys: each of the `rows` queries
-    /// in `scratch.q_low_normed` reads the `keys` keys its row of
-    /// `scratch.idx` names, the window's of `window` and then those of
-    /// `others`, and the heads' output goes through the output projections
-    /// into the parts of [`Block::attention_parts`].
+    /// Attention from prepared keys: queries in `scratch.q_low_normed` read
+    /// `keys` entries indexed by `scratch.idx`, then run output projections
+    /// into [`Block::attention_parts`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attend_keys(
         &self,
@@ -386,6 +384,9 @@ impl Block {
                 && self.tensor_cores
                 && self.l1_for(rows).is_some()
                 && coded.is_none();
+            if fuse_wo_a_mx && comm.is_some() {
+                self.prefetch_attn_out(gpu, rows, stream)?;
+            }
             ops::sparse_attn_mx(
                 gpu,
                 &k.cache,
@@ -408,9 +409,7 @@ impl Block {
             )?;
             profile::end(gpu, stream, "sparse attention", began)?;
             let began = profile::begin(gpu, stream)?;
-            // Project out, rounding the input to FP8: this part's groups of
-            // heads through their blocks of wo_a. A part of the low-rank
-            // output follows the last, with the batch's rows and no more.
+            // Project out through this part's groups of wo_a.
             let (low, width) = (part * groups * s.o_rank, groups * s.o_rank);
             let o_low = sc.o_low.offset(part * rows * width * 2);
             match gemm {

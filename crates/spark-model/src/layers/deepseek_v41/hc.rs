@@ -33,6 +33,7 @@ pub struct HcKernels {
     prep_mx: KernelHandle,
     mix_fast: KernelHandle,
     mix_finish_fast: KernelHandle,
+    mix_fused: KernelHandle,
     site_rows: KernelHandle,
     pub(super) site_rows_fused: KernelHandle,
     mix_rows: KernelHandle,
@@ -56,6 +57,7 @@ impl HcKernels {
             prep_mx: kernel("dsv41_hc_prep_mx")?,
             mix_fast: kernel("dsv41_hc_mix_fast")?,
             mix_finish_fast: kernel("dsv41_hc_mix_finish_fast")?,
+            mix_fused: kernel("dsv41_hc_mix_fused")?,
             site_rows: kernel("dsv41_hc_site_rows")?,
             site_rows_fused: kernel("dsv41_hc_site_rows_fused")?,
             mix_rows: kernel("dsv41_hc_mix_rows")?,
@@ -488,7 +490,9 @@ pub fn site_rows(
 
 #[path = "hc_start.rs"]
 mod hc_start;
-pub use hc_start::{mix_fast, pack_split_swz, prep_mx, site_rows_fused, split_fn, start};
+pub use hc_start::{
+    mix_fast, mix_fused, pack_split_swz, prep_mx, site_rows_fused, split_fn, start,
+};
 
 #[cfg(test)]
 #[path = "hc_test_gpu.rs"]

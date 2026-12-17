@@ -477,6 +477,7 @@ impl Layer {
                 .finish(gpu, rows, streams, pre, None, comm, None, stream)?;
         }
         if self.last {
+            self.block.join_l2pf_bg(gpu, stream)?;
             hc::collapse(
                 gpu,
                 k.hc.collapse,

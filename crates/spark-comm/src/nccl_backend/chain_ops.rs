@@ -192,6 +192,15 @@ impl NcclBackend {
         1
     }
 
+    /// Device `(started_seq, arrived_seq)` pointers for the active chain channel.
+    pub(super) fn chain_progress_ptrs(&self) -> Option<(u64, u64)> {
+        #[cfg(atlas_rdma_verbs)]
+        if let Some(chain) = &self.chain {
+            return Some(chain.oneshot().progress_ptrs());
+        }
+        None
+    }
+
     /// The RDMA chain for three or four ranks when `ATLAS_RDMA_ALLREDUCE=1`,
     /// bootstrapping through rank 0 on the NCCL bootstrap connections
     /// (`peers`) at the pair's port.

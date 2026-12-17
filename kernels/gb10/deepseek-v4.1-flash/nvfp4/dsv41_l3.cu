@@ -434,7 +434,7 @@ static __device__ __forceinline__ void l1_gemv_n8_core_ku(
             for (int u = 0; u < KU; ++u) {
                 const unsigned int kp = p + (unsigned int)u;
                 if (kp < p1) {
-                    w[u] = l3_ld_v4_ca(wb + (size_t)kp * 512ull);
+                    w[u] = l3_ld_v4(wb + (size_t)kp * 512ull);
                     s[u] = l3_ld_u16_ca(sb + (size_t)kp * 16ull);
                 }
             }
@@ -1013,10 +1013,10 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_fp8_gemv_groups_mx(
 }
 
 // Fused block-diagonal L1 FP8 GEMV (`wo_a`) outputting MXFP8 codes+scales
-// directly for `wo_b` (249.7 GB/s cold DRAM, 40 regs, 0 spills, 4 blocks/SM,
-// zero `__threadfence()`/`atomicAdd`/partials).
-// Grid: (n / 32, groups, 1), Block: 128 (4 warps = 4 N8 tiles, full K per warp).
-extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_groups_mx_q(
+// directly for `wo_b` (16 warps = 4 N8 tiles x 4 in-CTA K-split in smem,
+// `ld.global.nc.L1::no_allocate`, ZERO global partials/`__threadfence()`/`atomicAdd`).
+// Grid: (n / 32, groups, 1), Block: 512 (16 warps).
+extern "C" __global__ void __launch_bounds__(512, 1) dsv41_fp8_gemv_groups_mx_q(
     const unsigned char* __restrict__ act_q,
     const unsigned char* __restrict__ act_sf,
     const unsigned char* __restrict__ w_l1,
@@ -1028,14 +1028,17 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_groups_mx_q(
     unsigned int n,
     unsigned int k) {
     atlas_pdl_enter();
-    __shared__ float sm[16][32];
+    __shared__ float sm[4][16][32];
     const unsigned int blk32 = blockIdx.x, grp = blockIdx.y;
     if (blk32 >= (n >> 5) || grp >= groups) return;
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5, lane = tid & 31u;
+    const unsigned int wi_n = warp & 3u, wi_k = warp >> 2;
     const unsigned int g = lane >> 2, t = lane & 3u;
-    const unsigned int n8 = (blk32 << 2) + warp;
+    const unsigned int n8 = (blk32 << 2) + wi_n;
     const unsigned int n_kp = k >> 6;
+    const unsigned int p0 = (n_kp * wi_k) >> 2;
+    const unsigned int p1 = (n_kp * (wi_k + 1u)) >> 2;
     const size_t w_grp = (size_t)grp * (n >> 3) * n_kp * 512ull;
     const size_t s_grp = (size_t)grp * (n >> 3) * n_kp * 16ull;
     const unsigned char* w_base = w_l1 + w_grp + (size_t)n8 * n_kp * 512ull + lane * 16u;
@@ -1047,8 +1050,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_groups_mx_q(
     const bool hi_m = M > 8u;
     const unsigned int sf_row = hi_m ? (g + 8u * (lane & 1u)) : g;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (unsigned int kp = 0u; kp < n_kp; ++kp) {
-        const uint4 w = l3_ld_v4_ca(w_base + (size_t)kp * 512ull);
+    for (unsigned int kp = p0; kp < p1; ++kp) {
+        const uint4 w = l3_ld_v4(w_base + (size_t)kp * 512ull);
         const unsigned int s = l3_ld_u16_ca(s_base + (size_t)kp * 16ull);
         unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
         const unsigned int k_off = grp_k + (kp << 6);
@@ -1073,22 +1076,24 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_groups_mx_q(
         l3_mma_fp8(acc, a0, w.x, w.y, sfa, 0, s, 0);
         l3_mma_fp8(acc, a1, w.z, w.w, sfa, 1, s, 1);
     }
-    const unsigned int col0 = warp * 8u + 2u * t;
+    const unsigned int col0 = wi_n * 8u + 2u * t;
     if (g < M) {
-        sm[g][col0] = acc[0];
-        sm[g][col0 + 1u] = acc[1];
+        sm[wi_k][g][col0] = acc[0];
+        sm[wi_k][g][col0 + 1u] = acc[1];
     }
     if (hi_m && g + 8u < M) {
-        sm[g + 8u][col0] = acc[2];
-        sm[g + 8u][col0 + 1u] = acc[3];
+        sm[wi_k][g + 8u][col0] = acc[2];
+        sm[wi_k][g + 8u][col0 + 1u] = acc[3];
     }
     __syncthreads();
     const unsigned int out_w = groups * n;
     const unsigned int out_sb = out_w >> 5;
     const unsigned int out_blk = grp * (n >> 5) + blk32;
-    for (unsigned int r = warp; r < M; r += 4u) {
+    if (warp < M) {
         // Round to BF16 first (matching exact `wo_a` BF16 -> `act_quant_mx` path!).
-        const float v = dsv41_bf16(sm[r][lane]);
+        const float sum = (sm[0][warp][lane] + sm[1][warp][lane]) +
+                          (sm[2][warp][lane] + sm[3][warp][lane]);
+        const float v = dsv41_bf16(sum);
         float amax = fabsf(v);
         #pragma unroll
         for (unsigned int o = 16; o > 0; o >>= 1)
@@ -1097,8 +1102,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_groups_mx_q(
         const float inv_s = dsv41_fp8_inv_scale(sf_byte);
         const unsigned char code = (unsigned char)__nv_cvt_float_to_fp8(
             v * inv_s, __NV_SATFINITE, __NV_E4M3);
-        out_q[(size_t)r * out_w + out_blk * 32u + lane] = code;
-        if (lane == 0u) out_sf[(size_t)r * out_sb + out_blk] = sf_byte;
+        out_q[(size_t)warp * out_w + out_blk * 32u + lane] = code;
+        if (lane == 0u) out_sf[(size_t)warp * out_sb + out_blk] = sf_byte;
     }
 }
 
@@ -4624,7 +4629,10 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_l2pf(
     const unsigned char* __restrict__ p3,
     unsigned int n3,
     unsigned int budget_chunks,
-    unsigned int ns_chunk) {
+    unsigned int ns_chunk,
+    const unsigned long long* __restrict__ arrived_ptr,
+    const unsigned long long* __restrict__ started_ptr,
+    unsigned int wait_started) {
     const unsigned int lane = threadIdx.x;
     const unsigned char* ptrs[4] = {p0, p1, p2, p3};
     const unsigned int lens[4] = {n0 & ~15u, n1 & ~15u, n2 & ~15u, n3 & ~15u};
@@ -4639,13 +4647,34 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_l2pf(
     }
     const unsigned int last = total < budget_chunks ? total : budget_chunks;
     if (last == 0u || ns_chunk == 0u) return;
+    unsigned long long a0 = 0ull;
     unsigned long long t0 = 0ull;
-    if (lane == 0u) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    if (lane == 0u) {
+        if (arrived_ptr != nullptr) {
+            a0 = *reinterpret_cast<const volatile unsigned long long*>(arrived_ptr);
+        }
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    }
     t0 = __shfl_sync(0xffffffffu, t0, 0);
     unsigned int done = 0u;
     while (done < last) {
+        int quit = 0;
         unsigned long long now = 0ull;
-        if (lane == 0u) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        if (lane == 0u) {
+            if (arrived_ptr != nullptr) {
+                const unsigned long long a =
+                    *reinterpret_cast<const volatile unsigned long long*>(arrived_ptr);
+                if (a != a0) {
+                    quit = 1;
+                } else if (wait_started != 0u && started_ptr != nullptr) {
+                    const unsigned long long st =
+                        *reinterpret_cast<const volatile unsigned long long*>(started_ptr);
+                    if (a >= st) quit = 1;
+                }
+            }
+            if (!quit) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        }
+        if (__shfl_sync(0xffffffffu, quit, 0)) break;
         now = __shfl_sync(0xffffffffu, now, 0);
         const unsigned long long by_now = (now - t0) / (unsigned long long)ns_chunk + 1ull;
         const unsigned int cap = (done + 32u) < last ? (done + 32u) : last;

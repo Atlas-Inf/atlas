@@ -158,7 +158,7 @@ fn select_optimal_tree(lattice: &[LatticeNode], max_rows: usize) -> DraftTree {
     let mut order = Vec::with_capacity(cap);
     order.push(0usize);
     let (mut exp_tok, mut best_len, mut best_rate, mut cur_ms) =
-        (1.0f64, 1usize, 1.0f64 / 22.5, 22.5f64);
+        (1.0f64, 1usize, 1.0f64 / 20.5, 20.5f64);
     let mut depth_counts = [0usize; 16];
     depth_counts[0] = 1;
     while order.len() < cap {

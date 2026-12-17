@@ -213,9 +213,13 @@ impl Block {
         }
         let w = l1.wo_a[part].context("held L1 wo_a")?;
         if self.shared.held.count == 1 && !l3::exact_f32_reduce() {
-            // K-split=4 fused `wo_a` -> MXFP8 across ALL 1..=64 rows (256 CTAs vs 64 CTAs
-            // eliminates the 1.33-wave tail on 48 SMs: ~40 us vs ~81 us, 0-diff).
-            if rows <= L3_WIDE_L1_MAX_M && group_in >= 512 && groups * (s.o_rank / 32) <= 64 {
+            // Decode (`1..=16`): 512-thread in-CTA WK=4 (`fp8_gemv_groups_mx_q`) with
+            // zero global partials/atomics; wide (`17..=64`): K-split=4 (`ks4`).
+            if rows > L3_DECODE_MAX_M
+                && rows <= L3_WIDE_L1_MAX_M
+                && group_in >= 512
+                && groups * (s.o_rank / 32) <= 64
+            {
                 l3::fp8_gemv_groups_mx_q_ks4(
                     gpu,
                     k,

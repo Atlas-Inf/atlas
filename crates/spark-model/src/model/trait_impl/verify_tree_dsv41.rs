@@ -244,6 +244,7 @@ impl TransformerModel {
             run.compressed.0,
             run.table.0,
         );
+        first.join_l2pf_bg(self.gpu.as_ref(), stream)?;
         self.dsv41_pieces
             .run_with(key, self.gpu.as_ref(), ctx.comm, stream, |comm| {
                 let ctx = ForwardContext {
@@ -269,6 +270,7 @@ impl TransformerModel {
                         stream,
                     )?;
                 }
+                first.join_l2pf_bg(self.gpu.as_ref(), stream)?;
                 Ok(())
             })?;
         Ok(Some(end))

@@ -338,16 +338,18 @@ pub fn fp8_gemv_mx(
         (1..=L3_DECODE_MAX_M).contains(&m) && n.is_multiple_of(8) && cols.is_multiple_of(64),
         "dsv41_fp8_gemv_mx: m={m} n={n} k={cols}"
     );
-    let (kern, grid_x) = if n >= 2048 && n.is_multiple_of(32) && cols <= 2048 {
-        (k.fp8_gemv_mx_n32, (n / 32) as u32)
+    let (kern, grid_x, block_x) = if n >= 2048 && cols >= 2048 {
+        (k.fp8_gemv_mx, (n / 8) as u32, 256u32)
+    } else if n >= 2048 {
+        (k.fp8_gemv_mx_w4, (n / 8) as u32, 128u32)
     } else if cols < 1536 && n.is_multiple_of(16) {
-        (k.fp8_gemv_mx_w4_n16, (n / 16) as u32)
+        (k.fp8_gemv_mx_w4_n16, (n / 16) as u32, 128u32)
     } else {
-        (k.fp8_gemv_mx_w4, (n / 8) as u32)
+        (k.fp8_gemv_mx_w4, (n / 8) as u32, 128u32)
     };
     KernelLaunch::new(gpu, kern)
         .grid([grid_x, 1, 1])
-        .block([128, 1, 1])
+        .block([block_x, 1, 1])
         .arg_ptr(act_q)
         .arg_ptr(act_sf)
         .arg_ptr(w_l1.data)
@@ -433,7 +435,7 @@ pub fn fp8_gemv_groups_mx_q(
     );
     KernelLaunch::new(gpu, k.fp8_gemv_groups_mx_q)
         .grid([(n / 32) as u32, groups as u32, 1])
-        .block([128, 1, 1])
+        .block([512, 1, 1])
         .arg_ptr(act_q)
         .arg_ptr(act_sf)
         .arg_ptr(w_l1.data)

@@ -82,6 +82,7 @@ impl Layer {
             st.len = positions[i] + 1;
         }
         if self.last {
+            self.block.join_l2pf_bg(gpu, stream)?;
             hc::collapse(
                 gpu,
                 shared.kernels.hc.collapse,
@@ -242,6 +243,7 @@ impl Layer {
             st.len = start_positions[i] + ks[i];
         }
         if self.last {
+            self.block.join_l2pf_bg(gpu, stream)?;
             self.block.flush_pending_expand(gpu, stream)?;
             hc::collapse(
                 gpu,
