@@ -189,7 +189,7 @@ struct PmW1Work {
 };
 
 #define PM_MAX_EXPERTS 384u
-#define PM_BAND_M 16384u
+#define PM_BAND_M 10928u
 #define PM_MAX_BANDS 4u
 // meta[32] layout:
 //   [0]      = total W1W3 work items

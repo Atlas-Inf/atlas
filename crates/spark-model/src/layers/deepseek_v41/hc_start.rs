@@ -275,9 +275,9 @@ pub fn site_rows_fused(
     let tile_bytes = 16 * shape.hidden * 2;
     let use_scratch = out.collapsed.is_null();
     let max_ctas = if use_scratch {
-        (x_scratch_bytes / tile_bytes).clamp(1, 48)
+        (x_scratch_bytes / tile_bytes).clamp(1, 96)
     } else {
-        48
+        96
     };
     let grid_x = total_tiles.min(max_ctas) as u32;
     KernelLaunch::new(gpu, kernels.site_rows_fused)

@@ -60,6 +60,11 @@ pub(super) fn is_fused(code: usize) -> bool {
     code & RS_BIT != 0 && code & (A2A_BIT | FUSED_BIT) == FUSED_BIT
 }
 
+/// Whether size field `code` names an FP8 reduce-scatter.
+pub(super) fn is_fp8(code: usize) -> bool {
+    code & RS_BIT != 0 && code & (A2A_BIT | FUSED_BIT | FP8_BIT) == FP8_BIT
+}
+
 /// Wire bytes of `bytes` of BF16 (a multiple of 1024) as E4M3 values and
 /// their f32 scales, one per 128 values.
 pub(super) fn fp8_wire(bytes: usize) -> usize {

@@ -32,7 +32,7 @@ mod forward;
 use super::super::{chain::link::Links, topology::Topology};
 use super::{
     Config, FLAG_SRC, FWD_SRC, MAX_PIECES, MAX_RANKS, ORIGIN_LINES, OpKind, PIPE_BIT, READY, STAGE,
-    Shape, chain_flag_line, ctrl_off, decode_size, fail_at, flag_word, fused, is_fused,
+    Shape, chain_flag_line, ctrl_off, decode_size, fail_at, flag_word, fused, is_fp8, is_fused,
     origin_slot, pieces, recv_off, rs_per_segment, rs_wire_pieces,
 };
 use anyhow::{Result, ensure};
@@ -403,7 +403,11 @@ impl Relay {
         self.sizes[seq as usize % SIZES] = code;
         self.served = seq;
         if rs {
-            let role = rs_role(rank);
+            let role = if self.rs_uses_ring(code) {
+                Self::rs_role_ring(rank)
+            } else {
+                rs_role(rank)
+            };
             let parts = rs_wire_pieces(code);
             let k = rs_per_segment(bytes);
             let (side, raw) = role.raw;

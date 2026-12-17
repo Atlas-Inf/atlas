@@ -870,6 +870,23 @@ __device__ __forceinline__ uint32_t oneshot_rs_raw_piece(uint32_t r, uint32_t k,
     }
 }
 
+// Four-rank ring symmetric 1-hop pairwise reduce-scatter schedule (matches
+// `relay::Relay::rs_role_ring`): each rank sends 2 raw segments to its pair mate
+// (`rank ^ 1`), computes 1 pair-sum segment (`rank ^ 3`) and sends it 1 hop
+// directly across the ring, then lands its own segment with exact `(x0+x1)+(x2+x3)`.
+__device__ __forceinline__ uint32_t oneshot_rs_ring_raw_piece(uint32_t r, uint32_t k, uint32_t i) {
+    switch (r) {
+        case 0: return i < k ? 2 * k + i : k + (i - k);
+        case 1: return i < k ? 3 * k + i : (i - k);
+        case 2: return i < k ? i : 3 * k + (i - k);
+        default: return i < k ? k + i : 2 * k + (i - k);
+    }
+}
+
+__device__ __forceinline__ OneshotRsTask oneshot_rs_ring_task(uint32_t r, uint32_t k, uint32_t i) {
+    return i < k ? OneshotRsTask{(r ^ 3u) * k + i, true} : OneshotRsTask{r * k + (i - k), false};
+}
+
 // Wait (thread 0) until origin slot `slot`'s flag of piece `p` reaches `seq`
 // with the op's `code`.
 __device__ __forceinline__ void oneshot_rs_wait(
@@ -905,6 +922,7 @@ __device__ __forceinline__ uint4 oneshot_rs_ld(const unsigned char* p, bool sys)
                : *reinterpret_cast<const uint4*>(p);
 }
 
+template <bool RING>
 __device__ __noinline__ void oneshot_rs4(
     unsigned char* src, int64_t seg_stride, const unsigned char* recv, uint64_t slot_stride,
     uint32_t bytes, const uint64_t* flags, uint64_t* state, uint32_t* stage, uint64_t* poison,
@@ -931,8 +949,10 @@ __device__ __noinline__ void oneshot_rs4(
     uint64_t* ready = reinterpret_cast<uint64_t*>(reinterpret_cast<unsigned char*>(stage) + ONESHOT_READY);
     uint32_t* pending = reinterpret_cast<uint32_t*>(state + 4);
     oneshot_pipe_gate(stage, state, seq, code, poison, timeout_ns);
-    for (uint32_t i = 0; i < oneshot_rs_nraw(rank, k); ++i) {
-        const uint32_t p = oneshot_rs_raw_piece(rank, k, i);
+    const uint32_t nraw = RING ? 2 * k : oneshot_rs_nraw(rank, k);
+    for (uint32_t i = 0; i < nraw; ++i) {
+        const uint32_t p = RING ? oneshot_rs_ring_raw_piece(rank, k, i)
+                                : oneshot_rs_raw_piece(rank, k, i);
         const uint4* from = reinterpret_cast<const uint4*>(own(p));
         uint4* to = reinterpret_cast<uint4*>(sbuf + p * piece);
         for (uint32_t i = blockIdx.x * blockDim.x + tid; i < vecs; i += gridDim.x * blockDim.x) {
@@ -953,21 +973,17 @@ __device__ __noinline__ void oneshot_rs4(
     }
 
     // The tasks, each cut into `split` element ranges, one per item.
-    const uint32_t ntasks = oneshot_rs_ntasks(rank, k);
+    const uint32_t ntasks = RING ? 2 * k : oneshot_rs_ntasks(rank, k);
     const uint32_t split = gridDim.x / ntasks > 0 ? gridDim.x / ntasks : 1;
     const uint32_t per = (vecs + split - 1) / split;
     for (uint32_t item = blockIdx.x; item < ntasks * split; item += gridDim.x) {
-        const OneshotRsTask task = oneshot_rs_task(rank, k, item / split);
+        const OneshotRsTask task = RING ? oneshot_rs_ring_task(rank, k, item / split)
+                                        : oneshot_rs_task(rank, k, item / split);
         const uint32_t p = task.piece;
         const uint32_t lo = (item % split) * per;
         const uint32_t hi = min(vecs, lo + per);
-        // Inputs: the pieces this task combines with this rank's own.
-        //   rank 0: x1 (origin 1), b (origin 2)   (x0 + x1) + b
-        //   rank 1: x0 (origin 0); final also b (origin 2)
-        //   rank 2: x3 (origin 3); final also a (origin 1)
-        //   rank 3: x2 (origin 2), a (origin 1)   a + (x2 + x3)
-        const uint32_t near = rank == 0 ? 1 : rank == 1 ? 0 : rank == 2 ? 3 : 2;
-        const uint32_t far = rank < 2 ? 2 : 1;
+        const uint32_t near = rank ^ 1u;
+        const uint32_t far = RING ? (rank ^ 3u) : (rank < 2 ? 2 : 1);
         if (tid == 0) {
             oneshot_rs_wait(flags, near - (near > rank), p, seq, code, poison, timeout_ns);
             if (!task.compute) {
@@ -1615,6 +1631,13 @@ extern "C" __global__ void __launch_bounds__(256, 3) rdma_chain_bf16(
                      sm_stage != 0 ? sm_stage : 1, rank, rails);
         return;
     }
+    if (ranks == ONESHOT_MAX_RANKS && root == ranks + 5) {
+        atlas_pdl_enter_serial();
+        oneshot_rs4<true>(reinterpret_cast<unsigned char*>(dst), gather_stride, recv, slot_stride,
+                          bytes, flags, state, stage, poison, timeout_ns, sbuf,
+                          sm_stage != 0 ? sm_stage : 1, rank, rails);
+        return;
+    }
     if (ranks == ONESHOT_MAX_RANKS && root == ranks + 2) {
         atlas_pdl_enter_serial();
         if (add) {
@@ -1622,9 +1645,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) rdma_chain_bf16(
                             slot_stride, bytes, flags, state, stage, poison, timeout_ns, sbuf,
                             sm_stage != 0 ? sm_stage : 1, rank, rails);
         } else {
-            oneshot_rs4(reinterpret_cast<unsigned char*>(dst), gather_stride, recv, slot_stride,
-                        bytes, flags, state, stage, poison, timeout_ns, sbuf,
-                        sm_stage != 0 ? sm_stage : 1, rank, rails);
+            oneshot_rs4<false>(reinterpret_cast<unsigned char*>(dst), gather_stride, recv,
+                               slot_stride, bytes, flags, state, stage, poison, timeout_ns, sbuf,
+                               sm_stage != 0 ? sm_stage : 1, rank, rails);
         }
         return;
     }

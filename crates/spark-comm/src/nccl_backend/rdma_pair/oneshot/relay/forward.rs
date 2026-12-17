@@ -3,6 +3,38 @@
 use super::*;
 
 impl Relay {
+    /// Whether this reduce-scatter `code` uses the 4-rank ring's symmetric
+    /// 1-hop pairwise schedule (zero proxy forwarding, 2.0 segs/link max).
+    pub(super) fn rs_uses_ring(&self, code: usize) -> bool {
+        self.topology == Topology::Ring && !is_fused(code) && !is_fp8(code)
+    }
+
+    /// Four-rank ring pairwise reduce-scatter roles (bit-exact `(x0+x1)+(x2+x3)`).
+    pub(super) fn rs_role_ring(rank: usize) -> RsRole {
+        match rank {
+            0 => RsRole {
+                raw: (1, &[2, 1]),
+                computed: Some((0, &[3])),
+                forward: None,
+            },
+            1 => RsRole {
+                raw: (0, &[3, 0]),
+                computed: Some((1, &[2])),
+                forward: None,
+            },
+            2 => RsRole {
+                raw: (1, &[0, 3]),
+                computed: Some((0, &[1])),
+                forward: None,
+            },
+            _ => RsRole {
+                raw: (0, &[1, 2]),
+                computed: Some((1, &[0])),
+                forward: None,
+            },
+        }
+    }
+
     /// Forward origin `o`'s next op on, each piece as soon as it landed.
     pub(super) fn forward(&mut self, links: &mut Links, o: usize) -> Result<bool> {
         let rank = self.shape.rank;
@@ -18,12 +50,14 @@ impl Relay {
         let seq = self.forwarded[slot] + 1;
         // Our own reduce-scatter op `seq` that `o` sends nothing of here:
         // nothing to wait for (it would only show by `o`'s next op).
-        if seq <= self.served
-            && decode_size(self.sizes[seq as usize % SIZES]).1 == OpKind::ReduceScatter
-            && !rs_hears(rank, o)
-        {
-            self.forwarded[slot] = seq;
-            return Ok(true);
+        if seq <= self.served {
+            let known = self.sizes[seq as usize % SIZES];
+            if decode_size(known).1 == OpKind::ReduceScatter
+                && (!rs_hears(rank, o) || self.rs_uses_ring(known))
+            {
+                self.forwarded[slot] = seq;
+                return Ok(true);
+            }
         }
         let here = self.ctrl();
         // SAFETY: as in `word`; the line is written by the neighbour's NIC.
@@ -152,6 +186,11 @@ impl Relay {
                 .fold(0u64, |m, p| m | 1 << p);
             (side, rs_wire_pieces(code), wanted)
         } else if kind == OpKind::ReduceScatter {
+            if self.rs_uses_ring(code) {
+                self.forwarded[slot] = seq;
+                self.fwd_sent[slot] = 0;
+                return Ok(true);
+            }
             let Some(side) = route.flood_forward(rank, o, self.shape.ranks) else {
                 self.forwarded[slot] = seq;
                 self.fwd_sent[slot] = 0;

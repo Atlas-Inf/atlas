@@ -75,16 +75,14 @@ impl OneShot {
         {
             return Ok(false);
         }
-        // The kernel takes `add` as the reduce-scatter's FP8 switch.
-        self.launch(
-            seg0,
-            seg0,
-            bytes,
-            fp8,
-            Land::ReduceScatter(stride),
-            self.cfg.timeout_ns,
-            stream,
-        )
+        // The kernel takes `add` as the reduce-scatter's FP8 switch; on a 4-rank
+        // ring, BF16 reduce-scatter uses the zero-forward 1-hop pairwise schedule.
+        let land = if !fp8 && self.topology == Topology::Ring {
+            Land::ReduceScatterRing(stride)
+        } else {
+            Land::ReduceScatter(stride)
+        };
+        self.launch(seg0, seg0, bytes, fp8, land, self.cfg.timeout_ns, stream)
     }
 
     /// The four-rank chain's all-to-all of `a2a` (`CommBackend::

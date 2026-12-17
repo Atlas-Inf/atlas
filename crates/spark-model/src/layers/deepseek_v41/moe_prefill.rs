@@ -19,8 +19,9 @@ use super::shape::Shape;
 use super::weights::{ExpertSlab, Slice};
 
 /// Tokens per L2-resident FP32 band (`PM_BAND_M` in `dsv41_prefill_moe.cu`).
-/// `16384 * 256 * 4 = 16.0 MiB`; 2 exact bands cover `32768` tokens.
-pub const PM_BAND_M: usize = 16_384;
+/// `10928 * 256 * 4 = 10.67 MiB` (fits inside GB10's 13 MiB L2 persist cap);
+/// 3 exact bands cover `32784` tokens and `PM_MAX_BANDS = 4` covers `43712`.
+pub const PM_BAND_M: usize = 10_928;
 /// Maximum supported bands (`PM_MAX_BANDS` in `dsv41_prefill_moe.cu`).
 pub const PM_MAX_BANDS: usize = 4;
 /// Maximum batch rows covered by `PM_MAX_BANDS`.

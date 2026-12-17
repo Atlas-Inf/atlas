@@ -231,7 +231,8 @@ impl RdmaChain {
                     shape,
                     host as usize + c * chan_bytes,
                     dev + (c * chan_bytes) as u64,
-                )?;
+                )?
+                .with_topology(topology);
                 if c == 0 && fused_cap > 0 {
                     os.with_fused(dev + fused_at as u64, fused_cap)
                 } else {
