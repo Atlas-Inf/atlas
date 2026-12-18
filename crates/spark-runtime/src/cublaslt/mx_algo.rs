@@ -202,10 +202,21 @@ pub(super) fn matmul(
     ctx: &Ctx,
     p: &Problem,
     algo: &Algo,
-    [weight, act, out]: [u64; 3],
+    ptrs: [u64; 3],
     stream: u64,
 ) -> Result<()> {
-    let (alpha, beta) = (1.0f32, 0.0f32);
+    matmul_scaled(ctx, p, algo, ptrs, stream, 1.)
+}
+
+pub(super) fn matmul_scaled(
+    ctx: &Ctx,
+    p: &Problem,
+    algo: &Algo,
+    [weight, act, out]: [u64; 3],
+    stream: u64,
+    alpha: f32,
+) -> Result<()> {
+    let beta = 0.0f32;
     // SAFETY: the problem's handles outlive the call; the pointers are the
     // caller's device buffers of the problem's shapes.
     let st = unsafe {
