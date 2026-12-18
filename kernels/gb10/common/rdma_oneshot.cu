@@ -1041,6 +1041,95 @@ __device__ __noinline__ void oneshot_rs4(
 }
 
 
+// Three-rank K3 triangle ring 1-hop reduce-scatter (ranks == 3, root == ranks + 5):
+// Every rank connects directly to both peers (`left = (rank+2)%3` on side 0,
+// `right = (rank+1)%3` on side 1), stages both peers' segments interleaved
+// piece-by-piece so both ConnectX-7 links transmit immediately, and reduces its
+// own segment with `oneshot_tree<3>` (bit-identical `(x0 + x1) + x2`).
+__device__ __noinline__ void oneshot_rs3_ring(
+    unsigned char* src, int64_t seg_stride, const unsigned char* recv, uint64_t slot_stride,
+    uint32_t bytes, const uint64_t* flags, uint64_t* state, uint32_t* stage, uint64_t* poison,
+    uint64_t timeout_ns, unsigned char* sbuf, uint32_t sm_stage, uint32_t rank, uint32_t pieces) {
+    const uint64_t seq = *(volatile uint64_t*)state + 1;
+    const uint32_t code = bytes | ONESHOT_RS_BIT;
+    const uint32_t k = pieces / 3;          // pieces a segment
+    const uint32_t piece = bytes / pieces;  // a multiple of 64 bytes
+    const uint32_t vecs = piece / 16;
+    auto own = [&](uint32_t p) {
+        return src + (int64_t)(p / k) * seg_stride + (p % k) * piece;
+    };
+    const unsigned char* slots = recv + (seq & 1) * slot_stride;
+    const unsigned char* slot0 = slots;
+    const unsigned char* slot1 = slots + 2 * slot_stride;
+    const uint32_t tid = threadIdx.x;
+
+    uint64_t* ready =
+        reinterpret_cast<uint64_t*>(reinterpret_cast<unsigned char*>(stage) + ONESHOT_READY);
+    uint32_t* pending = reinterpret_cast<uint32_t*>(state + 4);
+    oneshot_pipe_gate(stage, state, seq, code, poison, timeout_ns);
+    const uint32_t left = (rank + 2u) % 3u;
+    const uint32_t right = (rank + 1u) % 3u;
+    const uint32_t peers[2] = {left, right};
+    for (uint32_t j = 0; j < k; ++j) {
+        for (uint32_t s = 0; s < 2u; ++s) {
+            const uint32_t p = peers[s] * k + j;
+            const uint4* from = reinterpret_cast<const uint4*>(own(p));
+            uint4* to = reinterpret_cast<uint4*>(sbuf + p * piece);
+            for (uint32_t i = blockIdx.x * blockDim.x + tid; i < vecs; i += gridDim.x * blockDim.x) {
+                oneshot_st_v4(to + i, from[i], sm_stage);
+            }
+            __threadfence_system();
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t prior;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                             : "=r"(prior) : "l"(pending + p) : "memory");
+                if (prior + 1 == gridDim.x) {
+                    pending[p] = 0;
+                    asm volatile("st.release.sys.global.u64 [%0], %1;"
+                                 ::"l"(ready + p), "l"(seq) : "memory");
+                }
+            }
+        }
+    }
+
+    const uint32_t split = gridDim.x / k > 0 ? gridDim.x / k : 1;
+    const uint32_t per = (vecs + split - 1) / split;
+    for (uint32_t item = blockIdx.x; item < k * split; item += gridDim.x) {
+        const uint32_t p = rank * k + (item / split);
+        const uint32_t lo = (item % split) * per;
+        const uint32_t hi = min(vecs, lo + per);
+        if (tid == 0) {
+            oneshot_rs_wait(flags, 0, p, seq, code, poison, timeout_ns);
+            oneshot_rs_wait(flags, 1, p, seq, code, poison, timeout_ns);
+        }
+        __syncthreads();
+        unsigned char* x = own(p);
+        const unsigned char* s0 = slot0 + p * piece;
+        const unsigned char* s1 = slot1 + p * piece;
+        for (uint32_t i = lo + tid; i < hi; i += blockDim.x) {
+            const uint4 mine = oneshot_rs_ld(x + 16 * i, false);
+            uint4 pv[2];
+            pv[0] = oneshot_rs_ld(s0 + 16 * i, true);
+            pv[1] = oneshot_rs_ld(s1 + 16 * i, true);
+            *reinterpret_cast<uint4*>(x + 16 * i) = oneshot_tree<3>(mine, pv, rank);
+        }
+        __syncthreads();
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t* done = reinterpret_cast<uint32_t*>(state + 1);
+        __threadfence();
+        if (atomicAdd(done, 1u) == gridDim.x - 1) {
+            *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
+            *(volatile uint64_t*)state = seq;
+        }
+    }
+}
+
 // ---- The four-rank reduce-scatter in FP8 (root == ranks + 2, `add` set) ----
 //
 // oneshot_rs4's routes, pieces and pairing, with every piece on the wire as
@@ -1572,6 +1661,92 @@ __device__ __noinline__ void oneshot_a2a4(
     }
 }
 
+// Three-rank K3 triangle ring 1-hop all-to-all (ranks == 3, root == ranks + 3):
+// Each rank stages left's and right's segments interleaved piece-by-piece and
+// lands its own part plus both peers' directly without forwarding.
+__device__ __noinline__ void oneshot_a2a3_ring(
+    const OneshotA2a a, const unsigned char* recv, uint64_t slot_stride, uint32_t bytes,
+    const uint64_t* flags, uint64_t* state, uint32_t* stage, uint64_t* poison,
+    uint64_t timeout_ns, unsigned char* sbuf, uint32_t sm_stage, uint32_t rank, uint32_t pieces) {
+    const uint64_t seq = *(volatile uint64_t*)state + 1;
+    const uint32_t code = bytes | ONESHOT_RS_BIT | 1u;
+    const uint32_t k = pieces / 3;
+    const uint32_t seg = bytes / 3, piece = seg / k;  // whole 64-byte units
+    const uint32_t tid = threadIdx.x;
+    uint64_t* ready =
+        reinterpret_cast<uint64_t*>(reinterpret_cast<unsigned char*>(stage) + ONESHOT_READY);
+    uint32_t* pending = reinterpret_cast<uint32_t*>(state + 4);
+    oneshot_pipe_gate(stage, state, seq, code, poison, timeout_ns);
+    const uint32_t left = (rank + 2u) % 3u;
+    const uint32_t right = (rank + 1u) % 3u;
+    const uint32_t peers[2] = {left, right};
+    for (uint32_t j = 0; j < k; ++j) {
+        for (uint32_t s = 0; s < 2u; ++s) {
+            const uint32_t d = peers[s];
+            const uint32_t p = d * k + j;
+            const uint32_t share = ((piece + gridDim.x - 1) / gridDim.x + 15u) & ~15u;
+            const uint32_t lo = min(piece, blockIdx.x * share), hi = min(piece, lo + share);
+            oneshot_a2a_copy(a, d, sbuf + d * seg, nullptr, j * piece + lo, hi - lo, false,
+                             sm_stage, false);
+            __threadfence_system();
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t prior;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                             : "=r"(prior) : "l"(pending + p) : "memory");
+                if (prior + 1 == gridDim.x) {
+                    pending[p] = 0;
+                    asm volatile("st.release.sys.global.u64 [%0], %1;"
+                                 ::"l"(ready + p), "l"(seq) : "memory");
+                }
+            }
+        }
+    }
+    const unsigned char* slots = recv + (seq & 1) * slot_stride;
+    const uint32_t items = 3 * k;
+    for (uint32_t item = blockIdx.x; item < items; item += gridDim.x) {
+        const uint32_t j = item / 3, n = item % 3;
+        const uint32_t x0 = j * piece;
+        if (n == 0) {
+            const OneshotA2aPlane* pl = a.plane;
+            const uint32_t a0 = pl[0].bytes;
+            for (uint32_t x = x0 + 16 * tid; x < x0 + piece; x += 16 * blockDim.x) {
+                const bool second = x >= a0;
+                const OneshotA2aPlane& p = pl[second ? 1 : 0];
+                const uint32_t y = second ? x - a0 : x;
+                const uint4 v =
+                    *reinterpret_cast<const uint4*>(p.src + (int64_t)rank * p.src_stride + y);
+                *reinterpret_cast<uint4*>(p.dst + (int64_t)rank * p.dst_stride +
+                                          (uint64_t)(y / p.row_bytes) * p.pitch +
+                                          y % p.row_bytes) = v;
+            }
+            continue;
+        }
+        const uint32_t origin = peers[n - 1];
+        const uint32_t slot = origin - (origin > rank);
+        const uint32_t p = rank * k + j;
+        if (tid == 0) {
+            oneshot_wait_line(flags + (slot * ONESHOT_ORIGIN_LINES + p) * ONESHOT_FLAG_STRIDE, seq,
+                              code, poison, timeout_ns);
+        }
+        __syncthreads();
+        oneshot_a2a_copy(a, origin, nullptr, slots + slot * 2 * slot_stride + rank * seg, x0, piece,
+                         true, 0, true);
+        __syncthreads();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t* done = reinterpret_cast<uint32_t*>(state + 1);
+        __threadfence();
+        if (atomicAdd(done, 1u) == gridDim.x - 1) {
+            *done = 0;
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(state + 2), "l"(seq)
+                         : "memory");
+            *(volatile uint64_t*)state = seq;
+        }
+    }
+}
+
 extern "C" __global__ void rdma_oneshot_bf16(
     __nv_bfloat16* dst,         // may alias src (in place)
     const unsigned char* recv,  // receive slot 0; slot 1 is slot_stride bytes on
@@ -1649,6 +1824,19 @@ extern "C" __global__ void __launch_bounds__(256, 3) rdma_chain_bf16(
                                slot_stride, bytes, flags, state, stage, poison, timeout_ns, sbuf,
                                sm_stage != 0 ? sm_stage : 1, rank, rails);
         }
+        return;
+    }
+    if (ranks == 3 && root == ranks + 3) {
+        atlas_pdl_enter_serial();
+        oneshot_a2a3_ring(a2a, recv, slot_stride, bytes, flags, state, stage, poison, timeout_ns,
+                          sbuf, sm_stage != 0 ? sm_stage : 1, rank, rails);
+        return;
+    }
+    if (ranks == 3 && root == ranks + 5) {
+        atlas_pdl_enter_serial();
+        oneshot_rs3_ring(reinterpret_cast<unsigned char*>(dst), gather_stride, recv, slot_stride,
+                         bytes, flags, state, stage, poison, timeout_ns, sbuf,
+                         sm_stage != 0 ? sm_stage : 1, rank, rails);
         return;
     }
     if (ranks == 3) {

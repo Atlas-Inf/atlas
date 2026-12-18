@@ -33,7 +33,8 @@ use super::super::{chain::link::Links, topology::Topology};
 use super::{
     Config, FLAG_SRC, FWD_SRC, MAX_PIECES, MAX_RANKS, ORIGIN_LINES, OpKind, PIPE_BIT, READY, STAGE,
     Shape, chain_flag_line, ctrl_off, decode_size, fail_at, flag_word, fused, is_fp8, is_fused,
-    origin_slot, pieces, recv_off, rs_per_segment, rs_wire_pieces,
+    origin_slot, pieces, recv_off, rs_per_segment, rs_per_segment_for, rs_wire_pieces,
+    rs_wire_pieces_for,
 };
 use anyhow::{Result, ensure};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -346,7 +347,7 @@ impl Relay {
         let (bytes, kind) = decode_size(code);
         let parts = match kind {
             OpKind::Flood => pieces(bytes, self.cfg.stripe_min),
-            OpKind::ReduceScatter | OpKind::AllToAll => rs_wire_pieces(code),
+            OpKind::ReduceScatter | OpKind::AllToAll => rs_wire_pieces_for(code, self.shape.ranks),
         };
         let mut worked = false;
         let mut i = 0;
@@ -378,11 +379,16 @@ impl Relay {
         let code = staged & !PIPE_BIT;
         let (bytes, kind) = decode_size(code);
         let rs = kind == OpKind::ReduceScatter;
+        let rs_ok = self.shape.ranks == MAX_RANKS
+            || (self.shape.ranks == 3
+                && self.topology == Topology::Ring
+                && !is_fused(code)
+                && !is_fp8(code));
         // Only our own stream writes `stage`, with an eligible size; refuse
         // anything else rather than WRITE past a neighbour's receive slot.
         ensure!(
             self.fits(code)
-                && (kind == OpKind::Flood || self.shape.ranks == MAX_RANKS)
+                && (kind == OpKind::Flood || rs_ok)
                 && (kind != OpKind::AllToAll || pipelined)
                 && (!is_fused(code) || pipelined),
             "RDMA one-shot: staged size {staged:#x} is not eligible"
@@ -391,7 +397,9 @@ impl Relay {
         let parity = (seq & 1) as usize;
         let flag_count = match kind {
             OpKind::Flood => pieces(bytes, self.cfg.stripe_min).len(),
-            OpKind::ReduceScatter | OpKind::AllToAll => rs_wire_pieces(code).len(),
+            OpKind::ReduceScatter | OpKind::AllToAll => {
+                rs_wire_pieces_for(code, self.shape.ranks).len()
+            }
         };
         self.multi_piece = flag_count > 1 || kind != OpKind::Flood;
         let fw = flag_word(seq, code);
@@ -403,6 +411,19 @@ impl Relay {
         self.sizes[seq as usize % SIZES] = code;
         self.served = seq;
         if rs {
+            if self.shape.ranks == 3 && self.topology == Topology::Ring {
+                // K3 triangle 1-hop reduce-scatter: send left's segment on side 0
+                // and right's segment on side 1, zero forwarding, zero relay sum.
+                let k = rs_per_segment_for(bytes, 3);
+                let left = (rank + 2) % 3;
+                let right = (rank + 1) % 3;
+                self.computed = rs_segment_pieces(&[left], k)
+                    .map(|p| (0usize, p))
+                    .chain(rs_segment_pieces(&[right], k).map(|p| (1usize, p)))
+                    .collect();
+                self.send_computed(links)?;
+                return Ok(true);
+            }
             let role = if self.rs_uses_ring(code) {
                 Self::rs_role_ring(rank)
             } else {
@@ -427,6 +448,17 @@ impl Relay {
             return Ok(true);
         }
         if kind == OpKind::AllToAll {
+            if self.shape.ranks == 3 && self.topology == Topology::Ring {
+                let k = rs_per_segment_for(bytes, 3);
+                let left = (rank + 2) % 3;
+                let right = (rank + 1) % 3;
+                self.computed = (left * k..(left + 1) * k)
+                    .map(|p| (0usize, p))
+                    .chain((right * k..(right + 1) * k).map(|p| (1usize, p)))
+                    .collect();
+                self.send_computed(links)?;
+                return Ok(true);
+            }
             // Segment `d` toward rank `d`, each piece as it is staged.
             let k = rs_per_segment(bytes);
             self.computed = (0..MAX_RANKS)

@@ -217,10 +217,10 @@ impl OneShot {
         } else {
             (bytes / 16).div_ceil(THREADS).clamp(1, MAX_BLOCKS)
         } as u32;
-        // The kernel's pieces: a reduce-scatter's (`rs_pieces`), else the
+        // The kernel's pieces: a reduce-scatter's (`rs_pieces_for`), else the
         // flood's.
         let rails = if rs {
-            (MAX_RANKS * rs_per_segment(bytes)) as u32
+            (ranks * rs_per_segment_for(bytes, ranks)) as u32
         } else {
             pieces(bytes, self.cfg.stripe_min).len() as u32
         };

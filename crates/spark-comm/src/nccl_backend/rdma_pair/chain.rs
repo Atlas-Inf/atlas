@@ -467,5 +467,13 @@ mod tests {
         );
         assert!(chain_rails(3, 4, Topology::Ring, &left).is_err());
         assert!(chain_rails(0, 4, Topology::Ring, &empty).is_err());
+
+        // A three-rank K3 ring requires both sides on every rank (0, 1, 2).
+        for rank in 0..3 {
+            let r = chain_rails(rank, 3, Topology::Ring, &both).unwrap();
+            assert_eq!(r[0].len(), 2);
+            assert_eq!(r[1].len(), 1);
+            assert!(chain_rails(rank, 3, Topology::Ring, &left).is_err());
+        }
     }
 }

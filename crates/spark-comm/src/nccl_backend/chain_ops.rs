@@ -146,12 +146,24 @@ impl NcclBackend {
         Ok(false)
     }
 
+    /// Whether the chain uses a closed ring topology.
+    pub(super) fn chain_is_ring(&self) -> bool {
+        #[cfg(atlas_rdma_verbs)]
+        if let Some(chain) = &self.chain {
+            return chain.oneshot().is_ring();
+        }
+        false
+    }
+
     /// Whether the chain's reduce-scatter can run (its kernel is set and a
     /// slice fits the one-shot maximum).
     pub(super) fn chain_rs_ready(&self) -> bool {
         #[cfg(atlas_rdma_verbs)]
         if self.chain.is_some() {
-            return rdma_pair::chain::RdmaChain::rs_slice(self.chain_oneshot_max_bytes()) > 0;
+            return rdma_pair::chain::RdmaChain::rs_slice_for(
+                self.chain_oneshot_max_bytes(),
+                self.world_size,
+            ) > 0;
         }
         false
     }

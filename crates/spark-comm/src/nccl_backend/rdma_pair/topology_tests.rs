@@ -3,16 +3,38 @@
 use super::*;
 
 #[test]
-fn topology_is_explicit_and_ring_requires_four_ranks() {
+fn topology_is_explicit_and_ring_requires_three_or_four_ranks() {
     assert_eq!(Topology::parse(None, 4).unwrap(), Topology::Chain);
     assert_eq!(Topology::parse(Some("chain"), 3).unwrap(), Topology::Chain);
+    assert_eq!(Topology::parse(Some("ring"), 3).unwrap(), Topology::Ring);
     assert_eq!(Topology::parse(Some("ring"), 4).unwrap(), Topology::Ring);
     for value in ["", "mesh", "RING"] {
         assert!(Topology::parse(Some(value), 4).is_err(), "{value:?}");
     }
-    assert!(Topology::parse(Some("ring"), 3).is_err());
     assert!(Topology::parse(Some("ring"), 2).is_err());
     assert!(Topology::from_wire(2).is_err());
+}
+
+#[test]
+fn three_rank_ring_triangle_is_one_hop_with_zero_forwarding() {
+    for rank in 0..3 {
+        let left = Topology::Ring.neighbor(rank, 3, 0).unwrap();
+        let right = Topology::Ring.neighbor(rank, 3, 1).unwrap();
+        assert_eq!(left, (rank + 2) % 3);
+        assert_eq!(right, (rank + 1) % 3);
+        assert_ne!(left, right);
+        assert_eq!(Topology::Ring.neighbor(left, 3, 1), Some(rank));
+        assert_eq!(Topology::Ring.neighbor(right, 3, 0), Some(rank));
+        for origin in 0..3 {
+            assert_eq!(Topology::Ring.flood_forward(rank, origin, 3), None);
+            for piece in 0..4 {
+                assert_eq!(
+                    Topology::Ring.flood_forward_piece(rank, origin, 3, piece),
+                    None
+                );
+            }
+        }
+    }
 }
 
 #[test]

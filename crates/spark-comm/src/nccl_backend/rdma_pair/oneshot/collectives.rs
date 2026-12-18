@@ -66,8 +66,10 @@ impl OneShot {
         fp8: bool,
         stream: u64,
     ) -> Result<bool> {
-        if self.shape.ranks != MAX_RANKS
-            || !bytes.is_multiple_of(RS_PIECES * 64)
+        let ranks = self.shape.ranks;
+        let rs3_ring = ranks == 3 && !fp8 && self.topology == Topology::Ring;
+        if (ranks != MAX_RANKS && !rs3_ring)
+            || !bytes.is_multiple_of(ranks * 2 * 64)
             || bytes >= RS_BIT
             || !seg0.is_multiple_of(16)
             || stride % 16 != 0
@@ -75,8 +77,8 @@ impl OneShot {
         {
             return Ok(false);
         }
-        // The kernel takes `add` as the reduce-scatter's FP8 switch; on a 4-rank
-        // ring, BF16 reduce-scatter uses the zero-forward 1-hop pairwise schedule.
+        // The kernel takes `add` as the reduce-scatter's FP8 switch; on a 3- or
+        // 4-rank ring, BF16 reduce-scatter uses the zero-forward 1-hop schedule.
         let land = if !fp8 && self.topology == Topology::Ring {
             Land::ReduceScatterRing(stride)
         } else {
@@ -85,13 +87,15 @@ impl OneShot {
         self.launch(seg0, seg0, bytes, fp8, land, self.cfg.timeout_ns, stream)
     }
 
-    /// The four-rank chain's all-to-all of `a2a` (`CommBackend::
-    /// all_to_all_async`, one op: its four segments within the one-shot
+    /// The three-rank ring or four-rank chain all-to-all (`CommBackend::
+    /// all_to_all_async`, one op: its `ranks` segments within the one-shot
     /// maximum) on `stream`, capturable; `false` as for [`Self::enqueue`],
-    /// and unless four ranks and a shape [`A2a::valid`] admits.
+    /// and unless four ranks (or three-rank ring) and a shape [`A2a::valid`] admits.
     pub(in crate::nccl_backend) fn all_to_all(&self, a2a: A2a, stream: u64) -> Result<bool> {
-        let bytes = MAX_RANKS * a2a.segment();
-        if self.shape.ranks != MAX_RANKS || !a2a.valid() || bytes >= RS_BIT {
+        let ranks = self.shape.ranks;
+        let a2a3_ring = ranks == 3 && self.topology == Topology::Ring;
+        let bytes = ranks * a2a.segment();
+        if (ranks != MAX_RANKS && !a2a3_ring) || !a2a.valid() || bytes >= RS_BIT {
             return Ok(false);
         }
         self.launch(

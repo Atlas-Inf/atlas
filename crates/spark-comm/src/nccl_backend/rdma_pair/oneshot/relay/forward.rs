@@ -38,6 +38,11 @@ impl Relay {
     /// Forward origin `o`'s next op on, each piece as soon as it landed.
     pub(super) fn forward(&mut self, links: &mut Links, o: usize) -> Result<bool> {
         let rank = self.shape.rank;
+        // On a 3-rank ring (K3 triangle), every peer is directly connected
+        // 1-hop on its own port; no collective ever needs proxy forwarding.
+        if self.topology == Topology::Ring && self.shape.ranks == 3 {
+            return Ok(false);
+        }
         if self.topology == Topology::Chain
             && self
                 .topology
