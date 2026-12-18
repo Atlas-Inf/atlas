@@ -28,7 +28,11 @@ impl Layer {
         state: &mut dyn LayerState,
     ) -> Result<()> {
         const MAX_POOL: usize = 8;
-        const MAX_LARGE_POOL: usize = 4;
+        let max_large_pool = if self.block.shared.held.is_three() {
+            1
+        } else {
+            4
+        };
         const SMALL_REUSE_GROUPS: usize = 8192;
         const MAX_REUSE_GROUPS: usize = 65_536;
         let Some(state) = state.as_any_mut().downcast_mut::<SeqState>() else {
@@ -45,7 +49,7 @@ impl Layer {
                         .is_some_and(|c| c.capacity > SMALL_REUSE_GROUPS)
                 })
                 .count();
-            if pool.len() < MAX_POOL && (cap <= SMALL_REUSE_GROUPS || large_count < MAX_LARGE_POOL)
+            if pool.len() < MAX_POOL && (cap <= SMALL_REUSE_GROUPS || large_count < max_large_pool)
             {
                 state.reset_for_reuse(gpu)?;
                 pool.push(std::mem::replace(state, SeqState::empty()));

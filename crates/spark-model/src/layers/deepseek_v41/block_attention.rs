@@ -24,10 +24,10 @@ impl Block {
     pub(super) fn at(&self, position: usize) -> Result<DevicePtr> {
         let sc = &self.shared.scratch;
         ensure!(
-            position < sc.max_groups,
+            position < sc.max_positions,
             "layer {}: position {position} of at most {}",
             self.index,
-            sc.max_groups
+            sc.max_positions
         );
         Ok(sc.positions.offset(position * 4))
     }

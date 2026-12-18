@@ -329,7 +329,12 @@ pub(crate) fn preflight_reserve(
             * config.num_ssm_layers()
             * (h_state_bytes + conv_state_bytes)
     };
-    let native_preallocated = native_mtp::preallocated(args, config, long_context)?;
+    let native_preallocated = native_mtp::preallocated(args, config, long_context)?
+        || (config.model_type == "deepseek_v41"
+            && args.speculative
+            && !args.dflash
+            && !args.self_speculative
+            && !args.ngram_speculative);
     let cuda_headroom: usize = if (args.speculative && !native_preallocated)
         || args.self_speculative
         || args.ngram_speculative

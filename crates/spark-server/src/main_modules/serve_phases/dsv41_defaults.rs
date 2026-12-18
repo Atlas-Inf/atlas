@@ -93,7 +93,16 @@ fn apply(
     (set_n, kept_n)
 }
 
-const THREE_RANK: &[Lever] = &[("ATLAS_DSV41_ROWS", "15360")];
+const THREE_RANK: &[Lever] = &[
+    ("ATLAS_DSV41_ROWS", "12288"),
+    ("ATLAS_DSV41_ENGRAM_CACHE_ROWS", "262144"),
+    ("ATLAS_OOM_WATCHDOG_MB", "1024"),
+    ("NCCL_MAX_NCHANNELS", "1"),
+    ("NCCL_MIN_NCHANNELS", "1"),
+    ("NCCL_BUFFSIZE", "524288"),
+    ("NCCL_P2P_DISABLE", "1"),
+    ("NCCL_SHM_DISABLE", "1"),
+];
 
 fn is_three_rank(args: &ServeArgs) -> bool {
     args.ep_size == 3 || (args.ep_size <= 1 && args.world_size == 3)
@@ -173,11 +182,15 @@ mod tests {
     }
 
     #[test]
-    fn three_rank_defaults_select_15k_rows_without_forcing_ring() {
+    fn three_rank_defaults_select_12k_rows_without_forcing_ring() {
         let vars = build_vars(true, 7, true);
         let map: HashMap<_, _> = vars.into_iter().collect();
         assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
-        assert_eq!(map["ATLAS_DSV41_ROWS"], "15360");
+        assert_eq!(map["ATLAS_DSV41_ROWS"], "12288");
+        assert_eq!(map["ATLAS_DSV41_ENGRAM_CACHE_ROWS"], "262144");
+        assert_eq!(map["ATLAS_OOM_WATCHDOG_MB"], "1024");
+        assert_eq!(map["NCCL_MAX_NCHANNELS"], "1");
+        assert_eq!(map["NCCL_BUFFSIZE"], "524288");
         assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
     }
 
