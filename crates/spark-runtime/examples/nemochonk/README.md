@@ -1,0 +1,63 @@
+# NemoChonk Nano on SM121
+
+This single-GPU example serves the original Mistral-format
+[NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+shards through a private JSON-lines pipe. The caller owns tokenization, the
+chat template, image decoding, context budgeting and scheduling. This example
+does not register a model with the generic Atlas HTTP server.
+
+## Build and test
+
+Use the workspace Rust toolchain, CUDA 13 with SM121 support and a 128 GB
+Spark. Set the CUDA library paths for your platform. From the Atlas root run
+
+```bash
+export ATLAS_TARGET_HW=gb10 ATLAS_TARGET_MODEL=nemochonk-nano
+export ATLAS_TARGET_QUANT=mxfp4 CUDARC_CUDA_VERSION=13000
+cargo build --locked --release -p spark-runtime --example nemochonk
+cargo test --locked --release -p spark-runtime --example nemochonk -- --include-ignored --test-threads=1
+```
+
+Keep the verified checkpoint immutable. All four consolidated shards must
+share one directory. Use one process per idle GPU. For the full BF16 head
+and original dense and expert weights, run
+
+```bash
+echo '{"ids":[1],"max_tokens":1,"eos":2,"cache":false,"serial":false,"screen":false}' |
+  target/release/examples/nemochonk "$CHECKPOINT" 32768 fidelity full
+```
+
+The first response reports readiness. Subsequent lines return generated IDs,
+timings and cache counts or an error. The accelerated recipe uses
+`NANO_PREFILL=32768 ... "$CHECKPOINT" 32768 flash draft` with
+`"mtp":true,"screen":true,"cache":false`. It packs dense weights into
+NVFP4 on the device, runs low-precision prompt GEMMs and refines a subset
+of the vocabulary using the original weights. Both conversion and candidate
+selection can change the result. A sampled request uses the full head,
+no speculation and `"sample":[temperature,min_p]`.
+
+With `NANO_LANES=2` through `4`, submit a JSON array of screened draft
+requests. Set `stream` per request for committed chunks followed by a
+final receipt. Keep the pipe local and trusted. There is no authentication
+or input byte limit on stdin.
+
+## Vision
+
+Use Mistral Common to process the user content and obtain tokens and
+normalized float32 CHW images in the same order. For each image, tile
+non-overlapping 14 × 14 patches in row-major order and flatten each patch
+as channel, y, x. Convert to little-endian BF16 with ties-to-even rounding.
+The optional `images` array contains objects with `rows`, `cols` (patch
+counts before merging) and `patches` (lowercase hex of the packed bytes).
+The model accepts up to four images. Each side has 2–110 patches in steps
+of two. The processor emits one token 10 per 2 × 2 group, 12 after each
+row and 13 in place of the last 12. The runner checks the full layout.
+
+The first image loads the 30-layer BF16 Pixtral tower. Attention is
+bidirectional within each image. The encoder uses Atlas cuBLASLt, RMSNorm
+and Qwen ViT kernels, plus Nano's axial rotary positions, gated FFN,
+2 × 2 merger and projector. One head of score storage bounds peak scratch.
+Projected features replace token embeddings in all three residual streams.
+Only overlapping prompt tiles use this map. They never enter reusable
+graphs. Image requests must disable prefix replay because token IDs
+alone do not identify pixels.

@@ -1,0 +1,4 @@
+[build]
+extra_nvcc_flags = ["--fmad=false", "--expt-relaxed-constexpr"]
+[modules]
+dense_gemv_bf16 = "gemv"
