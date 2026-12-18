@@ -68,3 +68,5 @@ mod native_v41_test_gpu;
 mod native_v41_vl_test_gpu;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod tp3_parity_test_gpu;
