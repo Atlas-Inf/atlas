@@ -50,6 +50,11 @@ pub const DEFAULT_AUX_TOKENS: usize = 32 * 1024;
 /// checkpoints without thrashing, while staying bounded on 128 GB GB10.
 pub const DEFAULT_LARGE_AUX_BUDGET_BYTES: usize = 4096 << 20;
 
+/// Tighter default host aux budget for 3-Spark deployments where unified RAM
+/// headroom after 1/3-sharded weights is tighter (~1.5 GiB holds ~420K warm
+/// Marconi tokens; overridable via `ATLAS_QWEN4EXP_SNAPSHOT_AUX_MB`).
+pub const DEFAULT_LARGE_AUX_BUDGET_BYTES_WORLD3: usize = 1536 << 20;
+
 /// The aux budget in force (bytes; 0 = unbounded, base).
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
@@ -91,6 +96,16 @@ pub fn aux_budget_bytes(mb: usize, slots_switch: bool, slots: usize, per_token: 
 /// Set the budget (factory, once the pool and the layers exist), and log
 /// what the pool takes. Returns the bytes to reserve out of the KV budget.
 pub(crate) fn install(pool: &SsmSnapshotPool, per_token: usize) -> usize {
+    install_for_world(pool, per_token, 0)
+}
+
+/// Like [`install`], scaling the default large-aux cap for tight 3-rank unified
+/// memory (`ep_world_size == 3`) unless `ATLAS_QWEN4EXP_SNAPSHOT_AUX_MB` is set.
+pub(crate) fn install_for_world(
+    pool: &SsmSnapshotPool,
+    per_token: usize,
+    ep_world_size: usize,
+) -> usize {
     let slots = pool.num_slots;
     let explicit_budget = aux_budget_bytes(
         snapshot_aux_mb(),
@@ -100,10 +115,13 @@ pub(crate) fn install(pool: &SsmSnapshotPool, per_token: usize) -> usize {
     );
     // Models with large per-token aux blobs (e.g. DeepSeek-V4.1 compressed KV
     // at ~3,208 B/tok) can otherwise accumulate unbounded host Marconi snapshots
-    // on unified-memory GB10; cap at 4 GiB by default (large enough to retain a
-    // full 1M frontier + subagents without thrashing).
+    // on unified-memory GB10; cap at 4 GiB by default (1.5 GiB on 3-Spark).
     let budget = if explicit_budget == 0 && slots > 0 && per_token >= 2048 {
-        DEFAULT_LARGE_AUX_BUDGET_BYTES
+        if ep_world_size == 3 {
+            DEFAULT_LARGE_AUX_BUDGET_BYTES_WORLD3
+        } else {
+            DEFAULT_LARGE_AUX_BUDGET_BYTES
+        }
     } else {
         explicit_budget
     };

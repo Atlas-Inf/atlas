@@ -93,9 +93,22 @@ fn apply(
     (set_n, kept_n)
 }
 
-fn build_vars(speculative: bool, num_drafts: usize) -> Vec<(&'static str, String)> {
+const THREE_RANK: &[Lever] = &[("ATLAS_DSV41_ROWS", "15360")];
+
+fn is_three_rank(args: &ServeArgs) -> bool {
+    args.ep_size == 3 || (args.ep_size <= 1 && args.world_size == 3)
+}
+
+fn build_vars(
+    speculative: bool,
+    num_drafts: usize,
+    three_rank: bool,
+) -> Vec<(&'static str, String)> {
     let mut vars: Vec<(&'static str, String)> =
         COMMON.iter().map(|&(k, v)| (k, v.to_string())).collect();
+    if three_rank {
+        vars.extend(THREE_RANK.iter().map(|&(k, v)| (k, v.to_string())));
+    }
     if speculative {
         vars.extend(SPECULATIVE.iter().map(|&(k, v)| (k, v.to_string())));
         vars.push(("ATLAS_MTP_K_LADDER", ladder_for(num_drafts)));
@@ -121,7 +134,8 @@ pub(crate) fn maybe_apply(cli: &Cli) -> Option<String> {
         return None;
     }
     let num_drafts = args.num_drafts.unwrap_or(7);
-    let vars = build_vars(args.speculative, num_drafts);
+    let three_rank = is_three_rank(args);
+    let vars = build_vars(args.speculative, num_drafts, three_rank);
     let (set_n, kept_n) = apply(
         &vars,
         |k| std::env::var_os(k),
@@ -129,7 +143,7 @@ pub(crate) fn maybe_apply(cli: &Cli) -> Option<String> {
         |k, v| unsafe { std::env::set_var(k, v) },
     );
     Some(format!(
-        "DeepSeek-V4.1-Flash GB10 defaults applied (speculative={}, drafts={num_drafts}, {set_n} defaults set, {kept_n} user overrides preserved)",
+        "DeepSeek-V4.1-Flash GB10 defaults applied (speculative={}, drafts={num_drafts}, tp3={three_rank}, {set_n} defaults set, {kept_n} user overrides preserved)",
         args.speculative
     ))
 }
@@ -141,7 +155,7 @@ mod tests {
 
     #[test]
     fn speculative_defaults_include_tree_and_ladder() {
-        let vars = build_vars(true, 7);
+        let vars = build_vars(true, 7, false);
         let map: HashMap<_, _> = vars.into_iter().collect();
         assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
         assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:7,2:5,4:5,8:5,16:2");
@@ -154,11 +168,22 @@ mod tests {
         assert_eq!(map["ATLAS_GLM_PC_BRANCH"], "1");
         assert_eq!(map["ATLAS_GLM_PC_BRANCH_MIN"], "2048");
         assert_eq!(map["ATLAS_MAX_BODY_BYTES"], "268435456");
+        assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
+        assert!(!map.contains_key("ATLAS_DSV41_ROWS"));
+    }
+
+    #[test]
+    fn three_rank_defaults_select_15k_rows_without_forcing_ring() {
+        let vars = build_vars(true, 7, true);
+        let map: HashMap<_, _> = vars.into_iter().collect();
+        assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
+        assert_eq!(map["ATLAS_DSV41_ROWS"], "15360");
+        assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
     }
 
     #[test]
     fn plain_defaults_omit_speculative_levers() {
-        let vars = build_vars(false, 7);
+        let vars = build_vars(false, 7, false);
         let map: HashMap<_, _> = vars.into_iter().collect();
         assert!(!map.contains_key("ATLAS_DFLASH_TREE"));
         assert!(!map.contains_key("ATLAS_MTP_K_LADDER"));
@@ -171,7 +196,7 @@ mod tests {
             "ATLAS_DFLASH_TREE".to_string(),
             "0".to_string(),
         )]));
-        let vars = build_vars(true, 5);
+        let vars = build_vars(true, 5, false);
         let (set_n, kept_n) = apply(
             &vars,
             |k| env.borrow().get(k).map(|v| v.clone().into()),

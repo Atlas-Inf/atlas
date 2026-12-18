@@ -148,6 +148,11 @@ pub struct FastSafetensorsLoader {
     /// packed weights and block scales, which the model loader reads from
     /// disk as this rank's slice (see `should_defer_tensor`).
     pub expert_tp: bool,
+    /// Defer `mtp.*` routed experts alongside trunk routed experts under
+    /// `expert_tp` (DeepSeek-V4.1's 3-layer DSpark draft head holds 6.72 GiB
+    /// of routed experts; slicing straight from disk avoids a ~5 GiB peak
+    /// VRAM spike on 3x/4x Spark).
+    pub defer_mtp_experts: bool,
     /// Keep routed Ling experts in the checkpoint for demand paging.
     pub defer_ling_experts: bool,
     /// Modules whose `.weight` and `.weight_scale` are stored in a format the
@@ -190,6 +195,7 @@ impl FastSafetensorsLoader {
             prefetch_shards: false,
             demand_paged_patterns: Vec::new(),
             expert_tp: false,
+            defer_mtp_experts: false,
             defer_ling_experts: false,
             host_decode_modules: std::collections::HashSet::new(),
         }
@@ -213,6 +219,7 @@ impl FastSafetensorsLoader {
             prefetch_shards: false,
             demand_paged_patterns: Vec::new(),
             expert_tp: false,
+            defer_mtp_experts: false,
             defer_ling_experts: false,
             host_decode_modules: std::collections::HashSet::new(),
         }
