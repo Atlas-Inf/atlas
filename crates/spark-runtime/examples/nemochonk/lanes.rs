@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Closed batches of up to four independent requests. Prefill in reverse
+//! Shared verification for static and continuously admitted requests. Prefill in reverse
 //! order using the original graphs. Retire finished slots without moving
 //! caches or executing dummy rows. One CUDA graph per live width and regime.
 use super::*;
@@ -50,16 +50,16 @@ impl Engine<'_> {
         self.prime(n)
     }
 }
-struct Lane {
-    req: Request,
-    ids: Vec<u32>,
-    ttft: f64,
-    end: f64,
-    drafted: usize,
-    accepted: usize,
+pub(super) struct Lane {
+    pub(super) req: Request,
+    pub(super) ids: Vec<u32>,
+    pub(super) ttft: f64,
+    pub(super) end: f64,
+    pub(super) drafted: usize,
+    pub(super) accepted: usize,
 }
 impl Lane {
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.ids.len() < self.req.max_tokens && self.ids.last() != Some(&self.req.eos)
     }
     fn position(&self) -> usize {
@@ -84,6 +84,61 @@ impl Session<'_> {
         g.launch_graph(self.graphs[idx].unwrap(), stream)
     }
 
+    pub(super) fn verify_rows(
+        &mut self,
+        live: &mut [(usize, usize, Instant, &mut Lane)],
+    ) -> Result<()> {
+        let bank = 9 * self.engine.cap as usize;
+        let g = self.engine.gpu;
+        let stream = g.default_stream();
+        let mut cmd = vec![u32::MAX, bank as u32];
+        let mut indexed = false;
+        for &(i, _, _, ref l) in live.iter() {
+            let pos = l.position();
+            indexed |= pos + 2 > 2048;
+            cmd.extend([i as u32, (pos - 1) as u32, *l.ids.last().unwrap()]);
+        }
+        let bytes: Vec<_> = cmd.into_iter().flat_map(u32::to_le_bytes).collect();
+        g.copy_h2d(&bytes, self.engine.pos())?;
+        self.lane_graph(live.len(), indexed)?;
+        let mut results = [0u8; 48];
+        g.copy_d2h(
+            self.engine.token().offset(64),
+            &mut results[..live.len() * 12],
+        )?;
+        for ((i, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(12)) {
+            let first = u32::from_le_bytes(row[..4].try_into()?);
+            let bonus = u32::from_le_bytes(row[4..8].try_into()?);
+            let proposal = u32::from_le_bytes(row[8..].try_into()?);
+            ensure!(
+                first < VOCAB && bonus < VOCAB && proposal < VOCAB,
+                "invalid batch logits"
+            );
+            let begin = l.ids.len();
+            l.drafted += 1;
+            l.ids.push(first);
+            if l.active() {
+                if first == proposal {
+                    l.accepted += 1;
+                    l.ids.push(bonus);
+                } else {
+                    let e = &self.engine;
+                    g.copy_d2d_async(
+                        e.saved.offset(*i * REC),
+                        e.recurrent.offset(*i * REC),
+                        REC,
+                        stream,
+                    )?;
+                }
+            }
+            l.end = start.elapsed().as_secs_f64();
+            if l.req.stream {
+                emit(*tag, &l.ids[begin..]);
+            }
+        }
+
+        Ok(())
+    }
     pub(super) fn batch(&mut self, requests: Vec<Request>) -> Result<serde_json::Value> {
         ensure!(
             self.engine.capacity > 1 && (2..=self.engine.capacity).contains(&requests.len()),
@@ -165,53 +220,13 @@ impl Session<'_> {
             if live.is_empty() {
                 break;
             }
-            let mut cmd = vec![u32::MAX, bank as u32];
-            let mut indexed = false;
-            for &i in &live {
-                let l = &lanes[i];
-                let pos = l.position();
-                indexed |= pos + 2 > 2048;
-                cmd.extend([i as u32, (pos - 1) as u32, *l.ids.last().unwrap()]);
-            }
-            let bytes: Vec<_> = cmd.into_iter().flat_map(u32::to_le_bytes).collect();
-            g.copy_h2d(&bytes, self.engine.pos())?;
-            self.lane_graph(live.len(), indexed)?;
-            let mut results = [0u8; 48];
-            g.copy_d2h(
-                self.engine.token().offset(64),
-                &mut results[..live.len() * 12],
-            )?;
-            for (&i, row) in live.iter().zip(results.chunks_exact(12)) {
-                let l = &mut lanes[i];
-                let first = u32::from_le_bytes(row[..4].try_into()?);
-                let bonus = u32::from_le_bytes(row[4..8].try_into()?);
-                let proposal = u32::from_le_bytes(row[8..].try_into()?);
-                ensure!(
-                    first < VOCAB && bonus < VOCAB && proposal < VOCAB,
-                    "invalid batch logits"
-                );
-                let begin = l.ids.len();
-                l.drafted += 1;
-                l.ids.push(first);
-                if l.active() {
-                    if first == proposal {
-                        l.accepted += 1;
-                        l.ids.push(bonus);
-                    } else {
-                        let e = &self.engine;
-                        g.copy_d2d_async(
-                            e.saved.offset(i * REC),
-                            e.recurrent.offset(i * REC),
-                            REC,
-                            stream,
-                        )?;
-                    }
-                }
-                l.end = start.elapsed().as_secs_f64();
-                if l.req.stream {
-                    emit(i, &l.ids[begin..]);
-                }
-            }
+            let mut rows: Vec<_> = lanes
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, l)| l.active())
+                .map(|(i, l)| (i, i, start, l))
+                .collect();
+            self.verify_rows(&mut rows)?;
         }
         g.synchronize(stream)?;
         Ok(json!({"batch":lanes.iter().map(|l|json!({

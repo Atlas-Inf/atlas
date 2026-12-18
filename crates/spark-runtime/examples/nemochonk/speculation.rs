@@ -3,13 +3,13 @@
 //! and the draft cache consumes (target_hidden[p-1], x[p]). On a miss, only
 //! the first target row commits. KV beyond the valid position is overwritten.
 use super::*;
-enum Phase {
+pub(super) enum Phase {
     Prime(u32),
     Accept,
     Verify(bool, u32),
 }
 impl Session<'_> {
-    fn phase(&mut self, pos: usize, phase: Phase) -> Result<()> {
+    pub(super) fn phase(&mut self, pos: usize, phase: Phase) -> Result<()> {
         let e = &self.engine;
         let g = e.gpu;
         let s = g.default_stream();
@@ -63,6 +63,9 @@ impl Session<'_> {
             dispatch()?;
             self.graphs[idx] = Some(g.end_capture(s)?);
         }
+        if self.capturing {
+            return Ok(());
+        }
         g.launch_graph(self.graphs[idx].unwrap(), s)
     }
     pub(super) fn upload(&self, ids: &[u32]) -> Result<()> {
@@ -80,7 +83,7 @@ impl Session<'_> {
         #[cfg(target_endian = "big")]
         bail!("little-endian host required")
     }
-    fn read_token(&self, index: usize) -> Result<u32> {
+    pub(super) fn read_token(&self, index: usize) -> Result<u32> {
         let mut b = [0; 4];
         self.engine
             .gpu

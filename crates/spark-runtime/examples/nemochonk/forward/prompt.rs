@@ -100,16 +100,19 @@ pub(crate) fn grouped(g: &dyn GpuBackend, ptrs: [P; 5], m: u32, down: u32) -> Re
 impl Engine<'_> {
     pub(super) fn window_index(&self, cache: P, m: u32) -> Result<()> {
         let t = |i| self.slot(i);
-        for start in (0..m).step_by(self.window as usize) {
-            let rows = (m - start).min(self.window);
+        // Only the currently visible keys need scores. The KV stride stays fixed.
+        let span = self.visible.min(self.cap);
+        let window = ((32 << 20) / span).min(self.width as u32);
+        for start in (0..m).step_by(window as usize) {
+            let rows = (m - start).min(window);
             self.op(
                 "nano_index_tile",
-                self.cap.div_ceil(64),
+                (span - m + start + window.min(m - start)).div_ceil(64),
                 rows.div_ceil(16),
                 1,
                 128,
                 &[t(11), t(9), cache, self.scores, self.pos()],
-                &[self.cap, start, rows],
+                &[span, start, rows],
             )?;
             self.op(
                 "nano_window_select",
@@ -118,7 +121,7 @@ impl Engine<'_> {
                 1,
                 1024,
                 &[self.scores, t(12), self.pos()],
-                &[self.cap, start],
+                &[span, start],
             )?;
         }
         Ok(())

@@ -27,9 +27,11 @@ pub struct Engine<'a> {
     offsets: [usize; 26],
     pub width: usize,
     pub capacity: usize,
+    pub banks: usize,
     pub parallel: u32,
     pub count_routes: bool,
-    window: u32,
+    pub visible: u32,
+    pub pool: Option<pages::Pool>,
     pub kv: P,
     pub recurrent: P,
     pub saved: P,
@@ -67,10 +69,40 @@ impl Engine<'_> {
         draft: bool,
         [width, capacity]: [usize; 2],
     ) -> Result<Engine<'a>> {
-        let kv = gpu.alloc(capacity * (8 + usize::from(draft)) * cap as usize * 640 * 2)?;
-        let recurrent = gpu.alloc(capacity * REC)?;
-        let window = (width as u32).min((32 << 20) / cap);
-        let scores = gpu.alloc(window as usize * cap as usize * 4)?;
+        let dynamic = std::env::var_os("NANO_KV_POOL").is_some();
+        let banks = if dynamic {
+            let n = std::env::var("NANO_SESSION_SLOTS")
+                .ok()
+                .map(|s| s.parse::<usize>())
+                .transpose()?
+                .unwrap_or(capacity);
+            ensure!(
+                (capacity..=32).contains(&n),
+                "invalid resident session count"
+            );
+            n
+        } else {
+            capacity
+        };
+        let pool = if dynamic {
+            ensure!(draft && !w.nv4.is_empty(), "dynamic KV requires Spark MTP");
+            Some(pages::Pool::new(cap as usize, banks)?)
+        } else {
+            None
+        };
+        let cap = if dynamic {
+            pages::rounded(cap as usize) as u32
+        } else {
+            cap
+        };
+        let kv = if let Some(p) = &pool {
+            p.base
+        } else {
+            gpu.alloc(capacity * (8 + usize::from(draft)) * cap as usize * 640 * 2)?
+        };
+        let recurrent = gpu.alloc(banks * REC)?;
+        let score_count = (width * cap as usize).min(32 << 20);
+        let scores = gpu.alloc(score_count * 4)?;
         let (offsets, bytes) = prompt::layout(width, !w.nv4.is_empty());
         let base = gpu.alloc(bytes)?;
         let (codes, scales) = if screen {
@@ -97,7 +129,7 @@ impl Engine<'_> {
             kv,
             recurrent,
             saved: if draft {
-                gpu.alloc(capacity * REC)?
+                gpu.alloc(banks * REC)?
             } else {
                 P::NULL
             },
@@ -106,9 +138,11 @@ impl Engine<'_> {
             offsets,
             width,
             capacity,
+            banks,
             parallel: 0,
             count_routes: draft && std::env::var("NANO_PROFILE_ROUTES").as_deref() == Ok("1"),
-            window,
+            visible: cap,
+            pool,
             codes,
             scales,
         })

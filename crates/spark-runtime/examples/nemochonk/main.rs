@@ -17,8 +17,10 @@ use std::{
 mod forward;
 mod lanes;
 mod logprobs;
+mod pages;
 mod profile;
 mod sampling;
+mod scheduler;
 mod speculation;
 #[cfg(test)]
 mod tests;
@@ -153,14 +155,16 @@ impl Schedule {
         })
     }
 }
+const GRAPH_COUNT: usize = 26;
 struct Session<'a> {
+    capturing: bool,
     engine: Engine<'a>,
     tower: vision::Tower<'a>,
     placement: Option<vision::Placement>,
     snapshot: P,
     prefix: Vec<u32>,
     salt: Option<String>,
-    graphs: [Option<GraphHandle>; 24],
+    graphs: [Option<GraphHandle>; GRAPH_COUNT],
 }
 impl Session<'_> {
     fn execute(&self, rows: u32, head: Option<bool>, indexed: bool) -> Result<()> {
@@ -173,6 +177,7 @@ impl Session<'_> {
         Ok(())
     }
     fn step(&mut self, pos: usize, rows: u32, head: Option<bool>, serial: bool) -> Result<()> {
+        self.engine.visible = pos as u32 + rows;
         let g = self.engine.gpu;
         let stream = g.default_stream();
         if rows as usize > forward::MQA_WINDOW {
@@ -203,6 +208,7 @@ impl Session<'_> {
             (1, Some(false)) => regime,
             (1, Some(true)) => regime + 1,
             (8, None) => regime + 2,
+            (1, None) => 24 + usize::from(indexed),
             (32, None) if !self.engine.wide(32) => 21 + usize::from(indexed),
             _ => return self.execute(rows, head, indexed),
         };
@@ -213,6 +219,9 @@ impl Session<'_> {
             g.begin_capture(stream)?;
             self.execute(rows, head, indexed)?;
             self.graphs[idx] = Some(g.end_capture(stream)?);
+        }
+        if self.capturing {
+            return Ok(());
         }
         g.launch_graph(self.graphs[idx].unwrap(), stream)
     }
@@ -389,6 +398,7 @@ fn main() -> Result<()> {
     opts.nv4 = args[3] == "flash";
     opts.tiled &= !opts.nv4;
     ensure!(!opts.nv4 || !opts.fp8, "flash uses NVFP4");
+    let dynamic = std::env::var_os("NANO_KV_POOL").is_some();
     let lanes = std::env::var("NANO_LANES")
         .unwrap_or_else(|_| "1".into())
         .parse::<usize>()?;
@@ -402,7 +412,10 @@ fn main() -> Result<()> {
         0
     };
     ensure!(
-        free >= (62usize << 30) + overhead + cap as usize * 11552 * lanes + (lanes - 1) * 2 * REC,
+        free >= (62usize << 30)
+            + overhead
+            + cap as usize * 11552 * if dynamic { 1 } else { lanes }
+            + (lanes - 1) * 2 * REC,
         "insufficient workspace, use NANO_PREFILL=8"
     );
     let blocks = plan(PATTERN)?;
@@ -417,14 +430,19 @@ fn main() -> Result<()> {
     )?;
     let engine = Engine::new(&gpu, w, blocks, cap, screen, draft, [opts.width, lanes])?;
     let mut session = Session {
+        capturing: false,
         engine,
         tower: vision::Tower::new(Path::new(&args[1])),
         placement: None,
         snapshot: gpu.alloc(REC)?,
         prefix: vec![],
         salt: None,
-        graphs: [None; 24],
+        graphs: [None; GRAPH_COUNT],
     };
+    let mut driver = scheduler::Scheduler::new(&session, cap as usize)?;
+    if let Some(pool) = &mut session.engine.pool {
+        pool.resize(&gpu, 0, 8)?;
+    }
     // Resolve kernel handles and lazy module loads before capture.
     gpu.memset(session.engine.recurrent, 0, REC)?;
     gpu.memset(session.engine.base, 0, 32)?;
@@ -439,29 +457,32 @@ fn main() -> Result<()> {
     gpu.memset(session.engine.recurrent, 0, REC)?;
     session.execute(8.min(cap), None, cap > 2048)?;
     gpu.synchronize(gpu.default_stream())?;
+    driver.prepare(&mut session)?;
+    if let Some(pool) = &mut session.engine.pool {
+        pool.resize(&gpu, 0, 0)?;
+        let requested = std::env::var("NANO_KV_POOL")?.parse::<usize>()?;
+        let safe = gpu.free_memory()?.saturating_sub(5 << 30) / 11520;
+        let budget = if requested == 0 {
+            safe
+        } else {
+            requested.min(safe)
+        };
+        pool.limit = pool.limit.min(budget / 16384 * 16384);
+        ensure!(
+            pool.limit >= pages::rounded(cap as usize),
+            "KV pool too small for one full context"
+        );
+        // Prime the allocator for short chats on WSL. These pages are idle
+        // victims, never reserved against a later long-context admission.
+        let seed = (pool.limit / 4 / session.engine.banks / 16384).min(2) * 16384;
+        for i in 0..session.engine.banks {
+            pool.resize(&gpu, i, seed.min(cap as usize))?;
+        }
+    }
     println!(
         "{}",
         json!({"ready":true,"lanes":lanes,"mode":args[3],"head_profile":profile,"tile":opts.width,"tiled_mx":opts.tiled,"short_graphs":true,"w8a8":opts.fp8,"nvfp4":opts.nv4,"context":cap,"load_s":start.elapsed().as_secs_f64(),
-    "free_bytes":gpu.free_memory()?,"start_bytes":free})
+    "session_slots":session.engine.banks,"kv_pool_tokens":session.engine.pool.as_ref().map(|p|p.limit),"free_bytes":gpu.free_memory()?,"start_bytes":free})
     );
-    for line in io::stdin().lock().lines() {
-        let line = line?;
-        let result = if line.trim_start().starts_with('[') {
-            serde_json::from_str(&line)
-                .map_err(anyhow::Error::from)
-                .and_then(|rs| session.batch(rs))
-        } else {
-            serde_json::from_str(&line)
-                .map_err(anyhow::Error::from)
-                .and_then(|r| session.run(r))
-        };
-        match result {
-            Ok(v) => println!("{v}"),
-            Err(e) => println!("{}", json!({"error":format!("{e:#}")})),
-        }
-    }
-    for graph in session.graphs.into_iter().flatten() {
-        gpu.destroy_graph(graph)?;
-    }
-    Ok(())
+    driver.serve(&mut session)
 }

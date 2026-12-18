@@ -79,3 +79,43 @@ selected serving precision. The vocabulary projection uses all original
 BF16 head rows with FP32 scores and a stable log-sum-exp reduction.
 It reuses attention scratch in bounded batches and never allocates a
 prompt-length by vocabulary-sized logits matrix.
+
+## Dynamic KV and continuous decoding
+
+For the screened Flash draft recipe, set `NANO_KV_POOL=0` for automatic
+sizing or set a token budget rounded to 16,384. `NANO_SESSION_SLOTS`
+sets the number of active and idle prompt checkpoints, from the decode
+lane count through 32. Keep `NANO_LANES` between one and four. A virtual
+range holds nine planes at 1,280 bytes per token per plane, with physical
+pages committed on demand. Startup captures prompt graphs and primes
+up to two reclaimable pages per bank within a quarter of the budget.
+Each GPU bank owns GDP, convolution,
+rollback and prompt checkpoint state. Remapping fences the compute
+stream. Static arrays and ordinary single commands still work when no
+continuous requests are live.
+
+Send a line like this to admit a request.
+
+```json
+{"tick":[{"tag":1,"scope":"project-a","req":{"ids":[1,3,1234,4],"max_tokens":32,"eos":2,"mtp":true,"screen":true,"serial":false,"cache":false,"stream":true}}]}
+```
+
+Assign unique integer tags. Each tick produces zero or more stream
+events keyed by tag in the `lane` field, then one object with `done`,
+`queued` and `kv_mapped_tokens`. Each completed entry contains its
+`tag` and final `row`. Continue sending arrivals or `{"tick":[]}` until
+all tags finish. An error aborts outstanding work. Drain before raw,
+image or scoring requests. The trusted owner must bound the input and
+keep session scopes separate. Reuse checks both the exact token prefix
+and scope. A checkpoint ends one token before the matched boundary
+because priming the draft consumes the next token.
+
+For disk overflow set `NANO_PREFIX_DIR` to a private absolute directory,
+`NANO_PREFIX_GB` to a GiB budget and `NANO_PREFIX_NAMESPACE` to a
+64-character SHA256 hex digest covering the model, executable and recipe.
+The Atlas tier filesystem checks and positional I/O back local records.
+Idle evictions and graceful stdin EOF write checkpoints. The checksum
+covers their key, recurrent state and all nine KV planes. A read failure
+triggers a cold prefill. Disk I/O runs on the owner at eviction and
+restore, outside the decode graph. Treat the directory as private user
+data. Only enable it on trusted local storage.
