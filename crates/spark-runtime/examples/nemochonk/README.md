@@ -61,3 +61,21 @@ Projected features replace token embeddings in all three residual streams.
 Only overlapping prompt tiles use this map. They never enter reusable
 graphs. Image requests must disable prefix replay because token IDs
 alone do not identify pixels.
+
+## Completions, replay and prompt logprobs
+
+Set `eos` to the vocabulary size (262144) for fixed-length decoding.
+A string `cache_salt` partitions exact prefix reuse. Matching the token
+prefix and salt restores the recurrent snapshot and reuses the matching
+KV prefix. Requests with a different salt always start cold.
+
+For causal prompt scores, pass `"logprobs":true` with a text prompt,
+`max_tokens=1`, `screen=false`, `cache=false` and no sampling, draft or
+stream. Each row scores the following token. The final row returns the
+greedy completion and its score. The response includes `logprobs`,
+`top_ids` and `top_logprobs`. The host prepends a null probability for
+the first prompt token when serving echo. The running trunk retains the
+selected serving precision. The vocabulary projection uses all original
+BF16 head rows with FP32 scores and a stable log-sum-exp reduction.
+It reuses attention scratch in bounded batches and never allocates a
+prompt-length by vocabulary-sized logits matrix.

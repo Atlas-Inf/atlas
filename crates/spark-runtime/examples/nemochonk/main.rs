@@ -16,6 +16,7 @@ use std::{
 };
 mod forward;
 mod lanes;
+mod logprobs;
 mod profile;
 mod sampling;
 mod speculation;
@@ -95,6 +96,10 @@ struct Request {
     #[serde(default)]
     images: Vec<vision::Image>,
     #[serde(default)]
+    logprobs: bool,
+    #[serde(default)]
+    cache_salt: Option<String>,
+    #[serde(default)]
     sample: Option<[f32; 2]>,
     #[serde(default)]
     stream: bool,
@@ -154,6 +159,7 @@ struct Session<'a> {
     placement: Option<vision::Placement>,
     snapshot: P,
     prefix: Vec<u32>,
+    salt: Option<String>,
     graphs: [Option<GraphHandle>; 24],
 }
 impl Session<'_> {
@@ -214,7 +220,7 @@ impl Session<'_> {
         let g = self.engine.gpu;
         validate(&r.ids, r.max_tokens, self.engine.cap as usize)?;
         ensure!(
-            r.eos < VOCAB && (!r.screen || !self.engine.codes.is_null()),
+            r.eos <= VOCAB && (!r.screen || !self.engine.codes.is_null()),
             "bad EOS or unavailable Q2 mode"
         );
         if let Some([t, p]) = r.sample {
@@ -229,6 +235,10 @@ impl Session<'_> {
             );
         }
         self.placement = None;
+        // VOCAB is the out-of-range sentinel used for ignore_eos.
+        if r.logprobs {
+            return self.echo(r);
+        }
         let mut vision_time = 0.;
         if !r.images.is_empty() {
             self.prefix.clear();
@@ -256,7 +266,10 @@ impl Session<'_> {
         // Prefix excludes the final prompt token. Restoring GDP+conv is sufficient:
         // the corresponding KV prefix is immutable until a non-extension resets it.
         let n = r.ids.len();
-        let hit = r.cache && !self.prefix.is_empty() && r.ids[..n - 1].starts_with(&self.prefix);
+        let hit = r.cache
+            && r.cache_salt == self.salt
+            && !self.prefix.is_empty()
+            && r.ids[..n - 1].starts_with(&self.prefix);
         let cached = if hit { self.prefix.len() } else { 0 };
         self.prefix.clear();
         if hit {
@@ -312,6 +325,7 @@ impl Session<'_> {
         }
         let elapsed = start.elapsed().as_secs_f64();
         if r.cache {
+            self.salt = r.cache_salt;
             self.prefix.extend_from_slice(&r.ids[..n - 1]);
         }
         Ok(
@@ -408,6 +422,7 @@ fn main() -> Result<()> {
         placement: None,
         snapshot: gpu.alloc(REC)?,
         prefix: vec![],
+        salt: None,
         graphs: [None; 24],
     };
     // Resolve kernel handles and lazy module loads before capture.

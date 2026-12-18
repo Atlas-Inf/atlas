@@ -487,3 +487,4 @@ extern "C" __global__ void nano_expert_pair(const B *x,const unsigned char *w,co
         if(other>=0) out[other*n+r]=down?B(u):B(act(float(B(u))));
     }
 }
+#include "logprobs.cuh"

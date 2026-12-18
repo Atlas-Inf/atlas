@@ -92,7 +92,13 @@ impl Session<'_> {
         for r in &requests {
             validate(&r.ids, r.max_tokens, self.engine.cap as usize)?;
             ensure!(
-                r.sample.is_none() && r.eos < VOCAB && r.mtp && r.screen && !r.cache && !r.serial,
+                !r.logprobs
+                    && r.sample.is_none()
+                    && r.eos <= VOCAB
+                    && r.mtp
+                    && r.screen
+                    && !r.cache
+                    && !r.serial,
                 "batch requires screened uncached MTP"
             );
         }
@@ -115,6 +121,8 @@ impl Session<'_> {
             let r = &mut l.req;
             let one = self.run(Request {
                 images: std::mem::take(&mut r.images),
+                logprobs: false,
+                cache_salt: None,
                 sample: None,
                 ids: r.ids.clone(),
                 max_tokens: 1,
