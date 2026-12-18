@@ -430,11 +430,6 @@ impl OneShot {
         self.shape.ranks
     }
 
-    /// Whether the channel uses a closed ring topology.
-    pub(in crate::nccl_backend) fn is_ring(&self) -> bool {
-        self.topology == Topology::Ring
-    }
-
     /// Largest payload [`Self::enqueue`] accepts (0 while unavailable).
     pub(in crate::nccl_backend) fn max_bytes(&self) -> usize {
         if self.kernel.load(Ordering::Relaxed) == 0 {

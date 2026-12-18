@@ -67,8 +67,8 @@ impl OneShot {
         stream: u64,
     ) -> Result<bool> {
         let ranks = self.shape.ranks;
-        let rs3_ring = ranks == 3 && !fp8 && self.topology == Topology::Ring;
-        if (ranks != MAX_RANKS && !rs3_ring)
+        let rs3 = ranks == 3 && !fp8;
+        if (ranks != MAX_RANKS && !rs3)
             || !bytes.is_multiple_of(ranks * 2 * 64)
             || bytes >= RS_BIT
             || !seg0.is_multiple_of(16)
@@ -93,9 +93,9 @@ impl OneShot {
     /// and unless four ranks (or three-rank ring) and a shape [`A2a::valid`] admits.
     pub(in crate::nccl_backend) fn all_to_all(&self, a2a: A2a, stream: u64) -> Result<bool> {
         let ranks = self.shape.ranks;
-        let a2a3_ring = ranks == 3 && self.topology == Topology::Ring;
+        let a2a3 = ranks == 3;
         let bytes = ranks * a2a.segment();
-        if (ranks != MAX_RANKS && !a2a3_ring) || !a2a.valid() || bytes >= RS_BIT {
+        if (ranks != MAX_RANKS && !a2a3) || !a2a.valid() || bytes >= RS_BIT {
             return Ok(false);
         }
         self.launch(

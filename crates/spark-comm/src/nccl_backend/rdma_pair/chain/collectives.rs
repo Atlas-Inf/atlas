@@ -25,7 +25,7 @@ impl RdmaChain {
         // instead of (R-1) payloads, and the words are the flood's (the
         // reduce-scatter sums in its tree; the gather copies).
         let ranks = self.oneshot().ranks();
-        let can_split = ranks == MAX_RANKS || (ranks == 3 && self.oneshot().is_ring());
+        let can_split = ranks == MAX_RANKS || ranks == 3;
         let slice = bytes / ranks;
         if can_split
             && bytes >= AR_SPLIT_MIN

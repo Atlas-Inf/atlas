@@ -380,10 +380,7 @@ impl Relay {
         let (bytes, kind) = decode_size(code);
         let rs = kind == OpKind::ReduceScatter;
         let rs_ok = self.shape.ranks == MAX_RANKS
-            || (self.shape.ranks == 3
-                && self.topology == Topology::Ring
-                && !is_fused(code)
-                && !is_fp8(code));
+            || (self.shape.ranks == 3 && !is_fused(code) && !is_fp8(code));
         // Only our own stream writes `stage`, with an eligible size; refuse
         // anything else rather than WRITE past a neighbour's receive slot.
         ensure!(
@@ -424,6 +421,19 @@ impl Relay {
                 self.send_computed(links)?;
                 return Ok(true);
             }
+            if self.shape.ranks == 3 {
+                // 3-rank chain reduce-scatter (0 <-> 1 <-> 2): zero proxy forwarding.
+                let k = rs_per_segment_for(bytes, 3);
+                self.computed = match rank {
+                    0 => rs_segment_pieces(&[2, 1], k).map(|p| (1usize, p)).collect(),
+                    1 => (0..k)
+                        .flat_map(|j| [(0usize, j), (1usize, 2 * k + j)])
+                        .collect(),
+                    _ => rs_segment_pieces(&[0, 1], k).map(|p| (0usize, p)).collect(),
+                };
+                self.send_computed(links)?;
+                return Ok(true);
+            }
             let role = if self.rs_uses_ring(code) {
                 Self::rs_role_ring(rank)
             } else {
@@ -459,9 +469,10 @@ impl Relay {
                 self.send_computed(links)?;
                 return Ok(true);
             }
-            // Segment `d` toward rank `d`, each piece as it is staged.
-            let k = rs_per_segment(bytes);
-            self.computed = (0..MAX_RANKS)
+            // Segment `d` toward rank `d`, each piece as it is staged (3- or 4-rank chain).
+            let ranks = self.shape.ranks;
+            let k = rs_per_segment_for(bytes, ranks);
+            self.computed = (0..ranks)
                 .filter(|&d| d != rank)
                 .flat_map(|d| (d * k..(d + 1) * k).map(move |p| (usize::from(d > rank), p)))
                 .collect();

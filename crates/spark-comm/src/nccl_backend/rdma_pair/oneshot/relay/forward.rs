@@ -58,7 +58,7 @@ impl Relay {
         if seq <= self.served {
             let known = self.sizes[seq as usize % SIZES];
             if decode_size(known).1 == OpKind::ReduceScatter
-                && (!rs_hears(rank, o) || self.rs_uses_ring(known))
+                && (!rs_hears(rank, o) || self.rs_uses_ring(known) || self.shape.ranks == 3)
             {
                 self.forwarded[slot] = seq;
                 return Ok(true);
@@ -122,7 +122,7 @@ impl Relay {
                     }
                 }
             } else {
-                let n = rs_wire_pieces(known).len();
+                let n = rs_wire_pieces_for(known, self.shape.ranks).len();
                 let Some(head) = (0..n).map(flag).find(|f| f >> 24 >= seq) else {
                     return Ok(false);
                 };
@@ -164,9 +164,12 @@ impl Relay {
             }
         };
         let (bytes, kind) = decode_size(code);
-        // The send path's eligibility: only a flood runs below four ranks.
+        // The send path's eligibility: 3- and 4-rank RS/AllToAll or any Flood.
         ensure!(
-            self.fits(code) && (kind == OpKind::Flood || self.shape.ranks == MAX_RANKS),
+            self.fits(code)
+                && (kind == OpKind::Flood
+                    || self.shape.ranks == MAX_RANKS
+                    || (self.shape.ranks == 3 && !is_fused(code) && !is_fp8(code))),
             "RDMA one-shot: rank {o}'s op {seq} has an ineligible size {bytes}"
         );
         let route = if kind == OpKind::Flood {
@@ -183,15 +186,16 @@ impl Relay {
                 self.fwd_sent[slot] = 0;
                 return Ok(true);
             };
-            let k = rs_per_segment(bytes);
+            let ranks = self.shape.ranks;
+            let k = rs_per_segment_for(bytes, ranks);
             let beyond = |d: usize| if o < rank { d > rank } else { d < rank };
-            let wanted = (0..MAX_RANKS)
+            let wanted = (0..ranks)
                 .filter(|&d| beyond(d))
                 .flat_map(|d| d * k..(d + 1) * k)
                 .fold(0u64, |m, p| m | 1 << p);
-            (side, rs_wire_pieces(code), wanted)
+            (side, rs_wire_pieces_for(code, ranks), wanted)
         } else if kind == OpKind::ReduceScatter {
-            if self.rs_uses_ring(code) {
+            if self.rs_uses_ring(code) || self.shape.ranks == 3 {
                 self.forwarded[slot] = seq;
                 self.fwd_sent[slot] = 0;
                 return Ok(true);
