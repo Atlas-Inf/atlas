@@ -12,15 +12,18 @@
 //! four Sparks. The routed experts are most of the model, so the loader
 //! leaves them on disk and the parts are read from there.
 
+use std::ops::Range;
+
 use anyhow::{Context, Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::hc::HcSite;
 use super::l3::L3Kernels;
+use super::ops::HEAD_DIM;
 use super::parts::{Held, PARTS, PartKernels};
 use super::shape::Shape;
-use super::weights_columns::{fp8_columns, free_columns};
+use super::weights_columns::{columns_ranges, fp8_columns_ranges, free_columns};
 use super::weights_experts::{expert_slab, release_experts};
 use super::weights_l1::BlockL1;
 use crate::weight_map::{Mxfp8Weight, fp8_block_scales_to_rows};
@@ -214,6 +217,7 @@ pub(super) fn fp8(store: &WeightStore, gpu: &dyn GpuBackend, prefix: &str) -> Re
     let (n, k) = (weight.shape[0], weight.shape[1]);
     let mut grid = vec![0u8; scale.num_elements()];
     gpu.copy_d2h(scale.ptr, &mut grid)?;
+    store.reclaim(gpu, &format!("{prefix}.scale"))?;
     let rows = fp8_block_scales_to_rows(&grid, n, k).with_context(|| prefix.to_string())?;
     let scales = gpu.alloc(rows.len())?;
     gpu.copy_h2d(&rows, scales)?;
@@ -228,27 +232,25 @@ pub(super) fn fp8(store: &WeightStore, gpu: &dyn GpuBackend, prefix: &str) -> Re
     })
 }
 
-/// [`fp8`] of a projection whose rows this rank computes a part of: the rows
-/// of the parts it holds are kept, and the store's copy of the whole let go,
-/// which on one of four ranks is three quarters of it. The projection is
-/// still addressed as a whole (`rows_from`, [`row_part`]); the rows of the
-/// other parts are not there to read.
-pub(super) fn fp8_held(
+/// Keep rows `range` of an already-loaded whole FP8 projection, freeing the
+/// store's weight tensor and the whole expanded scales. The returned
+/// [`Fp8Proj`] is still addressed in whole-matrix row coordinates (`rows_from`).
+fn slice_fp8_held_rows(
     store: &WeightStore,
     gpu: &dyn GpuBackend,
     prefix: &str,
-    held: Held,
+    whole: Fp8Proj,
+    range: Range<usize>,
 ) -> Result<Fp8Proj> {
-    let whole = fp8(store, gpu, prefix)?;
-    if held.count == PARTS {
+    if range.start == 0 && range.end == whole.n {
         return Ok(whole);
     }
     let (n, k) = (whole.n, whole.k);
     ensure!(
-        n.is_multiple_of(PARTS),
-        "{prefix}: {n} rows do not split in {PARTS} parts"
+        range.end <= n && !range.is_empty(),
+        "{prefix}: held rows {range:?} out of {n}"
     );
-    let (first, rows) = (held.first * n / PARTS, held.count * n / PARTS);
+    let (first, rows) = (range.start, range.len());
     let keep = |from: DevicePtr, width: usize| -> Result<DevicePtr> {
         let (kept, before) = (gpu.alloc(rows * width)?, (first * width) as u64);
         gpu.copy_d2d(from.offset(first * width), kept, rows * width)?;
@@ -269,10 +271,50 @@ pub(super) fn fp8_held(
     })
 }
 
+/// [`fp8`] keeping only rows `range` (supporting uneven splits like `16/24/24`
+/// attention heads on 3 ranks).
+pub(super) fn fp8_held_range(
+    store: &WeightStore,
+    gpu: &dyn GpuBackend,
+    prefix: &str,
+    range: Range<usize>,
+) -> Result<Fp8Proj> {
+    let whole = fp8(store, gpu, prefix)?;
+    slice_fp8_held_rows(store, gpu, prefix, whole, range)
+}
+
+/// [`fp8`] of a projection whose rows this rank computes an even `held` slice
+/// of (`held.count / held.total`): keeps only the held rows and reclaims the
+/// rest.
+pub(super) fn fp8_held(
+    store: &WeightStore,
+    gpu: &dyn GpuBackend,
+    prefix: &str,
+    held: Held,
+) -> Result<Fp8Proj> {
+    let whole = fp8(store, gpu, prefix)?;
+    if held.is_whole() {
+        return Ok(whole);
+    }
+    ensure!(
+        whole.n.is_multiple_of(held.total),
+        "{prefix}: {} rows do not split in {} parts",
+        whole.n,
+        held.total
+    );
+    let range = held.held_even_range(whole.n);
+    slice_fp8_held_rows(store, gpu, prefix, whole, range)
+}
+
 /// Part `part` of the rows of a whole FP8 projection: a quarter of its
-/// output.
+/// output (`PARTS = 4`).
 pub fn row_part(whole: &Fp8Proj, part: usize) -> Slice {
     whole.rows_from(part * whole.n / PARTS)
+}
+
+/// Part `part` of the rows of an evenly-split FP8 projection for `held.total`.
+pub fn row_part_held(whole: &Fp8Proj, held: Held, part: usize) -> Slice {
+    whole.rows_from(held.even_range(whole.n, part).start)
 }
 
 fn hc_site(store: &WeightStore, layer: &str, site: &str) -> Result<HcSite> {
@@ -361,9 +403,49 @@ impl BlockWeights {
     ) -> Result<Self> {
         let bf16 = |name: &str| tensor(store, &format!("{layer}.{name}"), WeightDtype::BF16);
         let enc_cqsp64 = wo_b_whole
-            && held.count < PARTS
+            && !held.is_whole()
             && !super::cqsp64::disabled_by_env()
             && gpu.ships_kernel("dsv41_prefill_cqsp64", "dsv41_cqsp64_attn_csa2");
+        let wo_b_prefix = format!("{layer}.attn.wo_b");
+        let wo_b_src = fp8(store, gpu, &wo_b_prefix)?;
+        let wo_b_columns = columns_ranges(
+            gpu,
+            kernels,
+            &wo_b_src,
+            held,
+            |part| {
+                let g = held.group_range(shape.o_groups, part);
+                g.start * shape.o_rank..g.end * shape.o_rank
+            },
+            stream,
+        )?;
+        let wo_b = if wo_b_whole || held.is_whole() {
+            wo_b_src
+        } else if held.is_three() {
+            // On 3-rank decoder/draft layers (`!wo_b_whole`), attention output
+            // always runs through `wo_b_columns` + ReduceScatter/AllReduce, so
+            // row-split `wo_b` is unused and reclaimed (~42 MiB/layer saved).
+            store.reclaim(gpu, &format!("{wo_b_prefix}.weight"))?;
+            gpu.free(wo_b_src.w.scales)?;
+            Fp8Proj {
+                w: Mxfp8Weight {
+                    data: DevicePtr::NULL,
+                    scales: DevicePtr::NULL,
+                    tiled: false,
+                },
+                n: wo_b_src.n,
+                k: wo_b_src.k,
+            }
+        } else {
+            ensure!(
+                wo_b_src.n.is_multiple_of(held.total),
+                "{wo_b_prefix}: {} rows do not split in {} parts",
+                wo_b_src.n,
+                held.total
+            );
+            let range = held.held_even_range(wo_b_src.n);
+            slice_fp8_held_rows(store, gpu, &wo_b_prefix, wo_b_src, range)?
+        };
         let attn = AttentionWeights {
             norm: bf16("attn_norm.weight")?,
             q_norm: bf16("attn.q_norm.weight")?,
@@ -371,22 +453,32 @@ impl BlockWeights {
             wq_a: fp8(store, gpu, &format!("{layer}.attn.wq_a"))?,
             wq_b: match enc_cqsp64 {
                 true => fp8(store, gpu, &format!("{layer}.attn.wq_b"))?,
-                false => fp8_held(store, gpu, &format!("{layer}.attn.wq_b"), held)?,
+                false => {
+                    let h = held.held_heads_range(shape.heads, shape.o_groups);
+                    fp8_held_range(
+                        store,
+                        gpu,
+                        &format!("{layer}.attn.wq_b"),
+                        h.start * HEAD_DIM..h.end * HEAD_DIM,
+                    )?
+                }
             },
             wkv: fp8(store, gpu, &format!("{layer}.attn.wkv"))?,
             wo_a: match enc_cqsp64 {
                 true => fp8(store, gpu, &format!("{layer}.attn.wo_a"))?,
-                false => fp8_held(store, gpu, &format!("{layer}.attn.wo_a"), held)?,
+                false => {
+                    let g = held.held_group_range(shape.o_groups);
+                    fp8_held_range(
+                        store,
+                        gpu,
+                        &format!("{layer}.attn.wo_a"),
+                        g.start * shape.o_rank..g.end * shape.o_rank,
+                    )?
+                }
             },
-            wo_b_columns: {
-                let name = format!("{layer}.attn.wo_b");
-                fp8_columns(store, gpu, kernels, &name, held, stream)?
-            },
-            wo_b: match wo_b_whole {
-                true => fp8(store, gpu, &format!("{layer}.attn.wo_b"))?,
-                false => fp8_held(store, gpu, &format!("{layer}.attn.wo_b"), held)?,
-            },
-            wo_b_whole: wo_b_whole || held.count == PARTS,
+            wo_b_columns,
+            wo_b,
+            wo_b_whole: wo_b_whole || held.is_whole(),
             enc_cqsp64,
             sink: tensor(store, &format!("{layer}.attn.attn_sink"), WeightDtype::FP32)?,
         };
@@ -440,6 +532,7 @@ impl BlockWeights {
                         shape,
                         layer,
                         part,
+                        held.total,
                         stream,
                     )?);
                 }
@@ -455,7 +548,15 @@ impl BlockWeights {
             shared_w3: fp8_held(store, gpu, &format!("{layer}.ffn.shared_experts.w3"), held)?,
             shared_w2: {
                 let name = format!("{layer}.ffn.shared_experts.w2");
-                let cols = fp8_columns(store, gpu, kernels, &name, held, stream)?;
+                let cols = fp8_columns_ranges(
+                    store,
+                    gpu,
+                    kernels,
+                    &name,
+                    held,
+                    |part| held.even_range(shape.inter, part),
+                    stream,
+                )?;
                 store.reclaim(gpu, &format!("{name}.weight"))?;
                 cols
             },

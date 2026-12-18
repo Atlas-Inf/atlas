@@ -35,7 +35,7 @@ pub struct Owned {
 
 impl Owned {
     pub fn of(rows: usize, held: Held) -> Self {
-        let each = rows.div_ceil(PARTS);
+        let each = rows.div_ceil(held.total);
         let first = (held.first * each).min(rows);
         let end = ((held.first + held.count) * each).min(rows);
         Self {
@@ -45,10 +45,16 @@ impl Owned {
         }
     }
 
-    /// The rows of part `part` among a batch's `rows`.
-    pub fn of_part(rows: usize, part: usize) -> Range<usize> {
-        let each = rows.div_ceil(PARTS);
+    /// The rows of part `part` among a batch's `rows` split into `total` parts.
+    pub fn of_part_for(rows: usize, part: usize, total: usize) -> Range<usize> {
+        let each = rows.div_ceil(total);
         (part * each).min(rows)..((part + 1) * each).min(rows)
+    }
+
+    /// The rows of part `part` among a batch's `rows` (4-part layout).
+    #[allow(dead_code)]
+    pub fn of_part(rows: usize, part: usize) -> Range<usize> {
+        Self::of_part_for(rows, part, PARTS)
     }
 }
 
@@ -92,7 +98,7 @@ pub fn to_owners(
     stream: u64,
 ) -> Result<()> {
     let part = rows * row_bytes;
-    let exact = held.count == 1 && rows.is_multiple_of(PARTS) && own.each * PARTS == rows;
+    let exact = held.count == 1 && rows.is_multiple_of(held.total) && own.each * held.total == rows;
     if let Some(comm) = comm.filter(|_| exact) {
         let plane = spark_comm::AllToAllPlane {
             src: base.offset(held.first * part).0,
@@ -119,15 +125,15 @@ impl Block {
         own: Option<Owned>,
         has_gemm: bool,
     ) -> Option<(Owned, DevicePtr, DevicePtr)> {
-        let (s, sc) = (&self.shared.shape, &self.shared.scratch);
+        let (s, sc, held) = (&self.shared.shape, &self.shared.scratch, self.shared.held);
         let o = own.filter(|o| {
             has_gemm
                 && o.each.is_multiple_of(2)
-                && o.each * PARTS * (s.q_rank + s.q_rank / 32) + 64 <= sc.rows * s.q_rank * 2
+                && o.each * held.total * (s.q_rank + s.q_rank / 32) + 64 <= sc.rows * s.q_rank * 2
         })?;
         let scales = sc
             .q_low
-            .offset((o.each * PARTS * s.q_rank).next_multiple_of(64));
+            .offset((o.each * held.total * s.q_rank).next_multiple_of(64));
         Some((o, sc.q_low, scales))
     }
 
@@ -259,5 +265,18 @@ mod tests {
         // A rank that holds two parts keeps two parts' rows.
         let two = Owned::of(1401, Held::of_rank(1, 2).expect("a rank of two"));
         assert_eq!((two.first, two.count), (702, 699));
+        // Three-rank split covers every row once.
+        for rows in [1, 2, 3, 24, 1024, 15360, 18432] {
+            let mut next = 0;
+            for part in 0..3 {
+                let range = Owned::of_part_for(rows, part, 3);
+                let own = Owned::of(rows, Held::of_rank(part, 3).expect("a rank of three"));
+                assert_eq!((own.first, own.count), (range.start, range.len()));
+                assert_eq!(range.start, next.min(rows), "{rows} rows, part {part}");
+                next = range.end;
+                assert!(3 * own.each >= rows && 3 * own.each < rows + 3);
+            }
+            assert_eq!(next, rows);
+        }
     }
 }

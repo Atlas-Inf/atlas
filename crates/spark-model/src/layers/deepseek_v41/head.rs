@@ -53,8 +53,9 @@ struct HeadKernels {
 pub struct HeadPick {
     kernels: HeadKernels,
     held: Held,
-    /// Tokens of a part, and the width of a hidden row.
+    /// Tokens of a part, starting global token ID of `held.first`, and hidden width.
     n: usize,
+    first_tok: usize,
     hidden: usize,
     /// The head's rows of the parts held, BF16, and their FP8 copy (row-major + L1 tiled).
     head: DevicePtr,
@@ -102,6 +103,22 @@ impl HeadPick {
         copy: Mxfp8Weight,
         held: Held,
         n: usize,
+        hidden: usize,
+        shared_fp6: Option<HeadFp6>,
+    ) -> Result<Self> {
+        Self::load_with_fp6_at(gpu, head, copy, held, n, held.first * n, hidden, shared_fp6)
+    }
+
+    /// Like [`Self::load_with_fp6`], with explicit starting global token ID
+    /// `first_tok` for uneven vocab shards (e.g. `43008 / 43136 / 43136` on 3 ranks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_fp6_at(
+        gpu: &dyn GpuBackend,
+        head: DevicePtr,
+        copy: Mxfp8Weight,
+        held: Held,
+        n: usize,
+        first_tok: usize,
         hidden: usize,
         shared_fp6: Option<HeadFp6>,
     ) -> Result<Self> {
@@ -184,6 +201,7 @@ impl HeadPick {
             },
             held,
             n,
+            first_tok,
             hidden,
             head,
             copy,
@@ -356,7 +374,7 @@ impl HeadPick {
                     .arg_ptr(list)
                     .arg_ptr(count)
                     .arg_u32(n32)
-                    .arg_u32(PARTS as u32)
+                    .arg_u32(self.held.total as u32)
                     .arg_u32(rows32)
                     .launch(stream)?;
             } else {
@@ -369,7 +387,7 @@ impl HeadPick {
                     .arg_ptr(list)
                     .arg_ptr(count)
                     .arg_u32(n32)
-                    .arg_u32(PARTS as u32)
+                    .arg_u32(self.held.total as u32)
                     .arg_u32(rows32)
                     .launch(stream)?;
             }
@@ -383,7 +401,7 @@ impl HeadPick {
                 .arg_ptr(self.found.offset(part * found_bytes))
                 .arg_u32(n32)
                 .arg_u32(hidden32)
-                .arg_u32((part * n) as u32)
+                .arg_u32((self.first_tok + i * n) as u32)
                 .launch(stream)?;
         }
         parts::gather(
@@ -404,7 +422,7 @@ impl HeadPick {
             .arg_ptr(mark.map_or(DevicePtr::NULL, |m| m.logits))
             .arg_u32(rows32)
             .arg_u32(BLOCKS as u32)
-            .arg_u32(PARTS as u32)
+            .arg_u32(self.held.total as u32)
             .arg_u32(rows32)
             .arg_u32(mark.map_or(0, |m| m.vocab as u32))
             .arg_u32(mark.map_or(0, |m| m.step))

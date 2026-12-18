@@ -85,33 +85,82 @@ impl EngramWeights {
         ensure!(
             rows == gate + shape.hidden
                 && rows.is_multiple_of(PARTS)
-                && k.is_multiple_of(PARTS * ENGRAM_DIM),
+                && k.is_multiple_of(held.total * ENGRAM_DIM),
             "{prefix}.wkv [{rows}, {k}]"
         );
-        // A rank keeps the rows of its parts.
-        let part_rows = rows / PARTS;
         let (mut wkv, mut wkv_l1, mut gemm): (Parted, Parted, _) =
             ([None; PARTS], [None; PARTS], [None; PARTS]);
-        let l3_k = if l3::enabled() && part_rows.is_multiple_of(8) && k.is_multiple_of(64) {
-            Some(L3Kernels::load(gpu)?)
-        } else {
-            None
-        };
-        gpu.synchronize(stream)?;
-        for at in held.range() {
-            let from = whole.rows_from(at * part_rows);
-            let slice = Slice {
-                data: gpu.alloc(part_rows * k)?,
-                scales: gpu.alloc(part_rows * k / 32)?,
+        if held.is_three() {
+            // 3-rank column-split (`[25600, 2048]` per rank): zero 1st gather of
+            // table rows and ONE collective on `[4, tokens, 6400]` BF16 output.
+            let k_local = held.part_even(k);
+            let slice_kernel = gpu.kernel("dsv41_parts", "dsv41_slice_columns")?;
+            let l3_k = if l3::enabled() && rows.is_multiple_of(8) && k_local.is_multiple_of(64) {
+                Some(L3Kernels::load(gpu)?)
+            } else {
+                None
             };
-            gpu.copy_d2d(from.data, slice.data, part_rows * k)?;
-            gpu.copy_d2d(from.scales, slice.scales, part_rows * k / 32)?;
-            wkv[at] = Some(slice);
-            if let Some(lk) = &l3_k {
-                wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, part_rows, k, stream)?);
+            gpu.synchronize(stream)?;
+            for at in held.range() {
+                let col_range = held.even_range(k, at);
+                let slice = Slice {
+                    data: gpu.alloc(rows * k_local)?,
+                    scales: gpu.alloc(rows * k_local / 32)?,
+                };
+                parts::slice_columns(
+                    gpu,
+                    slice_kernel,
+                    whole.w.data,
+                    slice.data,
+                    rows,
+                    k,
+                    col_range.start,
+                    k_local,
+                    stream,
+                )?;
+                parts::slice_columns(
+                    gpu,
+                    slice_kernel,
+                    whole.w.scales,
+                    slice.scales,
+                    rows,
+                    k / 32,
+                    col_range.start / 32,
+                    k_local / 32,
+                    stream,
+                )?;
+                wkv[at] = Some(slice);
+                if let Some(lk) = &l3_k {
+                    wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, rows, k_local, stream)?);
+                }
+                if gemms() {
+                    gemm[at] = Some(operand(gpu, slice, rows, k_local, stream)?);
+                }
             }
-            if gemms() {
-                gemm[at] = Some(operand(gpu, slice, part_rows, k, stream)?);
+        } else {
+            // 1/2/4-rank row-split: a rank keeps the rows of its parts.
+            let part_rows = rows / PARTS;
+            let l3_k = if l3::enabled() && part_rows.is_multiple_of(8) && k.is_multiple_of(64) {
+                Some(L3Kernels::load(gpu)?)
+            } else {
+                None
+            };
+            gpu.synchronize(stream)?;
+            for at in held.range() {
+                let from = whole.rows_from(at * part_rows);
+                let slice = Slice {
+                    data: gpu.alloc(part_rows * k)?,
+                    scales: gpu.alloc(part_rows * k / 32)?,
+                };
+                gpu.copy_d2d(from.data, slice.data, part_rows * k)?;
+                gpu.copy_d2d(from.scales, slice.scales, part_rows * k / 32)?;
+                wkv[at] = Some(slice);
+                if let Some(lk) = &l3_k {
+                    wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, part_rows, k, stream)?);
+                }
+                if gemms() {
+                    gemm[at] = Some(operand(gpu, slice, part_rows, k, stream)?);
+                }
             }
         }
         gpu.synchronize(stream)?;
@@ -153,8 +202,7 @@ impl EngramWeights {
 /// Of the `columns` rows a token's lookup reads, those a rank holding `held`
 /// reads: the rows its parts of the projection take.
 pub fn held_columns(columns: usize, held: Held) -> Range<usize> {
-    let per = columns / PARTS;
-    held.first * per..(held.first + held.count) * per
+    held.held_even_range(columns)
 }
 
 /// One Engram layer on up to [`ENGRAM_ROWS`] tokens at a time.
@@ -184,13 +232,18 @@ impl Engram {
         held: Held,
         weights: EngramWeights,
     ) -> Result<Self> {
-        let read = ENGRAM_ROWS * weights.columns * ENGRAM_DIM * 2;
+        let local_k = if held.is_three() {
+            held.part_even(weights.k)
+        } else {
+            weights.k
+        };
+        let read = ENGRAM_ROWS * local_k * 2;
         Ok(Self {
             values: gpu.alloc(read)?,
             kv: gpu.alloc(ENGRAM_ROWS * weights.rows * 2)?,
             gather_recv: gpu.alloc(read.max(ENGRAM_ROWS * weights.rows * 2))?,
-            act_q: gpu.alloc(ENGRAM_ROWS * weights.k)?,
-            act_sf: gpu.alloc(ENGRAM_ROWS * (weights.k / 32))?,
+            act_q: gpu.alloc(ENGRAM_ROWS * local_k)?,
+            act_sf: gpu.alloc(ENGRAM_ROWS * (local_k / 32))?,
             kernels,
             shape: *shape,
             held,
@@ -210,7 +263,7 @@ impl Engram {
 
     /// Columns of a lookup one part of the projection reads.
     pub fn per_part(&self) -> usize {
-        self.weights.columns / PARTS
+        self.held.part_even(self.weights.columns)
     }
 
     /// Add `tokens` Engram lookups into `streams` (`[tokens, copies, hidden]` BF16).
@@ -322,6 +375,127 @@ impl Engram {
             && self.held.range().all(|p| w.wkv_l1[p].is_some());
         let use_gemm =
             !use_l1 && tokens >= GEMM_ROWS && self.held.range().all(|p| w.gemm[p].is_some());
+        if self.held.is_three() {
+            let part = self.held.first;
+            if use_l1 || use_gemm {
+                side::engram_fetch_fp8(
+                    gpu,
+                    k.side.engram_fetch_fp8,
+                    rows,
+                    scales,
+                    row_slots,
+                    scale_slots,
+                    b.act_q,
+                    b.act_sf,
+                    tokens * per,
+                    stream,
+                )?;
+            } else {
+                side::engram_rows(
+                    gpu,
+                    k.side.engram_rows,
+                    rows,
+                    scales,
+                    row_slots,
+                    scale_slots,
+                    b.values,
+                    tokens * per,
+                    stream,
+                )?;
+            }
+            if let Some(ev) = after_rows {
+                gpu.record_event(ev, stream)?;
+            }
+            if use_l1 {
+                let w_l1 = w.wkv_l1[part].context("held L1 Engram wkv")?;
+                l3::fp8_gemv_mx(
+                    gpu,
+                    &k.l3,
+                    b.act_q,
+                    b.act_sf,
+                    w_l1,
+                    b.kv,
+                    tokens,
+                    w.rows,
+                    width,
+                    w.rows,
+                    GemvOutMode::Bf16SublayerParts,
+                    stream,
+                )?;
+            } else if use_gemm {
+                let operand = w.gemm[part].as_ref().context("held GEMM Engram wkv")?;
+                let act = scratch.coded(gpu, b.act_q, b.act_sf, tokens, width, stream)?;
+                operand.gemm(act, b.gather_recv, tokens, stream)?;
+                l3::rows_to_parts(gpu, &k.l3, b.gather_recv, b.kv, tokens, w.rows, stream)?;
+            } else {
+                let w_part = w.wkv[part].context("held Engram wkv")?;
+                parts::project_rows(
+                    gpu,
+                    k.parts.fp8_q,
+                    b.values,
+                    w_part.data,
+                    w_part.scales,
+                    b.gather_recv,
+                    2,
+                    w.rows,
+                    tokens,
+                    w.rows,
+                    width,
+                    stream,
+                )?;
+                l3::rows_to_parts(gpu, &k.l3, b.gather_recv, b.kv, tokens, w.rows, stream)?;
+            }
+            let stripe_bytes = tokens * part_n * 2;
+            let slice_bytes = stripe_bytes / self.held.total;
+            let use_rs = owned.is_some_and(|oc| {
+                tokens.is_multiple_of(self.held.total) && oc.each * self.held.total == tokens
+            }) && comm.is_some_and(|c| c.supports_reduce_scatter_async(slice_bytes));
+            if use_rs {
+                let comm = comm.expect("comm");
+                for stripe in 0..PARTS {
+                    let y = b.kv.offset(stripe * stripe_bytes);
+                    ensure!(
+                        comm.reduce_scatter_async(y.0, slice_bytes as i64, slice_bytes, stream)?,
+                        "deepseek_v41: 3-rank Engram reduce_scatter_async refused"
+                    );
+                }
+            } else {
+                parts::all_reduce_bf16(comm, self.held, b.kv, tokens * w.rows * 2, stream)?;
+            }
+            return if let Some(oc) = owned {
+                side::engram_gate_slice(
+                    gpu,
+                    k.side.engram_gate,
+                    streams,
+                    b.kv,
+                    w.weight,
+                    token_ids.unwrap_or(DevicePtr::NULL),
+                    s.image_token_id,
+                    oc.count,
+                    tokens,
+                    oc.first,
+                    s.hidden,
+                    s.hc.copies,
+                    s.norm_eps,
+                    stream,
+                )
+            } else {
+                side::engram_gate(
+                    gpu,
+                    k.side.engram_gate,
+                    streams,
+                    b.kv,
+                    w.weight,
+                    token_ids.unwrap_or(DevicePtr::NULL),
+                    s.image_token_id,
+                    tokens,
+                    s.hidden,
+                    s.hc.copies,
+                    s.norm_eps,
+                    stream,
+                )
+            };
+        }
         if use_l1 || use_gemm {
             // Fast raw-FP8 path (decode, multi-seq, AND prefill): pack 264 B/col
             // (256 FP8 + 8 E8M0) directly, gather HALF the RDMA bytes, and unpack

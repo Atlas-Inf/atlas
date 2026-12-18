@@ -64,6 +64,8 @@ impl Block {
             || !o.each.is_multiple_of(2)
             || !self.can_enc_cqsp64(rows, own)
             || !self.can_fast_prefill_moe(rows)
+            || (self.shared.held.is_three()
+                && self.gemm.as_ref().is_none_or(|g| g.wo_b_whole.is_none()))
         {
             return false;
         }

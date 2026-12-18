@@ -20,9 +20,10 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::hc::{self, HcSite};
+use super::ops::HEAD_DIM;
 use super::parts::{Held, PARTS};
 use super::shape::Shape;
-use super::weights::{BlockWeights, Fp8Proj, Slice, row_part};
+use super::weights::{BlockWeights, Fp8Proj, Slice, row_part, row_part_held};
 use crate::layers::ops::{MxAct, MxW8a8, mx_lt_inner_pad, mx_lt_scale_bytes};
 use crate::weight_map::Mxfp8Weight;
 
@@ -380,7 +381,16 @@ impl GemmWeights {
     ) -> Result<Self> {
         let a = &w.attn;
         let whole = |p: &Fp8Proj| operand(gpu, p.rows_from(0), p.n, p.k, stream);
-        let part =
+        let part_even = |p: &Fp8Proj, part: usize| {
+            operand(
+                gpu,
+                row_part_held(p, held, part),
+                held.part_even(p.n),
+                p.k,
+                stream,
+            )
+        };
+        let part_stripe =
             |p: &Fp8Proj, part: usize| operand(gpu, row_part(p, part), p.n / PARTS, p.k, stream);
         let mut out = Self {
             wq_a: whole(&a.wq_a)?,
@@ -398,30 +408,38 @@ impl GemmWeights {
             shared: [None; PARTS],
             hc: [split(gpu, s, &w.hc_attn)?, split(gpu, s, &w.hc_ffn)?],
         };
-        let groups = s.o_groups / PARTS;
+        let inter_part = held.part_even(s.inter);
         for at in held.range() {
-            out.wq_b[at] = Some(part(&a.wq_b, at)?);
-            for group in at * groups..(at + 1) * groups {
+            let h = held.heads_range(s.heads, s.o_groups, at);
+            out.wq_b[at] = Some(operand(
+                gpu,
+                a.wq_b.rows_from(h.start * HEAD_DIM),
+                h.len() * HEAD_DIM,
+                a.wq_b.k,
+                stream,
+            )?);
+            let g = held.group_range(s.o_groups, at);
+            for group in g.clone() {
                 let rows = a.wo_a.rows_from(group * s.o_rank);
                 out.wo_a[group] = Some(operand(gpu, rows, s.o_rank, a.wo_a.k, stream)?);
             }
-            if !a.wo_b_whole {
-                out.wo_b[at] = Some(part(&a.wo_b, at)?);
+            if !a.wo_b_whole && !held.is_three() {
+                out.wo_b[at] = Some(part_stripe(&a.wo_b, at)?);
             }
             if let Some(cols) = a.wo_b_columns[at] {
                 out.wo_b_columns[at] =
-                    Some(operand(gpu, cols, s.hidden, groups * s.o_rank, stream)?);
+                    Some(operand(gpu, cols, s.hidden, g.len() * s.o_rank, stream)?);
             }
             let shared_w2 = w.moe.shared_w2[at].context("a held part of shared_w2 columns")?;
             out.shared[at] = Some([
-                part(&w.moe.shared_w1, at)?,
-                part(&w.moe.shared_w3, at)?,
-                operand(gpu, shared_w2, s.hidden, s.inter / PARTS, stream)?,
+                part_even(&w.moe.shared_w1, at)?,
+                part_even(&w.moe.shared_w3, at)?,
+                operand(gpu, shared_w2, s.hidden, inter_part, stream)?,
             ]);
         }
         if a.wo_b_whole {
             for at in 0..PARTS {
-                out.wo_b[at] = Some(part(&a.wo_b, at)?);
+                out.wo_b[at] = Some(part_stripe(&a.wo_b, at)?);
             }
         }
         if a.enc_cqsp64 {

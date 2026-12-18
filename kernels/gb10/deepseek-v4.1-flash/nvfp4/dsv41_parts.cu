@@ -55,6 +55,40 @@ extern "C" __global__ void dsv41_parts_round(
         packed;
 }
 
+// Same as `dsv41_parts_round`, summing `num_parts` FP32 partial arrays into
+// the 4 sublayer output stripes `[4, out_rows, n / 4]` (used when `world_size
+// != 4`, e.g. 3-rank exact FP32 reduction).
+extern "C" __global__ void dsv41_parts_round_n(
+    const float* __restrict__ parts,
+    __nv_bfloat16* __restrict__ out,
+    unsigned int rows,
+    unsigned int n,
+    unsigned int stride,
+    unsigned int first,
+    unsigned int out_rows,
+    unsigned int num_parts) {
+    atlas_pdl_enter();
+    const unsigned int n4 = n >> 2;
+    const unsigned int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= rows * n4) return;
+    const unsigned int r = v / n4, d4 = v % n4, q4 = n4 / DSV41_PARTS;
+    const size_t s4 = stride >> 2;
+    const float4* p4 = reinterpret_cast<const float4*>(parts);
+    float4 acc = p4[v];
+    for (unsigned int part = 1u; part < num_parts; ++part) {
+        const float4 x = p4[(size_t)part * s4 + v];
+        acc.x += x.x;
+        acc.y += x.y;
+        acc.z += x.z;
+        acc.w += x.w;
+    }
+    uint2 packed;
+    packed.x = dsv41_pack2(acc.x, acc.y);
+    packed.y = dsv41_pack2(acc.z, acc.w);
+    reinterpret_cast<uint2*>(out)[((size_t)(d4 / q4) * out_rows + first + r) * q4 + d4 % q4] =
+        packed;
+}
+
 // The MoE's output from its experts': y[row, d] = BF16(sum over slots of
 // out[row, slot, d]), added in FP32 in slot order (the chosen experts in
 // expert order, then the shared expert). out [rows, slots, n] BF16. With

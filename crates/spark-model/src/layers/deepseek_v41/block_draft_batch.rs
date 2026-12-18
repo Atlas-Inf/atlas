@@ -247,7 +247,6 @@ impl Block {
             mx_out,
             stream,
         )?;
-        let heads = s.heads / super::parts::PARTS;
         let keys = WINDOW + rows_per_seq;
         let mut meta = Vec::with_capacity(total_rows * 24);
         for &win in windows {
@@ -272,10 +271,13 @@ impl Block {
         let kb_dev = m.offset(kb_off);
         let rk_dev = m.offset(rk_off);
         let pos_dev = m.offset(pos_off);
-        let groups_attn = (total_rows * heads / 16) as u32;
         let scale = (HEAD_DIM as f32).powf(-0.5);
+        let base_h = held.held_heads_range(s.heads, s.o_groups).start;
         for part in held.range() {
-            let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let heads = h_range.len();
+            let groups_attn = (total_rows * heads.div_ceil(16)) as u32;
+            let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let q = sc.q.offset(of_held);
             let attended = sc.attended.offset(of_held);
             match gemm {
@@ -292,7 +294,7 @@ impl Block {
                         self.project_wq_b_l1(gpu, l1, part, q, total_rows, false, stream)?
                     }
                     None => {
-                        let wq = w.attn.wq_b.rows_from(part * heads * HEAD_DIM);
+                        let wq = w.attn.wq_b.rows_from(h_range.start * HEAD_DIM);
                         parts::project_rows(
                             gpu,
                             k.parts.fp8,
@@ -317,7 +319,7 @@ impl Block {
                 .arg_ptr(ka_dev)
                 .arg_ptr(kb_dev)
                 .arg_ptr(sc.idx)
-                .arg_ptr(w.attn.sink.offset(part * heads * 4))
+                .arg_ptr(w.attn.sink.offset(h_range.start * 4))
                 .arg_ptr(attended)
                 .arg_u32(heads as u32)
                 .arg_ptr(rk_dev)

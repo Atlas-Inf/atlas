@@ -161,6 +161,7 @@ impl Block {
                 .then_some((sc.l3.act_q, sc.l3.act_sf));
             let skip_q_bf16 = mx_out.is_some()
                 && gemm.is_none()
+                && self.shared.held.count == 1
                 && (self.weights.indexer.is_none()
                     || (rows < GEMM_ROWS
                         && self.l1_for(rows).is_some_and(|l1| l1.index_wq_b.is_some())));
@@ -309,8 +310,9 @@ impl Block {
             "layer {}: {keys} keys for one query",
             self.index
         );
-        let (heads, groups) = (s.heads / PARTS, s.o_groups / PARTS);
         let group_in = s.heads / s.o_groups * HEAD_DIM;
+        let base_h = held.held_heads_range(s.heads, s.o_groups).start;
+        let base_g = held.held_group_range(s.o_groups).start;
         ensure!(
             w.wo_a.k == group_in
                 && w.wo_a.n == s.o_groups * s.o_rank
@@ -323,10 +325,13 @@ impl Block {
         );
         let mut g0_sent = false;
         for part in held.range() {
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let g_range = held.group_range(s.o_groups, part);
+            let (heads, groups) = (h_range.len(), g_range.len());
             let began = profile::begin(gpu, stream)?;
             // This part's heads: projected from the query's FP8 form, and
             // attended, turned to the position and back inside the kernel.
-            let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let (q, attended) = (sc.q.offset(of_held), sc.attended.offset(of_held));
             match gemm {
                 Some(g) => {
@@ -347,9 +352,11 @@ impl Block {
                     }
                 }
                 None => match self.l1_for(rows) {
-                    Some(l1) => self.project_wq_b_l1(gpu, l1, part, q, rows, false, stream)?,
+                    Some(l1) => {
+                        self.project_wq_b_l1(gpu, l1, part, q, rows, part != held.first, stream)?
+                    }
                     None => {
-                        let wq = w.wq_b.rows_from(part * heads * HEAD_DIM);
+                        let wq = w.wq_b.rows_from(h_range.start * HEAD_DIM);
                         parts::project_rows(
                             gpu,
                             k.parts.fp8,
@@ -369,7 +376,7 @@ impl Block {
             }
             // A batch's heads leave the attention in the codes wo_a reads,
             // a group of heads an operand, where the values were.
-            let of_scales = (part - held.first) * groups * Scratch::attn_scale_bytes(s, sc.rows);
+            let of_scales = (g_range.start - base_g) * Scratch::attn_scale_bytes(s, sc.rows);
             let coded = gemm
                 .filter(|_| ops::in_one_launch(rows, self.tensor_cores))
                 .map(|_| Coded {
@@ -395,7 +402,7 @@ impl Block {
                 window,
                 others,
                 sc.idx,
-                w.sink.offset(part * heads * 4),
+                w.sink.offset(h_range.start * 4),
                 attended,
                 fuse_wo_a_mx.then_some((sc.l3.act_q, sc.l3.act_sf)),
                 sc.attn_records,
@@ -411,9 +418,28 @@ impl Block {
             profile::end(gpu, stream, "sparse attention", began)?;
             let began = profile::begin(gpu, stream)?;
             // Project out through this part's groups of wo_a.
-            let (low, width) = (part * groups * s.o_rank, groups * s.o_rank);
-            let o_low = sc.o_low.offset(part * rows * width * 2);
+            let low = g_range.start * s.o_rank;
+            let o_low = sc.o_low.offset(g_range.start * rows * s.o_rank * 2);
             match gemm {
+                Some(g) if held.is_three() => {
+                    // On 3-rank (`2 / 3 / 3` groups), keep each rank's `wo_a`
+                    // output local in `sc.o_low` so `output_wide_gemm` multiplies
+                    // straight through `wo_b_columns` + 1 collective (no `o_low` gather!).
+                    for group in 0..groups {
+                        let block = g.wo_a[g_range.start + group]
+                            .as_ref()
+                            .context("a held group of wo_a")?;
+                        let out = sc.o_low.offset(group * rows * s.o_rank * 2);
+                        match coded {
+                            Some(coded) => block.gemm(coded.operand(group), out, rows, stream)?,
+                            None => {
+                                let x = attended.offset(group * group_in * 2);
+                                let x = Input::rows(x, groups * group_in);
+                                sc.gemm.project(gpu, x, block, out, rows, stream)?;
+                            }
+                        }
+                    }
+                }
                 Some(g) => {
                     let sent = Sent::new(rows, groups, s.o_rank);
                     let (to, values) = (sc.o_low.offset(part * sent.bytes), sc.gather_recv);
@@ -425,7 +451,7 @@ impl Block {
                                 && o.each * PARTS == rows
                         });
                     for group in 0..groups {
-                        let block = g.wo_a[part * groups + group]
+                        let block = g.wo_a[g_range.start + group]
                             .as_ref()
                             .context("a held group of wo_a")?;
                         match coded {

@@ -10,7 +10,7 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use super::block::Block;
 use super::l3::{self, GemvOutMode, L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
 use super::ops::HEAD_DIM;
-use super::parts::{self, PARTS};
+use super::parts;
 use super::profile;
 use super::weights_l1::BlockL1;
 
@@ -147,7 +147,11 @@ impl Block {
             )?;
         }
         let w = l1.wq_b[part].context("held L1 wq_b")?;
-        let heads = s.heads / PARTS;
+        let heads = self
+            .shared
+            .held
+            .heads_range(s.heads, s.o_groups, part)
+            .len();
         l3::fp8_gemv_mx(
             gpu,
             k,
@@ -197,7 +201,7 @@ impl Block {
             &self.shared.kernels.l3,
             &self.shared.scratch,
         );
-        let groups = s.o_groups / PARTS;
+        let groups = self.shared.held.group_range(s.o_groups, part).len();
         let group_in = s.heads / s.o_groups * HEAD_DIM;
         if !pre_quantized {
             l3::act_quant_mx(
@@ -334,7 +338,8 @@ impl Block {
                 stream,
             )?;
             if count > 1 {
-                let total = (count * PARTS * n_part) as u32;
+                let parts_n = self.shared.held.total;
+                let total = (count * parts_n * n_part) as u32;
                 KernelLaunch::new(gpu, k.parts_rows)
                     .grid([div_ceil(total, 256), 1, 1])
                     .block([256, 1, 1])
@@ -342,7 +347,7 @@ impl Block {
                     .arg_ptr(sc.index_q)
                     .arg_u32(count as u32)
                     .arg_u32(n_part as u32)
-                    .arg_u32(PARTS as u32)
+                    .arg_u32(parts_n as u32)
                     .launch(stream)?;
             }
         } else {
@@ -472,9 +477,9 @@ impl Block {
                 stream,
             )
         })?;
-        parts::round(
+        parts::round_n(
             gpu,
-            k.parts.round,
+            &k.parts,
             sc.attn_partial,
             sc.moe_out,
             rows * s.hidden,
@@ -482,6 +487,7 @@ impl Block {
             s.hidden,
             0,
             rows,
+            held.total,
             stream,
         )
     }

@@ -20,7 +20,7 @@ use super::gemm::{GEMM_ROWS, Input};
 use super::index::{Flags, INDEX_DIM, head_weight_scale};
 use super::moe;
 use super::ops::{self, HEAD_DIM};
-use super::parts::{self, PARTS};
+use super::parts;
 use super::weights::IndexerWeights;
 
 const MODULE: &str = "dsv41_prefill_index";
@@ -232,9 +232,10 @@ impl Block {
             return Ok(false);
         }
 
-        // `sc.q` and `sc.attended` both hold `sc.rows * held_heads * 512 * 2` bytes
-        // (`512 MiB` on TP=4 at `rows=32768`) and are dead until `attend_keys`.
-        let buf_bytes = sc.rows * (s.heads / PARTS * self.shared.held.count * HEAD_DIM) * 2;
+        // `sc.q` and `sc.attended` are dead until `attend_keys`.
+        let held_heads = self.shared.held.held_heads_range(s.heads, s.o_groups).len();
+        let att_bytes = sc.rows * held_heads * HEAD_DIM * 2;
+        let buf_bytes = att_bytes.min(sc.q_bytes);
         let kd_bytes = align256(stride * 64);
         let ks_bytes = align256(stride * 4);
         let keys_total = kd_bytes + ks_bytes;

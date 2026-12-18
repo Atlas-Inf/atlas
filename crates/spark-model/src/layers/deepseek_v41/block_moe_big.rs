@@ -40,7 +40,7 @@ impl Block {
             &self.weights.moe,
         );
         let held = self.shared.held;
-        let (part_rows, part_n, pairs) = (s.inter / PARTS, s.hidden / PARTS, runs.pairs());
+        let (part_rows, part_n, pairs) = (held.part_even(s.inter), s.hidden / PARTS, runs.pairs());
         let sent = Sent::new(pairs, rows, part_rows);
         let slab = |part: usize| w.experts[part].context("a held part of the routed experts");
         let gemm = self.gemm.as_ref().context("the GEMM operands")?;
@@ -106,12 +106,13 @@ impl Block {
         // stripe is needed by `expand_parts`, so lossless ReduceScatter halves
         // wire traffic compared to AllReduce.
         let stripe_bytes = rows * part_n * 2;
-        let can_overlap = comm.is_some() && held.count < PARTS;
+        let can_overlap = comm.is_some() && !held.is_whole();
+        let slice_bytes = stripe_bytes / held.total;
         let use_rs = can_overlap
             && own.is_some_and(|o| {
-                held.count == 1 && rows.is_multiple_of(PARTS) && o.each * PARTS == rows
+                held.count == 1 && rows.is_multiple_of(held.total) && o.each * held.total == rows
             })
-            && comm.is_some_and(|c| c.supports_reduce_scatter_async(stripe_bytes / PARTS));
+            && comm.is_some_and(|c| c.supports_reduce_scatter_async(slice_bytes));
         let last_part = held.first + held.count - 1;
         let began = profile::begin(gpu, stream)?;
         for part in held.range() {
@@ -138,15 +139,18 @@ impl Block {
                     stripe,
                     stream,
                 )?;
-                let quarter = stripe_bytes / PARTS;
                 let fused = if can_overlap && part == last_part && use_rs && !accumulate {
                     // Channel 0 fused producer must be stream-ordered after prior
                     // collectives; `project_out` above overlapped with `stripe - 1`.
                     if stripe > 0 {
                         sc.beside.brought(gpu, stripe - 1, stream)?;
                     }
-                    comm.expect("comm")
-                        .rs_fused_begin(y.0, quarter as i64, quarter, row_bytes)?
+                    comm.expect("comm").rs_fused_begin(
+                        y.0,
+                        slice_bytes as i64,
+                        slice_bytes,
+                        row_bytes,
+                    )?
                 } else {
                     None
                 };
@@ -204,8 +208,8 @@ impl Block {
                         if use_rs {
                             let ok = comm.expect("comm").reduce_scatter_async(
                                 y.0,
-                                quarter as i64,
-                                quarter,
+                                slice_bytes as i64,
+                                slice_bytes,
                                 s,
                             )?;
                             ensure!(
@@ -267,7 +271,8 @@ impl Block {
         );
         let prefill = big.prefill.as_ref().context("fast prefill MoE buffers")?;
         let held = self.shared.held;
-        let (part_rows, part_n, pairs) = (s.inter / PARTS, s.hidden / PARTS, rows * s.top_k);
+        let (part_rows, part_n, pairs) =
+            (held.part_even(s.inter), s.hidden / PARTS, rows * s.top_k);
         let sent = Sent::new(pairs, rows, part_rows);
         let slab = |part: usize| w.experts[part].context("a held part of the routed experts");
         let gemm = self.gemm.as_ref().context("the GEMM operands")?;
@@ -328,14 +333,14 @@ impl Block {
 
         // 2. Banded L2-resident W2 per output stripe with overlapped collectives.
         let stripe_bytes = rows * part_n * 2;
-        let can_overlap = comm.is_some() && held.count < PARTS;
+        let can_overlap = comm.is_some() && !held.is_whole();
+        let slice_bytes = stripe_bytes / held.total;
         let use_rs = can_overlap
             && own.is_some_and(|o| {
-                held.count == 1 && rows.is_multiple_of(PARTS) && o.each * PARTS == rows
+                held.count == 1 && rows.is_multiple_of(held.total) && o.each * held.total == rows
             })
-            && comm.is_some_and(|c| c.supports_reduce_scatter_async(stripe_bytes / PARTS));
+            && comm.is_some_and(|c| c.supports_reduce_scatter_async(slice_bytes));
         let last_part = held.first + held.count - 1;
-        let quarter = stripe_bytes / PARTS;
 
         let began = profile::begin(gpu, stream)?;
         let use_fused = held.count == 1 && s.hidden == 5120 && w.shared_w2[held.first].is_some();
@@ -429,7 +434,7 @@ impl Block {
                     let y = sc.moe_out.offset(stripe * stripe_bytes);
                     run_sub(stripe * part_n, part_n / 256, part_n, slot, y)?;
                     if can_overlap {
-                        send_rs(slot, y, quarter, stripe_bytes)?;
+                        send_rs(slot, y, slice_bytes, stripe_bytes)?;
                     }
                 }
                 return Ok(());
@@ -464,7 +469,7 @@ impl Block {
                         stream,
                     )?;
                     if can_overlap && part == last_part {
-                        send_rs(stripe, y, quarter, stripe_bytes)?;
+                        send_rs(stripe, y, slice_bytes, stripe_bytes)?;
                     }
                 }
             }

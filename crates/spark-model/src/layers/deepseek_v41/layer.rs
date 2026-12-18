@@ -297,7 +297,7 @@ impl TransformerLayer for Layer {
             self.replicate(hidden, num_tokens, from, ctx, stream)?;
         }
         let skip_compress = self.ced_kv && from > 0;
-        let chunks = rows::prefill_chunks(from, num_tokens, batch, align && self.owns);
+        let chunks = rows::prefill_chunks(from, num_tokens, batch, align.filter(|_| self.owns));
         if chunks.is_empty() {
             self.block.flush_pending_expand(ctx.gpu, stream)?;
         }

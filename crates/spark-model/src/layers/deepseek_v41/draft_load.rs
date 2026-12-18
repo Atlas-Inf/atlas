@@ -20,7 +20,7 @@ use super::super::ops::HEAD_DIM;
 use super::super::parts::{Held, PARTS};
 use super::super::seen::Seen;
 use super::super::shape::ladder;
-use super::super::weights::{BlockWeights, Parted, Slice, fp8_held, row_part, tensor};
+use super::super::weights::{BlockWeights, Parted, Slice, fp8_held_range, tensor};
 use super::{BLOCK_ROOM, Buffers, Draft, MAX_BATCH, MAX_BATCH_WIDE_ROWS, MAX_SINGLE_ROWS, WORD};
 use crate::layers::ops::mxfp8_quantize;
 use crate::weight_map::Mxfp8Weight;
@@ -57,11 +57,14 @@ impl Draft {
             stages > 0 && (1..=BLOCK_ROOM).contains(&rows) && targets > 0,
             "deepseek_v41: a draft head of {stages} stages, blocks of {rows} and {targets} target layers"
         );
-        ensure!(
-            vocab.is_multiple_of(PARTS) && hidden.is_multiple_of(PARTS * 32),
-            "deepseek_v41: a head of [{vocab}, {hidden}] does not split in {PARTS} parts"
-        );
         let held = Held::of_rank(config.ep_rank, config.ep_world_size.max(1))?;
+        ensure!(
+            held.range()
+                .all(|p| held.vocab_range(vocab, p).len().is_multiple_of(16))
+                && hidden.is_multiple_of(PARTS * 32),
+            "deepseek_v41: a head of [{vocab}, {hidden}] does not split in {} parts",
+            held.total
+        );
         let stream = gpu.default_stream();
         let kernels = BlockKernels::load(gpu)?;
         let positions = match config.max_seq_len {
@@ -72,7 +75,7 @@ impl Draft {
             shape,
             held,
             kernels,
-            scratch: Arc::new(Scratch::alloc_rows(
+            scratch: Arc::new(Scratch::alloc_draft(
                 gpu,
                 &shape,
                 positions + BLOCK_ROOM,
@@ -95,7 +98,7 @@ impl Draft {
                     0,
                     false,
                     held,
-                    true,
+                    false,
                     true,
                     stream,
                 )
@@ -119,7 +122,8 @@ impl Draft {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let main_proj = fp8_held(store, gpu, "mtp.0.main_proj", held)?;
+        let main_held = held.held_padded_row_range(hidden, 16);
+        let main_proj = fp8_held_range(store, gpu, "mtp.0.main_proj", main_held)?;
         ensure!(
             main_proj.n == hidden && main_proj.k == targets * hidden,
             "mtp.0.main_proj [{}, {}]",
@@ -127,15 +131,20 @@ impl Draft {
             main_proj.k
         );
         let mut main_proj_l1: Parted = [None; PARTS];
-        let part_h = hidden / PARTS;
         let wide = targets * hidden;
-        if l3::enabled() && part_h.is_multiple_of(8) && wide.is_multiple_of(64) {
+        if l3::enabled()
+            && held
+                .range()
+                .all(|p| held.padded_row_range(hidden, 16, p).len().is_multiple_of(8))
+            && wide.is_multiple_of(64)
+        {
             for part in held.range() {
+                let r = held.padded_row_range(hidden, 16, part);
                 main_proj_l1[part] = Some(l3::alloc_l1_fp8(
                     gpu,
                     &kernels.l3,
-                    row_part(&main_proj, part),
-                    part_h,
+                    main_proj.rows_from(r.start),
+                    r.len(),
                     wide,
                     stream,
                 )?);
@@ -172,6 +181,11 @@ impl Draft {
         let max_rows = (MAX_BATCH * rows)
             .max(MAX_BATCH * MAX_BATCH_WIDE_ROWS)
             .max(MAX_SINGLE_ROWS);
+        let v_range = held.held_vocab_range(vocab);
+        let (first_h, rows_h) = (v_range.start, v_range.len());
+        let max_cands = markov.candidates_for(markov.max_share(held));
+        let max_m_bytes = max_cands * 8;
+        let projected_width = held.total * held.padded_row_stride(hidden, 16);
         let (draft_b, conf_b) = Buffers::read_layout(max_rows);
         let read = Seen::alloc(gpu, draft_b + conf_b)?;
         let buffers = Buffers {
@@ -182,12 +196,12 @@ impl Draft {
             means: bf16(WINDOW * targets * hidden)?,
             means_q: gpu.alloc(WINDOW * wide)?,
             means_sf: gpu.alloc(WINDOW * (wide / 32))?,
-            projected: bf16(WINDOW * hidden)?,
+            projected: bf16(WINDOW * projected_width)?,
             main: bf16(WINDOW * hidden)?,
             main_normed: bf16(WINDOW * hidden)?,
             keys: bf16(WINDOW * HEAD_DIM)?,
             keys_normed: bf16(WINDOW * HEAD_DIM)?,
-            recv: bf16(WINDOW * hidden)?,
+            recv: bf16(WINDOW * projected_width)?,
             embeds: bf16(max_rows * hidden)?,
             embeds_batch7: bf16(MAX_BATCH * MAX_BATCH_WIDE_ROWS * hidden)?,
             embeds_single: bf16(MAX_SINGLE_ROWS * hidden)?,
@@ -195,15 +209,15 @@ impl Draft {
             pre: gpu.alloc(max_rows * copies * 4)?,
             x: bf16(max_rows * hidden)?,
             normed: bf16(max_rows * hidden)?,
-            logits: gpu.alloc(held.count * max_rows * vocab / PARTS * 4)?,
-            found: gpu.alloc(held.count * MAX_BATCH * markov.bytes())?,
+            logits: gpu.alloc(rows_h * max_rows * 4)?,
+            found: gpu.alloc(held.count * MAX_BATCH * max_m_bytes)?,
             winners: gpu.alloc(max_rows * PARTS * 8)?,
             drafts: read.at,
             conf: read.at.offset(draft_b),
             tree_found: gpu.alloc(
                 held.count
                     * super::super::draft_tree_dsv41::TREE_MAX_PARENTS
-                    * markov.candidates()
+                    * max_cands
                     * super::super::draft_tree_dsv41::TREE_REC_BYTES,
             )?,
             tree_winners: Seen::alloc(
@@ -255,7 +269,6 @@ impl Draft {
             }
             _ => None,
         };
-        let (first_h, rows_h) = (held.first * vocab / PARTS, held.count * vocab / PARTS);
         let bf16_head = head.offset(first_h * hidden * 2);
         let quantize = gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?;
         let head_fp8 = {
@@ -284,12 +297,11 @@ impl Draft {
         } else {
             None
         };
-        let head_fp6 =
-            if l3::enabled() && (vocab / PARTS).is_multiple_of(16) && hidden.is_multiple_of(64) {
-                Some(HeadFp6::build(gpu, bf16_head, rows_h, hidden, stream)?)
-            } else {
-                None
-            };
+        let head_fp6 = if l3::enabled() && rows_h.is_multiple_of(16) && hidden.is_multiple_of(64) {
+            Some(HeadFp6::build(gpu, bf16_head, rows_h, hidden, stream)?)
+        } else {
+            None
+        };
         let head_fp4 = if head_fp6.is_some() {
             let tiles = (rows_h / 16) * (hidden / 64);
             let data = gpu.alloc(tiles * 512)?;
@@ -360,18 +372,20 @@ impl Draft {
         logits: impl Fn(usize) -> DevicePtr,
         stream: u64,
     ) -> Result<()> {
-        let (part_n, hidden) = (self.markov.share(), self.shape.hidden);
-        let part_tiles = (part_n / 16) * (hidden / 64);
+        let hidden = self.shape.hidden;
         let sc = &self.stages[0].shared.scratch.l3;
+        let mut tile_off = 0usize;
         if let Some(fp4) = self.head_fp4 {
-            for (i, part) in self.held.range().enumerate() {
+            for part in self.held.range() {
+                let part_n = self.held.vocab_range(self.markov.vocab, part).len();
+                let part_tiles = (part_n / 16) * (hidden / 64);
                 super::super::draft_ops::fp4_gemv_mx(
                     gpu,
                     &self.own,
                     sc.act_q,
                     sc.act_sf,
-                    fp4.data.offset(i * part_tiles * 512),
-                    fp4.scales.offset(i * part_tiles * 32),
+                    fp4.data.offset(tile_off * 512),
+                    fp4.scales.offset(tile_off * 32),
                     logits(part),
                     rows,
                     part_n,
@@ -379,21 +393,24 @@ impl Draft {
                     part_n,
                     stream,
                 )?;
+                tile_off += part_tiles;
             }
             return Ok(());
         }
         let Some(fp6) = self.head_fp6 else {
             return Ok(());
         };
-        for (i, part) in self.held.range().enumerate() {
+        for part in self.held.range() {
+            let part_n = self.held.vocab_range(self.markov.vocab, part).len();
+            let part_tiles = (part_n / 16) * (hidden / 64);
             super::super::draft_ops::fp6_gemv_mx(
                 gpu,
                 &self.own,
                 sc.act_q,
                 sc.act_sf,
-                fp6.lo.offset(i * part_tiles * 512),
-                fp6.hi.offset(i * part_tiles * 256),
-                fp6.sf.offset(i * part_tiles * 32),
+                fp6.lo.offset(tile_off * 512),
+                fp6.hi.offset(tile_off * 256),
+                fp6.sf.offset(tile_off * 32),
                 logits(part),
                 rows,
                 part_n,
@@ -401,6 +418,7 @@ impl Draft {
                 part_n,
                 stream,
             )?;
+            tile_off += part_tiles;
         }
         Ok(())
     }

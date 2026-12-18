@@ -72,6 +72,23 @@ extern "C" __global__ void dsv41_parts_rows(
     out[i] = parts[(p * rows + r) * part_n + j];
 }
 
+// Like `dsv41_parts_rows`, clipping each row to `out_n <= P * part_n` so
+// 3-rank padded gathers (e.g. 1712 / 1712 / 1696 for H=5120) unpack cleanly.
+extern "C" __global__ void dsv41_parts_rows_clip(
+    const __nv_bfloat16* __restrict__ parts,
+    __nv_bfloat16* __restrict__ out,
+    unsigned int rows,
+    unsigned int part_n,
+    unsigned int P,
+    unsigned int out_n) {
+    atlas_pdl_enter();
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * out_n) return;
+    const size_t r = i / out_n, at = i % out_n;
+    const size_t p = at / part_n, j = at % part_n;
+    out[i] = parts[(p * rows + r) * part_n + j];
+}
+
 #define DSV41_MARKOV_THREADS 256
 #define DSV41_MARKOV_WARPS (DSV41_MARKOV_THREADS / 32)
 

@@ -51,9 +51,8 @@ impl Block {
             &self.weights.attn,
         );
         let held = self.shared.held;
-        let width = s.o_groups / PARTS * s.o_rank;
         ensure!(
-            w.wo_b.n == s.hidden && w.wo_b.k == PARTS * width,
+            w.wo_b.n == s.hidden && w.wo_b.k == s.o_groups * s.o_rank,
             "wo_b [{}, {}]",
             w.wo_b.n,
             w.wo_b.k
@@ -63,6 +62,7 @@ impl Block {
             let began = profile::begin(gpu, stream)?;
             if use_bf16_ar {
                 let part = held.first;
+                let width = held.group_range(s.o_groups, part).len() * s.o_rank;
                 let cols = l1.wo_b_columns[part].context("held L1 wo_b columns")?;
                 l3::fp8_gemv_mx(
                     gpu,
@@ -90,7 +90,9 @@ impl Block {
             }
             let partial = rows * s.hidden * 4;
             for part in held.range() {
-                let low = sc.o_low.offset(part * rows * width * 2);
+                let g_range = held.group_range(s.o_groups, part);
+                let width = g_range.len() * s.o_rank;
+                let low = sc.o_low.offset(g_range.start * rows * s.o_rank * 2);
                 l3::act_quant_mx(
                     gpu,
                     &k.l3,
@@ -130,9 +132,9 @@ impl Block {
                     stream,
                 )
             })?;
-            return parts::round(
+            return parts::round_n(
                 gpu,
-                k.parts.round,
+                &k.parts,
                 sc.attn_partial,
                 sc.attn_out,
                 rows * s.hidden,
@@ -140,6 +142,7 @@ impl Block {
                 s.hidden,
                 0,
                 rows,
+                held.total,
                 stream,
             );
         }
@@ -148,9 +151,13 @@ impl Block {
             let partial = turn * s.hidden * 4;
             let began = profile::begin(gpu, stream)?;
             for part in held.range() {
+                let g_range = held.group_range(s.o_groups, part);
+                let width = g_range.len() * s.o_rank;
                 // The part's own output rounded to FP8 once, where it lies:
                 // a scale block is 32 values of one part.
-                let low = sc.o_low.offset((part * rows + first) * width * 2);
+                let low = sc
+                    .o_low
+                    .offset((g_range.start * rows + first * g_range.len()) * s.o_rank * 2);
                 let quant = k.cache.fp8_quant_dequant;
                 ops::fp8_quant_dequant(gpu, quant, low, low, turn * width, stream)?;
                 let columns = w.wo_b_columns[part].context("a held part of wo_b's columns")?;
@@ -183,9 +190,9 @@ impl Block {
                     stream,
                 )
             })?;
-            parts::round(
+            parts::round_n(
                 gpu,
-                k.parts.round,
+                &k.parts,
                 sc.attn_partial,
                 sc.attn_out,
                 turn * s.hidden,
@@ -193,6 +200,7 @@ impl Block {
                 s.hidden,
                 first,
                 rows,
+                held.total,
                 stream,
             )?;
         }
@@ -212,12 +220,66 @@ impl Block {
         g0_sent: bool,
         stream: u64,
     ) -> Result<()> {
-        let (s, sc, w, held) = (
+        let (s, k, sc, w, held) = (
             &self.shared.shape,
+            &self.shared.kernels,
             &self.shared.scratch,
             &self.weights.attn,
             self.shared.held,
         );
+        if held.is_three() {
+            let part = held.first;
+            let groups = held.group_range(s.o_groups, part).len();
+            let width = groups * s.o_rank;
+            let part_n = s.hidden / PARTS;
+            let wo_b_col = g.wo_b_columns[part]
+                .as_ref()
+                .context("3-rank wo_b_columns")?;
+            let began = profile::begin(gpu, stream)?;
+            let low_in = Input {
+                x: sc.o_low,
+                stride: s.o_rank,
+                piece: s.o_rank,
+                piece_stride: rows * s.o_rank,
+            };
+            let act = sc.gemm.quantize(gpu, low_in, rows, width, stream)?;
+            wo_b_col.gemm(act, sc.shared_out, rows, stream)?;
+            l3::rows_to_parts(
+                gpu,
+                &k.l3,
+                sc.shared_out,
+                sc.attn_out,
+                rows,
+                s.hidden,
+                stream,
+            )?;
+            profile::end(gpu, stream, "output projections", began)?;
+            let stripe_bytes = rows * part_n * 2;
+            let slice_bytes = stripe_bytes / held.total;
+            let use_rs = own
+                .is_some_and(|o| rows.is_multiple_of(held.total) && o.each * held.total == rows)
+                && comm.is_some_and(|c| c.supports_reduce_scatter_async(slice_bytes));
+            return profile::stage(gpu, stream, "allreduce", || {
+                if use_rs {
+                    let comm = comm.expect("comm");
+                    for stripe in 0..PARTS {
+                        let y = sc.attn_out.offset(stripe * stripe_bytes);
+                        ensure!(
+                            comm.reduce_scatter_async(
+                                y.0,
+                                slice_bytes as i64,
+                                slice_bytes,
+                                stream,
+                            )?,
+                            "deepseek_v41: 3-rank attn reduce_scatter_async refused"
+                        );
+                    }
+                    Ok(())
+                } else {
+                    parts::all_reduce_bf16(comm, held, sc.attn_out, rows * s.hidden * 2, stream)
+                }
+            });
+        }
         let groups = s.o_groups / PARTS;
         let (width, part_n) = (groups * s.o_rank, s.hidden / PARTS);
         ensure!(
@@ -309,9 +371,9 @@ impl Block {
             &self.weights,
             self.shared.held,
         );
-        let (heads, groups) = (s.heads / PARTS, s.o_groups / PARTS);
         let group_in = s.heads / s.o_groups * HEAD_DIM;
-        // Fast single-AllReduce path for `R >= 17` on TP=4 (`held.count == 1`):
+        let base_h = held.held_heads_range(s.heads, s.o_groups).start;
+        // Fast single-AllReduce path for `R >= 17` on TP=3/4 (`held.count == 1`):
         // local `wo_a` -> single-pass quantize -> `wo_b_columns` GEMM -> `rows_to_parts` -> 1 BF16 AR.
         // Eliminates 40 RDMA gathers/step compared to gather(o_low) + row-split wo_b + gather(attn_out).
         if let Some(g) = gemm
@@ -320,11 +382,13 @@ impl Block {
             && let Some(wo_b_col) = g.wo_b_columns[held.first].as_ref()
         {
             let part = held.first;
+            let g_range = held.group_range(s.o_groups, part);
+            let groups = g_range.len();
             let attended = sc.attended;
             let width = groups * s.o_rank;
             let began = profile::begin(gpu, stream)?;
             for group in 0..groups {
-                let block = g.wo_a[part * groups + group]
+                let block = g.wo_a[g_range.start + group]
                     .as_ref()
                     .context("a held group of wo_a")?;
                 let x = Input::rows(attended.offset(group * group_in * 2), groups * group_in);
@@ -354,16 +418,30 @@ impl Block {
             });
         }
         for part in held.range() {
-            let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let g_range = held.group_range(s.o_groups, part);
+            let groups = g_range.len();
+            let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let attended = sc.attended.offset(of_held);
-            let (low, width) = (part * groups * s.o_rank, groups * s.o_rank);
-            let o_low = sc.o_low.offset(part * r_total * width * 2);
+            let low = g_range.start * s.o_rank;
+            let o_low = sc.o_low.offset(g_range.start * r_total * s.o_rank * 2);
             match gemm {
+                Some(g) if held.is_three() => {
+                    for group in 0..groups {
+                        let block = g.wo_a[g_range.start + group]
+                            .as_ref()
+                            .context("a held group of wo_a")?;
+                        let x =
+                            Input::rows(attended.offset(group * group_in * 2), groups * group_in);
+                        let out = sc.o_low.offset(group * r_total * s.o_rank * 2);
+                        sc.gemm.project(gpu, x, block, out, r_total, stream)?;
+                    }
+                }
                 Some(g) => {
                     let sent = Sent::new(r_total, groups, s.o_rank);
                     let (to, values) = (sc.o_low.offset(part * sent.bytes), sc.gather_recv);
                     for group in 0..groups {
-                        let block = g.wo_a[part * groups + group]
+                        let block = g.wo_a[g_range.start + group]
                             .as_ref()
                             .context("a held group of wo_a")?;
                         let x =
@@ -420,7 +498,11 @@ impl Block {
             }
         }
         match gemm {
+            Some(g) if held.is_three() => {
+                self.output_wide_gemm(gpu, g, r_total, comm, None, false, stream)
+            }
             Some(g) => {
+                let groups = s.o_groups / PARTS;
                 let part_n = s.hidden / PARTS;
                 let sent = Sent::new(r_total, groups, s.o_rank);
                 profile::stage(gpu, stream, "gather", || {

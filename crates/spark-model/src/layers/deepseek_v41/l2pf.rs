@@ -290,8 +290,8 @@ impl Block {
             } else {
                 w.l1.as_ref().and_then(|l| l.gate_l2).unwrap_or(w.moe.gate)
             };
-            if held.count == 1 && s.experts.is_multiple_of(parts::PARTS) {
-                let part_bytes = (s.experts / parts::PARTS) * s.hidden * 2;
+            if held.count == 1 && s.experts.is_multiple_of(held.total) {
+                let part_bytes = (s.experts / held.total) * s.hidden * 2;
                 ranges[0] = (gate_base.offset(held.first * part_bytes), part_bytes);
             } else {
                 ranges[0].0 = gate_base;

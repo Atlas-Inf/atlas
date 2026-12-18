@@ -218,25 +218,26 @@ extern "C" __global__ void __launch_bounds__(DSV41_GROUP_THREADS) dsv41_attn_log
     const float* __restrict__ freqs,
     unsigned int rope) {
     atlas_pdl_enter();
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const unsigned int t = threadIdx.x, in_group = t % DSV41_GROUP;
     const unsigned int j = blockIdx.x * DSV41_GROUP + t / DSV41_GROUP;
     __shared__ float qs[DSV41_GROUP][DSV41_DIM];
 
     const __nv_bfloat16* qv = q + ((size_t)query * h + first) * DSV41_DIM;
-    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM; i += DSV41_GROUP_THREADS)
+    for (unsigned int i = t; i < valid * DSV41_DIM; i += DSV41_GROUP_THREADS)
         qs[i / DSV41_DIM][i % DSV41_DIM] = __bfloat162float(qv[i]);
     __syncthreads();
     // A thread per rotary pair of a head, as many of them as it takes.
     const unsigned int pairs = rope / 2, turned = DSV41_DIM - rope;
-    for (unsigned int i = t; i < DSV41_GROUP * pairs; i += DSV41_GROUP_THREADS) {
+    for (unsigned int i = t; i < valid * pairs; i += DSV41_GROUP_THREADS) {
         float* pair = qs[i / pairs] + turned + 2 * (i % pairs);
         dsv41_rotate_pair(pair[0], pair[1], (float)positions[query] * freqs[i % pairs], false,
                           pair[0], pair[1]);
     }
     __syncthreads();
-    if (j >= dsv41_steps(k) * DSV41_KEYS_PER_STEP) return;
+    if (in_group >= valid || j >= dsv41_steps(k) * DSV41_KEYS_PER_STEP) return;
     const __nv_bfloat16* key = dsv41_key(keys_a, keys_b, idx + (size_t)query * k, j, k, split);
     records[((size_t)query * h + first + in_group) * DSV41_RECORD + j] =
         dsv41_logit(qs[in_group], key, scale);
@@ -293,7 +294,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_GROUP_THREADS) dsv41_attn_out
     const float* __restrict__ freqs,
     unsigned int rope) {
     atlas_pdl_enter();
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
     const unsigned int t = threadIdx.x, head = first + t % DSV41_GROUP;
     const unsigned int d = blockIdx.x * DSV41_GROUP + t / DSV41_GROUP;
@@ -304,24 +305,28 @@ extern "C" __global__ void __launch_bounds__(DSV41_GROUP_THREADS) dsv41_attn_out
     for (unsigned int j = t; j < steps * DSV41_KEYS_PER_STEP; j += DSV41_GROUP_THREADS)
         row[j] = dsv41_key(keys_a, keys_b, idx + (size_t)query * k, j, k, split);
     __syncthreads();
-    const float* record = records + ((size_t)query * h + head) * DSV41_RECORD;
-    const __nv_bfloat16 mine = __float2bfloat16(dsv41_attended(
-        row, record, record + DSV41_RECORD_SHRINK, record[DSV41_RECORD_DENOMINATOR], steps, d));
-    __nv_bfloat16* o = out + ((size_t)query * h + head) * DSV41_DIM;
+    const bool ok = head < h;
+    __nv_bfloat16 mine = __float2bfloat16(0.0f);
+    if (ok) {
+        const float* record = records + ((size_t)query * h + head) * DSV41_RECORD;
+        mine = __float2bfloat16(dsv41_attended(
+            row, record, record + DSV41_RECORD_SHRINK, record[DSV41_RECORD_DENOMINATOR], steps, d));
+    }
     // A block's 16 values are all turned or none of them.
     const unsigned int turned = DSV41_DIM - rope;
     if (blockIdx.x * DSV41_GROUP < turned) {
-        o[d] = mine;
+        if (ok) out[((size_t)query * h + head) * DSV41_DIM + d] = mine;
         return;
     }
     value[t] = __bfloat162float(mine);
     __syncthreads();
     // The thread of a pair's first value turns the pair; its second value is
     // the same head's next.
-    if ((d - turned) % 2 != 0) return;
+    if (!ok || (d - turned) % 2 != 0) return;
     float re, im;
     dsv41_rotate_pair(value[t], value[t + DSV41_GROUP],
                       (float)positions[query] * freqs[(d - turned) / 2], true, re, im);
+    __nv_bfloat16* o = out + ((size_t)query * h + head) * DSV41_DIM;
     o[d] = __float2bfloat16(re);
     o[d + 1] = __float2bfloat16(im);
 }

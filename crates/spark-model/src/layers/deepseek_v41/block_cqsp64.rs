@@ -50,7 +50,7 @@ impl Block {
             || s.heads != CQ_HEADS
             || s.o_groups != CQ_GROUPS
             || s.rope != 64
-            || o.each * PARTS != rows
+            || o.each * self.shared.held.total != rows
             || o.count < GEMM_ROWS
             || rows > sc.rows
             || g.wq_b_whole.is_none()
@@ -59,10 +59,13 @@ impl Block {
         {
             return false;
         }
-        let att_bytes = sc.rows * (s.heads / PARTS) * HEAD_DIM * 2;
+        let held_heads = self.shared.held.held_heads_range(s.heads, s.o_groups).len();
+        let att_bytes = sc.rows * held_heads * HEAD_DIM * 2;
+        let q_need = o.count * CQ_HEADS * HEAD_DIM * 2;
         let code_stride = o.count * CQ_GROUP_HEADS * HEAD_DIM;
         let sf_stride = mx_lt_scale_bytes(o.count, CQ_GROUP_HEADS * HEAD_DIM);
-        align256(CQ_GROUPS * code_stride) + CQ_GROUPS * sf_stride <= att_bytes
+        q_need <= sc.q_bytes
+            && align256(CQ_GROUPS * code_stride) + CQ_GROUPS * sf_stride <= att_bytes
             && rows * CQ_WIN_BYTES <= (WINDOW + sc.rows) * HEAD_DIM * 2
     }
 

@@ -14,7 +14,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::l3;
-use super::parts::PARTS;
+use super::parts::{Held, PARTS};
 use super::shape::Shape;
 use super::weights::{ExpertSlab, Slice};
 
@@ -32,7 +32,8 @@ const PM_MAX_EXPERTS: usize = 384;
 const PM_META_WORDS: usize = 48;
 /// Dynamic shared memory for `dsv41_mxg_w1w3_96x192` and `dsv41_mxg_w2_banded`.
 const W1_SHARED: u32 = 78_336;
-const W2_SHARED: u32 = 73_728;
+const W2_SHARED_K576: u32 = 73_728;
+const W2_SHARED_K768: u32 = 75_776;
 /// Persistent CTA grid for `dsv41_mxg_w2_banded` (matches GB10 48 SMs).
 const W2_GRID: u32 = 48;
 
@@ -67,21 +68,36 @@ pub struct PrefillMoe {
     w2_tile_stride: usize,
     band_cap_rows: usize,
     max_rows: usize,
+    w2_shared: u32,
 }
 
 impl PrefillMoe {
     /// Allocate fast prefill MoE state when the shape, L3 layout, and compiled
     /// kernels match; returns `Ok(None)` otherwise so callers fall back cleanly.
-    pub fn try_alloc(gpu: &dyn GpuBackend, s: &Shape, max_rows: usize) -> Result<Option<Self>> {
-        let (part_rows, part_n) = (s.inter / PARTS, s.hidden / PARTS);
+    pub fn try_alloc(
+        gpu: &dyn GpuBackend,
+        s: &Shape,
+        max_rows: usize,
+        held: Held,
+    ) -> Result<Option<Self>> {
+        let (part_rows, part_n) = (held.part_even(s.inter), s.hidden / PARTS);
+        let (w2_banded_name, w2_fused_name, w2_shared) = match part_rows {
+            576 => ("dsv41_mxg_w2_banded", "dsv41_mxg_w2_fused", W2_SHARED_K576),
+            768 => (
+                "dsv41_mxg_w2_banded_k768",
+                "dsv41_mxg_w2_fused_k768",
+                W2_SHARED_K768,
+            ),
+            _ => return Ok(None),
+        };
         if !l3::enabled()
             || disabled_by_env()
-            || part_rows != 576
             || !s.hidden.is_multiple_of(256)
             || !part_n.is_multiple_of(256)
             || s.experts == 0
             || s.experts > PM_MAX_EXPERTS
-            || !gpu.ships_kernel(MODULE, "dsv41_mxg_w2_banded")
+            || !gpu.ships_kernel(MODULE, w2_banded_name)
+            || !gpu.ships_kernel(MODULE, w2_fused_name)
         {
             return Ok(None);
         }
@@ -114,8 +130,8 @@ impl PrefillMoe {
             prefix: gpu.kernel(MODULE, "dsv41_prefill_moe_prefix")?,
             scatter: gpu.kernel(MODULE, "dsv41_prefill_moe_scatter")?,
             w1w3: gpu.kernel(MODULE, "dsv41_mxg_w1w3_96x192")?,
-            w2_banded: gpu.kernel(MODULE, "dsv41_mxg_w2_banded")?,
-            w2_fused: gpu.kernel(MODULE, "dsv41_mxg_w2_fused")?,
+            w2_banded: gpu.kernel(MODULE, w2_banded_name)?,
+            w2_fused: gpu.kernel(MODULE, w2_fused_name)?,
             repack3: gpu.kernel(MODULE, "dsv41_prefill_moe_repack3")?,
             repack3_tail: gpu.kernel(MODULE, "dsv41_prefill_moe_repack3_tail")?,
             counts,
@@ -131,6 +147,7 @@ impl PrefillMoe {
             w2_tile_stride,
             band_cap_rows,
             max_rows,
+            w2_shared,
         }))
     }
 
@@ -290,7 +307,7 @@ impl PrefillMoe {
             KernelLaunch::new(gpu, self.w2_banded)
                 .grid([W2_GRID, 1, 1])
                 .block([512, 1, 1])
-                .shared_mem(W2_SHARED)
+                .shared_mem(self.w2_shared)
                 .arg_ptr(act_codes)
                 .arg_ptr(act_sf)
                 .arg_ptr(self.row_of)
@@ -351,7 +368,7 @@ impl PrefillMoe {
             KernelLaunch::new(gpu, self.w2_fused)
                 .grid([W2_GRID, 1, 1])
                 .block([512, 1, 1])
-                .shared_mem(W2_SHARED)
+                .shared_mem(self.w2_shared)
                 .arg_ptr(act_codes)
                 .arg_ptr(act_sf)
                 .arg_ptr(self.row_of)

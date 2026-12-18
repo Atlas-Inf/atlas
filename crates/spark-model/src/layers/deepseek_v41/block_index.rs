@@ -16,7 +16,7 @@ use super::index_recipe::{candidate_blocks, keep_candidates, top_positions};
 use super::moe;
 use super::ops::{self, Fp4Scale};
 use super::owned::{self, Owned};
-use super::parts::{self, PARTS};
+use super::parts;
 use super::state::SeqState;
 use super::weights::IndexerWeights;
 
@@ -381,7 +381,7 @@ impl Block {
         }
         // Device choices stay on device; single-row non-GEMM unit tests stay on host.
         let on_device = rows > 1 || self.gemm.is_some();
-        let room = row + own.map_or(rows, |own| rows.max(own.each * PARTS));
+        let room = row + own.map_or(rows, |own| rows.max(own.each * self.shared.held.total));
         let table = match on_device {
             false => DevicePtr::NULL,
             true => handoff
@@ -403,7 +403,8 @@ impl Block {
                     handoff.flag_base
                 };
                 let flag_row = row.saturating_sub(base);
-                let flag_room = flag_row + own.map_or(rows, |o| rows.max(o.each * PARTS));
+                let flag_room =
+                    flag_row + own.map_or(rows, |o| rows.max(o.each * self.shared.held.total));
                 let cols = sc.max_groups.div_ceil(block);
                 let flags = handoff
                     .flags(gpu, flag_room, cols, stream)?

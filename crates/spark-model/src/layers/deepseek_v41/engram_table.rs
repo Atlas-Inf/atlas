@@ -156,9 +156,11 @@ impl EngramTable {
         rows_total: u64,
         held_columns: &Range<usize>,
     ) -> Result<Option<ScaleStore>> {
+        let three_rank = held_columns.len() * 3 == hash.columns();
         if held_columns.is_empty()
             || held_columns.len() >= hash.columns()
             || std::env::var_os("ATLAS_DSV41_ENGRAM_NO_RESIDENT_SCALES").is_some()
+            || (three_rank && std::env::var_os("ATLAS_DSV41_ENGRAM_RESIDENT_SCALES").is_none())
         {
             return Ok(None);
         }

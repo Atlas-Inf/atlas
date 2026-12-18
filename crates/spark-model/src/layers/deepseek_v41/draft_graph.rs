@@ -12,7 +12,7 @@ use super::super::draft_ops;
 use super::super::draft_seq::{self, DraftSeq};
 use super::super::hc;
 use super::super::l3;
-use super::super::parts::{self, PARTS};
+use super::super::parts;
 use super::super::profile;
 use super::Draft;
 
@@ -121,11 +121,8 @@ impl Draft {
             stream,
         )?;
         self.norm(gpu, b.x, self.norm, b.normed, rows, stream)?;
-        let (m, part_n, bytes) = (&self.markov, self.markov.share(), self.markov.bytes());
-        let logits = |part: usize| {
-            b.logits
-                .offset((part - self.held.first) * rows * part_n * 4)
-        };
+        let (m, bytes) = (&self.markov, self.markov.max_bytes(self.held));
+        let logits = |part: usize| self.part_logits(part, rows);
         let m_fp8 = self
             .markov_head_fp8
             .expect("can_graph_body checked markov_head_fp8");
@@ -141,24 +138,32 @@ impl Draft {
             stream,
         )?;
         self.project_head_l3(gpu, rows, logits, stream)?;
-        let winner = |row: usize| b.winners.offset(row * PARTS * 8);
+        let total_parts = self.held.total;
+        let winner = |row: usize| b.winners.offset(row * total_parts * 8);
         let none = DevicePtr::NULL;
         for row in 0..rows {
             let (before, chosen, before_count, tok_ptr) = match row {
                 0 => (none, none, 0, b.step_token),
-                _ => (winner(row - 1), b.drafts.offset((row - 1) * 4), PARTS, none),
+                _ => (
+                    winner(row - 1),
+                    b.drafts.offset((row - 1) * 4),
+                    total_parts,
+                    none,
+                ),
             };
             for (i, part) in self.held.range().enumerate() {
+                let range = m.part_range(self.held, part);
+                let part_n = range.len();
                 let (of_row, mine) = (
                     logits(part).offset(row * part_n * 4),
                     b.found.offset(i * bytes),
                 );
-                let at = i * part_n * m.rank;
-                draft_ops::markov_round_fp8_ptr(
+                let at = self.part_vocab_offset(part) * m.rank;
+                draft_ops::markov_round_fp8_ptr_range(
                     gpu,
                     &self.own,
                     m,
-                    part,
+                    range,
                     m_fp8.data.offset(at),
                     m_fp8.scales.offset(at / 32),
                     of_row,
@@ -175,14 +180,22 @@ impl Draft {
                     &self.own,
                     mine,
                     winner(row).offset(part * 8),
-                    m.candidates(),
+                    m.candidates_for(part_n),
                     stream,
                 )?;
             }
             parts::gather(gpu, comm, self.held, winner(row), b.recv, 8, 8, stream)?;
         }
         let last = b.drafts.offset((rows - 1) * 4);
-        draft_ops::markov_close_count(gpu, &self.own, m, winner(rows - 1), PARTS, last, stream)?;
+        draft_ops::markov_close_count(
+            gpu,
+            &self.own,
+            m,
+            winner(rows - 1),
+            total_parts,
+            last,
+            stream,
+        )?;
         if let Some(conf_w) = self.conf_w {
             draft_ops::draft_confidence_ptr(
                 gpu,

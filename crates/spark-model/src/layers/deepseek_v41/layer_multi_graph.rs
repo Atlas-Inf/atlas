@@ -18,7 +18,6 @@ use super::super::cache_recipe::{WINDOW, visible_groups, window_slot};
 use super::super::index;
 use super::super::l3::L3_WIDE_L1_MAX_M;
 use super::super::ops::{HEAD_DIM, MAX_KEYS};
-use super::super::parts::PARTS;
 use super::super::seen::MultiMetaLayout;
 use super::super::state::{KEPT_ROWS, SeqState};
 use super::Layer;
@@ -368,9 +367,10 @@ impl Layer {
             .arg_ptr(sc.l3.act_sf)
             .launch(stream)?;
 
-        let heads = s.heads / PARTS;
+        let base_h = shared.held.held_heads_range(s.heads, s.o_groups).start;
         for part in shared.held.range() {
-            let of_held = (part - shared.held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let h_range = shared.held.heads_range(s.heads, s.o_groups, part);
+            let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             self.block.project_wq_b_l1(
                 gpu,
                 l1,

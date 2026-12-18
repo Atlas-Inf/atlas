@@ -14,7 +14,7 @@ use super::super::draft_seq;
 use super::super::engram::{Engram, EngramWeights, held_columns};
 use super::super::engram_table::{EngramHash, EngramTable, Prefetcher};
 use super::super::gemm::{GemmWeights, gemms};
-use super::super::parts::{Held, PARTS};
+use super::super::parts::Held;
 use super::super::shape::{batch_rows, ladder};
 use super::super::tail;
 use super::super::weights::BlockWeights;
@@ -131,6 +131,8 @@ pub fn load_layers(
         let ced_kv = ced_split == Some(layer);
         let owns = layer_tail.is_none()
             && tail::ced_rows_of_layer(layers - 1, layers, &per_row, ced_split).is_some();
+        let wo_b_whole =
+            owns && gemms() && (!held.is_three() || !super::super::cqsp64::disabled_by_env());
         let weights = BlockWeights::load(
             store,
             gpu,
@@ -140,7 +142,7 @@ pub fn load_layers(
             compresses,
             index_source,
             held,
-            owns && gemms(),
+            wo_b_whole,
             true,
             stream,
         )
@@ -223,13 +225,14 @@ pub fn load_layers(
         });
     }
     let part = held.first;
-    let wqb_bytes = (shape.heads / PARTS) * super::super::ops::HEAD_DIM * shape.q_rank;
-    let woa_bytes = (shape.o_groups / PARTS)
-        * shape.o_rank
-        * (shape.heads / shape.o_groups * super::super::ops::HEAD_DIM);
-    let wob_bytes = shape.hidden * (shape.o_groups / PARTS) * shape.o_rank;
+    let part_heads = held.heads_range(shape.heads, shape.o_groups, part).len();
+    let part_groups = held.group_range(shape.o_groups, part).len();
+    let wqb_bytes = part_heads * super::super::ops::HEAD_DIM * shape.q_rank;
+    let woa_bytes =
+        part_groups * shape.o_rank * (shape.heads / shape.o_groups * super::super::ops::HEAD_DIM);
+    let wob_bytes = shape.hidden * part_groups * shape.o_rank;
     let gate_bytes = shape.experts * shape.hidden * 2;
-    let sh_bytes = (shape.inter / PARTS) * shape.hidden;
+    let sh_bytes = held.part_even(shape.inter) * shape.hidden;
     for l in &mut built {
         if let Some(l1) = l.block.weights.l1.as_ref() {
             let opt = |s: Option<super::super::weights::Slice>, n| {

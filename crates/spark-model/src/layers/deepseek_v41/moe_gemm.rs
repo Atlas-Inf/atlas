@@ -25,7 +25,7 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use super::l3::{self, L3_DECODE_MAX_M, MXG_L3_SHARED};
 use super::moe_grouped::Plan;
 use super::moe_prefill::PrefillMoe;
-use super::parts::PARTS;
+use super::parts::{Held, PARTS};
 use super::shape::Shape;
 use super::weights::ExpertSlab;
 
@@ -191,7 +191,21 @@ pub struct ExpertGemm {
 
 impl ExpertGemm {
     pub fn alloc(gpu: &dyn GpuBackend, s: &Shape, rows: usize) -> Result<Self> {
-        let (pairs, part_rows, part_n) = (rows * s.top_k, s.inter / PARTS, s.hidden / PARTS);
+        Self::alloc_with_alias(gpu, s, rows, Held::ALL, None)
+    }
+
+    /// Like [`Self::alloc`], optionally aliasing `codes` and `sf` into a dead
+    /// attention scratch region (`alias = Some((ptr, bytes))`, e.g. `sc.q`)
+    /// since MoE and Attention phases never overlap.
+    pub fn alloc_with_alias(
+        gpu: &dyn GpuBackend,
+        s: &Shape,
+        rows: usize,
+        held: Held,
+        alias: Option<(DevicePtr, usize)>,
+    ) -> Result<Self> {
+        let (pairs, part_rows, part_n) =
+            (rows * s.top_k, held.part_even(s.inter), s.hidden / PARTS);
         ensure!(
             s.hidden.is_multiple_of(128)
                 && s.inter.is_multiple_of(128)
@@ -203,11 +217,20 @@ impl ExpertGemm {
         );
         // An expert's run ends in at most one tile that is not full.
         let max_tiles = s.experts + pairs / TILE;
-        let prefill = PrefillMoe::try_alloc(gpu, s, rows)?;
+        let prefill = PrefillMoe::try_alloc(gpu, s, rows, held)?;
         let pair_out = if prefill.is_some() && rows > 4096 {
             DevicePtr::NULL
         } else {
             gpu.alloc(pairs * part_n * 2)?
+        };
+        let codes_bytes = rows.next_multiple_of(held.total) * s.hidden;
+        let sf_bytes = pairs * s.inter / 32;
+        let align256 = |n: usize| n.next_multiple_of(256);
+        let (codes, sf) = match alias {
+            Some((base, cap)) if align256(codes_bytes) + sf_bytes <= cap => {
+                (base, base.offset(align256(codes_bytes)))
+            }
+            _ => (gpu.alloc(codes_bytes)?, gpu.alloc(sf_bytes)?),
         };
         Ok(Self {
             quant: gpu.kernel("dsv41_mx", "dsv41_mx_quant")?,
@@ -216,8 +239,8 @@ impl ExpertGemm {
             pairs_sum: gpu.kernel("dsv41_mx", "dsv41_pairs_sum")?,
             pairs_sum_rs_fused: gpu.kernel("dsv41_mx", "dsv41_pairs_sum_rs_fused")?,
             // Rows gathered a part each fill whole parts.
-            codes: gpu.alloc(rows.next_multiple_of(PARTS) * s.hidden)?,
-            sf: gpu.alloc(pairs * s.inter / 32)?,
+            codes,
+            sf,
             tiles: gpu.alloc(max_tiles * 3 * 4)?,
             pair_of: gpu.alloc(pairs * 4)?,
             pair_out,

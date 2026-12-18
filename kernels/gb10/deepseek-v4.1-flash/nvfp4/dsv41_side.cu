@@ -549,3 +549,22 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_engram_unpack_fp8(
     act_q[((size_t)tok * total_cols + col) * 256ull + tid] = src[tid];
     if (tid < 8u) act_sf[((size_t)tok * total_cols + col) * 8ull + tid] = src[256u + tid];
 }
+
+// Direct zero-conversion raw-FP8 Engram fetch for column-split ranks (e.g.
+// world_size == 3): reads this rank's `columns` rows straight from the Engram
+// table into contiguous `act_q [columns, 256]` + `act_sf [columns, 8]`.
+// Grid (columns), Block 256.
+extern "C" __global__ void __launch_bounds__(256) dsv41_engram_fetch_fp8(
+    const unsigned char* __restrict__ rows,
+    const unsigned char* __restrict__ scales,
+    const unsigned int* __restrict__ row_slots,
+    const unsigned int* __restrict__ scale_slots,
+    unsigned char* __restrict__ act_q,
+    unsigned char* __restrict__ act_sf,
+    unsigned int columns) {
+    atlas_pdl_enter();
+    const unsigned int c = blockIdx.x, tid = threadIdx.x;
+    if (c >= columns) return;
+    act_q[(size_t)c * 256ull + tid] = rows[(size_t)row_slots[c] * 256ull + tid];
+    if (tid < 8u) act_sf[(size_t)c * 8ull + tid] = scales[(size_t)scale_slots[c] * 8ull + tid];
+}

@@ -17,6 +17,7 @@ pub struct SideKernels {
     pub engram_rows: KernelHandle,
     pub engram_pack_fp8: KernelHandle,
     pub engram_unpack_fp8: KernelHandle,
+    pub engram_fetch_fp8: KernelHandle,
     pub engram_gate: KernelHandle,
 }
 
@@ -30,6 +31,7 @@ impl SideKernels {
             engram_rows: kernel("dsv41_engram_rows")?,
             engram_pack_fp8: kernel("dsv41_engram_pack_fp8")?,
             engram_unpack_fp8: kernel("dsv41_engram_unpack_fp8")?,
+            engram_fetch_fp8: kernel("dsv41_engram_fetch_fp8")?,
             engram_gate: kernel("dsv41_engram_gate")?,
         })
     }
@@ -231,6 +233,34 @@ pub fn engram_unpack_fp8(
         .arg_ptr(act_sf)
         .arg_u32(tokens as u32)
         .arg_u32(per as u32)
+        .launch(stream)
+}
+
+/// Fetch `columns` raw-FP8 Engram rows straight into contiguous `(act_q, act_sf)`
+/// without packing or gathering (used for column-split 3-rank Engram).
+#[allow(clippy::too_many_arguments)]
+pub fn engram_fetch_fp8(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    rows: DevicePtr,
+    scales: DevicePtr,
+    row_slots: DevicePtr,
+    scale_slots: DevicePtr,
+    act_q: DevicePtr,
+    act_sf: DevicePtr,
+    columns: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([columns as u32, 1, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(rows)
+        .arg_ptr(scales)
+        .arg_ptr(row_slots)
+        .arg_ptr(scale_slots)
+        .arg_ptr(act_q)
+        .arg_ptr(act_sf)
+        .arg_u32(columns as u32)
         .launch(stream)
 }
 

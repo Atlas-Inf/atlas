@@ -10,7 +10,7 @@ use super::block::Block;
 use super::hc::{self, SiteOut, SublayerParts};
 use super::l3::{self, GemvOutMode, L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
 use super::owned::Owned;
-use super::parts::{self, PARTS};
+use super::parts;
 use super::profile;
 
 impl Block {
@@ -20,6 +20,7 @@ impl Block {
         let s = &self.shared.shape;
         own.is_none()
             && self.l1_for(rows).is_some()
+            && (self.can_moe_l3(rows) || self.can_moe_l3_wide(rows))
             && self.shared.held.count == 1
             && !l3::exact_f32_reduce()
             && s.hc.copies == 4
@@ -174,13 +175,13 @@ impl Block {
         let l1 = self.weights.l1.as_ref();
         let bias_vl = w.bias_vl.unwrap_or(DevicePtr::NULL);
         let gate_l2 = l1.and_then(|l| l.gate_l2);
-        let part_e = s.experts / PARTS;
+        let part_e = s.experts / held.total;
         let part_bytes = rows * part_e * 4;
         let split_shared = *SPLIT_ROUTE
             .get_or_init(|| std::env::var_os("ATLAS_DSV41_NO_SPLIT_ROUTE").is_none())
             && held.count == 1
             && !l3::exact_f32_reduce()
-            && s.experts.is_multiple_of(PARTS * 8)
+            && s.experts.is_multiple_of(held.total * 8)
             && comm.is_some_and(|c| c.supports_gather_async(part_bytes))
             && l1.and_then(|l| l.shared[held.first]).is_some();
         let mut act_ready = pre_quantized;
@@ -241,7 +242,16 @@ impl Block {
                         bs,
                     )
                 })?;
-                l3::moe_shared_up_mx(gpu, &k.l3, &sc.l3, shared, rows, s, stream)?;
+                l3::moe_shared_up_mx(
+                    gpu,
+                    &k.l3,
+                    &sc.l3,
+                    shared,
+                    rows,
+                    held.part_even(s.inter),
+                    s,
+                    stream,
+                )?;
                 sc.beside.brought(gpu, 2, stream)
             })?;
         } else {
@@ -314,7 +324,7 @@ impl Block {
         );
         let held = self.shared.held;
         let part = held.first;
-        let part_rows = s.inter / PARTS;
+        let part_rows = held.part_even(s.inter);
         let slab = w.experts[part].context("held L3 expert slab")?;
         let began = profile::begin(gpu, stream)?;
         // 1. Quantize normed activations once for L3 routed + L1 shared experts.

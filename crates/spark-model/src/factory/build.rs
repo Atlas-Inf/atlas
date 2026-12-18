@@ -638,52 +638,54 @@ pub fn build_model(
     // draft head when served, or quantized once at load for plain decode).
     let dsv41_head_pick = if config.model_type == "deepseek_v41"
         && crate::model::head_pick_allowed()
-        && config
-            .vocab_size
-            .is_multiple_of(crate::layers::deepseek_v41::parts::PARTS)
+        && config.vocab_size.is_multiple_of(16)
         && config
             .hidden_size
             .is_multiple_of(crate::layers::deepseek_v41::parts::PARTS * 32)
     {
-        use crate::layers::deepseek_v41::{
-            head::HeadPick,
-            parts::{Held, PARTS},
-        };
-        let (n, hidden) = (config.vocab_size / PARTS, config.hidden_size);
-        let (held, copy) = match &dsv41_draft {
-            Some(draft) => draft.head_copy(),
-            None => {
-                let held = Held::of_rank(config.ep_rank, config.ep_world_size.max(1))?;
-                let rows_h = held.count * n;
-                let bf16_head = lm_head.weight.offset(held.first * n * hidden * 2);
-                let stream = gpu.default_stream();
-                let quantize = gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?;
-                let fp8 = crate::weight_map::Mxfp8Weight::alloc(gpu.as_ref(), rows_h, hidden)?;
-                crate::layers::ops::mxfp8_quantize(
-                    gpu.as_ref(),
-                    quantize,
-                    bf16_head,
-                    fp8.data,
-                    fp8.scales,
-                    rows_h,
-                    hidden,
-                    stream,
-                )?;
-                gpu.synchronize(stream)?;
-                (held, fp8)
-            }
-        };
-        let rows = lm_head.weight.offset(held.first * n * hidden * 2);
-        let shared_fp6 = dsv41_draft.as_ref().and_then(|d| d.head_fp6());
-        Some(HeadPick::load_with_fp6(
-            gpu.as_ref(),
-            rows,
-            copy,
-            held,
-            n,
-            hidden,
-            shared_fp6,
-        )?)
+        use crate::layers::deepseek_v41::{head::HeadPick, parts::Held};
+        let (vocab, hidden) = (config.vocab_size, config.hidden_size);
+        let held = Held::of_rank(config.ep_rank, config.ep_world_size.max(1))?;
+        let v_range = held.held_vocab_range(vocab);
+        let (first_tok, rows_h) = (v_range.start, v_range.len());
+        let n = rows_h / held.count;
+        if rows_h.is_multiple_of(held.count) && n.is_multiple_of(16) {
+            let copy = match &dsv41_draft {
+                Some(draft) => draft.head_copy().1,
+                None => {
+                    let bf16_head = lm_head.weight.offset(first_tok * hidden * 2);
+                    let stream = gpu.default_stream();
+                    let quantize = gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?;
+                    let fp8 = crate::weight_map::Mxfp8Weight::alloc(gpu.as_ref(), rows_h, hidden)?;
+                    crate::layers::ops::mxfp8_quantize(
+                        gpu.as_ref(),
+                        quantize,
+                        bf16_head,
+                        fp8.data,
+                        fp8.scales,
+                        rows_h,
+                        hidden,
+                        stream,
+                    )?;
+                    gpu.synchronize(stream)?;
+                    fp8
+                }
+            };
+            let rows = lm_head.weight.offset(first_tok * hidden * 2);
+            let shared_fp6 = dsv41_draft.as_ref().and_then(|d| d.head_fp6());
+            Some(HeadPick::load_with_fp6_at(
+                gpu.as_ref(),
+                rows,
+                copy,
+                held,
+                n,
+                first_tok,
+                hidden,
+                shared_fp6,
+            )?)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1159,9 +1161,10 @@ pub fn build_model(
     );
     // ATLAS_QWEN4EXP_SNAPSHOT_SLOTS / _AUX_MB: the snapshots' host aux
     // (`ssm_snapshot_budget`), 0 by default.
-    let snapshot_aux = crate::model::ssm_snapshot_budget::install(
+    let snapshot_aux = crate::model::ssm_snapshot_budget::install_for_world(
         &ssm_pools.snapshots,
         layers.iter().map(|l| l.aux_bytes_per_token()).sum(),
+        config.ep_world_size,
     );
     // The drafter's per-sequence context accumulators, taken at request time.
     let dflash_post_kv = dflash_args.as_ref().map_or(0, |_| {

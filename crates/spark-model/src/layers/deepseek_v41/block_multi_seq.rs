@@ -17,7 +17,7 @@ use super::block_index::Chosen;
 use super::cache_recipe::{WINDOW, visible_groups, window_row, window_slot};
 use super::index;
 use super::ops::{self, HEAD_DIM, MAX_KEYS, Turn};
-use super::parts::{self, PARTS};
+use super::parts;
 use super::profile;
 use super::state::SeqState;
 
@@ -114,15 +114,17 @@ impl Block {
         }
 
         // 4. Batched wq_b projection per held part (reads wq_b ONCE for all N sequences).
-        let (heads, groups) = (s.heads / PARTS, s.o_groups / PARTS);
         let group_in = s.heads / s.o_groups * HEAD_DIM;
+        let base_h = held.held_heads_range(s.heads, s.o_groups).start;
         for part in held.range() {
-            let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let heads = h_range.len();
+            let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let q = sc.q.offset(of_held);
             if let Some(l1) = self.l1_for(active) {
                 self.project_wq_b_l1(gpu, l1, part, q, active, false, stream)?;
             } else {
-                let wq = w.attn.wq_b.rows_from(part * heads * HEAD_DIM);
+                let wq = w.attn.wq_b.rows_from(h_range.start * HEAD_DIM);
                 parts::project_rows(
                     gpu,
                     k.parts.fp8,
@@ -256,10 +258,12 @@ impl Block {
             let kb_dev = m.offset(kb_off);
             let rk_dev = m.offset(rk_off);
             let pos_dev = m.offset(pos_off);
-            let groups_attn = (active * heads / 16) as u32;
             let scale = (HEAD_DIM as f32).powf(-0.5);
             for part in held.range() {
-                let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+                let h_range = held.heads_range(s.heads, s.o_groups, part);
+                let heads = h_range.len();
+                let groups_attn = (active * heads.div_ceil(16)) as u32;
+                let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
                 profile::stage(gpu, stream, "attention", || {
                     spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi)
                         .grid([1, groups_attn, 1])
@@ -268,7 +272,7 @@ impl Block {
                         .arg_ptr(ka_dev)
                         .arg_ptr(kb_dev)
                         .arg_ptr(sc.idx)
-                        .arg_ptr(w.attn.sink.offset(part * heads * 4))
+                        .arg_ptr(w.attn.sink.offset(h_range.start * 4))
                         .arg_ptr(sc.attended.offset(of_held))
                         .arg_u32(heads as u32)
                         .arg_ptr(rk_dev)
@@ -350,7 +354,9 @@ impl Block {
                     rope: s.rope,
                 };
                 for part in held.range() {
-                    let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+                    let h_range = held.heads_range(s.heads, s.o_groups, part);
+                    let heads = h_range.len();
+                    let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
                     let row_off = i * heads * HEAD_DIM * 2;
                     let q_row = sc.q.offset(of_held + row_off);
                     let att_row = sc.attended.offset(of_held + row_off);
@@ -361,7 +367,7 @@ impl Block {
                         states[i].window,
                         compressed,
                         sc.idx,
-                        w.attn.sink.offset(part * heads * 4),
+                        w.attn.sink.offset(h_range.start * 4),
                         att_row,
                         sc.attn_records,
                         1,
@@ -379,10 +385,13 @@ impl Block {
 
         // 6. Batched wo_a + wo_b output projections (reads weights ONCE + ONE gather).
         for part in held.range() {
-            let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let g_range = held.group_range(s.o_groups, part);
+            let groups = g_range.len();
+            let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let attended = sc.attended.offset(of_held);
-            let (low, width) = (part * groups * s.o_rank, groups * s.o_rank);
-            let o_low = sc.o_low.offset(part * active * width * 2);
+            let low = g_range.start * s.o_rank;
+            let o_low = sc.o_low.offset(g_range.start * active * s.o_rank * 2);
             if let Some(l1) = self.l1_for(active) {
                 self.project_wo_a_l1(gpu, l1, part, attended, o_low, active, stream)?;
             } else {

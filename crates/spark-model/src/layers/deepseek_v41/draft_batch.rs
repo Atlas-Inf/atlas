@@ -17,7 +17,7 @@ use super::super::draft_ops_batch;
 use super::super::draft_seq::{DraftSeq, Plan, tap};
 use super::super::hc;
 use super::super::l3;
-use super::super::parts::{self, PARTS};
+use super::super::parts;
 use super::batch_prep::BatchItem;
 use super::{BLOCK_ROOM, Buffers, Draft, MAX_BATCH, MAX_BATCH_WIDE_ROWS, MAX_SINGLE_ROWS};
 
@@ -151,11 +151,8 @@ impl Draft {
         self.norm(gpu, b.x, self.norm, b.normed, total_rows, stream)?;
 
         // Fast L3/L1 head + exact batched full-vocab FP8 Markov chain across all `B` sequences.
-        let (m, part_n, bytes) = (&self.markov, self.markov.share(), self.markov.bytes());
-        let logits = |part: usize| {
-            b.logits
-                .offset((part - self.held.first) * total_rows * part_n * 4)
-        };
+        let (m, bytes) = (&self.markov, self.markov.max_bytes(self.held));
+        let logits = |part: usize| self.part_logits(part, total_rows);
         let m_fp8 = self
             .markov_head_fp8
             .context("batched draft requires markov_head_fp8")?;
@@ -171,7 +168,8 @@ impl Draft {
             stream,
         )?;
         self.project_head_l3(gpu, total_rows, logits, stream)?;
-        let winner_row = |row: usize| b.winners.offset(row * PARTS * batch * 8);
+        let total_parts = self.held.total;
+        let winner_row = |row: usize| b.winners.offset(row * total_parts * batch * 8);
         let none = DevicePtr::NULL;
         let m_rounds = active_markov.clamp(1, rows);
         for row in 0..m_rounds {
@@ -180,12 +178,14 @@ impl Draft {
                 _ => (winner_row(row - 1), b.drafts, none),
             };
             for (i, part) in self.held.range().enumerate() {
+                let part_n = m.part_range(self.held, part).len();
                 let mine = b.found.offset(i * batch * bytes);
-                let at = i * part_n * m.rank;
+                let at = self.part_vocab_offset(part) * m.rank;
                 draft_ops_batch::markov_round_fp8_batch(
                     gpu,
                     &self.own,
                     m,
+                    self.held,
                     part,
                     m_fp8.data.offset(at),
                     m_fp8.scales.offset(at / 32),
@@ -205,7 +205,7 @@ impl Draft {
                     mine,
                     winner_row(row).offset(part * batch * 8),
                     batch,
-                    m.candidates(),
+                    m.candidates_for(part_n),
                     stream,
                 )?;
             }
@@ -226,6 +226,7 @@ impl Draft {
             &self.own,
             winner_row(m_rounds - 1),
             b.drafts,
+            total_parts,
             batch,
             rows,
             m_rounds - 1,
@@ -296,7 +297,7 @@ impl Draft {
         let ready = self.can_propose_batch()
             && (2..=MAX_BATCH).contains(&batch)
             && !has_grammar
-            && (self.held.count == PARTS || comm.is_some())
+            && (self.held.is_whole() || comm.is_some())
             && last_tokens.iter().all(|&t| self.holds(t));
 
         let prepared: Option<(Vec<BatchItem>, Vec<Arc<Mutex<DraftSeq>>>, Vec<Plan>)> = if ready

@@ -11,7 +11,7 @@ use super::super::draft_ops;
 use super::super::draft_seq::{DraftSeq, Plan, slot_runs};
 use super::super::l3;
 use super::super::ops;
-use super::super::parts::{self, PARTS};
+use super::super::parts;
 use super::{Draft, MAX_BATCH, WORD};
 
 /// Per-sequence metadata agreed between rank 0 and workers for one batched pass.
@@ -27,7 +27,7 @@ impl Draft {
         said: Option<Option<(usize, usize, &[BatchItem])>>,
         stream: u64,
     ) -> Result<Option<(usize, usize, Vec<BatchItem>)>> {
-        let Some(comm) = comm.filter(|_| self.held.count < PARTS) else {
+        let Some(comm) = comm.filter(|_| !self.held.is_whole()) else {
             return Ok(said.flatten().map(|(r, m, s)| (r, m, s.to_vec())));
         };
         const MAX_WORDS: usize = 1 + 3 * MAX_BATCH;
@@ -114,7 +114,7 @@ impl Draft {
         }
         let (b, k) = (&self.buffers, &self.kernels);
         let (hidden, wide) = (self.shape.hidden, self.targets * self.shape.hidden);
-        let part_n = hidden / PARTS;
+        let stride_n = self.held.padded_row_stride(hidden, 16);
         let mut done = 0usize;
         for (seq, plan) in seqs.iter().zip(plans) {
             for (slot, count) in slot_runs(&plan.ingest) {
@@ -133,9 +133,10 @@ impl Draft {
         }
         for part in self.held.range() {
             let w_l1 = self.main_proj_l1[part].expect("held L1 main_proj");
+            let r = self.held.padded_row_range(hidden, 16, part);
             for row0 in (0..total).step_by(l3::L3_DECODE_MAX_M) {
                 let sub = (total - row0).min(l3::L3_DECODE_MAX_M);
-                let out = b.projected.offset((part * total + row0) * part_n * 2);
+                let out = b.projected.offset((part * total + row0) * stride_n * 2);
                 l3::fp8_gemv_mx(
                     gpu,
                     &k.l3,
@@ -144,15 +145,15 @@ impl Draft {
                     w_l1,
                     out,
                     sub,
-                    part_n,
+                    r.len(),
                     wide,
-                    part_n,
+                    stride_n,
                     l3::GemvOutMode::Bf16RowMajor,
                     stream,
                 )?;
             }
         }
-        let bytes = total * part_n * 2;
+        let bytes = total * stride_n * 2;
         parts::gather(
             gpu,
             comm,
@@ -163,7 +164,21 @@ impl Draft {
             bytes,
             stream,
         )?;
-        draft_ops::rows_of_parts(gpu, &self.own, b.projected, b.main, total, part_n, stream)?;
+        if self.held.is_three() {
+            draft_ops::rows_of_parts_clip(
+                gpu,
+                &self.own,
+                b.projected,
+                b.main,
+                total,
+                stride_n,
+                self.held.total,
+                hidden,
+                stream,
+            )?;
+        } else {
+            draft_ops::rows_of_parts(gpu, &self.own, b.projected, b.main, total, stride_n, stream)?;
+        }
         self.norm(gpu, b.main, self.main_norm, b.main_normed, total, stream)?;
         let use_keys_mx = (1..=l3::L3_DECODE_MAX_M).contains(&total)
             && self.stages.iter().all(|st| st.l1_for(total).is_some());

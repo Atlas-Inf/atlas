@@ -2,11 +2,13 @@
 
 //! Launchers for the draft head's own kernels (`dsv41_draft.cu`).
 
+use std::ops::Range;
+
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
-use super::parts::PARTS;
+use super::parts::{Held, PARTS};
 
 /// Tokens a block of a Markov round takes (`DSV41_MARKOV_THREADS`).
 pub(super) const MARKOV_THREADS: usize = 256;
@@ -14,6 +16,7 @@ pub(super) const MARKOV_THREADS: usize = 256;
 #[derive(Clone, Copy)]
 pub struct DraftKernels {
     parts_rows: KernelHandle,
+    parts_rows_clip: KernelHandle,
     draft_idx: KernelHandle,
     pub(super) draft_idx_batch: KernelHandle,
     markov: KernelHandle,
@@ -38,6 +41,7 @@ impl DraftKernels {
     pub fn load(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             parts_rows: gpu.kernel("dsv41_draft", "dsv41_parts_rows")?,
+            parts_rows_clip: gpu.kernel("dsv41_draft", "dsv41_parts_rows_clip")?,
             draft_idx: gpu.kernel("dsv41_draft", "dsv41_draft_idx")?,
             draft_idx_batch: gpu.kernel("dsv41_draft", "dsv41_draft_idx_batch")?,
             markov: gpu.kernel("dsv41_draft", "dsv41_markov_round")?,
@@ -257,6 +261,32 @@ pub fn rows_of_parts(
         .launch(stream)
 }
 
+/// Like [`rows_of_parts`], unpacking `num_parts` padded shards `[num_parts,
+/// rows, part_n]` into `[rows, out_n]` (`out_n <= num_parts * part_n`).
+#[allow(clippy::too_many_arguments)]
+pub fn rows_of_parts_clip(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    parts: DevicePtr,
+    out: DevicePtr,
+    rows: usize,
+    part_n: usize,
+    num_parts: usize,
+    out_n: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernels.parts_rows_clip)
+        .grid([div_ceil((rows * out_n) as u32, 256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(parts)
+        .arg_ptr(out)
+        .arg_u32(rows as u32)
+        .arg_u32(part_n as u32)
+        .arg_u32(num_parts as u32)
+        .arg_u32(out_n as u32)
+        .launch(stream)
+}
+
 /// The Markov head and the vocabulary it is over: `embed` (`[vocab, rank]`
 /// BF16) whole, and `head` the same shape, of which a part reads its rows.
 #[derive(Clone, Copy)]
@@ -281,6 +311,26 @@ impl Markov {
     /// Bytes of one part's candidates of a row.
     pub fn bytes(&self) -> usize {
         self.candidates() * 8
+    }
+
+    /// Vocab token range of `part` under `held`.
+    pub fn part_range(&self, held: Held, part: usize) -> Range<usize> {
+        held.vocab_range(self.vocab, part)
+    }
+
+    /// Largest vocab shard length across all parts of `held`.
+    pub fn max_share(&self, held: Held) -> usize {
+        held.max_vocab_part(self.vocab)
+    }
+
+    /// Block candidate count for a shard of `share` tokens.
+    pub fn candidates_for(&self, share: usize) -> usize {
+        share.div_ceil(MARKOV_THREADS)
+    }
+
+    /// Max candidate bytes for one part under `held`.
+    pub fn max_bytes(&self, held: Held) -> usize {
+        self.candidates_for(self.max_share(held)) * 8
     }
 }
 
@@ -333,19 +383,50 @@ pub fn markov_round_count(
     token: u32,
     stream: u64,
 ) -> Result<()> {
-    let (share, rank) = (markov.share(), markov.rank);
+    let share = markov.share();
+    markov_round_count_range(
+        gpu,
+        kernels,
+        markov,
+        part * share..(part + 1) * share,
+        logits,
+        before,
+        mine,
+        chosen,
+        before_count,
+        token,
+        stream,
+    )
+}
+
+/// Like [`markov_round_count`] over an explicit vocab `range` (supporting uneven 3-rank shards).
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_count_range(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    range: Range<usize>,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    before_count: usize,
+    token: u32,
+    stream: u64,
+) -> Result<()> {
+    let (first, share, rank) = (range.start, range.len(), markov.rank);
     KernelLaunch::new(gpu, kernels.markov)
-        .grid([markov.candidates() as u32, 1, 1])
+        .grid([markov.candidates_for(share) as u32, 1, 1])
         .block([MARKOV_THREADS as u32, 1, 1])
         .arg_ptr(logits)
-        .arg_ptr(markov.head.offset(part * share * rank * 2))
+        .arg_ptr(markov.head.offset(first * rank * 2))
         .arg_ptr(markov.embed)
         .arg_ptr(before)
         .arg_ptr(mine)
         .arg_ptr(chosen)
         .arg_u32(share as u32)
         .arg_u32(rank as u32)
-        .arg_u32((part * share) as u32)
+        .arg_u32(first as u32)
         .arg_u32(before_count as u32)
         .arg_u32(token)
         .arg_u32(markov.vocab as u32)
@@ -370,11 +451,12 @@ pub fn markov_round_fp8(
     token: u32,
     stream: u64,
 ) -> Result<()> {
-    markov_round_fp8_ptr(
+    let share = markov.share();
+    markov_round_fp8_ptr_range(
         gpu,
         kernels,
         markov,
-        part,
+        part * share..(part + 1) * share,
         head_q,
         head_sf,
         logits,
@@ -406,9 +488,46 @@ pub fn markov_round_fp8_ptr(
     token_ptr: DevicePtr,
     stream: u64,
 ) -> Result<()> {
-    let (share, rank) = (markov.share(), markov.rank);
+    let share = markov.share();
+    markov_round_fp8_ptr_range(
+        gpu,
+        kernels,
+        markov,
+        part * share..(part + 1) * share,
+        head_q,
+        head_sf,
+        logits,
+        before,
+        mine,
+        chosen,
+        before_count,
+        token,
+        token_ptr,
+        stream,
+    )
+}
+
+/// Like [`markov_round_fp8_ptr`] over an explicit vocab `range`.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_fp8_ptr_range(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    range: Range<usize>,
+    head_q: DevicePtr,
+    head_sf: DevicePtr,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    before_count: usize,
+    token: u32,
+    token_ptr: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    let (first, share, rank) = (range.start, range.len(), markov.rank);
     KernelLaunch::new(gpu, kernels.markov_fp8)
-        .grid([markov.candidates() as u32, 1, 1])
+        .grid([markov.candidates_for(share) as u32, 1, 1])
         .block([MARKOV_THREADS as u32, 1, 1])
         .arg_ptr(logits)
         .arg_ptr(head_q)
@@ -419,7 +538,7 @@ pub fn markov_round_fp8_ptr(
         .arg_ptr(chosen)
         .arg_u32(share as u32)
         .arg_u32(rank as u32)
-        .arg_u32((part * share) as u32)
+        .arg_u32(first as u32)
         .arg_u32(before_count as u32)
         .arg_u32(token)
         .arg_u32(markov.vocab as u32)

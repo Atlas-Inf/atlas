@@ -312,8 +312,6 @@ impl Block {
             &self.weights,
             self.shared.held,
         );
-        let heads = s.heads / PARTS;
-        let groups_attn = (r_total * heads / 16) as u32;
         let scale = (super::ops::HEAD_DIM as f32).powf(-0.5);
         let use_splitk = held.count == 1 && r_total <= 64 && max_keys > 64;
         if use_splitk {
@@ -326,6 +324,9 @@ impl Block {
             };
             let splits = max_keys.div_ceil(64).min(max_splits) as u32;
             let part = held.first;
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let heads = h_range.len();
+            let groups_attn = (r_total * heads.div_ceil(16)) as u32;
             let (out_q, out_sf) = if fuse_mx {
                 (sc.l3.act_q, sc.l3.act_sf)
             } else {
@@ -353,7 +354,7 @@ impl Block {
                     .grid([16, groups_attn, 1])
                     .block([256, 1, 1])
                     .arg_ptr(sc.attn_records)
-                    .arg_ptr(w.attn.sink.offset(part * heads * 4))
+                    .arg_ptr(w.attn.sink.offset(h_range.start * 4))
                     .arg_ptr(sc.attended)
                     .arg_ptr(out_q)
                     .arg_ptr(out_sf)
@@ -366,8 +367,12 @@ impl Block {
             })?;
             return Ok(fuse_mx);
         }
+        let base_h = held.held_heads_range(s.heads, s.o_groups).start;
         for part in held.range() {
-            let of_held = (part - held.first) * sc.rows * heads * super::ops::HEAD_DIM * 2;
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let heads = h_range.len();
+            let groups_attn = (r_total * heads.div_ceil(16)) as u32;
+            let of_held = (h_range.start - base_h) * sc.rows * super::ops::HEAD_DIM * 2;
             profile::stage(gpu, stream, "attention", || {
                 spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi)
                     .grid([1, groups_attn, 1])
@@ -376,7 +381,7 @@ impl Block {
                     .arg_ptr(ka_dev)
                     .arg_ptr(kb_dev)
                     .arg_ptr(sc.idx)
-                    .arg_ptr(w.attn.sink.offset(part * heads * 4))
+                    .arg_ptr(w.attn.sink.offset(h_range.start * 4))
                     .arg_ptr(sc.attended.offset(of_held))
                     .arg_u32(heads as u32)
                     .arg_ptr(rk_dev)

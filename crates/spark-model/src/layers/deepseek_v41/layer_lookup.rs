@@ -14,7 +14,6 @@ use super::super::engram::{
 use super::super::engram_table::{ENGRAM_DEAD, EngramTable};
 use super::super::ops::HEAD_DIM;
 use super::super::owned::Owned;
-use super::super::parts::PARTS;
 use super::super::profile;
 use super::{Ahead, Layer, Lookup};
 use crate::layer::ForwardContext;
@@ -141,52 +140,92 @@ impl Layer {
         let (held, per) = (lookup.engram.columns(), lookup.engram.per_part());
         let comm = ctx.comm.filter(|_| ctx.config.ep_world_size > 1);
         let engram_held = lookup.engram.held();
+        let total_parts = engram_held.total;
         if let Some(o) = own.filter(|o| {
             comm.is_some()
                 && engram_held.count == 1
-                && rows.is_multiple_of(PARTS)
-                && o.each * PARTS == rows
+                && rows.is_multiple_of(total_parts)
+                && o.each * total_parts == rows
         }) {
             let sc = &self.block.shared.scratch;
             let w = &lookup.engram.weights;
-            let q_cap =
-                sc.rows * (shape.heads / PARTS * self.block.shared.held.count * HEAD_DIM) * 2;
+            let held_heads = self
+                .block
+                .shared
+                .held
+                .held_heads_range(shape.heads, shape.o_groups)
+                .len();
+            let q_cap = sc.q_bytes;
+            let att_cap = sc.rows * held_heads * HEAD_DIM * 2;
             let a256 = |n: usize| (n + 255) & !255;
             let rec_b = ENGRAM_DIM + ENGRAM_DIM / ENGRAM_SCALE_GROUP;
-            let raw_all = ENGRAM_PREFILL_ROWS * w.columns * rec_b;
-            let act_q_b = ENGRAM_PREFILL_ROWS * w.k;
-            let act_sf_b = ENGRAM_PREFILL_ROWS * (w.k / 32);
-            let q_need = a256(raw_all) + a256(act_q_b) + a256(act_sf_b) + raw_all;
             let kv_need = ENGRAM_PREFILL_ROWS * w.rows * 2;
-            let use_big = rows > ENGRAM_ROWS
-                && w.gemm[engram_held.first].is_some()
-                && q_need <= q_cap
-                && kv_need <= q_cap
-                && comm.is_some_and(|c| c.supports_gather_async(raw_all / PARTS));
-            let (chunk_rows, ext) = if use_big {
-                let b_values = sc.q;
-                let b_act_q = b_values.offset(a256(raw_all));
-                let b_act_sf = b_act_q.offset(a256(act_q_b));
-                let b_recv = b_act_sf.offset(a256(act_sf_b));
-                (
-                    ENGRAM_PREFILL_ROWS,
-                    Some(EngramBufs {
-                        values: b_values,
-                        kv: sc.attended,
-                        gather_recv: b_recv,
-                        act_q: b_act_q,
-                        act_sf: b_act_sf,
-                    }),
-                )
+            let (chunk_rows, ext) = if engram_held.is_three() {
+                let k_local = engram_held.part_even(w.k);
+                let act_q_b = ENGRAM_PREFILL_ROWS * k_local;
+                let act_sf_b = ENGRAM_PREFILL_ROWS * (k_local / 32);
+                let q_need = a256(act_q_b) + a256(act_sf_b) + kv_need;
+                let use_big = rows > ENGRAM_ROWS
+                    && w.gemm[engram_held.first].is_some()
+                    && q_need <= q_cap
+                    && kv_need <= att_cap;
+                if use_big {
+                    let b_act_q = sc.q;
+                    let b_act_sf = b_act_q.offset(a256(act_q_b));
+                    let b_recv = b_act_sf.offset(a256(act_sf_b));
+                    (
+                        ENGRAM_PREFILL_ROWS,
+                        Some(EngramBufs {
+                            values: b_recv,
+                            kv: sc.attended,
+                            gather_recv: b_recv,
+                            act_q: b_act_q,
+                            act_sf: b_act_sf,
+                        }),
+                    )
+                } else {
+                    (ENGRAM_ROWS, None)
+                }
             } else {
-                (ENGRAM_ROWS, None)
+                let raw_all = ENGRAM_PREFILL_ROWS * w.columns * rec_b;
+                let act_q_b = ENGRAM_PREFILL_ROWS * w.k;
+                let act_sf_b = ENGRAM_PREFILL_ROWS * (w.k / 32);
+                let q_need = a256(raw_all) + a256(act_q_b) + a256(act_sf_b) + raw_all;
+                let use_big = rows > ENGRAM_ROWS
+                    && w.gemm[engram_held.first].is_some()
+                    && q_need <= q_cap
+                    && kv_need <= att_cap
+                    && comm.is_some_and(|c| c.supports_gather_async(raw_all / total_parts));
+                if use_big {
+                    let b_values = sc.q;
+                    let b_act_q = b_values.offset(a256(raw_all));
+                    let b_act_sf = b_act_q.offset(a256(act_q_b));
+                    let b_recv = b_act_sf.offset(a256(act_sf_b));
+                    (
+                        ENGRAM_PREFILL_ROWS,
+                        Some(EngramBufs {
+                            values: b_values,
+                            kv: sc.attended,
+                            gather_recv: b_recv,
+                            act_q: b_act_q,
+                            act_sf: b_act_sf,
+                        }),
+                    )
+                } else {
+                    (ENGRAM_ROWS, None)
+                }
             };
-            let per_rank = chunk_rows / PARTS;
+            let raw_per_rank = chunk_rows / total_parts;
+            let per_rank = if raw_per_rank >= 8 {
+                raw_per_rank & !7
+            } else {
+                raw_per_rank
+            };
             for c in (0..o.each).step_by(per_rank) {
                 let take = (o.each - c).min(per_rank);
-                let batch_tokens = take * PARTS;
+                let batch_tokens = take * total_parts;
                 let mut ids = Vec::with_capacity(batch_tokens);
-                for p in 0..PARTS {
+                for p in 0..total_parts {
                     let base = p * o.each + c;
                     for r in 0..take {
                         ids.push(Self::ids(&lookup.table, state, position + base + r));

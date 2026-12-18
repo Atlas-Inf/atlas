@@ -16,7 +16,7 @@ use super::l3::{self, L3Kernels, alloc_l1_fp8, alloc_l1_fp8_groups};
 use super::ops::HEAD_DIM;
 use super::parts::{Held, PARTS};
 use super::shape::Shape;
-use super::weights::{AttentionWeights, IndexerWeights, MoeWeights, Parted, Slice, row_part};
+use super::weights::{AttentionWeights, IndexerWeights, MoeWeights, Parted, Slice, row_part_held};
 
 /// L1-tiled FP8 decode weights for one block.
 pub struct BlockL1 {
@@ -59,28 +59,32 @@ impl BlockL1 {
         stream: u64,
     ) -> Result<Option<Self>> {
         let group_in = shape.heads / shape.o_groups * HEAD_DIM;
-        let groups_part = shape.o_groups / PARTS;
-        let heads_part = shape.heads / PARTS;
-        let inter_part = shape.inter / PARTS;
-        let wo_b_k = groups_part * shape.o_rank;
+        let inter_part = held.part_even(shape.inter);
+        let parts_ok = held.range().all(|part| {
+            let h = held.heads_range(shape.heads, shape.o_groups, part);
+            let g = held.group_range(shape.o_groups, part);
+            (h.len() * HEAD_DIM).is_multiple_of(8) && (g.len() * shape.o_rank).is_multiple_of(64)
+        });
         let eligible = l3::enabled()
             && shape.hidden.is_multiple_of(64)
-            && shape.q_rank.is_multiple_of(PARTS * 8)
             && shape.q_rank.is_multiple_of(64)
-            && HEAD_DIM.is_multiple_of(PARTS * 8)
-            && (heads_part * HEAD_DIM).is_multiple_of(8)
             && shape.o_rank.is_multiple_of(8)
             && group_in.is_multiple_of(64)
-            && wo_b_k.is_multiple_of(64)
-            && inter_part.is_multiple_of(64);
+            && inter_part.is_multiple_of(64)
+            && parts_ok;
         if !eligible {
             return Ok(None);
         }
 
-        // TP-split `wq_a`/`wkv` by default for M <= 16 (~30 us/layer vs ~39 us
-        // replicated), and also keep replicated full slices for wide M = 17..64.
+        // TP-split `wq_a`/`wkv` by default on 4 ranks for M <= 16 (~30 us/layer
+        // vs ~39 us replicated), and also keep replicated full slices for wide
+        // M = 17..64. On 3 ranks (`q_rank=1280` and `HEAD_DIM=512` are not
+        // divisible by 3), keep `wq_a`/`wkv` replicated (~39 us, zero gather).
         let tp_split = allow_tp_split
+            && !held.is_three()
             && held.count == 1
+            && shape.q_rank.is_multiple_of(PARTS * 8)
+            && HEAD_DIM.is_multiple_of(PARTS * 8)
             && std::env::var("ATLAS_DSV41_NO_TP_SPLIT_QK").is_err();
         let (wq_a_rows, wkv_rows) = if tp_split {
             (shape.q_rank / PARTS, HEAD_DIM / PARTS)
@@ -127,19 +131,22 @@ impl BlockL1 {
         let mut wo_b_columns = [None; PARTS];
         let mut shared = [None; PARTS];
         for part in held.range() {
+            let h = held.heads_range(shape.heads, shape.o_groups, part);
+            let g = held.group_range(shape.o_groups, part);
+            let wo_b_k = g.len() * shape.o_rank;
             wq_b[part] = Some(alloc_l1_fp8(
                 gpu,
                 k,
-                attn.wq_b.rows_from(part * heads_part * HEAD_DIM),
-                heads_part * HEAD_DIM,
+                attn.wq_b.rows_from(h.start * HEAD_DIM),
+                h.len() * HEAD_DIM,
                 shape.q_rank,
                 stream,
             )?);
             wo_a[part] = Some(alloc_l1_fp8_groups(
                 gpu,
                 k,
-                attn.wo_a.rows_from(part * groups_part * shape.o_rank),
-                groups_part,
+                attn.wo_a.rows_from(g.start * shape.o_rank),
+                g.len(),
                 shape.o_rank,
                 group_in,
                 stream,
@@ -152,7 +159,7 @@ impl BlockL1 {
                 let w1 = alloc_l1_fp8(
                     gpu,
                     k,
-                    row_part(&moe.shared_w1, part),
+                    row_part_held(&moe.shared_w1, held, part),
                     inter_part,
                     shape.hidden,
                     stream,
@@ -160,7 +167,7 @@ impl BlockL1 {
                 let w3 = alloc_l1_fp8(
                     gpu,
                     k,
-                    row_part(&moe.shared_w3, part),
+                    row_part_held(&moe.shared_w3, held, part),
                     inter_part,
                     shape.hidden,
                     stream,

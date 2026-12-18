@@ -9,7 +9,6 @@ use anyhow::Result;
 use spark_runtime::gpu::DevicePtr;
 
 use super::super::owned::Owned;
-use super::super::parts::PARTS;
 use super::super::tail;
 use super::Layer;
 use crate::layer::ForwardContext;
@@ -18,44 +17,49 @@ use crate::layer::ForwardContext;
 /// gathers that sharing adds cost more than the mixing it saves.
 const OWNED_ROWS: usize = 1024;
 
-/// Row alignment for large owned prefill chunks (`PARTS * 8 = 32`): ensures
-/// `own.each = rows / 4` is divisible by the 8 fused ReduceScatter pieces so
-/// `codes_home`, `owned::to_owners`, and `rs_fused` all engage on every bulk
-/// chunk (`8K`, `16K`, `32K`, `64K`, `128K`, needles).
-const OWNED_ALIGN: usize = PARTS * 8;
+/// Row alignment for large owned prefill chunks (`total * 8`: `32` for 4 ranks,
+/// `24` for 3 ranks): ensures `own.each = rows / total` is divisible by 8 so
+/// `codes_home`, `owned::to_owners`, and `reduce_scatter_async` all engage on
+/// every bulk chunk.
+fn owned_align(total: usize) -> usize {
+    total * 8
+}
 
 /// Split `from..num_tokens` into chunks of at most `batch` rows. When
-/// `align_parts` is set, any chunk of at least [`OWNED_ROWS`] whose row count
-/// is not a multiple of [`OWNED_ALIGN`] is split into `(rows & !(OWNED_ALIGN - 1))`
-/// plus the trailing `1..31` rows so `codes_home`, `owned::to_owners`, and
-/// `reduce_scatter_fused_async` always engage on the bulk chunk.
+/// `align_total` is `Some(total)`, any chunk of at least [`OWNED_ROWS`] whose
+/// row count is not a multiple of `owned_align(total)` is split into the
+/// aligned bulk plus the trailing rows.
 pub(super) fn prefill_chunks(
     from: usize,
     num_tokens: usize,
     batch: usize,
-    align_parts: bool,
+    align_total: Option<usize>,
 ) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut first = from;
     while first < num_tokens {
         let rows = (num_tokens - first).min(batch);
-        if align_parts && rows >= OWNED_ROWS && !rows.is_multiple_of(OWNED_ALIGN) {
-            let aligned = rows - (rows % OWNED_ALIGN);
-            out.push((first, aligned));
-            first += aligned;
-        } else {
-            out.push((first, rows));
-            first += rows;
+        if let Some(total) = align_total {
+            let align = owned_align(total);
+            if rows >= OWNED_ROWS && !rows.is_multiple_of(align) {
+                let aligned = rows - (rows % align);
+                out.push((first, aligned));
+                first += aligned;
+                continue;
+            }
         }
+        out.push((first, rows));
+        first += rows;
     }
     out
 }
 
 impl Layer {
     /// Whether large prefill chunks in this pass will use [`Owned`] row sharing
-    /// and should align down to a multiple of [`PARTS`].
-    pub(super) fn aligns_owned(&self, ctx: &ForwardContext) -> bool {
-        self.owned(OWNED_ROWS, ctx).is_some()
+    /// and should align down to `owned_align(total)`.
+    pub(super) fn aligns_owned(&self, ctx: &ForwardContext) -> Option<usize> {
+        self.owned(OWNED_ROWS, ctx)
+            .map(|_| self.block.shared.held.total)
     }
 
     /// How the ranks share out a batch of `rows` rows of a pass, when they
@@ -68,8 +72,8 @@ impl Layer {
         let shared_out = rows >= OWNED_ROWS
             && !whole
             && self.block.gemm.is_some()
-            && shared.held.count < PARTS
-            && shared.scratch.rows.is_multiple_of(PARTS)
+            && !shared.held.is_whole()
+            && shared.scratch.rows.is_multiple_of(shared.held.total)
             && ctx.comm.is_some()
             && ctx.config.ep_world_size > 1
             && std::env::var_os("ATLAS_DSV41_NO_OWNED_ROWS").is_none();
@@ -105,8 +109,8 @@ impl Layer {
             if self.owned(rows, ctx).is_none() {
                 continue;
             }
-            for part in 0..PARTS {
-                let of = Owned::of_part(rows, part);
+            for part in 0..shared.held.total {
+                let of = Owned::of_part_for(rows, part, shared.held.total);
                 let (start, end) = ((first + of.start).max(from), first + of.end);
                 if start >= end {
                     continue;

@@ -15,7 +15,7 @@ use super::moe_grouped::{self, GateUp, Plan};
 use super::owned::{self, Owned};
 use super::parts::{self, PARTS};
 use super::profile;
-use super::weights::row_part;
+use super::weights::row_part_held;
 
 impl Block {
     /// The MoE's output for a batch of `rows`, as the parts [`Block::moe`]
@@ -182,7 +182,7 @@ impl Block {
         // One slot per chosen expert, then the shared expert's.
         let slots = s.top_k + 1;
         let began = profile::begin(gpu, stream)?;
-        let part_rows = s.inter / PARTS;
+        let part_rows = held.part_even(s.inter);
         // More than one row: the rows that chose an expert share its weights.
         // A few rows' pairs are sorted by expert on the device, a batch's on
         // the host — overlapped on `sc.beside` while `stream` gathers inputs.
@@ -250,8 +250,8 @@ impl Block {
             Ok(ExpertPart {
                 slab: w.experts[part].context("a held part of the routed experts")?,
                 shared: [
-                    row_part(&w.shared_w1, part),
-                    row_part(&w.shared_w3, part),
+                    row_part_held(&w.shared_w1, held, part),
+                    row_part_held(&w.shared_w3, held, part),
                     w.shared_w2[part].context("a held part of shared_w2 columns")?,
                 ],
             })
@@ -351,7 +351,7 @@ impl Block {
             let began = profile::begin(gpu, stream)?;
             for part in held.range() {
                 let of = part_of(part)?;
-                let inner = sc.inner_parts.offset(part * part_bytes);
+                let inner = sc.inner_parts.offset((part - held.first) * part_bytes);
                 match grouped {
                     None => moe::experts_out(
                         gpu,
@@ -403,9 +403,9 @@ impl Block {
                     stream,
                 )
             })?;
-            return parts::round(
+            return parts::round_n(
                 gpu,
-                k.parts.round,
+                &k.parts,
                 sc.attn_partial,
                 sc.moe_out,
                 rows * s.hidden,
@@ -413,6 +413,7 @@ impl Block {
                 s.hidden,
                 0,
                 rows,
+                held.total,
                 stream,
             );
         }

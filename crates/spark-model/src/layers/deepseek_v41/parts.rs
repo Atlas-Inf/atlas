@@ -33,6 +33,8 @@ pub const PARTIAL_ROWS: usize = 64;
 pub struct Held {
     pub first: usize,
     pub count: usize,
+    /// Total parts across the cluster (`4` for world sizes 1/2/4, `3` for 3-rank).
+    pub total: usize,
 }
 
 impl Held {
@@ -40,17 +42,26 @@ impl Held {
     pub const ALL: Self = Self {
         first: 0,
         count: PARTS,
+        total: PARTS,
     };
 
     pub fn of_rank(rank: usize, world: usize) -> Result<Self> {
         ensure!(
-            matches!(world, 1 | 2 | 4) && rank < world,
-            "deepseek_v41: rank {rank} of {world}; the parts split over 1, 2 or 4 ranks"
+            matches!(world, 1 | 2 | 3 | 4) && rank < world,
+            "deepseek_v41: rank {rank} of {world}; the parts split over 1, 2, 3 or 4 ranks"
         );
+        if world == 3 {
+            return Ok(Self {
+                first: rank,
+                count: 1,
+                total: 3,
+            });
+        }
         let count = PARTS / world;
         Ok(Self {
             first: rank * count,
             count,
+            total: PARTS,
         })
     }
 
@@ -60,6 +71,143 @@ impl Held {
 
     pub fn holds(&self, part: usize) -> bool {
         self.range().contains(&part)
+    }
+
+    /// True when this rank holds every part (single-rank execution).
+    pub fn is_whole(&self) -> bool {
+        self.count == self.total
+    }
+
+    /// True on the 3-rank (`world_size == 3`) sharding layout.
+    pub fn is_three(&self) -> bool {
+        self.total == 3
+    }
+
+    /// Number of ranks participating in collectives.
+    pub fn ranks(&self) -> usize {
+        self.total / self.count
+    }
+
+    /// Width of one evenly-split part (`whole / self.total`).
+    pub fn part_even(&self, whole: usize) -> usize {
+        debug_assert!(whole.is_multiple_of(self.total));
+        whole / self.total
+    }
+
+    /// Range of evenly-split part `part`.
+    pub fn even_range(&self, whole: usize, part: usize) -> Range<usize> {
+        let w = self.part_even(whole);
+        part * w..(part + 1) * w
+    }
+
+    /// Combined range held by this rank along an evenly-split axis.
+    pub fn held_even_range(&self, whole: usize) -> Range<usize> {
+        let w = self.part_even(whole);
+        self.first * w..(self.first + self.count) * w
+    }
+
+    /// `o_groups` range for `part`. On 3 ranks with 8 groups, splits `2 / 3 / 3`
+    /// (`0..2`, `2..5`, `5..8`) so Rank 0's smaller attention shard offsets its
+    /// Vision Tower VRAM.
+    pub fn group_range(&self, total_groups: usize, part: usize) -> Range<usize> {
+        if self.total == 3 && total_groups == 8 {
+            const EDGES: [usize; 4] = [0, 2, 5, 8];
+            return EDGES[part]..EDGES[part + 1];
+        }
+        let base = total_groups / self.total;
+        let rem = total_groups % self.total;
+        let start = |p: usize| p * base + p.min(rem);
+        start(part)..start(part + 1)
+    }
+
+    /// Combined `o_groups` range held by this rank.
+    pub fn held_group_range(&self, total_groups: usize) -> Range<usize> {
+        let lo = self.group_range(total_groups, self.first).start;
+        let hi = self
+            .group_range(total_groups, self.first + self.count - 1)
+            .end;
+        lo..hi
+    }
+
+    /// Attention head range for `part` (whole `o_groups` multiples).
+    pub fn heads_range(
+        &self,
+        total_heads: usize,
+        total_groups: usize,
+        part: usize,
+    ) -> Range<usize> {
+        let per_group = total_heads / total_groups;
+        let g = self.group_range(total_groups, part);
+        g.start * per_group..g.end * per_group
+    }
+
+    /// Combined attention head range held by this rank.
+    pub fn held_heads_range(&self, total_heads: usize, total_groups: usize) -> Range<usize> {
+        let per_group = total_heads / total_groups;
+        let g = self.held_group_range(total_groups);
+        g.start * per_group..g.end * per_group
+    }
+
+    /// Vocab range for `part`, aligned to 128-row tiles where possible
+    /// (`129280` on 3 ranks -> `43008 / 43136 / 43136`, placing the smaller
+    /// shard on Rank 0 to offset Vision Tower VRAM).
+    pub fn vocab_range(&self, vocab: usize, part: usize) -> Range<usize> {
+        if vocab.is_multiple_of(self.total) {
+            return self.even_range(vocab, part);
+        }
+        let align = if vocab.is_multiple_of(128) {
+            128
+        } else if vocab.is_multiple_of(16) {
+            16
+        } else {
+            1
+        };
+        let blocks = vocab / align;
+        let base = blocks / self.total;
+        let rem = blocks % self.total;
+        let extra = self.total - rem;
+        let start_blk = |p: usize| p * base + p.saturating_sub(extra);
+        start_blk(part) * align..start_blk(part + 1) * align
+    }
+
+    /// Combined vocab range held by this rank.
+    pub fn held_vocab_range(&self, vocab: usize) -> Range<usize> {
+        let lo = self.vocab_range(vocab, self.first).start;
+        let hi = self.vocab_range(vocab, self.first + self.count - 1).end;
+        lo..hi
+    }
+
+    /// Largest single-part vocab shard across `0..self.total`.
+    pub fn max_vocab_part(&self, vocab: usize) -> usize {
+        (0..self.total)
+            .map(|p| self.vocab_range(vocab, p).len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Equal-stride padded partition width (multiple of `align`) so `total`
+    /// parts cover `whole` (`5120` on 3 ranks with `align = 16` -> `1712`).
+    pub fn padded_row_stride(&self, whole: usize, align: usize) -> usize {
+        if whole.is_multiple_of(self.total) && (whole / self.total).is_multiple_of(align) {
+            return whole / self.total;
+        }
+        whole.div_ceil(self.total).div_ceil(align) * align
+    }
+
+    /// Row range of part `part` under [`Self::padded_row_stride`] (`0..1712`,
+    /// `1712..3424`, `3424..5120` for `5120` on 3 ranks).
+    pub fn padded_row_range(&self, whole: usize, align: usize, part: usize) -> Range<usize> {
+        let stride = self.padded_row_stride(whole, align);
+        (part * stride).min(whole)..((part + 1) * stride).min(whole)
+    }
+
+    /// Combined row range held by this rank under [`Self::padded_row_stride`].
+    pub fn held_padded_row_range(&self, whole: usize, align: usize) -> Range<usize> {
+        let lo = self.padded_row_range(whole, align, self.first).start;
+        let hi = self
+            .padded_row_range(whole, align, self.first + self.count - 1)
+            .end;
+        lo..hi
     }
 }
 
@@ -83,6 +231,7 @@ pub struct PartKernels {
     pub fp8_pieces: KernelHandle,
     pub fp8_pieces_q: KernelHandle,
     pub round: KernelHandle,
+    pub round_n: KernelHandle,
     pub slots_sum: KernelHandle,
     pub slots_sum_f32: KernelHandle,
     pub slice: KernelHandle,
@@ -105,6 +254,7 @@ impl PartKernels {
             fp8_pieces: tc("dsv41_fp8_gemv_pieces")?,
             fp8_pieces_q: tc("dsv41_fp8_gemv_pieces_q")?,
             round: parts("dsv41_parts_round")?,
+            round_n: parts("dsv41_parts_round_n")?,
             slots_sum: parts("dsv41_slots_sum")?,
             slots_sum_f32: parts("dsv41_slots_sum_f32")?,
             slice: parts("dsv41_slice_columns")?,
@@ -281,6 +431,54 @@ pub fn round(
         .launch(stream)
 }
 
+/// Same as [`round`], summing `num_parts` FP32 partial arrays into the 4
+/// sublayer output stripes `[4, out_rows, n / 4]`.
+#[allow(clippy::too_many_arguments)]
+pub fn round_n(
+    gpu: &dyn GpuBackend,
+    kernels: &PartKernels,
+    parts: DevicePtr,
+    out: DevicePtr,
+    stride: usize,
+    rows: usize,
+    n: usize,
+    first: usize,
+    out_rows: usize,
+    num_parts: usize,
+    stream: u64,
+) -> Result<()> {
+    if num_parts == PARTS {
+        return round(
+            gpu,
+            kernels.round,
+            parts,
+            out,
+            stride,
+            rows,
+            n,
+            first,
+            out_rows,
+            stream,
+        );
+    }
+    ensure!(
+        n.is_multiple_of(16) && stride.is_multiple_of(4) && num_parts > 0,
+        "dsv41_parts_round_n: n {n} stride {stride} num_parts {num_parts}"
+    );
+    KernelLaunch::new(gpu, kernels.round_n)
+        .grid([div_ceil((rows * (n / 4)) as u32, 256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(parts)
+        .arg_ptr(out)
+        .arg_u32(rows as u32)
+        .arg_u32(n as u32)
+        .arg_u32(stride as u32)
+        .arg_u32(first as u32)
+        .arg_u32(out_rows as u32)
+        .arg_u32(num_parts as u32)
+        .launch(stream)
+}
+
 /// `rows` vectors through FP8 projection `w` (`[n, k]`) whose input the
 /// ranks gathered: `x` is in pieces of `piece` values a vector, a piece's
 /// vectors one after another and the next piece `piece_stride` values on.
@@ -393,10 +591,10 @@ pub fn all_reduce_bf16(
     bytes: usize,
     stream: u64,
 ) -> Result<()> {
-    let Some(comm) = comm.filter(|_| held.count < PARTS && bytes > 0) else {
+    let Some(comm) = comm.filter(|_| !held.is_whole() && bytes > 0) else {
         return Ok(());
     };
-    if PARTS / held.count > 2 {
+    if held.ranks() > 2 {
         return comm.all_reduce_async(base.0, bytes, stream);
     }
     const CHUNK: usize = 4 * 1024 * 1024;
@@ -449,7 +647,7 @@ pub fn gather(
     bytes: usize,
     stream: u64,
 ) -> Result<()> {
-    let Some(comm) = comm.filter(|_| held.count < PARTS) else {
+    let Some(comm) = comm.filter(|_| !held.is_whole()) else {
         return Ok(());
     };
     let (mine, stride) = (held.count * bytes, held.count * stride);
@@ -458,7 +656,7 @@ pub fn gather(
         "deepseek_v41: a rank that holds {} parts gathers whole parts",
         held.count
     );
-    let ranks = PARTS / held.count;
+    let ranks = held.ranks();
     let rank = held.first / held.count;
     if ranks == 2 && comm.supports_exchange_async(mine.min(4 * 1024 * 1024)) {
         const CHUNK: usize = 4 * 1024 * 1024;

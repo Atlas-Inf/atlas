@@ -11,7 +11,6 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use super::draft::{Draft, MAX_SINGLE_ROWS};
 use super::draft_head::gate_choice;
 use super::draft_seq::tap;
-use super::parts::PARTS;
 use crate::layer::ForwardContext;
 use crate::layers::dflash_head::SequenceGeneration;
 use crate::model::DraftAssist;
@@ -41,7 +40,7 @@ impl DraftProposer for Draft {
 
     /// Every pass of a model on more than one rank is the ranks' together.
     fn rank_split_ready(&self, _comm: &dyn CommBackend, _grammar: bool) -> bool {
-        self.held.count < PARTS
+        !self.held.is_whole()
     }
 
     fn propose_batch_max(
@@ -67,7 +66,7 @@ impl DraftProposer for Draft {
         grammar: bool,
     ) -> Option<usize> {
         (!grammar
-            && self.held.count < PARTS
+            && !self.held.is_whole()
             && self.can_propose_batch()
             && (2..=super::draft::MAX_BATCH).contains(&n))
         .then_some(n * self.rows)
@@ -115,7 +114,7 @@ impl DraftProposer for Draft {
     ) -> Result<Vec<u32>> {
         let (gpu, comm) = (ctx.gpu, ctx.comm);
         // The other ranks were told of a pass only if one was announced.
-        if self.held.count < PARTS && comm.is_none() {
+        if !self.held.is_whole() && comm.is_none() {
             return Ok(Vec::new());
         }
         // Adaptive 2-tier DSpark width: native 5-row block on prose/cold steps,

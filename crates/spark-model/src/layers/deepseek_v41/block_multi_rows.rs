@@ -15,7 +15,7 @@ use super::gemm::{GEMM_ROWS, Input};
 use super::index;
 use super::l3::L3_WIDE_L1_MAX_M;
 use super::ops::{self, HEAD_DIM, MAX_KEYS, Turn};
-use super::parts::{self, PARTS};
+use super::parts;
 use super::state::{KEPT_ROWS, PendingExpand, SeqState};
 
 impl Block {
@@ -183,9 +183,11 @@ impl Block {
         };
 
         // 4. Batched wq_b projection across all `r_total` rows per held part.
-        let heads = s.heads / PARTS;
+        let base_h = held.held_heads_range(s.heads, s.o_groups).start;
         for part in held.range() {
-            let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+            let h_range = held.heads_range(s.heads, s.o_groups, part);
+            let heads = h_range.len();
+            let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let q = sc.q.offset(of_held);
             match gemm {
                 Some(g) => sc.gemm.project(
@@ -199,7 +201,7 @@ impl Block {
                 None => match self.l1_for(r_total) {
                     Some(l1) => self.project_wq_b_l1(gpu, l1, part, q, r_total, false, stream)?,
                     None => {
-                        let wq = w.attn.wq_b.rows_from(part * heads * HEAD_DIM);
+                        let wq = w.attn.wq_b.rows_from(h_range.start * HEAD_DIM);
                         parts::project_rows(
                             gpu,
                             k.parts.fp8,
@@ -524,7 +526,9 @@ impl Block {
                     rope: s.rope,
                 };
                 for part in held.range() {
-                    let of_held = (part - held.first) * sc.rows * heads * HEAD_DIM * 2;
+                    let h_range = held.heads_range(s.heads, s.o_groups, part);
+                    let heads = h_range.len();
+                    let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
                     let row_off = row0 * heads * HEAD_DIM * 2;
                     ops::sparse_attn(
                         gpu,
@@ -533,7 +537,7 @@ impl Block {
                         window,
                         compressed,
                         sc.idx,
-                        w.attn.sink.offset(part * heads * 4),
+                        w.attn.sink.offset(h_range.start * 4),
                         sc.attended.offset(of_held + row_off),
                         sc.attn_records,
                         k_rows,

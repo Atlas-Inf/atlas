@@ -76,6 +76,7 @@ impl Ord for HeapItem {
 /// Merge `PARTS` rank records (`[PARTS, P, 10]` u32) for parent `p` into
 /// exact global top-`TREE_K` `(token, probability)` pairs using exact full-vocab
 /// log-sum-exp softmax across all ranks.
+#[cfg(test)]
 pub(super) fn merge_parent_records(
     words: &[u32],
     p: usize,
@@ -83,10 +84,22 @@ pub(super) fn merge_parent_records(
     vocab: u32,
     temp: f64,
 ) -> Vec<(u32, f64)> {
-    let mut cands: Vec<(f32, u32)> = Vec::with_capacity(PARTS * TREE_K);
+    merge_parent_records_n(words, PARTS, p, num_parents, vocab, temp)
+}
+
+/// Like [`merge_parent_records`] over `num_parts` rank records (`3` or `4`).
+pub(super) fn merge_parent_records_n(
+    words: &[u32],
+    num_parts: usize,
+    p: usize,
+    num_parents: usize,
+    vocab: u32,
+    temp: f64,
+) -> Vec<(u32, f64)> {
+    let mut cands: Vec<(f32, u32)> = Vec::with_capacity(num_parts * TREE_K);
     let mut g_max = f64::NEG_INFINITY;
     let mut rank_ms = [(f64::NEG_INFINITY, 0.0f64); PARTS];
-    for rank in 0..PARTS {
+    for (rank, slot) in rank_ms.iter_mut().enumerate().take(num_parts) {
         let base = (rank * num_parents + p) * TREE_REC_U32;
         for k in 0..TREE_K {
             let v = f32::from_bits(words[base + 2 * k]);
@@ -98,7 +111,7 @@ pub(super) fn merge_parent_records(
         let rm = f32::from_bits(words[base + 8]) as f64;
         let rs = f32::from_bits(words[base + 9]) as f64;
         if rm.is_finite() && rs > 0.0 {
-            rank_ms[rank] = (rm, rs);
+            *slot = (rm, rs);
             if rm > g_max {
                 g_max = rm;
             }
@@ -112,7 +125,7 @@ pub(super) fn merge_parent_records(
     cands.truncate(TREE_K);
 
     let mut z = 0.0f64;
-    for &(rm, rs) in &rank_ms {
+    for &(rm, rs) in &rank_ms[..num_parts] {
         if rs > 0.0 {
             z += rs * (rm - g_max).exp();
         }
@@ -320,14 +333,12 @@ impl Draft {
         self.run_head_body_graphed(gpu, comm, len, rows, seq, stream)?;
         seq.ran(plan);
 
-        let (m, part_n) = (&self.markov, self.markov.share());
+        let m = &self.markov;
+        let max_cands = m.candidates_for(m.max_share(self.held));
         let m_fp8 = self
             .markov_head_fp8
             .context("dsv41 tree requires markov_head_fp8")?;
-        let logits = |part: usize| {
-            b.logits
-                .offset((part - self.held.first) * rows * part_n * 4)
-        };
+        let logits = |part: usize| self.part_logits(part, rows);
         let vocab = m.vocab as u32;
         let max_tree = rows_lever().clamp(2, TREE_MAX_ROWS);
 
@@ -339,6 +350,7 @@ impl Draft {
         }];
         let mut frontier: Vec<usize> = vec![0];
 
+        let total_parts = self.held.total;
         let max_tree_depth = rows.min(5);
         for d in 0..max_tree_depth {
             if frontier.is_empty() {
@@ -351,13 +363,15 @@ impl Draft {
                 p_bytes[i * 4..i * 4 + 4].copy_from_slice(&lattice[node_idx].token.to_le_bytes());
             }
             gpu.copy_h2d_async(&p_bytes[..p_cnt * 4], b.tree_parents, stream)?;
-            let blocks = m.candidates() as u32;
             for (i, part) in self.held.range().enumerate() {
+                let range = m.part_range(self.held, part);
+                let part_n = range.len();
+                let blocks = m.candidates_for(part_n) as u32;
                 let of_row = logits(part).offset(d * part_n * 4);
                 let mine = b
                     .tree_found
-                    .offset(i * TREE_MAX_PARENTS * m.candidates() * TREE_REC_BYTES);
-                let at = i * part_n * m.rank;
+                    .offset(i * TREE_MAX_PARENTS * max_cands * TREE_REC_BYTES);
+                let at = self.part_vocab_offset(part) * m.rank;
                 KernelLaunch::new(gpu, self.own.markov_tree_fp8)
                     .grid([blocks, p_cnt as u32, 1])
                     .block([MARKOV_THREADS as u32, 1, 1])
@@ -369,7 +383,7 @@ impl Draft {
                     .arg_ptr(mine)
                     .arg_u32(part_n as u32)
                     .arg_u32(m.rank as u32)
-                    .arg_u32((part * part_n) as u32)
+                    .arg_u32(range.start as u32)
                     .arg_u32(vocab)
                     .launch(stream)?;
                 KernelLaunch::new(gpu, self.own.markov_tree_reduce)
@@ -392,7 +406,7 @@ impl Draft {
                 stream,
             )?;
             let raw = b.tree_winners.read(gpu, stream)?;
-            let words: Vec<u32> = raw[..PARTS * g_bytes]
+            let words: Vec<u32> = raw[..total_parts * g_bytes]
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
@@ -401,7 +415,7 @@ impl Draft {
             // CODE streaks) escape straight to 0-sync linear tail; let uncertain CODE & PROSE
             // branch into CUDA-graphed trees up to `max_tree` rows!
             if d == 0 {
-                let top0 = merge_parent_records(&words, 0, 1, vocab, 1.0);
+                let top0 = merge_parent_records_n(&words, total_parts, 0, 1, vocab, 1.0);
                 if let Some(&(d0_tok, p0)) = top0.first()
                     && p0 >= 0.85
                 {
@@ -416,7 +430,7 @@ impl Draft {
             let mut next_cands: Vec<(f64, usize)> = Vec::new();
             for (pi, &parent_idx) in active_parents.iter().enumerate() {
                 let p_prob = lattice[parent_idx].path_prob;
-                let top = merge_parent_records(&words, pi, p_cnt, vocab, 1.0);
+                let top = merge_parent_records_n(&words, total_parts, pi, p_cnt, vocab, 1.0);
                 for (rank_k, (child_tok, step_p)) in top.into_iter().enumerate() {
                     let c_prob = p_prob * step_p;
                     if rank_k == 0 || c_prob >= 0.05 {
@@ -483,9 +497,10 @@ impl Draft {
         stream: u64,
     ) -> Result<Vec<u32>> {
         let (b, m, hidden) = (&self.buffers, &self.markov, self.shape.hidden);
-        let (part_n, m_bytes) = (m.share(), m.bytes());
-        let logits = |p: usize| b.logits.offset((p - self.held.first) * rows * part_n * 4);
-        let winner = |r: usize| b.winners.offset(r * PARTS * 8);
+        let m_bytes = m.max_bytes(self.held);
+        let total_parts = self.held.total;
+        let logits = |p: usize| self.part_logits(p, rows);
+        let winner = |r: usize| b.winners.offset(r * total_parts * 8);
         b.read.write(gpu, 0, &d0_tok.to_le_bytes(), stream)?;
         gpu.copy_h2d_async(&token.to_le_bytes(), b.step_token, stream)?;
         self.tree_tail_graphs
@@ -497,21 +512,23 @@ impl Draft {
                         (
                             winner(row - 1),
                             b.drafts.offset((row - 1) * 4),
-                            PARTS,
+                            total_parts,
                             DevicePtr::NULL,
                         )
                     };
                     for (i, part) in self.held.range().enumerate() {
+                        let range = m.part_range(self.held, part);
+                        let part_n = range.len();
                         let (of_row, mine, at) = (
                             logits(part).offset(row * part_n * 4),
                             b.found.offset(i * m_bytes),
-                            i * part_n * m.rank,
+                            self.part_vocab_offset(part) * m.rank,
                         );
-                        draft_ops::markov_round_fp8_ptr(
+                        draft_ops::markov_round_fp8_ptr_range(
                             gpu,
                             &self.own,
                             m,
-                            part,
+                            range,
                             m_fp8.data.offset(at),
                             m_fp8.scales.offset(at / 32),
                             of_row,
@@ -528,7 +545,7 @@ impl Draft {
                             &self.own,
                             mine,
                             winner(row).offset(part * 8),
-                            m.candidates(),
+                            m.candidates_for(part_n),
                             stream,
                         )?;
                     }
@@ -540,7 +557,7 @@ impl Draft {
                     &self.own,
                     m,
                     winner(rows - 1),
-                    PARTS,
+                    total_parts,
                     last,
                     stream,
                 )?;
@@ -647,11 +664,7 @@ impl Draft {
                     stream,
                 )?;
                 self.norm(gpu, b.x, self.norm, b.normed, rows, stream)?;
-                let part_n = self.markov.share();
-                let logits = |part: usize| {
-                    b.logits
-                        .offset((part - self.held.first) * rows * part_n * 4)
-                };
+                let logits = |part: usize| self.part_logits(part, rows);
                 let sc = &self.stages[0].shared.scratch.l3;
                 l3::act_quant_mx(
                     gpu,

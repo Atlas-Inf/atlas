@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
-use super::parts::PARTS;
+use super::parts::{Held, PARTS};
 use super::shape::Shape;
 use super::weights::Slice;
 
@@ -158,10 +158,19 @@ pub struct L3Scratch {
 
 impl L3Scratch {
     pub fn alloc(gpu: &dyn GpuBackend, s: &Shape) -> Result<Self> {
+        Self::alloc_for(gpu, s, Held::ALL)
+    }
+
+    pub fn alloc_for(gpu: &dyn GpuBackend, s: &Shape, held: Held) -> Result<Self> {
         let group_in = s.heads / s.o_groups * super::ops::HEAD_DIM;
-        let max_k = s.hidden.max((s.o_groups / PARTS) * group_in).max(s.q_rank);
-        let o_low_k = (s.o_groups / PARTS) * s.o_rank;
-        let inter_part = s.inter / PARTS;
+        let max_groups = held
+            .range()
+            .map(|p| held.group_range(s.o_groups, p).len())
+            .max()
+            .unwrap_or(1);
+        let max_k = s.hidden.max(max_groups * group_in).max(s.q_rank);
+        let o_low_k = max_groups * s.o_rank;
+        let inter_part = held.part_even(s.inter);
         let qk_part = (s.q_rank + super::ops::HEAD_DIM) / PARTS;
         let act_rows = super::l3_wide::L3_WIDE_MAX_M;
         let inner_slots =

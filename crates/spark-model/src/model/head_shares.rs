@@ -26,13 +26,27 @@ use super::types::TransformerModel;
 const BF16: usize = 2;
 
 impl TransformerModel {
+    /// Whether `HeadPick` can run for this model/topology (works with uneven
+    /// 3-rank vocab splits as well as even 2/4-rank splits).
+    fn head_pick_ready(&self) -> bool {
+        self.config.model_type == "deepseek_v41"
+            && self.config.ep_world_size >= 2
+            && self.plain_bf16_head()
+            && self.comm.is_some()
+    }
+
     /// The vocabulary a rank projects, when the head goes in shares.
     /// `None`: the caller runs the full head. Every reason to decline is
     /// configuration the ranks share.
     fn head_share(&self) -> Option<usize> {
         let (world, vocab) = (self.config.ep_world_size, self.config.vocab_size);
         let comm = self.comm.as_ref()?;
-        let share_bytes = (vocab / world.max(1)) * BF16;
+        let share = if vocab.is_multiple_of(world.max(1)) {
+            vocab / world.max(1)
+        } else {
+            (vocab / world.max(1)) & !63
+        };
+        let share_bytes = share * BF16;
         let transport_ok = if world == 2 {
             comm.supports_exchange_async(share_bytes)
         } else {
@@ -40,10 +54,10 @@ impl TransformerModel {
         };
         let shares = self.config.model_type == "deepseek_v41"
             && world >= 2
-            && vocab.is_multiple_of(world)
+            && share > 0
             && self.plain_bf16_head()
             && transport_ok;
-        shares.then_some(vocab / world)
+        shares.then_some(share)
     }
 
     /// The head of the first `rows` rows of `normed` in shares, into the
@@ -91,6 +105,19 @@ impl TransformerModel {
                 return Ok(false);
             }
         }
+        let covered = world * share;
+        if covered < vocab {
+            self.head_project(
+                HeadArith::Gemv,
+                normed,
+                covered,
+                vocab - covered,
+                rows,
+                logits.offset(covered * BF16),
+                vocab,
+                stream,
+            )?;
+        }
         Ok(true)
     }
 
@@ -103,7 +130,7 @@ impl TransformerModel {
         rows: usize,
         stream: u64,
     ) -> Result<Option<DevicePtr>> {
-        if self.head_share().is_none() {
+        if !self.head_pick_ready() {
             return Ok(None);
         }
         self.head_pick_rows(normed, rows, stream)
@@ -113,11 +140,11 @@ impl TransformerModel {
     /// row marked with its pick. `Ok(false)`, nothing launched: the caller
     /// runs the full head.
     pub(in crate::model) fn head_in_shares(&self, normed: DevicePtr, stream: u64) -> Result<bool> {
+        if self.head_pick_ready() && self.head_pick_rows(normed, 1, stream)?.is_some() {
+            return Ok(true);
+        }
         if self.head_share().is_none() {
             return Ok(false);
-        }
-        if self.head_pick_rows(normed, 1, stream)?.is_some() {
-            return Ok(true);
         }
         if !self.head_rows_in_shares(normed, 1, stream)? {
             // The transport would not take it after all: the row whole, here.

@@ -8,7 +8,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::draft_ops::{DraftKernels, MARKOV_THREADS, Markov};
-use super::parts::PARTS;
+use super::parts::{Held, PARTS};
 
 /// Populate the batched draft key index table `[B * rows, window + rows]` on GPU.
 #[allow(clippy::too_many_arguments)]
@@ -42,6 +42,7 @@ pub fn markov_round_fp8_batch(
     gpu: &dyn GpuBackend,
     kernels: &DraftKernels,
     markov: &Markov,
+    held: Held,
     part: usize,
     head_q: DevicePtr,
     head_sf: DevicePtr,
@@ -55,9 +56,10 @@ pub fn markov_round_fp8_batch(
     row: usize,
     stream: u64,
 ) -> Result<()> {
-    let (share, rank) = (markov.share(), markov.rank);
+    let range = markov.part_range(held, part);
+    let (first, share, rank) = (range.start, range.len(), markov.rank);
     KernelLaunch::new(gpu, kernels.markov_fp8_batch)
-        .grid([markov.candidates() as u32, batch as u32, 1])
+        .grid([markov.candidates_for(share) as u32, batch as u32, 1])
         .block([MARKOV_THREADS as u32, 1, 1])
         .arg_ptr(logits)
         .arg_ptr(head_q)
@@ -69,8 +71,8 @@ pub fn markov_round_fp8_batch(
         .arg_ptr(tokens_ptr)
         .arg_u32(share as u32)
         .arg_u32(rank as u32)
-        .arg_u32((part * share) as u32)
-        .arg_u32(PARTS as u32)
+        .arg_u32(first as u32)
+        .arg_u32(held.total as u32)
         .arg_u32(batch as u32)
         .arg_u32(rows as u32)
         .arg_u32(row as u32)
@@ -98,11 +100,13 @@ pub fn markov_reduce_batch(
 }
 
 /// Close the batched Markov chain: write `drafts[b * rows + out_row]` for each `b`.
+#[allow(clippy::too_many_arguments)]
 pub fn markov_close_batch(
     gpu: &dyn GpuBackend,
     kernels: &DraftKernels,
     before: DevicePtr,
     drafts: DevicePtr,
+    parts_count: usize,
     batch: usize,
     rows: usize,
     out_row: usize,
@@ -113,7 +117,7 @@ pub fn markov_close_batch(
         .block([MARKOV_THREADS as u32, 1, 1])
         .arg_ptr(before)
         .arg_ptr(drafts)
-        .arg_u32(PARTS as u32)
+        .arg_u32(parts_count as u32)
         .arg_u32(batch as u32)
         .arg_u32(rows as u32)
         .arg_u32(out_row as u32)

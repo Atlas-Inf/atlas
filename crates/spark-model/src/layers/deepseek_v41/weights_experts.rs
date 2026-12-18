@@ -9,14 +9,14 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::WeightStore;
 
 use super::l3::{self, L3Kernels};
-use super::parts::{self, PARTS, PartKernels};
+use super::parts::{self, PartKernels};
 use super::shape::Shape;
 use super::weights::ExpertSlab;
 
-/// Part `part` of one routed-expert tensor `name` (`[rows, row_bytes]`
-/// bytes) into `dst`: a quarter of its rows or of its columns. The tensor is
-/// read from disk where the loader left it there, and from the device
-/// otherwise.
+/// Part `part` of `total` of one routed-expert tensor `name` (`[rows,
+/// row_bytes]` bytes) into `dst`: `1 / total` of its rows or of its columns.
+/// The tensor is read from disk where the loader left it there, and from the
+/// device otherwise.
 #[allow(clippy::too_many_arguments)]
 fn expert_part(
     store: &WeightStore,
@@ -27,11 +27,12 @@ fn expert_part(
     row_bytes: usize,
     axis: SliceAxis,
     part: usize,
+    total: usize,
     dst: DevicePtr,
     stream: u64,
 ) -> Result<()> {
     if !store.contains(name) {
-        return with_deferred_slice(store, name, rows, row_bytes, axis, part, PARTS, |bytes| {
+        return with_deferred_slice(store, name, rows, row_bytes, axis, part, total, |bytes| {
             gpu.copy_h2d(bytes, dst)
         });
     }
@@ -44,12 +45,12 @@ fn expert_part(
     );
     match axis {
         SliceAxis::Rows => {
-            let bytes = rows / PARTS * row_bytes;
+            let bytes = rows / total * row_bytes;
             gpu.synchronize(stream)?;
             gpu.copy_d2d(whole.ptr.offset(part * bytes), dst, bytes)
         }
         SliceAxis::Cols => {
-            let width = row_bytes / PARTS;
+            let width = row_bytes / total;
             parts::slice_columns(
                 gpu,
                 kernels.slice,
@@ -65,7 +66,7 @@ fn expert_part(
     }
 }
 
-/// Part `part` of every routed expert of the block named `layer`.
+/// Part `part` of `total` of every routed expert of the block named `layer`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expert_slab(
     store: &WeightStore,
@@ -75,14 +76,15 @@ pub(super) fn expert_slab(
     shape: &Shape,
     layer: &str,
     part: usize,
+    total: usize,
     stream: u64,
 ) -> Result<ExpertSlab> {
     let (inter, hidden) = (shape.inter, shape.hidden);
     ensure!(
-        inter.is_multiple_of(PARTS * 32) && hidden.is_multiple_of(32),
-        "deepseek_v41: experts [{inter}, {hidden}] do not split in {PARTS} parts"
+        inter.is_multiple_of(total * 32) && hidden.is_multiple_of(32),
+        "deepseek_v41: experts [{inter}, {hidden}] do not split in {total} parts"
     );
-    let inter_part = inter / PARTS;
+    let inter_part = inter / total;
     let use_l3 = l3::enabled() && inter_part.is_multiple_of(64) && hidden.is_multiple_of(64);
     let data_bytes = inter_part * hidden / 2;
     let scale_bytes = inter_part * hidden / 32;
@@ -121,6 +123,7 @@ pub(super) fn expert_slab(
                     row_bytes,
                     axis,
                     part,
+                    total,
                     dst,
                     stream,
                 )

@@ -285,8 +285,10 @@ pub fn sparse_attn_plain(
 /// Bytes of the scratch [`sparse_attn`] keeps between its launches (covers both
 /// legacy 3-launch records and Split-K decode partials for up to 16 queries × 8 splits).
 pub fn attn_records(queries: usize, heads: usize) -> usize {
-    let splitk_min =
-        (queries.min(16) * (heads / ATTN_GROUP).max(1) * 10) * ATTN_GROUP * (HEAD_DIM + 2) * 4;
+    let splitk_min = (queries.min(16) * heads.div_ceil(ATTN_GROUP).max(1) * 10)
+        * ATTN_GROUP
+        * (HEAD_DIM + 2)
+        * 4;
     (queries * heads * ATTN_RECORD * 4).max(splitk_min)
 }
 
@@ -363,11 +365,11 @@ pub fn sparse_attn_mx(
         rope: 0,
     });
     ensure!(
-        keys <= MAX_KEYS && heads.is_multiple_of(ATTN_GROUP) && turn.rope.is_multiple_of(32),
+        keys <= MAX_KEYS && heads > 0 && heads.is_multiple_of(8) && turn.rope.is_multiple_of(32),
         "dsv41_attn: {keys} keys, {heads} heads, rope {}",
         turn.rope
     );
-    let groups = (queries * heads / ATTN_GROUP) as u32;
+    let groups = (queries * heads.div_ceil(ATTN_GROUP)) as u32;
     let block = [(ATTN_GROUP * ATTN_GROUP) as u32, 1, 1];
     let steps = keys.div_ceil(64) as u32;
     fn turned<'a>(launch: KernelLaunch<'a>, turn: &Turn) -> KernelLaunch<'a> {

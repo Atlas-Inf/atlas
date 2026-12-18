@@ -186,10 +186,10 @@ pub fn moe_shared_up_mx(
     sc: &L3Scratch,
     shared_l1: [Slice; 3],
     m: usize,
+    inter_part: usize,
     s: &Shape,
     stream: u64,
 ) -> Result<()> {
-    let inter_part = s.inter / PARTS;
     let blks = inter_part / 32;
     ensure!(
         (1..=L3_DECODE_MAX_M).contains(&m)
@@ -253,8 +253,8 @@ pub fn moe_decode_mx_ready_split(
     skip_shared: bool,
     stream: u64,
 ) -> Result<()> {
-    let inter_part = s.inter / PARTS;
     let (slab_data, slab_scales) = slab.layout();
+    let inter_part = (slab_data * 2) / s.hidden;
     ensure!(
         (1..=L3_DECODE_MAX_M).contains(&m)
             && slab.l3

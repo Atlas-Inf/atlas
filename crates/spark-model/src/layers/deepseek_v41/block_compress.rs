@@ -14,7 +14,6 @@ use super::index::INDEX_DIM;
 use super::moe;
 use super::ops::{self, Fp4Scale, HEAD_DIM};
 use super::owned::{self, Owned};
-use super::parts::PARTS;
 use super::profile;
 use super::shape::MAX_RATIO;
 use super::side;
@@ -72,7 +71,7 @@ impl Block {
                     .compressed
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("CED split layer has no compressed keys"))?;
-                held.reserve(gpu, position + o.each * PARTS, stream)?;
+                held.reserve(gpu, position + o.each * self.shared.held.total, stream)?;
                 if o.count > 0 {
                     self.compress_from(gpu, state, o.first, position + o.first, o.count, stream)?;
                 }

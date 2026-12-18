@@ -48,8 +48,8 @@ pub fn moe_wide_mx(
     s: &Shape,
     stream: u64,
 ) -> Result<()> {
-    let inter_part = s.inter / PARTS;
     let (slab_data, slab_scales) = slab.layout();
+    let inter_part = (slab_data * 2) / s.hidden;
     let pairs = m * s.top_k;
     ensure!(
         (L3_DECODE_MAX_M + 1..=L3_WIDE_MAX_M).contains(&m)
@@ -148,8 +148,8 @@ pub fn moe_wide_fused_mx(
     s: &Shape,
     stream: u64,
 ) -> Result<()> {
-    let inter_part = s.inter / PARTS;
     let (slab_data, slab_scales) = slab.layout();
+    let inter_part = (slab_data * 2) / s.hidden;
     let pairs = m * s.top_k;
     ensure!(
         (L3_DECODE_MAX_M + 1..=L3_WIDE_L1_MAX_M).contains(&m)

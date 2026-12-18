@@ -84,18 +84,22 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
     const float* __restrict__ freqs,
     unsigned int rope) {
     atlas_pdl_enter_serial();
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const unsigned int t = threadIdx.x;
     __shared__ uint4 qs[DSV41_GROUP * DSV41_DIM / 8];
 
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    const unsigned int valid_vecs = valid * (DSV41_DIM / 8u);
     const uint4* qv = (const uint4*)(q + ((size_t)query * h + first) * DSV41_DIM);
-    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256) qs[i] = qv[i];
+    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256)
+        qs[i] = i < valid_vecs ? qv[i] : zero;
     __syncthreads();
     // A thread per rotary pair of a head, as many of them as it takes.
     __nv_bfloat16* qb = (__nv_bfloat16*)qs;
     const unsigned int pairs = rope / 2, turned = DSV41_DIM - rope;
-    for (unsigned int i = t; i < DSV41_GROUP * pairs; i += 256) {
+    for (unsigned int i = t; i < valid * pairs; i += 256) {
         __nv_bfloat16* pair = qb + (size_t)(i / pairs) * DSV41_DIM + turned + 2 * (i % pairs);
         float re, im;
         dsv41_rotate_pair(__bfloat162float(pair[0]), __bfloat162float(pair[1]),
@@ -110,7 +114,6 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
     const int* ids = idx + (size_t)query * k;
     const unsigned int key_groups = dsv41_tc_steps(k) * (DSV41_KEYS_PER_STEP / 16);
     float* record = records + ((size_t)query * h + first) * DSV41_RECORD;
-    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     for (unsigned int group = warp + 8u * blockIdx.x; group < key_groups; group += 8u * gridDim.x) {
         const unsigned int j[2] = {group * 16u + g, group * 16u + g + 8u};
         const __nv_bfloat16* key[2] = {dsv41_tc_key(keys_a, keys_b, ids, j[0], k, split),
@@ -156,8 +159,10 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
                 #pragma unroll
                 for (int p = 0; p < 2; ++p) {
                     const unsigned int head = set * 8 + 2u * c + p;
-                    record[(size_t)head * DSV41_RECORD + j[which]] =
-                        key[which] ? acc[set][which * 2 + p] * scale : -INFINITY;
+                    if (head < valid) {
+                        record[(size_t)head * DSV41_RECORD + j[which]] =
+                            key[which] ? acc[set][which * 2 + p] * scale : -INFINITY;
+                    }
                 }
             }
         }
@@ -206,12 +211,13 @@ extern "C" __global__ void __launch_bounds__(DSV41_FEW_THREADS) dsv41_attn_outpu
     // [slots, 32] key values, then [16, slots] weights.
     unsigned short* skeys = (unsigned short*)dsv41_few_shared;
     unsigned short* sweights = skeys + DSV41_MAX_KEYS * DSV41_FEW_VALUES;
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int base = blockIdx.x * DSV41_FEW_VALUES;
     const unsigned int t = threadIdx.x;
     const unsigned int steps = dsv41_tc_steps(k), slots = steps * DSV41_KEYS_PER_STEP;
     for (unsigned int unit = blockIdx.y; unit < units; unit += gridDim.y) {
     const unsigned int query = unit / groups, first = (unit % groups) * DSV41_GROUP;
+    const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const int* ids = idx + (size_t)query * k;
     const float* heads = records + ((size_t)query * h + first) * DSV41_RECORD;
     const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
@@ -227,8 +233,9 @@ extern "C" __global__ void __launch_bounds__(DSV41_FEW_THREADS) dsv41_attn_outpu
     // A thread a (head, key): the weight as the multiply reads it.
     for (unsigned int i = t; i < DSV41_GROUP * slots; i += DSV41_FEW_THREADS) {
         const unsigned int head = i / slots, j = i % slots;
-        sweights[(size_t)head * DSV41_MAX_KEYS + j] =
-            __bfloat16_as_ushort(__float2bfloat16(heads[(size_t)head * DSV41_RECORD + j]));
+        sweights[(size_t)head * DSV41_MAX_KEYS + j] = head < valid
+            ? __bfloat16_as_ushort(__float2bfloat16(heads[(size_t)head * DSV41_RECORD + j]))
+            : 0u;
     }
     __syncthreads();
 
@@ -236,7 +243,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FEW_THREADS) dsv41_attn_outpu
     const unsigned int warp = t / 32, lane = t % 32;
     const unsigned int g = lane >> 2, c = lane & 3u;
     const float* record[2] = {heads + (size_t)g * DSV41_RECORD,
-                              heads + (size_t)(g + 8u) * DSV41_RECORD};
+                              heads + (size_t)(g + 8u < valid ? g + 8u : g) * DSV41_RECORD};
     const unsigned short* weight[2] = {sweights + (size_t)g * DSV41_MAX_KEYS,
                                        sweights + (size_t)(g + 8u) * DSV41_MAX_KEYS};
     const unsigned int at = warp * 8u + g;
@@ -272,6 +279,7 @@ extern "C" __global__ void __launch_bounds__(DSV41_FEW_THREADS) dsv41_attn_outpu
     const unsigned int d = base + warp * 8u + 2u * c;
     #pragma unroll
     for (int which = 0; which < 2; ++which) {
+        if (g + 8u * which >= valid) continue;
         const float denominator = record[which][DSV41_RECORD_DENOMINATOR];
         __nv_bfloat16* o = out + ((size_t)query * h + first + g + 8u * which) * DSV41_DIM;
         float v0 = dsv41_bf16(acc[which * 2] / denominator);
@@ -369,8 +377,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     unsigned long long sf_stride,
     unsigned int group_heads,
     unsigned int inner_pad) {
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const unsigned int g = lane >> 2, c = lane & 3u;
     __shared__ uint4 qs[DSV41_GROUP * DSV41_DIM / 8];
@@ -385,8 +394,11 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     unsigned short (*staged)[16][16] = (unsigned short (*)[16][16])logit;
 
     // The block's heads of q, turned to the query's position.
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    const unsigned int valid_vecs = valid * (DSV41_DIM / 8u);
     const uint4* qv = (const uint4*)(q + ((size_t)query * h + first) * DSV41_DIM);
-    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256) qs[i] = qv[i];
+    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256)
+        qs[i] = i < valid_vecs ? qv[i] : zero;
     if (t < DSV41_GROUP) {
         top[t] = -INFINITY;
         total[t] = 0.0f;
@@ -394,7 +406,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     __syncthreads();
     __nv_bfloat16* qb = (__nv_bfloat16*)qs;
     const unsigned int pairs = rope / 2, turned = DSV41_DIM - rope;
-    for (unsigned int i = t; i < DSV41_GROUP * pairs; i += 256) {
+    for (unsigned int i = t; i < valid * pairs; i += 256) {
         __nv_bfloat16* pair = qb + (size_t)(i / pairs) * DSV41_DIM + turned + 2 * (i % pairs);
         float re, im;
         dsv41_rotate_pair(__bfloat162float(pair[0]), __bfloat162float(pair[1]),
@@ -408,7 +420,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     const unsigned int steps = dsv41_tc_steps(k);
     const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
     const __nv_bfloat16* any = first_key ? first_key : keys_a;
-    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     auto step_key = [&](unsigned int at_key, unsigned int off) -> const __nv_bfloat16* {
         const int id = s_ids[off];
         return id < 0 ? nullptr : (at_key + off < split ? keys_a : keys_b) + (size_t)id * DSV41_DIM;
@@ -557,7 +568,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     }
     // A head's denominator: its weights, and the sink's under the last
     // running maximum.
-    if (t < DSV41_GROUP) total[t] = total[t] + expf(sink[first + t] - top[t]);
+    if (t < valid) total[t] = total[t] + expf(sink[first + t] - top[t]);
     __syncthreads();
     // With `codes`, the output goes out as the projection after it reads
     // it: the E4M3 codes of the BF16 values below under one scale per 32,
@@ -568,6 +579,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     if (codes != nullptr) {
         #pragma unroll
         for (int which = 0; which < 2; ++which) {
+            if ((unsigned int)which * 8u >= valid) continue;
             const unsigned int head = first + g + 8u * which;
             const unsigned int group = head / group_heads, in_group = head % group_heads;
             const float denominator = total[g + 8u * which];
@@ -622,6 +634,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     // tile, which are a rotary pair where the output is turned.
     #pragma unroll
     for (int which = 0; which < 2; ++which) {
+        if (g + 8u * which >= valid) continue;
         const float denominator = total[g + 8u * which];
         __nv_bfloat16* o = out + ((size_t)query * h + first + g + 8u * which) * DSV41_DIM;
         #pragma unroll
@@ -658,8 +671,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
     const float* __restrict__ freqs,
     unsigned int rope) {
     atlas_pdl_enter_serial();
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const unsigned int g = lane >> 2, c = lane & 3u;
     const __nv_bfloat16* keys_a = reinterpret_cast<const __nv_bfloat16*>(keys_a_ptrs[query]);
@@ -675,8 +689,11 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
     __shared__ int s_ids[DSV41_KEYS_PER_STEP];
     unsigned short (*staged)[16][16] = (unsigned short (*)[16][16])logit;
 
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    const unsigned int valid_vecs = valid * (DSV41_DIM / 8u);
     const uint4* qv = (const uint4*)(q + ((size_t)query * h + first) * DSV41_DIM);
-    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256) qs[i] = qv[i];
+    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256)
+        qs[i] = i < valid_vecs ? qv[i] : zero;
     if (t < DSV41_GROUP) {
         top[t] = -INFINITY;
         total[t] = 0.0f;
@@ -684,7 +701,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
     __syncthreads();
     __nv_bfloat16* qb = (__nv_bfloat16*)qs;
     const unsigned int pairs = rope / 2, turned = DSV41_DIM - rope;
-    for (unsigned int i = t; i < DSV41_GROUP * pairs; i += 256) {
+    for (unsigned int i = t; i < valid * pairs; i += 256) {
         __nv_bfloat16* pair = qb + (size_t)(i / pairs) * DSV41_DIM + turned + 2 * (i % pairs);
         float re, im;
         dsv41_rotate_pair(__bfloat162float(pair[0]), __bfloat162float(pair[1]),
@@ -698,7 +715,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
     const unsigned int steps = dsv41_tc_steps(k);
     const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
     const __nv_bfloat16* any = first_key ? first_key : keys_a;
-    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     float acc[8][4];
     #pragma unroll
     for (int tile = 0; tile < 8; ++tile) acc[tile][0] = acc[tile][1] = acc[tile][2] = acc[tile][3] = 0.0f;
@@ -838,10 +854,11 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
         }
         __syncthreads();
     }
-    if (t < DSV41_GROUP) total[t] = total[t] + expf(sink[first + t] - top[t]);
+    if (t < valid) total[t] = total[t] + expf(sink[first + t] - top[t]);
     __syncthreads();
     #pragma unroll
     for (int which = 0; which < 2; ++which) {
+        if (g + 8u * which >= valid) continue;
         const float denominator = total[g + 8u * which];
         __nv_bfloat16* o = out + ((size_t)query * h + first + g + 8u * which) * DSV41_DIM;
         #pragma unroll
@@ -878,8 +895,9 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
     unsigned int q_pos,
     const float* __restrict__ freqs,
     unsigned int rope) {
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const unsigned int g = lane >> 2, c = lane & 3u;
     __shared__ uint4 qs[DSV41_GROUP * DSV41_DIM / 8];
@@ -891,8 +909,11 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
     __shared__ int s_ids[DSV41_KEYS_PER_STEP];
     unsigned short (*staged)[16][16] = (unsigned short (*)[16][16])logit;
 
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    const unsigned int valid_vecs = valid * (DSV41_DIM / 8u);
     const uint4* qv = (const uint4*)(q + ((size_t)query * h + first) * DSV41_DIM);
-    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256) qs[i] = qv[i];
+    for (unsigned int i = t; i < DSV41_GROUP * DSV41_DIM / 8; i += 256)
+        qs[i] = i < valid_vecs ? qv[i] : zero;
     if (t < DSV41_GROUP) {
         top[t] = -INFINITY;
         total[t] = 0.0f;
@@ -900,7 +921,7 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
     __syncthreads();
     __nv_bfloat16* qb = (__nv_bfloat16*)qs;
     const unsigned int pairs = rope / 2, turned = DSV41_DIM - rope;
-    for (unsigned int i = t; i < DSV41_GROUP * pairs; i += 256) {
+    for (unsigned int i = t; i < valid * pairs; i += 256) {
         __nv_bfloat16* pair = qb + (size_t)(i / pairs) * DSV41_DIM + turned + 2 * (i % pairs);
         float re, im;
         dsv41_rotate_pair(__bfloat162float(pair[0]), __bfloat162float(pair[1]),
@@ -913,7 +934,6 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
     const unsigned int steps = dsv41_tc_steps(k);
     const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
     const __nv_bfloat16* any = first_key ? first_key : keys_a;
-    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     float acc[8][4];
     #pragma unroll
     for (int tile = 0; tile < 8; ++tile)
@@ -1090,7 +1110,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_tc(
     const float* __restrict__ freqs,
     unsigned int rope) {
     atlas_pdl_enter_serial();
-    const unsigned int query = blockIdx.y / (h / DSV41_GROUP);
+    const unsigned int query = blockIdx.y / ((h + DSV41_GROUP - 1u) / DSV41_GROUP);
     dsv41_attn_splitk_tc_core(
         q, keys_a, keys_b, idx + (size_t)query * k, records, h, k, split, scale,
         positions[query], freqs, rope);
@@ -1114,7 +1134,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_multi_tc(
     const float* __restrict__ freqs,
     unsigned int rope) {
     atlas_pdl_enter_serial();
-    const unsigned int query = blockIdx.y / (h / DSV41_GROUP);
+    const unsigned int query = blockIdx.y / ((h + DSV41_GROUP - 1u) / DSV41_GROUP);
     dsv41_attn_splitk_tc_core(
         q, keys_a_ptrs[query], keys_b_ptrs[query], idx + (size_t)query * idx_stride,
         records, h, row_keys[query], split, scale, positions[query], freqs, rope);
@@ -1135,8 +1155,9 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_splitk_combine(
     const float* __restrict__ freqs,
     unsigned int rope) {
     atlas_pdl_enter_serial();
-    const unsigned int groups = h / DSV41_GROUP;
+    const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned int d = blockIdx.x * 32u + lane;
     const unsigned int turned = DSV41_DIM - rope;
@@ -1147,6 +1168,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_splitk_combine(
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const unsigned int hl = warp + 8u * half;
+        if (hl >= valid) continue;
         const float sk = sink[first + hl];
         float m_max = sk;
         for (unsigned int s = 0u; s < splits; ++s) {

@@ -10,8 +10,7 @@ use super::super::draft_ops;
 use super::super::draft_seq::{DraftSeq, Plan, slot_runs};
 use super::super::l3;
 use super::super::ops;
-use super::super::parts::{self, PARTS};
-use super::super::weights::row_part;
+use super::super::parts;
 use super::Draft;
 
 impl Draft {
@@ -34,7 +33,7 @@ impl Draft {
         }
         let (hidden, wide) = (self.shape.hidden, self.targets * self.shape.hidden);
         let quant = k.cache.fp8_quant_dequant;
-        let part_n = hidden / PARTS;
+        let stride_n = self.held.padded_row_stride(hidden, 16);
         let use_l1 = (1..=l3::L3_DECODE_MAX_M).contains(&rows)
             && self.held.range().all(|p| self.main_proj_l1[p].is_some());
         if use_l1 {
@@ -54,7 +53,8 @@ impl Draft {
             }
             for part in self.held.range() {
                 let w_l1 = self.main_proj_l1[part].expect("held L1 main_proj");
-                let out = b.projected.offset(part * rows * part_n * 2);
+                let r = self.held.padded_row_range(hidden, 16, part);
+                let out = b.projected.offset(part * rows * stride_n * 2);
                 l3::fp8_gemv_mx(
                     gpu,
                     &k.l3,
@@ -63,9 +63,9 @@ impl Draft {
                     w_l1,
                     out,
                     rows,
-                    part_n,
+                    r.len(),
                     wide,
-                    part_n,
+                    stride_n,
                     l3::GemvOutMode::Bf16RowMajor,
                     stream,
                 )?;
@@ -79,8 +79,9 @@ impl Draft {
                 done += count;
             }
             for part in self.held.range() {
-                let w = row_part(&self.main_proj, part);
-                let out = b.projected.offset(part * rows * part_n * 2);
+                let r = self.held.padded_row_range(hidden, 16, part);
+                let w = self.main_proj.rows_from(r.start);
+                let out = b.projected.offset(part * rows * stride_n * 2);
                 parts::project_rows(
                     gpu,
                     k.parts.fp8,
@@ -89,15 +90,15 @@ impl Draft {
                     w.scales,
                     out,
                     2,
-                    part_n,
+                    stride_n,
                     rows,
-                    part_n,
+                    r.len(),
                     wide,
                     stream,
                 )?;
             }
         }
-        let bytes = rows * part_n * 2;
+        let bytes = rows * stride_n * 2;
         parts::gather(
             gpu,
             comm,
@@ -108,7 +109,21 @@ impl Draft {
             bytes,
             stream,
         )?;
-        draft_ops::rows_of_parts(gpu, &self.own, b.projected, b.main, rows, part_n, stream)?;
+        if self.held.is_three() {
+            draft_ops::rows_of_parts_clip(
+                gpu,
+                &self.own,
+                b.projected,
+                b.main,
+                rows,
+                stride_n,
+                self.held.total,
+                hidden,
+                stream,
+            )?;
+        } else {
+            draft_ops::rows_of_parts(gpu, &self.own, b.projected, b.main, rows, stride_n, stream)?;
+        }
         self.norm(gpu, b.main, self.main_norm, b.main_normed, rows, stream)?;
         let use_keys_mx = (1..=l3::L3_DECODE_MAX_M).contains(&rows)
             && self.stages.iter().all(|st| st.l1_for(rows).is_some());
