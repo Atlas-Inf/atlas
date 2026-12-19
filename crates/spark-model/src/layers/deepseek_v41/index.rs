@@ -79,7 +79,8 @@ pub fn score(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
     q: DevicePtr,
-    keys: DevicePtr,
+    keys_data: DevicePtr,
+    keys_scales: DevicePtr,
     weights: DevicePtr,
     partial: DevicePtr,
     heads: usize,
@@ -101,7 +102,8 @@ pub fn score(
         gpu,
         kernel,
         q,
-        keys,
+        keys_data,
+        keys_scales,
         weights,
         partial,
         heads,
@@ -129,7 +131,8 @@ pub fn score_rows(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
     q: DevicePtr,
-    keys: DevicePtr,
+    keys_data: DevicePtr,
+    keys_scales: DevicePtr,
     weights: DevicePtr,
     partial: DevicePtr,
     heads: usize,
@@ -148,7 +151,8 @@ pub fn score_rows(
         .grid([div_ceil(rows.stride as u32, THREADS), rows.count as u32, 1])
         .block([THREADS, 1, 1])
         .arg_ptr(q)
-        .arg_ptr(keys)
+        .arg_ptr(keys_data)
+        .arg_ptr(keys_scales)
         .arg_ptr(weights)
         .arg_ptr(partial)
         .arg_u32(heads as u32)
@@ -167,7 +171,8 @@ pub fn score_rows_tc(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
     q: DevicePtr,
-    keys: DevicePtr,
+    keys_data: DevicePtr,
+    keys_scales: DevicePtr,
     weights: DevicePtr,
     partial: DevicePtr,
     heads: usize,
@@ -190,7 +195,8 @@ pub fn score_rows_tc(
         ])
         .block([THREADS, 1, 1])
         .arg_ptr(q)
-        .arg_ptr(keys)
+        .arg_ptr(keys_data)
+        .arg_ptr(keys_scales)
         .arg_ptr(weights)
         .arg_ptr(partial)
         .arg_u32(heads as u32)
@@ -369,7 +375,8 @@ pub fn score_rows_tc_dev(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
     q: DevicePtr,
-    keys: DevicePtr,
+    keys_data: DevicePtr,
+    keys_scales: DevicePtr,
     weights: DevicePtr,
     partial: DevicePtr,
     heads: usize,
@@ -391,7 +398,8 @@ pub fn score_rows_tc_dev(
         .grid([div_ceil(stride as u32, 128), div_ceil(count as u32, 4), 1])
         .block([THREADS, 1, 1])
         .arg_ptr(q)
-        .arg_ptr(keys)
+        .arg_ptr(keys_data)
+        .arg_ptr(keys_scales)
         .arg_ptr(weights)
         .arg_ptr(partial)
         .arg_u32(heads as u32)

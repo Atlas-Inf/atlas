@@ -16,6 +16,8 @@
 // queries a layer, each scoring every compressed position before it.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp4.h>
 
 #include "dsv41_common.cuh"
 
@@ -60,9 +62,39 @@ static __device__ __forceinline__ void dsv41_score_mma(
 // consecutive values of its keys and of its column, and feeds them to the
 // same k-slots of both operands (`dsv41_tc.cu`). Grid (ceil(stride / 128),
 // ceil(rows / 4)), block 256.
+// Decode 16 consecutive values (`at` multiple of 16) from a SoA MXFP4 index key
+// (`keys_data [groups, 64]` + `keys_scales [groups, 4]`) into 2 uint4s (16 BF16).
+static __device__ __forceinline__ void dsv41_ik_mxfp4_load16(
+    const unsigned char* keys_data, const unsigned char* keys_scales,
+    unsigned int key, unsigned int at, uint4& out0, uint4& out1) {
+    const unsigned char sc_b = __ldg(keys_scales + (size_t)key * 4ull + (at >> 5));
+    const float sc = (sc_b == 255u) ? 0.0f
+        : (sc_b == 0u ? __uint_as_float(0x00400000u)
+                      : __uint_as_float((unsigned int)sc_b << 23));
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+        keys_data + (size_t)key * 64ull + (at >> 1)));
+    const unsigned int words[2] = {raw.x, raw.y};
+    uint4 out[2];
+    #pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const unsigned int pk = words[w];
+        __nv_bfloat162 b2[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 h2 = __nv_cvt_fp4x2_to_halfraw2((pk >> (i * 8)) & 0xFFu, __NV_E2M1);
+            const float2 v = __half22float2(h2);
+            b2[i] = __floats2bfloat162_rn(v.x * sc, v.y * sc);
+        }
+        out[w] = *reinterpret_cast<const uint4*>(b2);
+    }
+    out0 = out[0];
+    out1 = out[1];
+}
+
 static __device__ __forceinline__ void dsv41_index_score_tc_impl(
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
+    const unsigned char* __restrict__ keys_data,
+    const unsigned char* __restrict__ keys_scales,
     const __nv_bfloat16* __restrict__ weights,
     float* __restrict__ partial,
     unsigned int heads,
@@ -104,10 +136,9 @@ static __device__ __forceinline__ void dsv41_index_score_tc_impl(
             lo[which] = zero;
             hi[which] = zero;
             if (key < max_visible && key < stride) {
-                const uint4* kp = (const uint4*)(keys + (size_t)key * DSV41_SCORE_WIDTH +
-                                                 half * 64 + 16u * c);
-                lo[which] = kp[0];
-                hi[which] = kp[1];
+                dsv41_ik_mxfp4_load16(
+                    keys_data, keys_scales, key, (unsigned int)half * 64u + 16u * c,
+                    lo[which], hi[which]);
             }
         }
         const unsigned int w0[8] = {lo[0].x, lo[0].y, lo[0].z, lo[0].w,
@@ -159,7 +190,8 @@ static __device__ __forceinline__ void dsv41_index_score_tc_impl(
 
 extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc(
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
+    const unsigned char* __restrict__ keys_data,
+    const unsigned char* __restrict__ keys_scales,
     const __nv_bfloat16* __restrict__ weights,
     float* __restrict__ partial,
     unsigned int heads,
@@ -172,14 +204,16 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc(
     const unsigned int max_visible = (position + rows) / ratio;
     if (blockIdx.x * DSV41_SCORE_KEYS >= max_visible) return;
     dsv41_index_score_tc_impl(
-        q, keys, weights, partial, heads, stride, weight_scale, position, max_visible, ratio, rows);
+        q, keys_data, keys_scales, weights, partial, heads, stride, weight_scale,
+        position, max_visible, ratio, rows);
 }
 
 // Graph-capturable form of `dsv41_index_score_tc`: reads `position = meta[0]`,
 // early-exiting CTAs past `max_visible` so `stride` can be a power-of-2 bucket.
 extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_dev(
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
+    const unsigned char* __restrict__ keys_data,
+    const unsigned char* __restrict__ keys_scales,
     const __nv_bfloat16* __restrict__ weights,
     float* __restrict__ partial,
     unsigned int heads,
@@ -193,7 +227,8 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_dev(
     const unsigned int max_visible = (position + rows) / ratio;
     if (blockIdx.x * DSV41_SCORE_KEYS >= max_visible) return;
     dsv41_index_score_tc_impl(
-        q, keys, weights, partial, heads, stride, weight_scale, position, max_visible, ratio, rows);
+        q, keys_data, keys_scales, weights, partial, heads, stride, weight_scale,
+        position, max_visible, ratio, rows);
 }
 
 // An index score as 16 bits that order as the score does.
@@ -593,7 +628,8 @@ extern "C" __global__ void dsv41_attn_index_tree(
 // Grid: (ceil(stride / 128), ceil(rows / 4), 1), Block: 256.
 extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_tree(
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
+    const unsigned char* __restrict__ keys_data,
+    const unsigned char* __restrict__ keys_scales,
     const __nv_bfloat16* __restrict__ weights,
     float* __restrict__ partial,
     unsigned int heads,
@@ -603,7 +639,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_tree(
     unsigned int rows) {
     atlas_pdl_enter();
     dsv41_index_score_tc_impl(
-        q, keys, weights, partial, heads, stride, weight_scale,
+        q, keys_data, keys_scales, weights, partial, heads, stride, weight_scale,
         total_visible > 0u ? total_visible - 1u : 0u, total_visible, 1u, rows);
 }
 
@@ -654,7 +690,8 @@ extern "C" __global__ void __launch_bounds__(DSV41_CHOOSE_THREADS) dsv41_index_c
 // indexer layers (24, 28, 32, 36) inside the `[21..39)` tree CUDA graph past 512.
 extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_tree_dev(
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
+    const unsigned char* __restrict__ keys_data,
+    const unsigned char* __restrict__ keys_scales,
     const __nv_bfloat16* __restrict__ weights,
     float* __restrict__ partial,
     unsigned int heads,
@@ -669,7 +706,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_index_score_tc_tree_dev(
     const unsigned int total_visible = prefix + total_tg;
     if (blockIdx.x * DSV41_SCORE_KEYS >= total_visible) return;
     dsv41_index_score_tc_impl(
-        q, keys, weights, partial, heads, stride, weight_scale,
+        q, keys_data, keys_scales, weights, partial, heads, stride, weight_scale,
         total_visible > 0u ? total_visible - 1u : 0u, total_visible, 1u, rows);
 }
 

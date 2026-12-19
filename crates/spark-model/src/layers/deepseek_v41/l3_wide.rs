@@ -101,6 +101,7 @@ pub fn moe_wide_mx(
         .arg_f32(s.swiglu_limit)
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
         .launch(stream)?;
     KernelLaunch::new(gpu, k.moe_down_wide_mx)
         .grid([(s.hidden / 32) as u32, max_active as u32, 1])
@@ -117,6 +118,7 @@ pub fn moe_wide_mx(
         .arg_u32(slab_scales as u32)
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
         .launch(stream)?;
     KernelLaunch::new(gpu, k.pairs_sum_parts)
         .grid([div_ceil((m * (s.hidden / 8)) as u32, 256), 1, 1])
@@ -156,7 +158,7 @@ pub fn moe_wide_fused_mx(
             && pairs <= L3_WIDE_MAX_PAIRS
             && s.experts <= L3_WIDE_MAX_EXPERTS
             && slab.l3
-            && inter_part == 576
+            && matches!(inter_part, 576 | 768)
             && s.hidden.is_multiple_of(64),
         "dsv41_moe_wide_fused_mx: m={m} pairs={pairs} inter_part={inter_part} hidden={}",
         s.hidden
@@ -197,10 +199,16 @@ pub fn moe_wide_fused_mx(
         .arg_f32(s.swiglu_limit)
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
         .launch(stream)?;
-    KernelLaunch::new(gpu, k.moe_down_w9_wide_mx)
+    let (down_kern, down_blk) = if inter_part == 768 {
+        (k.moe_down_w12_wide_mx, 384u32)
+    } else {
+        (k.moe_down_w9_wide_mx, 288u32)
+    };
+    KernelLaunch::new(gpu, down_kern)
         .grid([(s.hidden / 16) as u32, 1, 1])
-        .block([288, 1, 1])
+        .block([down_blk, 1, 1])
         .arg_ptr(sc.inner_q)
         .arg_ptr(sc.inner_sf)
         .arg_ptr(sc.shared_q)
@@ -219,6 +227,7 @@ pub fn moe_wide_fused_mx(
         .arg_u32(slab_scales as u32)
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
         .launch(stream)
 }
 
@@ -408,6 +417,45 @@ pub fn rows_to_parts(
 pub fn scale_code_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("ATLAS_DSV41_NO_SCALECODE").is_none())
+}
+
+/// Whether raw 8-bit E8M0 scales are omitted from L3 routed expert slabs and
+/// replaced by 1-bit scale codes + compact exception pool (default ON when
+/// `scale_code_enabled()`, saving ~9.7 GiB/Spark on TP=3; set
+/// `ATLAS_DSV41_RAW_SCALES=1` to keep raw scales for diagnostics).
+pub fn compact_scales_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| scale_code_enabled() && std::env::var_os("ATLAS_DSV41_RAW_SCALES").is_none())
+}
+
+/// Build 1-bit scale code + compact exception tiles for ONE L3 tiled matrix
+/// from its temporary tiled scale buffer `src_scales` (`slab_scales` bytes).
+#[allow(clippy::too_many_arguments)]
+pub fn build_scale_code_compact_mat(
+    gpu: &dyn GpuBackend,
+    k: &L3Kernels,
+    src_scales: DevicePtr,
+    scale_code_mat: DevicePtr,
+    exc_pool: DevicePtr,
+    exc_counter: DevicePtr,
+    slab_scales: usize,
+    max_exc_tiles: usize,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        slab_scales.is_multiple_of(32),
+        "dsv41_build_scale_code_compact: scales={slab_scales}"
+    );
+    KernelLaunch::new(gpu, k.build_scale_code_compact)
+        .grid([1, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(src_scales)
+        .arg_ptr(scale_code_mat)
+        .arg_ptr(exc_pool)
+        .arg_ptr(exc_counter)
+        .arg_u32(slab_scales as u32)
+        .arg_u32(max_exc_tiles as u32)
+        .launch(stream)
 }
 
 /// Aligned byte stride per `(expert, mat)` matrix in a 1-bit scale-code buffer.

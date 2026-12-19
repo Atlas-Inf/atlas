@@ -12,8 +12,7 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::cache_recipe::WINDOW;
 use super::draft_seq::{DraftSeq, tap};
-use super::index::INDEX_DIM;
-use super::ops::HEAD_DIM;
+use super::ops::{FP4_KV_BYTES, HEAD_DIM, IK_DATA_BYTES, IK_SCALE_BYTES};
 use super::owned::Owned;
 use super::shape::MAX_RATIO;
 use crate::layer::LayerState;
@@ -33,15 +32,12 @@ pub(crate) fn freed_state_generation() -> u64 {
 /// A source layer's compressed keys for one sequence, their index keys, and
 /// the group its compressor is filling.
 pub struct CompressedKeys {
-    /// `[capacity, 512]` BF16, one row a completed group.
-    pub keys: DevicePtr,
-    /// `[capacity, 288]` packed FP4 E4M3-per-16 compressed keys (for CQSP-64).
-    /// Allocated only when `ratio > 1` (encoder key sources).
+    /// `[capacity, 288]` packed NVFP4 E4M3-per-16 compressed keys (256B nibbles + 32B scales).
     pub keys_fp4: DevicePtr,
-    /// Leading groups in `keys_fp4` synced with `keys`.
-    pub fp4_valid: usize,
-    /// `[capacity, 128]` BF16: what the indexer scores each group by.
-    pub index_keys: DevicePtr,
+    /// `[capacity, 64]` packed MXFP4 index-key nibbles.
+    pub index_keys_data: DevicePtr,
+    /// `[capacity, 4]` UE8M0 index-key scales (1 per 32 dims).
+    pub index_keys_scales: DevicePtr,
     pub capacity: usize,
     /// Buffers these outgrew. A row of a pass that was handed one still
     /// reads it, and every group it may read is in it, so they are kept
@@ -84,20 +80,14 @@ impl CompressedKeys {
         // Kernels still running may be writing the buffers being copied.
         gpu.synchronize(stream)?;
         let capacity = next_compressed_capacity(self.capacity, groups);
-        for (buffer, width) in [
-            (&mut self.keys, HEAD_DIM),
-            (&mut self.index_keys, INDEX_DIM),
+        for (buffer, stride) in [
+            (&mut self.keys_fp4, FP4_KV_BYTES),
+            (&mut self.index_keys_data, IK_DATA_BYTES),
+            (&mut self.index_keys_scales, IK_SCALE_BYTES),
         ] {
-            let grown = gpu.alloc(capacity * width * 2)?;
-            gpu.copy_d2d(*buffer, grown, self.capacity * width * 2)?;
-            self.retired.push(std::mem::replace(buffer, grown));
-        }
-        if !self.keys_fp4.is_null() {
-            let stride = super::cqsp64::CQ_FP4_KV_BYTES;
             let grown = gpu.alloc(capacity * stride)?;
-            gpu.copy_d2d(self.keys_fp4, grown, self.capacity * stride)?;
-            self.retired
-                .push(std::mem::replace(&mut self.keys_fp4, grown));
+            gpu.copy_d2d(*buffer, grown, self.capacity * stride)?;
+            self.retired.push(std::mem::replace(buffer, grown));
         }
         self.capacity = capacity;
         Ok(())
@@ -145,14 +135,9 @@ impl SeqState {
             ratio => {
                 let capacity = (positions / ratio).max(1);
                 Some(CompressedKeys {
-                    keys: gpu.alloc(capacity * HEAD_DIM * 2)?,
-                    keys_fp4: if ratio > 1 {
-                        gpu.alloc(capacity * super::cqsp64::CQ_FP4_KV_BYTES)?
-                    } else {
-                        DevicePtr::NULL
-                    },
-                    fp4_valid: 0,
-                    index_keys: gpu.alloc(capacity * INDEX_DIM * 2)?,
+                    keys_fp4: gpu.alloc(capacity * FP4_KV_BYTES)?,
+                    index_keys_data: gpu.alloc(capacity * IK_DATA_BYTES)?,
+                    index_keys_scales: gpu.alloc(capacity * IK_SCALE_BYTES)?,
                     capacity,
                     retired: Vec::new(),
                     kv_state: gpu.alloc(ratio * HEAD_DIM * 4)?,
@@ -206,7 +191,6 @@ impl SeqState {
         self.taken_back = Some((first, accepted, rows));
         let end = first + accepted;
         if let Some(c) = self.compressed.as_mut().filter(|_| ratio > 1) {
-            c.fp4_valid = c.fp4_valid.min(end / ratio);
             // The pools start at the group that was open before the batch.
             let (start, open) = (first - first % ratio, end % ratio);
             let (at, bytes) = ((end - open - start) * HEAD_DIM * 4, open * HEAD_DIM * 4);
@@ -299,7 +283,6 @@ impl SeqState {
             self.history.shrink_to(0);
         }
         if let Some(c) = &mut self.compressed {
-            c.fp4_valid = 0;
             if !c.retired.is_empty() {
                 FREED_STATE_GEN.fetch_add(1, Ordering::Release);
                 for p in c.retired.drain(..) {
@@ -326,13 +309,16 @@ impl SeqState {
             draft.lock().expect("draft sequence").free(gpu)?;
         }
         if let Some(c) = self.compressed.take() {
-            if !c.keys_fp4.is_null() {
-                gpu.free(c.keys_fp4)?;
-            }
             let kept = [c.kept_kv, c.kept_score];
-            for p in [c.keys, c.index_keys, c.kv_state, c.score_state]
-                .into_iter()
-                .chain(kept)
+            for p in [
+                c.keys_fp4,
+                c.index_keys_data,
+                c.index_keys_scales,
+                c.kv_state,
+                c.score_state,
+            ]
+            .into_iter()
+            .chain(kept)
             {
                 gpu.free(p)?;
             }
@@ -357,10 +343,10 @@ impl LayerState for SeqState {
 /// in order, so a source has written before its readers ask.
 #[derive(Clone)]
 pub(super) struct RowHandoff {
-    /// The latest key source's compressed keys and index keys.
+    /// The latest key source's 288B NVFP4 compressed keys and SoA MXFP4 index keys.
     pub(super) compressed: DevicePtr,
-    pub(super) compressed_fp4: DevicePtr,
-    pub(super) index_keys: DevicePtr,
+    pub(super) index_keys_data: DevicePtr,
+    pub(super) index_keys_scales: DevicePtr,
     /// The compressed positions the latest index source chose for the row's
     /// query, in ascending order.
     pub(super) chosen: Vec<i32>,
@@ -373,8 +359,8 @@ impl Default for RowHandoff {
     fn default() -> Self {
         Self {
             compressed: DevicePtr::NULL,
-            compressed_fp4: DevicePtr::NULL,
-            index_keys: DevicePtr::NULL,
+            index_keys_data: DevicePtr::NULL,
+            index_keys_scales: DevicePtr::NULL,
             chosen: Vec::new(),
             candidates: Vec::new(),
         }

@@ -156,11 +156,9 @@ impl EngramTable {
         rows_total: u64,
         held_columns: &Range<usize>,
     ) -> Result<Option<ScaleStore>> {
-        let three_rank = held_columns.len() * 3 == hash.columns();
         if held_columns.is_empty()
             || held_columns.len() >= hash.columns()
             || std::env::var_os("ATLAS_DSV41_ENGRAM_NO_RESIDENT_SCALES").is_some()
-            || (three_rank && std::env::var_os("ATLAS_DSV41_ENGRAM_RESIDENT_SCALES").is_none())
         {
             return Ok(None);
         }
@@ -176,7 +174,10 @@ impl EngramTable {
             .unwrap_or(0);
         let stride = ENGRAM_DIM / ENGRAM_SCALE_GROUP;
         let bytes = (row_hi.saturating_sub(row_lo) as usize) * stride;
-        if row_hi > rows_total || bytes == 0 || bytes > (1024 << 20) {
+        // Keep resident scale slices on TP=4 (732 MiB/layer); on TP=3 (977 MiB/layer,
+        // 1.95 GiB across 2 Engram layers) leave scales in the NVMe row cache to preserve
+        // multi-million KV headroom on 384 GB clusters.
+        if row_hi > rows_total || bytes == 0 || bytes > (800 << 20) {
             return Ok(None);
         }
         let name = format!("layers.{layer}.engram.embed.scale");

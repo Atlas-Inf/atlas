@@ -12,7 +12,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::index::INDEX_DIM;
-use super::l3::{self, L3Kernels, alloc_l1_fp8, alloc_l1_fp8_groups};
+use super::l3::{self, L3Kernels, alloc_l1_fp8, alloc_l1_fp8_groups, alloc_prefer_carveout};
 use super::ops::HEAD_DIM;
 use super::parts::{Held, PARTS};
 use super::shape::Shape;
@@ -196,7 +196,7 @@ impl BlockL1 {
         };
         let gate_l2 = if shape.experts.is_multiple_of(8) && shape.hidden.is_multiple_of(64) {
             let tile_gate = gpu.kernel("dsv41_moe", "dsv41_tile_bf16_8x64")?;
-            let dst = gpu.alloc(shape.experts * shape.hidden * 2)?;
+            let dst = alloc_prefer_carveout(gpu, shape.experts * shape.hidden * 2)?;
             KernelLaunch::new(gpu, tile_gate)
                 .grid([(shape.experts / 8) as u32, (shape.hidden / 64) as u32, 1])
                 .block([32, 1, 1])

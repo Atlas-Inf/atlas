@@ -12,8 +12,7 @@ use super::block::{Block, SeqState};
 use super::engram::Engram;
 use super::engram_table::{EngramTable, Prefetcher};
 use super::hc;
-use super::index::INDEX_DIM;
-use super::ops::HEAD_DIM;
+use super::ops;
 use super::profile;
 use super::state::KEPT_ROWS;
 use super::tail;
@@ -435,7 +434,7 @@ impl TransformerLayer for Layer {
     fn aux_bytes_per_token(&self) -> usize {
         let kv = match self.compresses {
             0 => 0,
-            ratio => (HEAD_DIM + INDEX_DIM) * 2 / ratio,
+            ratio => (ops::FP4_KV_BYTES + ops::IK_DATA_BYTES + ops::IK_SCALE_BYTES) / ratio,
         };
         kv + usize::from(self.lookup.is_some()) * 4
     }

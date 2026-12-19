@@ -301,9 +301,12 @@ pub fn moe_decode_mx_ready_split(
         .arg_f32(s.swiglu_limit)
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
         .launch(stream)?;
     let (down_kern, down_grid, down_blk) = if inter_part == 576 && s.hidden.is_multiple_of(32) {
         (k.moe_down_w9_mx, (s.hidden / 32) as u32, 288u32)
+    } else if inter_part == 768 && s.hidden.is_multiple_of(32) {
+        (k.moe_down_w12_mx, (s.hidden / 32) as u32, 384u32)
     } else {
         (k.moe_down_mx, (s.hidden / 16) as u32, 96u32)
     };
@@ -328,6 +331,7 @@ pub fn moe_decode_mx_ready_split(
         .arg_u32(u32::from(out_f32))
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
         .launch(stream)
 }
 

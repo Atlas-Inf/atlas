@@ -12,14 +12,13 @@ use anyhow::{Context, Result, ensure};
 use spark_runtime::gpu::GpuBackend;
 
 use super::super::cache_recipe::WINDOW;
-use super::super::index::INDEX_DIM;
-use super::super::ops::HEAD_DIM;
+use super::super::ops::{FP4_KV_BYTES, HEAD_DIM, IK_DATA_BYTES, IK_SCALE_BYTES};
 use super::super::state::SeqState;
 use super::Layer;
 use crate::layer::LayerState;
 
 const WINDOW_BYTES: usize = WINDOW * HEAD_DIM * 2;
-const MAGIC: [u8; 4] = *b"DV41";
+const MAGIC: [u8; 4] = *b"DV42";
 
 impl Layer {
     pub(super) fn recycle_or_free_state(
@@ -28,9 +27,9 @@ impl Layer {
         state: &mut dyn LayerState,
     ) -> Result<()> {
         let is_three = self.block.shared.held.is_three();
-        let max_pool = if is_three { 4 } else { 8 };
-        let max_large_pool = if is_three { 0 } else { 4 };
-        let small_reuse_groups = if is_three { 2048 } else { 8192 };
+        let max_pool = 8;
+        let max_large_pool = if is_three { 2 } else { 4 };
+        let small_reuse_groups = 8192;
         const MAX_REUSE_GROUPS: usize = 65_536;
         let Some(state) = state.as_any_mut().downcast_mut::<SeqState>() else {
             return Ok(());
@@ -107,15 +106,16 @@ impl Layer {
         } else {
             (0, 0)
         };
-        let keys_b = groups * HEAD_DIM * 2;
-        let ikeys_b = groups * INDEX_DIM * 2;
+        let keys_b = groups * FP4_KV_BYTES;
+        let ik_data_b = groups * IK_DATA_BYTES;
+        let ik_scales_b = groups * IK_SCALE_BYTES;
         let open_b = open * HEAD_DIM * 4;
         let hist_b = st.history.len() * 4;
 
         let has_comp = u8::from(st.compressed.is_some() && ratio > 0);
         let comp_meta = if has_comp != 0 { 16 } else { 0 };
         let comp_data = if has_comp != 0 {
-            keys_b + ikeys_b + 2 * open_b
+            keys_b + ik_data_b + ik_scales_b + 2 * open_b
         } else {
             0
         };
@@ -138,8 +138,9 @@ impl Layer {
             buf.extend_from_slice(&(open as u32).to_le_bytes());
             buf.extend_from_slice(&(groups as u64).to_le_bytes());
             for (ptr, len) in [
-                (c.keys, keys_b),
-                (c.index_keys, ikeys_b),
+                (c.keys_fp4, keys_b),
+                (c.index_keys_data, ik_data_b),
+                (c.index_keys_scales, ik_scales_b),
                 (c.kv_state, open_b),
                 (c.score_state, open_b),
             ] {
@@ -196,12 +197,14 @@ impl Layer {
                 .as_mut()
                 .context("deepseek_v41 aux compressed blob on non-source layer")?;
             c.reserve(gpu, groups.max(1), stream)?;
-            let keys_b = groups * HEAD_DIM * 2;
-            let ikeys_b = groups * INDEX_DIM * 2;
+            let keys_b = groups * FP4_KV_BYTES;
+            let ik_data_b = groups * IK_DATA_BYTES;
+            let ik_scales_b = groups * IK_SCALE_BYTES;
             let open_b = open * HEAD_DIM * 4;
             for (ptr, bytes) in [
-                (c.keys, keys_b),
-                (c.index_keys, ikeys_b),
+                (c.keys_fp4, keys_b),
+                (c.index_keys_data, ik_data_b),
+                (c.index_keys_scales, ik_scales_b),
                 (c.kv_state, open_b),
                 (c.score_state, open_b),
             ] {
@@ -210,7 +213,6 @@ impl Layer {
                     crate::layers::aux_d2h::copy_h2d_pinned(gpu, slice, ptr, stream)?;
                 }
             }
-            c.fp4_valid = 0;
         }
         let hist_len = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap()) as usize;
         let hist_bytes = take(&mut cur, hist_len * 4)?;
@@ -250,10 +252,10 @@ mod tests {
     #[test]
     fn dsv41_true_aux_bytes_per_token_matches_compressed_kv_and_engram() {
         // Key sources [2, 8, 14, 20] with ratios [2, 2, 2, 1] + 2 Engram layers.
-        let per_group = (HEAD_DIM + INDEX_DIM) * 2;
+        let per_group = FP4_KV_BYTES + IK_DATA_BYTES + IK_SCALE_BYTES;
         let kv_total: usize = [2usize, 2, 2, 1].iter().map(|&r| per_group / r).sum();
         let engram_total = 2 * 4;
-        assert_eq!(kv_total, 3200);
-        assert_eq!(kv_total + engram_total, 3208);
+        assert_eq!(kv_total, 890);
+        assert_eq!(kv_total + engram_total, 898);
     }
 }

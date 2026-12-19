@@ -341,7 +341,7 @@ impl Block {
             )?;
         }
         if rows <= L3_WIDE_L1_MAX_M
-            && part_rows == 576
+            && matches!(part_rows, 576 | 768)
             && let Some(shared_l1) = self.weights.l1.as_ref().and_then(|l1| l1.shared[part])
         {
             super::l3_wide::moe_wide_fused_mx(

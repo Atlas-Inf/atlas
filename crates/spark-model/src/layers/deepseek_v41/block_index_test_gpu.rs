@@ -26,8 +26,9 @@ use crate::layers::deepseek_v41::ops::{self, HEAD_DIM};
 use crate::layers::deepseek_v41::owned::Owned;
 use crate::layers::deepseek_v41::parts::{Held, PARTS};
 use crate::layers::deepseek_v41::test_support::{
-    Recording, SHAPE, backend, bf16s, block, chosen, closeness, download, free_store, hand_choice,
-    hand_keys, role, source_keys,
+    Recording, SHAPE, backend, bf16s, block, chosen, closeness, decode_ik_mxfp4_row,
+    decode_kv_fp4_row, download, free_store, hand_choice, hand_keys, role, source_keys,
+    upload_ik_mxfp4, upload_kv_fp4,
 };
 
 /// Queries that chose among more positions than they may read, and how
@@ -174,14 +175,46 @@ fn run(layer: usize) -> Result<Report> {
         // A key is FP4, so one rounding step in it is a large one, and every
         // later token reads it: once compared, it is replaced by DeepSeek's.
         if let (Some(held), Some(group)) = (&state.compressed, completed_group(position, ratio)) {
+            let ck = &block.shared.kernels.cache;
+            let mut fp4_row = vec![0u8; ops::FP4_KV_BYTES];
+            gpu.synchronize(stream)?;
+            gpu.copy_d2h(held.keys_fp4.offset(group * ops::FP4_KV_BYTES), &mut fp4_row)?;
             let theirs = &keys[group * HEAD_DIM * 2..(group + 1) * HEAD_DIM * 2];
-            let slot = held.keys.offset(group * HEAD_DIM * 2);
-            key_differ += HEAD_DIM - equal(&download(gpu, slot, HEAD_DIM)?, &bf16s(theirs));
-            gpu.copy_h2d(theirs, slot)?;
+            key_differ += HEAD_DIM - equal(&decode_kv_fp4_row(&fp4_row), &bf16s(theirs));
+            let packed_k = upload_kv_fp4(gpu, ck.pack_kv_fp4, theirs)?;
+            gpu.copy_d2d(
+                packed_k,
+                held.keys_fp4.offset(group * ops::FP4_KV_BYTES),
+                ops::FP4_KV_BYTES,
+            )?;
+            gpu.free(packed_k)?;
+
+            let mut ik_d = vec![0u8; ops::IK_DATA_BYTES];
+            let mut ik_s = vec![0u8; ops::IK_SCALE_BYTES];
+            gpu.copy_d2h(
+                held.index_keys_data.offset(group * ops::IK_DATA_BYTES),
+                &mut ik_d,
+            )?;
+            gpu.copy_d2h(
+                held.index_keys_scales.offset(group * ops::IK_SCALE_BYTES),
+                &mut ik_s,
+            )?;
             let theirs = &index_keys[group * INDEX_DIM * 2..(group + 1) * INDEX_DIM * 2];
-            let slot = held.index_keys.offset(group * INDEX_DIM * 2);
-            index_key_differ += INDEX_DIM - equal(&download(gpu, slot, INDEX_DIM)?, &bf16s(theirs));
-            gpu.copy_h2d(theirs, slot)?;
+            index_key_differ +=
+                INDEX_DIM - equal(&decode_ik_mxfp4_row(&ik_d, &ik_s), &bf16s(theirs));
+            let (pd, ps) = upload_ik_mxfp4(gpu, ck.pack_ik_mxfp4, theirs)?;
+            gpu.copy_d2d(
+                pd,
+                held.index_keys_data.offset(group * ops::IK_DATA_BYTES),
+                ops::IK_DATA_BYTES,
+            )?;
+            gpu.copy_d2d(
+                ps,
+                held.index_keys_scales.offset(group * ops::IK_SCALE_BYTES),
+                ops::IK_SCALE_BYTES,
+            )?;
+            gpu.free(pd)?;
+            gpu.free(ps)?;
             groups += 1;
         }
     }

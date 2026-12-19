@@ -269,6 +269,10 @@ impl PrefillMoe {
             .arg_u32(part_rows as u32)
             .arg_u32(hidden as u32)
             .arg_f32(limit)
+            .arg_ptr(slab.scale_code)
+            .arg_ptr(slab.scale_exc)
+            .arg_u32(slab.code_mat_stride as u32)
+            .arg_u32(data as u32)
             .launch(stream)
     }
 
@@ -330,6 +334,10 @@ impl PrefillMoe {
                 .arg_u32(hidden as u32)
                 .arg_u32(top_k as u32)
                 .arg_u32(u32::from(accumulate))
+                .arg_ptr(slab.scale_code)
+                .arg_ptr(slab.scale_exc)
+                .arg_u32(slab.code_mat_stride as u32)
+                .arg_u32(data as u32)
                 .launch(stream)?;
         }
         Ok(())
@@ -393,6 +401,10 @@ impl PrefillMoe {
                 .arg_u32(band_rows as u32)
                 .arg_u32(part_n as u32)
                 .arg_u32(top_k as u32)
+                .arg_ptr(slab.scale_code)
+                .arg_ptr(slab.scale_exc)
+                .arg_u32(slab.code_mat_stride as u32)
+                .arg_u32(data as u32)
                 .launch(stream)?;
         }
         Ok(())

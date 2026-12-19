@@ -162,3 +162,49 @@ pub fn fp4_quant_dequant(
         .arg_u32(u32::from(scale == Fp4Scale::E4m3Per16))
         .launch(stream)
 }
+
+/// Pack `[groups, 512]` BF16 compressed keys into `[groups, 288]` NVFP4
+/// (`256B` nibbles + `32B` E4M3 scales per 16).
+pub fn pack_kv_fp4(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    keys_bf16: DevicePtr,
+    keys_fp4_out: DevicePtr,
+    groups: usize,
+    stream: u64,
+) -> Result<()> {
+    if groups == 0 {
+        return Ok(());
+    }
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(groups as u32, 8), 1, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(keys_bf16)
+        .arg_ptr(keys_fp4_out)
+        .arg_u32(groups as u32)
+        .launch(stream)
+}
+
+/// Pack `[groups, 128]` BF16 index keys into SoA MXFP4 (`data [groups, 64]` +
+/// `scales [groups, 4]`).
+pub fn pack_ik_mxfp4(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    keys_bf16: DevicePtr,
+    data_out: DevicePtr,
+    scales_out: DevicePtr,
+    groups: usize,
+    stream: u64,
+) -> Result<()> {
+    if groups == 0 {
+        return Ok(());
+    }
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil((groups * 4) as u32, THREADS), 1, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(keys_bf16)
+        .arg_ptr(data_out)
+        .arg_ptr(scales_out)
+        .arg_u32(groups as u32)
+        .launch(stream)
+}

@@ -22,7 +22,8 @@ use crate::layer::{ForwardContext, LayerState};
 #[derive(Clone, Copy)]
 pub(crate) struct GraphRunParams {
     pub(crate) compressed: DevicePtr,
-    pub(crate) index_keys: DevicePtr,
+    pub(crate) index_keys_data: DevicePtr,
+    pub(crate) index_keys_scales: DevicePtr,
     pub(crate) table: DevicePtr,
     pub(crate) flags: DevicePtr,
     pub(crate) keys_bucket: usize,
@@ -140,7 +141,8 @@ impl Layer {
             return None;
         }
         let compressed = handoff.rows[rows - 1].compressed;
-        let index_keys = handoff.rows[rows - 1].index_keys;
+        let index_keys_data = handoff.rows[rows - 1].index_keys_data;
+        let index_keys_scales = handoff.rows[rows - 1].index_keys_scales;
         let table = handoff.table_ptr();
         let flags = handoff.flags_ptr();
         if compressed.is_null() || table.is_null() {
@@ -154,7 +156,8 @@ impl Layer {
         // halves Split-K combine work on short requests with at most 1 extra capture.
         let keys_bucket = if keys <= 256 { 256 } else { ops::MAX_KEYS };
         let stride_bucket = if has_reader_indexer && visible > s.index_topk {
-            if index_keys.is_null()
+            if index_keys_data.is_null()
+                || index_keys_scales.is_null()
                 || (s.candidate_block_size > 0 && (flags.is_null() || handoff.flag_base != 0))
             {
                 return None;
@@ -165,7 +168,8 @@ impl Layer {
         };
         Some(GraphRunParams {
             compressed,
-            index_keys,
+            index_keys_data,
+            index_keys_scales,
             table,
             flags,
             keys_bucket,
@@ -365,7 +369,8 @@ impl Layer {
                 gpu,
                 k.index.score_tc_dev,
                 sc.index_q,
-                run.index_keys,
+                run.index_keys_data,
+                run.index_keys_scales,
                 sc.index_weights,
                 sc.scores_f32,
                 s.index_heads,

@@ -161,22 +161,25 @@ impl Layer {
             let rec_b = ENGRAM_DIM + ENGRAM_DIM / ENGRAM_SCALE_GROUP;
             let kv_need = ENGRAM_PREFILL_ROWS * w.rows * 2;
             let (chunk_rows, ext) = if engram_held.is_three() {
-                let k_local = engram_held.part_even(w.k);
-                let act_q_b = ENGRAM_PREFILL_ROWS * k_local;
-                let act_sf_b = ENGRAM_PREFILL_ROWS * (k_local / 32);
-                let q_need = a256(act_q_b) + a256(act_sf_b) + kv_need;
+                let max_take = (ENGRAM_PREFILL_ROWS / total_parts) & !7;
+                let raw_all = (max_take * total_parts) * w.columns * rec_b;
+                let act_q_b = max_take * w.k;
+                let act_sf_b = max_take * (w.k / 32);
+                let kv_need_owned = max_take * w.rows * 2;
+                let q_need = a256(raw_all) + a256(act_q_b) + a256(act_sf_b) + raw_all;
                 let use_big = rows > ENGRAM_ROWS
-                    && w.gemm[engram_held.first].is_some()
+                    && w.gemm_whole.is_some()
                     && q_need <= q_cap
-                    && kv_need <= att_cap;
+                    && kv_need_owned <= att_cap;
                 if use_big {
-                    let b_act_q = sc.q;
+                    let b_values = sc.q;
+                    let b_act_q = b_values.offset(a256(raw_all));
                     let b_act_sf = b_act_q.offset(a256(act_q_b));
                     let b_recv = b_act_sf.offset(a256(act_sf_b));
                     (
                         ENGRAM_PREFILL_ROWS,
                         Some(EngramBufs {
-                            values: b_recv,
+                            values: b_values,
                             kv: sc.attended,
                             gather_recv: b_recv,
                             act_q: b_act_q,

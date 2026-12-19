@@ -17,6 +17,7 @@ pub struct SideKernels {
     pub engram_rows: KernelHandle,
     pub engram_pack_fp8: KernelHandle,
     pub engram_unpack_fp8: KernelHandle,
+    pub engram_unpack_fp8_strided: KernelHandle,
     pub engram_fetch_fp8: KernelHandle,
     pub engram_gate: KernelHandle,
 }
@@ -31,6 +32,7 @@ impl SideKernels {
             engram_rows: kernel("dsv41_engram_rows")?,
             engram_pack_fp8: kernel("dsv41_engram_pack_fp8")?,
             engram_unpack_fp8: kernel("dsv41_engram_unpack_fp8")?,
+            engram_unpack_fp8_strided: kernel("dsv41_engram_unpack_fp8_strided")?,
             engram_fetch_fp8: kernel("dsv41_engram_fetch_fp8")?,
             engram_gate: kernel("dsv41_engram_gate")?,
         })
@@ -232,6 +234,36 @@ pub fn engram_unpack_fp8(
         .arg_ptr(act_q)
         .arg_ptr(act_sf)
         .arg_u32(tokens as u32)
+        .arg_u32(per as u32)
+        .launch(stream)
+}
+
+/// Unpack `count` rows starting at `row_offset` from `[n_parts, part_tokens, per, 264]`
+/// raw-FP8 Engram records into contiguous `(act_q, act_sf)`.
+#[allow(clippy::too_many_arguments)]
+pub fn engram_unpack_fp8_strided(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    packed: DevicePtr,
+    act_q: DevicePtr,
+    act_sf: DevicePtr,
+    count: usize,
+    part_tokens: usize,
+    row_offset: usize,
+    n_parts: usize,
+    per: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([(count * n_parts * per) as u32, 1, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(packed)
+        .arg_ptr(act_q)
+        .arg_ptr(act_sf)
+        .arg_u32(count as u32)
+        .arg_u32(part_tokens as u32)
+        .arg_u32(row_offset as u32)
+        .arg_u32(n_parts as u32)
         .arg_u32(per as u32)
         .launch(stream)
 }

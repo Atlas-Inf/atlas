@@ -215,7 +215,8 @@ impl Block {
         &self,
         gpu: &dyn GpuBackend,
         w: &IndexerWeights,
-        keys: DevicePtr,
+        keys_data: DevicePtr,
+        keys_scales: DevicePtr,
         first: usize,
         count: usize,
         position: usize,
@@ -232,7 +233,8 @@ impl Block {
             gpu,
             k.index.score,
             sc.index_q,
-            keys,
+            keys_data,
+            keys_scales,
             sc.index_weights,
             sc.scores_f32,
             s.index_heads,
@@ -415,12 +417,17 @@ impl Block {
         if let Some(held) = &state.compressed {
             let start = if single_seq { 0 } else { row };
             for mine in &mut handoff.rows[start..row + rows] {
-                mine.compressed = held.keys;
-                mine.index_keys = held.index_keys;
+                mine.compressed = held.keys_fp4;
+                mine.index_keys_data = held.index_keys_data;
+                mine.index_keys_scales = held.index_keys_scales;
             }
         }
         let batch = &mut handoff.rows[row..row + rows];
-        let (keys, index_keys) = (batch[rows - 1].compressed, batch[rows - 1].index_keys);
+        let (keys, index_keys_data, index_keys_scales) = (
+            batch[rows - 1].compressed,
+            batch[rows - 1].index_keys_data,
+            batch[rows - 1].index_keys_scales,
+        );
         ensure!(
             !keys.is_null(),
             "layer {}: no source layer has run for row {row}",
@@ -443,7 +450,7 @@ impl Block {
             });
         };
         ensure!(
-            !index_keys.is_null(),
+            !index_keys_data.is_null() && !index_keys_scales.is_null(),
             "layer {}: no index keys for row {row}",
             self.index
         );
@@ -455,8 +462,16 @@ impl Block {
             let mine = &mut batch[0];
             mine.chosen = match scored {
                 0 => {
-                    let (mut scores, _) =
-                        self.index_scores(gpu, w, index_keys, src_row, 1, position, stream)?;
+                    let (mut scores, _) = self.index_scores(
+                        gpu,
+                        w,
+                        index_keys_data,
+                        index_keys_scales,
+                        src_row,
+                        1,
+                        position,
+                        stream,
+                    )?;
                     self.choose(&mut scores, &mut mine.candidates)?
                 }
                 _ => {
@@ -502,7 +517,8 @@ impl Block {
         let prefill_done = self.try_prefill_index(
             gpu,
             w,
-            index_keys,
+            index_keys_data,
+            index_keys_scales,
             table,
             src_row,
             position,
@@ -553,7 +569,8 @@ impl Block {
                 gpu,
                 k.index.score_tc,
                 q_ptr,
-                index_keys,
+                index_keys_data,
+                index_keys_scales,
                 w_ptr,
                 sc.scores_f32,
                 s.index_heads,

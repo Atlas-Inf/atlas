@@ -156,6 +156,91 @@ pub(crate) fn source_keys(rec: &Recording, role: &Role) -> Result<(Vec<u8>, Vec<
     ))
 }
 
+/// Decode a packed 288B NVFP4 compressed key row back to 512 BF16 bit patterns.
+pub(crate) fn decode_kv_fp4_row(row: &[u8]) -> Vec<u16> {
+    const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let mut out = Vec::with_capacity(super::ops::HEAD_DIM);
+    for blk in 0..32usize {
+        let sc_b = row[256 + blk];
+        let sign = ((sc_b >> 7) & 1) != 0;
+        let exp = (sc_b >> 3) & 0xF;
+        let mant = sc_b & 0x7;
+        let mag = if exp == 0 {
+            (mant as f32) * 2f32.powi(-9)
+        } else {
+            (1.0 + (mant as f32) / 8.0) * 2f32.powi(exp as i32 - 7)
+        };
+        let sc = if sign { -mag } else { mag };
+        for i in 0..8usize {
+            let byte = row[blk * 8 + i];
+            for nib in [byte & 0xF, byte >> 4] {
+                let v = LUT[(nib & 7) as usize];
+                let f = if (nib & 8) != 0 { -v } else { v } * sc;
+                out.push(atlas_core::numeric::f32_to_bf16(f));
+            }
+        }
+    }
+    out
+}
+
+/// Decode one SoA MXFP4 index-key row (`data [64]`, `scales [4]`) back to 128 BF16 bits.
+pub(crate) fn decode_ik_mxfp4_row(data: &[u8], scales: &[u8]) -> Vec<u16> {
+    const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let mut out = Vec::with_capacity(super::index::INDEX_DIM);
+    for blk in 0..4usize {
+        let sc_b = scales[blk];
+        let sc = if sc_b == 255 {
+            0.0
+        } else if sc_b == 0 {
+            f32::from_bits(0x0040_0000)
+        } else {
+            f32::from_bits((sc_b as u32) << 23)
+        };
+        for i in 0..16usize {
+            let byte = data[blk * 16 + i];
+            for nib in [byte & 0xF, byte >> 4] {
+                let v = LUT[(nib & 7) as usize];
+                let f = if (nib & 8) != 0 { -v } else { v } * sc;
+                out.push(atlas_core::numeric::f32_to_bf16(f));
+            }
+        }
+    }
+    out
+}
+
+/// Pack `[groups, 512]` BF16 bytes into a GPU `[groups, 288]` NVFP4 buffer.
+pub(crate) fn upload_kv_fp4(
+    gpu: &dyn GpuBackend,
+    pack_kv: spark_runtime::gpu::KernelHandle,
+    bf16_bytes: &[u8],
+) -> Result<DevicePtr> {
+    let groups = bf16_bytes.len() / (super::ops::HEAD_DIM * 2);
+    let tmp = upload(gpu, bf16_bytes)?;
+    let out = gpu.alloc(groups.max(1) * super::ops::FP4_KV_BYTES)?;
+    let stream = gpu.default_stream();
+    super::ops::pack_kv_fp4(gpu, pack_kv, tmp, out, groups, stream)?;
+    gpu.synchronize(stream)?;
+    gpu.free(tmp)?;
+    Ok(out)
+}
+
+/// Pack `[groups, 128]` BF16 bytes into GPU SoA MXFP4 (`data [groups, 64]`, `scales [groups, 4]`).
+pub(crate) fn upload_ik_mxfp4(
+    gpu: &dyn GpuBackend,
+    pack_ik: spark_runtime::gpu::KernelHandle,
+    bf16_bytes: &[u8],
+) -> Result<(DevicePtr, DevicePtr)> {
+    let groups = bf16_bytes.len() / (super::index::INDEX_DIM * 2);
+    let tmp = upload(gpu, bf16_bytes)?;
+    let data = gpu.alloc(groups.max(1) * super::ops::IK_DATA_BYTES)?;
+    let scales = gpu.alloc(groups.max(1) * super::ops::IK_SCALE_BYTES)?;
+    let stream = gpu.default_stream();
+    super::ops::pack_ik_mxfp4(gpu, pack_ik, tmp, data, scales, groups, stream)?;
+    gpu.synchronize(stream)?;
+    gpu.free(tmp)?;
+    Ok((data, scales))
+}
+
 /// Row 0 of the block's handoff as DeepSeek's layers below left it: the key
 /// source's keys, for a layer that reads them.
 pub(crate) fn hand_keys(
@@ -169,8 +254,11 @@ pub(crate) fn hand_keys(
     handoff.rows.clear();
     handoff.rows.resize_with(1, Default::default);
     if !role.key_source {
-        handoff.rows[0].compressed = upload(gpu, keys)?;
-        handoff.rows[0].index_keys = upload(gpu, index_keys)?;
+        let k = &block.shared.kernels.cache;
+        handoff.rows[0].compressed = upload_kv_fp4(gpu, k.pack_kv_fp4, keys)?;
+        let (ik_d, ik_s) = upload_ik_mxfp4(gpu, k.pack_ik_mxfp4, index_keys)?;
+        handoff.rows[0].index_keys_data = ik_d;
+        handoff.rows[0].index_keys_scales = ik_s;
     }
     Ok(())
 }

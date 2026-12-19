@@ -136,6 +136,7 @@ fn alloc_l3_slab(
         scales: rm_scales,
         l3: true,
         scale_code: DevicePtr::NULL,
+        scale_exc: DevicePtr::NULL,
         code_mat_stride: 0,
     }
 }

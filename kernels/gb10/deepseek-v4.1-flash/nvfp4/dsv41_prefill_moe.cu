@@ -95,6 +95,45 @@ static __device__ __forceinline__ uint4 pm_ld_ef_u4(const void* ptr, uint64_t ef
     return v;
 }
 
+struct PmScParams {
+    const unsigned char* scale_code;
+    const unsigned char* scale_exc;
+    unsigned int code_mat_stride;
+    unsigned int f_off;
+};
+
+static __device__ __forceinline__ unsigned int pm_sc_flags_off(unsigned int slab_data) {
+    const unsigned int num_tiles = slab_data >> 9;
+    return 16u + (((num_tiles * 4u) + 15u) & ~15u);
+}
+
+static __device__ __forceinline__ uint4 pm_sc_decode_u4(
+    const unsigned char* c_mat,
+    const unsigned char* scale_exc,
+    unsigned int f_off,
+    size_t tile_idx,
+    unsigned int half16,
+    const unsigned char* raw_fallback,
+    uint64_t ef) {
+    const unsigned int cw = __ldg(reinterpret_cast<const unsigned int*>(c_mat + 16u) + tile_idx);
+    const unsigned int rw =
+        (__ldg(reinterpret_cast<const unsigned int*>(c_mat + f_off) + (tile_idx >> 5)) >>
+         (tile_idx & 31u)) &
+        1u;
+    if (rw) {
+        const unsigned char* src =
+            scale_exc ? (scale_exc + (size_t)cw * 32ull + (size_t)half16 * 16ull) : raw_fallback;
+        return pm_ld_ef_u4(src, ef);
+    }
+    const unsigned int b = __ldg(reinterpret_cast<const unsigned int*>(c_mat));
+    const unsigned int g0 = half16 << 2;
+    return make_uint4(
+        ((cw >> (g0 + 0u)) & 0x01010101u) + b,
+        ((cw >> (g0 + 1u)) & 0x01010101u) + b,
+        ((cw >> (g0 + 2u)) & 0x01010101u) + b,
+        ((cw >> (g0 + 3u)) & 0x01010101u) + b);
+}
+
 static __device__ __forceinline__ void pm_ldmatrix_x4(unsigned int (&r)[4], unsigned int saddr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(saddr));
@@ -445,7 +484,11 @@ extern "C" __global__ __maxnreg__(168) void dsv41_mxg_w1w3_96x192(
     unsigned int w3_sf_off,
     unsigned int part_rows,
     unsigned int K,
-    float act_limit) {
+    float act_limit,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
     const unsigned int wid = blockIdx.x;
     if (wid >= meta[0]) return;
 
@@ -473,7 +516,26 @@ extern "C" __global__ __maxnreg__(168) void dsv41_mxg_w1w3_96x192(
 
     unsigned int* sm_row = reinterpret_cast<unsigned int*>(sm_w1 + W1_OFF_ROW);
     float* sm_wt = reinterpret_cast<float*>(sm_w1 + W1_OFF_WT);
+    __shared__ PmScParams sm_sc;
+    __shared__ unsigned int sm_sc_meta[3]; // [expert, n16_base, n_kp]
+    __shared__ unsigned int sm_sc_b[2];    // [base_w1, base_w3]
+    __shared__ unsigned int sm_cf[2][96];  // 2-stage async prefetch of compact cw/fw
+    const unsigned int sm_cf_at = (unsigned int)__cvta_generic_to_shared(&sm_cf[0][0]);
 
+    if (tid == 0u) {
+        sm_sc = {scale_code, scale_exc, code_mat_stride, pm_sc_flags_off(slab_data)};
+        sm_sc_meta[0] = wk.expert;
+        sm_sc_meta[1] = n16_base;
+        sm_sc_meta[2] = n_kp;
+        if (scale_code != nullptr) {
+            const unsigned char* c0 =
+                scale_code + (size_t)(wk.expert * 3u + 0u) * code_mat_stride;
+            const unsigned char* c1 =
+                scale_code + (size_t)(wk.expert * 3u + 1u) * code_mat_stride;
+            sm_sc_b[0] = __ldg(reinterpret_cast<const unsigned int*>(c0));
+            sm_sc_b[1] = __ldg(reinterpret_cast<const unsigned int*>(c1));
+        }
+    }
     if (tid < W1_M_TILE) {
         if (tid < count) {
             const unsigned int p = wk.first + tid;
@@ -517,7 +579,7 @@ extern "C" __global__ __maxnreg__(168) void dsv41_mxg_w1w3_96x192(
         sc_sm = W1_OFF_SFA + tid * 4u;
         sc_mode = 1u;
     } else if (tid >= 96u && tid < 192u) {
-        const bool is3 = (tid >= 144u);
+        const unsigned int is3 = (tid >= 144u) ? 1u : 0u;
         const unsigned int u = is3 ? (tid - 144u) : (tid - 96u);
         const unsigned int ln = u >> 2, v = u & 3u;
         if (ln < n16_valid) {
@@ -528,7 +590,57 @@ extern "C" __global__ __maxnreg__(168) void dsv41_mxg_w1w3_96x192(
         }
     }
 
-    auto issue_step = [&](unsigned int st, unsigned int ks) {
+    auto issue_cf = [&](unsigned int cf_st, unsigned int ks_step) {
+        if (sc_mode != 2u) return;
+        const unsigned char* sc = sm_sc.scale_code;
+        if (sc == nullptr) return;
+        const unsigned int is3 = (tid >= 144u) ? 1u : 0u;
+        const unsigned int u = is3 ? (tid - 144u) : (tid - 96u);
+        const unsigned int ln = u >> 2, v = u & 3u;
+        const unsigned char* cmat =
+            sc + (size_t)(sm_sc_meta[0] * 3u + is3) * sm_sc.code_mat_stride;
+        const size_t tidx =
+            (size_t)(sm_sc_meta[1] + ln) * sm_sc_meta[2] + (v >> 1) + (ks_step << 1);
+        const unsigned char* gptr = ((v & 1u) == 0u)
+            ? (cmat + 16u + tidx * 4ull)
+            : (cmat + sm_sc.f_off + (tidx >> 5) * 4ull);
+        pm_cp4(sm_cf_at + (cf_st * 96u + (tid - 96u)) * 4u, gptr);
+    };
+
+    auto apply_cf_to_sf = [&](unsigned int sf_st, unsigned int cf_st, unsigned int ks_step) {
+        if (tid < 96u || tid >= 192u) return;
+        const unsigned char* sc = sm_sc.scale_code;
+        if (sc == nullptr) return;
+        const unsigned int my_word = (sc_mode == 2u) ? sm_cf[cf_st][tid - 96u] : 0u;
+        const unsigned int peer_word = __shfl_xor_sync(0xffffffffu, my_word, 1);
+        if (sc_mode != 2u) return;
+        const unsigned int is3 = (tid >= 144u) ? 1u : 0u;
+        const unsigned int u = is3 ? (tid - 144u) : (tid - 96u);
+        const unsigned int ln = u >> 2, v = u & 3u;
+        const unsigned int half16 = v & 1u;
+        const unsigned int cw = half16 ? peer_word : my_word;
+        const unsigned int fw = half16 ? my_word : peer_word;
+        const size_t tidx =
+            (size_t)(sm_sc_meta[1] + ln) * sm_sc_meta[2] + (v >> 1) + (ks_step << 1);
+        const unsigned int rw = (fw >> (tidx & 31u)) & 1u;
+        if (rw) {
+            const unsigned char* exc = sm_sc.scale_exc;
+            const unsigned char* src = exc
+                ? (exc + (size_t)cw * 32ull + (size_t)half16 * 16ull)
+                : (sc_p + (size_t)(ks_step << 1) * 32ull);
+            pm_cp16(sm_at + sc_sm + sf_st * W1_SFB_STAGE, src);
+        } else {
+            const unsigned int b = sm_sc_b[is3];
+            const unsigned int g0 = half16 << 2;
+            *reinterpret_cast<uint4*>(sm_w1 + sc_sm + sf_st * W1_SFB_STAGE) = make_uint4(
+                ((cw >> (g0 + 0u)) & 0x01010101u) + b,
+                ((cw >> (g0 + 1u)) & 0x01010101u) + b,
+                ((cw >> (g0 + 2u)) & 0x01010101u) + b,
+                ((cw >> (g0 + 3u)) & 0x01010101u) + b);
+        }
+    };
+
+    auto issue_aw = [&](unsigned int st, unsigned int ks) {
         const unsigned int a_dst = sm_at + W1_OFF_A + st * W1_A_STAGE;
         const unsigned int k_off = ks << 7;
         if (a_p0) pm_cp16(a_dst + a_mr0 * 128u + ((a_c ^ (a_mr0 & 7u)) << 4), a_p0 + k_off);
@@ -546,10 +658,9 @@ extern "C" __global__ __maxnreg__(168) void dsv41_mxg_w1w3_96x192(
         }
         if (sc_mode == 1u) {
             pm_cp4(sm_at + sc_sm + st * W1_SFA_STAGE, sc_p + (ks << 2));
-        } else if (sc_mode == 2u) {
+        } else if (sc_mode == 2u && sm_sc.scale_code == nullptr) {
             pm_cp16(sm_at + sc_sm + st * W1_SFB_STAGE, sc_p + (size_t)(ks << 1) * 32ull);
         }
-        pm_cp_commit();
     };
 
     float acc1[3][4][4];
@@ -568,14 +679,27 @@ extern "C" __global__ __maxnreg__(168) void dsv41_mxg_w1w3_96x192(
     const unsigned int m_sub_act = min(3u, (m_here + 15u) >> 4);
     const bool warp_active = (m_sub_act > 0u) && ((nw * 2u) < n16_valid);
 
-    issue_step(0u, 0u);
+    issue_aw(0u, 0u);
+    issue_cf(0u, 0u);
+    if (1u < n_steps) issue_cf(1u, 1u);
+    pm_cp_commit();
     pm_cp_wait0();
+    if (sm_sc.scale_code != nullptr) {
+        apply_cf_to_sf(0u, 0u, 0u);
+        pm_cp_commit();
+        pm_cp_wait0();
+    }
     __syncthreads();
     unsigned int cur = 0u;
     #pragma unroll 1
     for (unsigned int ks = 0u; ks < n_steps; ++ks) {
         const unsigned int nxt = cur ^ 1u;
-        if (ks + 1u < n_steps) issue_step(nxt, ks + 1u);
+        if (ks + 1u < n_steps) {
+            issue_aw(nxt, ks + 1u);
+            apply_cf_to_sf(nxt, nxt, ks + 1u);
+            if (ks + 2u < n_steps) issue_cf(cur, ks + 2u);
+            pm_cp_commit();
+        }
         if (warp_active) {
             const unsigned int a_st = sm_at + W1_OFF_A + cur * W1_A_STAGE;
             const unsigned char* w1_st = sm_w1 + W1_OFF_W1 + cur * W1_B_STAGE + nw * 2048u;
@@ -767,7 +891,11 @@ static __device__ __forceinline__ void dsv41_mxg_w2_banded_impl(
     unsigned int part_n,
     unsigned int hidden,
     unsigned int top_k,
-    unsigned int accumulate) {
+    unsigned int accumulate,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
     constexpr unsigned int K_BLKS = W2_K / 32u;
     constexpr unsigned int N_KP = W2_K / 64u;
     constexpr unsigned int K_STEPS = (W2_K + 127u) / 128u;
@@ -780,8 +908,12 @@ static __device__ __forceinline__ void dsv41_mxg_w2_banded_impl(
     extern __shared__ __align__(16) unsigned char sm_w2[];
     const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm_w2);
     __shared__ unsigned int sm_tile_id;
+    __shared__ PmScParams sm_sc;
 
     const unsigned int tid = threadIdx.x;
+    if (tid == 0u) {
+        sm_sc = {scale_code, scale_exc, code_mat_stride, pm_sc_flags_off(slab_data)};
+    }
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31u;
     const unsigned int g = lane >> 2;
@@ -858,10 +990,6 @@ static __device__ __forceinline__ void dsv41_mxg_w2_banded_impl(
                 sm_w2 + W2_OFF_B + st * W2_B_STAGE + b_ln0 * 1024u + (b_off << 4)) = b0;
             *reinterpret_cast<uint4*>(
                 sm_w2 + W2_OFF_B + st * W2_B_STAGE + b_ln1 * 1024u + (b_off << 4)) = b1;
-            if (ks == 0u && tid < SFB_VECS) {
-                *reinterpret_cast<uint4*>(sm_w2 + OFF_SFB + (tid << 4)) =
-                    pm_ld_ef_u4(s2_base + (tid << 4), ef);
-            }
         };
 
         auto load_half = [&](unsigned int st) {
@@ -878,6 +1006,16 @@ static __device__ __forceinline__ void dsv41_mxg_w2_banded_impl(
         };
 
         load_full(0u, 0u);
+        if (tid < SFB_VECS) {
+            const unsigned char* raw_p = s2_base + (tid << 4);
+            const unsigned char* sc = sm_sc.scale_code;
+            *reinterpret_cast<uint4*>(sm_w2 + OFF_SFB + (tid << 4)) = sc
+                ? pm_sc_decode_u4(
+                      sc + (size_t)(tile.expert * 3u + 2u) * sm_sc.code_mat_stride,
+                      sm_sc.scale_exc, sm_sc.f_off,
+                      (size_t)n16_base * N_KP + (tid >> 1), tid & 1u, raw_p, ef)
+                : pm_ld_ef_u4(raw_p, ef);
+        }
         if (tid < m_valid) {
             sm_tok[tid] = (unsigned int)__ldg(row_of + tile.first + tid) - tok_base;
             sm_slt[tid] = __ldg(slot_of + tile.first + tid);
@@ -1118,11 +1256,16 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_banded(
     unsigned int part_n,
     unsigned int hidden,
     unsigned int top_k,
-    unsigned int accumulate) {
+    unsigned int accumulate,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
     dsv41_mxg_w2_banded_impl<576u>(
         act_codes, act_sf, row_of, slot_of, slab, tiles, d_num_tiles, work_ctr, shared_out,
         out_fp32_band, ticket_band, y_out, slab_stride, w2_data_off, w2_sf_off, col_base,
-        nt_count, tok_base, part_n, hidden, top_k, accumulate);
+        nt_count, tok_base, part_n, hidden, top_k, accumulate, scale_code, scale_exc,
+        code_mat_stride, slab_data);
 }
 
 extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_banded_k768(
@@ -1147,11 +1290,16 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_banded_k768(
     unsigned int part_n,
     unsigned int hidden,
     unsigned int top_k,
-    unsigned int accumulate) {
+    unsigned int accumulate,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
     dsv41_mxg_w2_banded_impl<768u>(
         act_codes, act_sf, row_of, slot_of, slab, tiles, d_num_tiles, work_ctr, shared_out,
         out_fp32_band, ticket_band, y_out, slab_stride, w2_data_off, w2_sf_off, col_base,
-        nt_count, tok_base, part_n, hidden, top_k, accumulate);
+        nt_count, tok_base, part_n, hidden, top_k, accumulate, scale_code, scale_exc,
+        code_mat_stride, slab_data);
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,7 +1349,11 @@ static __device__ __forceinline__ void dsv41_mxg_w2_fused_impl(
     unsigned int tok_base,
     unsigned int band_rows,
     unsigned int part_n,
-    unsigned int top_k) {
+    unsigned int top_k,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
     constexpr unsigned int K_BLKS = W2_K / 32u;
     constexpr unsigned int N_KP = W2_K / 64u;
     constexpr unsigned int K_STEPS = (W2_K + 127u) / 128u;
@@ -1214,8 +1366,12 @@ static __device__ __forceinline__ void dsv41_mxg_w2_fused_impl(
     extern __shared__ __align__(16) unsigned char sm_w2f[];
     const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm_w2f);
     __shared__ unsigned int sm_tile_id;
+    __shared__ PmScParams sm_sc;
 
     const unsigned int tid = threadIdx.x;
+    if (tid == 0u) {
+        sm_sc = {scale_code, scale_exc, code_mat_stride, pm_sc_flags_off(slab_data)};
+    }
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31u;
     const unsigned int g = lane >> 2;
@@ -1488,10 +1644,6 @@ static __device__ __forceinline__ void dsv41_mxg_w2_fused_impl(
                 sm_w2f + W2_OFF_B + st * W2_B_STAGE + b_ln0 * 1024u + (b_off << 4)) = b0;
             *reinterpret_cast<uint4*>(
                 sm_w2f + W2_OFF_B + st * W2_B_STAGE + b_ln1 * 1024u + (b_off << 4)) = b1;
-            if (ks == 0u && tid < SFB_VECS) {
-                *reinterpret_cast<uint4*>(sm_w2f + OFF_SFB + (tid << 4)) =
-                    pm_ld_ef_u4(s2_base + (tid << 4), ef);
-            }
         };
 
         auto load_half = [&](unsigned int st) {
@@ -1508,6 +1660,16 @@ static __device__ __forceinline__ void dsv41_mxg_w2_fused_impl(
         };
 
         load_full(0u, 0u);
+        if (tid < SFB_VECS) {
+            const unsigned char* raw_p = s2_base + (tid << 4);
+            const unsigned char* sc = sm_sc.scale_code;
+            *reinterpret_cast<uint4*>(sm_w2f + OFF_SFB + (tid << 4)) = sc
+                ? pm_sc_decode_u4(
+                      sc + (size_t)(tile.expert * 3u + 2u) * sm_sc.code_mat_stride,
+                      sm_sc.scale_exc, sm_sc.f_off,
+                      (size_t)n16_base * N_KP + (tid >> 1), tid & 1u, raw_p, ef)
+                : pm_ld_ef_u4(raw_p, ef);
+        }
         if (tid < m_valid) {
             sm_tok[tid] = (unsigned int)__ldg(row_of + tile.first + tid) - tok_base;
             sm_slt[tid] = __ldg(slot_of + tile.first + tid);
@@ -1716,11 +1878,16 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_fused(
     unsigned int tok_base,
     unsigned int band_rows,
     unsigned int part_n,
-    unsigned int top_k) {
+    unsigned int top_k,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
     dsv41_mxg_w2_fused_impl<576u>(
         act_codes, act_sf, row_of, slot_of, slab, tiles, d_num_tiles, work_ctr, sh_act_codes,
         sh_act_sf, sh_w2_data, sh_w2_sf, out_fp32_band, ticket_band, y_out, slab_stride,
-        w2_data_off, w2_sf_off, col_base, nt_count, tok_base, band_rows, part_n, top_k);
+        w2_data_off, w2_sf_off, col_base, nt_count, tok_base, band_rows, part_n, top_k,
+        scale_code, scale_exc, code_mat_stride, slab_data);
 }
 
 extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_fused_k768(
@@ -1747,11 +1914,16 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_fused_k768(
     unsigned int tok_base,
     unsigned int band_rows,
     unsigned int part_n,
-    unsigned int top_k) {
+    unsigned int top_k,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
     dsv41_mxg_w2_fused_impl<768u>(
         act_codes, act_sf, row_of, slot_of, slab, tiles, d_num_tiles, work_ctr, sh_act_codes,
         sh_act_sf, sh_w2_data, sh_w2_sf, out_fp32_band, ticket_band, y_out, slab_stride,
-        w2_data_off, w2_sf_off, col_base, nt_count, tok_base, band_rows, part_n, top_k);
+        w2_data_off, w2_sf_off, col_base, nt_count, tok_base, band_rows, part_n, top_k,
+        scale_code, scale_exc, code_mat_stride, slab_data);
 }
 
 // Repack owned rows of Stripe 0's three RS sub-stripes ([256], [512], [512] BF16)

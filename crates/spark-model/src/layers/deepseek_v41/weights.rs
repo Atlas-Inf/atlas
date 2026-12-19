@@ -71,6 +71,9 @@ pub struct ExpertSlab {
     /// Optional 1-bit lossless E8M0 scale code buffer across all `(expert, mat)`
     /// (`DevicePtr::NULL` when off); `code_mat_stride` bytes per matrix.
     pub scale_code: DevicePtr,
+    /// Compact 32-byte raw exception tiles referenced by `scale_code` when
+    /// `scales == 0` (`DevicePtr::NULL` when raw scales remain inside `base`).
+    pub scale_exc: DevicePtr,
     pub code_mat_stride: usize,
 }
 
@@ -340,6 +343,12 @@ impl BlockWeights {
         free_columns(gpu, &self.moe.shared_w2)?;
         for slab in self.moe.experts.iter().flatten() {
             gpu.free(slab.base)?;
+            if !slab.scale_code.is_null() {
+                gpu.free(slab.scale_code)?;
+            }
+            if !slab.scale_exc.is_null() {
+                gpu.free(slab.scale_exc)?;
+            }
         }
         if let Some(l1) = &self.l1 {
             l1.free(gpu)?;

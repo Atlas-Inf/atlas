@@ -326,6 +326,15 @@ impl Scratch {
         has_indexer: bool,
     ) -> Result<Self> {
         ensure!(rows > 0, "deepseek_v41: batches of no rows");
+        // Align multi-rank prefill scratch to a multiple of `held.total * 16`
+        // (48 on TP=3 -> 32768 rounds up to 32784 = 3 * PM_BAND_M; 64 on TP=4)
+        // so `Layer::owned`, CQSP-64, pipelined AllGather, and ReduceScatter
+        // stay active regardless of the requested `ATLAS_DSV41_ROWS`.
+        let rows = if !held.is_whole() && rows >= 1024 {
+            rows.next_multiple_of(held.total * 16)
+        } else {
+            rows
+        };
         let max_groups = if has_indexer { max_positions.max(1) } else { 1 };
         let score_rows = if has_indexer {
             (SCORES / max_groups).clamp(1, rows)
@@ -369,8 +378,9 @@ impl Scratch {
                 b.from.max(super::moe_grouped::DEVICE_ROWS).min(rows)
             });
         // MoE-only buffers (`inner_parts`, `shared_gate_up`, `route_scores`)
-        // never overlap with Attention (`attended`); alias them into `attended`
-        // when `attended` is large enough (saves ~450-650 MiB at prefill sizes).
+        // and Indexer-only score buffers (`scores_f32`, `scores`) never overlap
+        // with Attention (`attended`) or with each other; alias them into
+        // `attended` when large enough (saves ~650-850 MiB at prefill sizes).
         let align256 = |n: usize| n.next_multiple_of(256);
         let inner_bytes = rows * (s.top_k + 1) * (inter_part * held.count) * 2;
         let shared_gu_bytes = rows * 2 * inter_part * 2;
@@ -387,13 +397,38 @@ impl Scratch {
                 gpu.alloc(route_bytes)?,
             )
         };
+        let scores_f32_bytes = score_rows * max_groups * 4;
+        let scores_bf16_bytes = score_rows * max_groups * 2;
+        let (scores_f32, scores) = if align256(scores_f32_bytes) + scores_bf16_bytes
+            <= attended_bytes
+        {
+            (attended, attended.offset(align256(scores_f32_bytes)))
+        } else {
+            (gpu.alloc(scores_f32_bytes)?, gpu.alloc(scores_bf16_bytes)?)
+        };
+        // `shared_out` (`[rows, hidden]` BF16) is only live during MoE (or
+        // pre-attention batched compress), never overlapping with `q` or with
+        // `ExpertGemm`'s `(codes, sf)` at the front of `q`.
+        let eg_alias_used = if has_expert_gemm {
+            let codes_bytes = rows.next_multiple_of(held.total) * s.hidden;
+            let sf_bytes = rows * s.top_k * s.inter / 32;
+            align256(codes_bytes) + align256(sf_bytes)
+        } else {
+            0
+        };
+        let shared_out_bytes = rows * s.hidden * 2;
+        let shared_out = if eg_alias_used + shared_out_bytes <= q_bytes {
+            q.offset(eg_alias_used)
+        } else {
+            gpu.alloc(shared_out_bytes)?
+        };
         Ok(Self {
             rows,
             word: gpu.alloc(64)?,
             grouped: GroupedScratch::alloc(gpu, rows, gu_rows, s.top_k, s.experts, inter_part)?,
             shared_gate_up,
             gemm: GemmScratch::alloc(gpu, rows, s.hidden.max(s.o_groups * s.o_rank))?,
-            shared_out: bf16(rows * s.hidden)?,
+            shared_out,
             expert_gemm,
             l3: L3Scratch::alloc_for(gpu, s, held)?,
             chunk_keys: bf16((WINDOW + rows) * HEAD_DIM)?,
@@ -521,8 +556,8 @@ impl Scratch {
             })?,
             index_key_f32: f32s(if has_indexer { rows * INDEX_DIM } else { 1 })?,
             index_key: bf16(if has_indexer { rows * INDEX_DIM } else { 1 })?,
-            scores_f32: f32s(score_rows * max_groups)?,
-            scores: bf16(score_rows * max_groups)?,
+            scores_f32,
+            scores,
             max_groups,
             score_rows,
         })

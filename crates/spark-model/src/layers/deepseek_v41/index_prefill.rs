@@ -44,7 +44,6 @@ const fn align256(n: usize) -> usize {
 
 #[derive(Clone, Copy)]
 pub struct PrefillIndexKernels {
-    pack_keys: KernelHandle,
     pack_q: KernelHandle,
     mxf4_prefill: KernelHandle,
     candidates_bmax: KernelHandle,
@@ -56,31 +55,10 @@ impl PrefillIndexKernels {
             return Ok(None);
         }
         Ok(Some(Self {
-            pack_keys: gpu.kernel(MODULE, "dsv41_pack_index_keys_fp4")?,
             pack_q: gpu.kernel(MODULE, "dsv41_pack_index_q_fp4")?,
             mxf4_prefill: gpu.kernel(MODULE, "dsv41_index_mxf4_prefill")?,
             candidates_bmax: gpu.kernel(MODULE, "dsv41_index_candidates_bmax")?,
         }))
-    }
-
-    fn pack_keys(
-        self,
-        gpu: &dyn GpuBackend,
-        bf16_keys: DevicePtr,
-        data_out: DevicePtr,
-        scales_out: DevicePtr,
-        groups: usize,
-        stream: u64,
-    ) -> Result<()> {
-        KernelLaunch::new(gpu, self.pack_keys)
-            .grid([div_ceil((groups * 4) as u32, 256), 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(bf16_keys)
-            .arg_ptr(data_out)
-            .arg_ptr(scales_out)
-            .arg_u32(groups as u32)
-            .arg_u32(0u32)
-            .launch(stream)
     }
 
     fn pack_q(
@@ -181,7 +159,8 @@ impl Block {
         &self,
         gpu: &dyn GpuBackend,
         w: &IndexerWeights,
-        index_keys: DevicePtr,
+        keys_data: DevicePtr,
+        keys_scales: DevicePtr,
         table: DevicePtr,
         src_row: usize,
         position: usize,
@@ -232,22 +211,15 @@ impl Block {
             return Ok(false);
         }
 
-        // `sc.q` and `sc.attended` are dead until `attend_keys`.
+        // `sc.q` and `sc.attended` are dead until `attend_keys`. Index keys are
+        // already stored natively in SoA MXFP4 (`keys_data`, `keys_scales`), so
+        // no repacking or `sc.attended` key buffer is needed.
         let held_heads = self.shared.held.held_heads_range(s.heads, s.o_groups).len();
         let att_bytes = sc.rows * held_heads * HEAD_DIM * 2;
-        let buf_bytes = att_bytes.min(sc.q_bytes);
-        let kd_bytes = align256(stride * 64);
-        let ks_bytes = align256(stride * 4);
-        let keys_total = kd_bytes + ks_bytes;
-        if keys_total + 4096 > buf_bytes {
-            return Ok(false);
-        }
-
         let bmax_cols = stride.div_ceil(8);
-        let bmax_avail = buf_bytes - keys_total;
-        let max_q_from_q = buf_bytes.saturating_sub(2048) / BYTES_PER_QUERY;
+        let max_q_from_q = sc.q_bytes.saturating_sub(2048) / BYTES_PER_QUERY;
         let max_q_from_bmax = if source.is_some() {
-            bmax_avail / (bmax_cols * 2).max(1)
+            att_bytes / (bmax_cols * 2).max(1)
         } else {
             usize::MAX
         };
@@ -256,10 +228,7 @@ impl Block {
             return Ok(false);
         }
 
-        let keys_data = sc.attended;
-        let keys_scales = sc.attended.offset(kd_bytes);
-        let bmax_ptr = sc.attended.offset(keys_total);
-        pi.pack_keys(gpu, index_keys, keys_data, keys_scales, stride, stream)?;
+        let bmax_ptr = sc.attended;
 
         let wscale = head_weight_scale(s.index_heads);
         for first in mine.clone().step_by(chunk_max) {
@@ -273,7 +242,7 @@ impl Block {
             let q_data = sc.q.offset(off3);
             let off4 = off3 + align256(count * PI_HEADS * 64);
             let q_scales = sc.q.offset(off4);
-            debug_assert!(off4 + count * PI_HEADS * 4 <= buf_bytes);
+            debug_assert!(off4 + count * PI_HEADS * 4 <= sc.q_bytes);
 
             let q_low = sc.q_low_normed.offset((src_row + first) * s.q_rank * 2);
             if count >= GEMM_ROWS {

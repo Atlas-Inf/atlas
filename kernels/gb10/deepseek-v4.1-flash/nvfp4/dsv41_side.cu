@@ -307,9 +307,11 @@ extern "C" __global__ void __launch_bounds__(640) dsv41_engram_gate(
             const unsigned int base_k = cj * n8;
             const unsigned int pk0 = base_k / part8, ok0 = base_k - pk0 * part8;
             const unsigned int k_split = part8 - ok0;
-            const uint4 kvv = (tid < k_split)
-                ? kv4[(size_t)pk0 * part_stride8 + (size_t)kt * part8 + ok0 + tid]
-                : kv4[(size_t)(pk0 + 1u) * part_stride8 + (size_t)kt * part8 + (tid - k_split)];
+            const uint4 kvv = (kv_tokens == 0u)
+                ? kv4[((size_t)kt * 5u + cj) * n8 + tid]
+                : ((tid < k_split)
+                    ? kv4[(size_t)pk0 * part_stride8 + (size_t)kt * part8 + ok0 + tid]
+                    : kv4[(size_t)(pk0 + 1u) * part_stride8 + (size_t)kt * part8 + (tid - k_split)]);
             const float4* w4 = reinterpret_cast<const float4*>(weight + (size_t)cj * H);
             const float4 wa = w4[2u * tid], wb = w4[2u * tid + 1u];
             float hf[8], kf[8];
@@ -359,9 +361,11 @@ extern "C" __global__ void __launch_bounds__(640) dsv41_engram_gate(
         const unsigned int base_v = 4u * n8;
         const unsigned int pv0 = base_v / part8, ov0 = base_v - pv0 * part8;
         const unsigned int v_split = part8 - ov0;
-        const uint4 vv = (tid < v_split)
-            ? kv4[(size_t)pv0 * part_stride8 + (size_t)kt * part8 + ov0 + tid]
-            : kv4[(size_t)(pv0 + 1u) * part_stride8 + (size_t)kt * part8 + (tid - v_split)];
+        const uint4 vv = (kv_tokens == 0u)
+            ? kv4[((size_t)kt * 5u + 4u) * n8 + tid]
+            : ((tid < v_split)
+                ? kv4[(size_t)pv0 * part_stride8 + (size_t)kt * part8 + ov0 + tid]
+                : kv4[(size_t)(pv0 + 1u) * part_stride8 + (size_t)kt * part8 + (tid - v_split)]);
         float vf[8];
         dsv41_unpack2(vv.x, vf[0], vf[1]); dsv41_unpack2(vv.y, vf[2], vf[3]);
         dsv41_unpack2(vv.z, vf[4], vf[5]); dsv41_unpack2(vv.w, vf[6], vf[7]);
@@ -394,15 +398,19 @@ extern "C" __global__ void __launch_bounds__(640) dsv41_engram_gate(
         const unsigned int base_k = j * n8;
         const unsigned int pk0 = base_k / part8;
         const unsigned int ok0 = base_k - pk0 * part8;
-        const unsigned int k_split = part8 - ok0;
-        const uint4* kv_k0 = kv4 + (size_t)pk0 * part_stride8 + (size_t)kt * part8 + ok0;
+        const unsigned int k_split = (kv_tokens == 0u) ? n8 : (part8 - ok0);
+        const uint4* kv_k0 = (kv_tokens == 0u)
+            ? (kv4 + ((size_t)kt * (hc + 1u) + j) * n8)
+            : (kv4 + (size_t)pk0 * part_stride8 + (size_t)kt * part8 + ok0);
         const uint4* kv_k1 = kv4 + (size_t)(pk0 + 1u) * part_stride8 + (size_t)kt * part8;
 
         const unsigned int base_v = hc * n8;
         const unsigned int pv0 = base_v / part8;
         const unsigned int ov0 = base_v - pv0 * part8;
-        const unsigned int v_split = part8 - ov0;
-        const uint4* kv_v0 = kv4 + (size_t)pv0 * part_stride8 + (size_t)kt * part8 + ov0;
+        const unsigned int v_split = (kv_tokens == 0u) ? n8 : (part8 - ov0);
+        const uint4* kv_v0 = (kv_tokens == 0u)
+            ? (kv4 + ((size_t)kt * (hc + 1u) + hc) * n8)
+            : (kv4 + (size_t)pv0 * part_stride8 + (size_t)kt * part8 + ov0);
         const uint4* kv_v1 = kv4 + (size_t)(pv0 + 1u) * part_stride8 + (size_t)kt * part8;
 
         uint4 h_reg[3];
@@ -478,6 +486,9 @@ extern "C" __global__ void __launch_bounds__(640) dsv41_engram_gate(
         return;
     }
     auto projected = [&](unsigned int e) {
+        if (kv_tokens == 0u) {
+            return __bfloat162float(kv[(size_t)kt * (hc + 1u) * H + e]);
+        }
         return __bfloat162float(kv[(e / part) * part_stride + (size_t)kt * part + e % part]);
     };
     __shared__ float red[3][DSV41_SIDE_THREADS];
@@ -567,4 +578,32 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_engram_fetch_fp8(
     if (c >= columns) return;
     act_q[(size_t)c * 256ull + tid] = rows[(size_t)row_slots[c] * 256ull + tid];
     if (tid < 8u) act_sf[(size_t)c * 8ull + tid] = scales[(size_t)scale_slots[c] * 8ull + tid];
+}
+
+// Generalized raw-FP8 Engram unpacker for arbitrary `n_parts` (e.g. 3-rank
+// Token-Owner prefill after `to_owners` or `gather`): unpacks `count` rows
+// starting at `row_offset` from `[n_parts, part_tokens, per, 264]` into
+// contiguous `act_q [count, n_parts * per * 256]` + `act_sf [count, n_parts * per * 8]`.
+// Grid (count * n_parts * per), Block 256.
+extern "C" __global__ void __launch_bounds__(256) dsv41_engram_unpack_fp8_strided(
+    const unsigned char* __restrict__ packed,
+    unsigned char* __restrict__ act_q,
+    unsigned char* __restrict__ act_sf,
+    unsigned int count,
+    unsigned int part_tokens,
+    unsigned int row_offset,
+    unsigned int n_parts,
+    unsigned int per) {
+    atlas_pdl_enter();
+    const unsigned int total_cols = n_parts * per;
+    const unsigned int idx = blockIdx.x, tid = threadIdx.x;
+    if (idx >= count * total_cols) return;
+    const unsigned int tok = idx / total_cols;
+    const unsigned int col = idx % total_cols;
+    const unsigned int part = col / per;
+    const unsigned int pc = col % per;
+    const unsigned char* src =
+        packed + (((size_t)part * part_tokens + (size_t)(row_offset + tok)) * per + pc) * 264ull;
+    act_q[((size_t)tok * total_cols + col) * 256ull + tid] = src[tid];
+    if (tid < 8u) act_sf[((size_t)tok * total_cols + col) * 8ull + tid] = src[256u + tid];
 }

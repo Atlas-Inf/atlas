@@ -94,11 +94,11 @@ fn l3_mxg_prefill_matches_row_major_mxg() -> Result<()> {
     let act_s_rm = gpu.alloc(rows * (inter_part / 32))?;
     let act_c_l3 = gpu.alloc(rows * inter_part)?;
     let act_s_l3 = gpu.alloc(rows * (inter_part / 32))?;
-    for (kern, blk, shm, slab_p, ac, as_) in [
-        (mxg_orig, 128u32, 49_664u32, slab_rm, act_c_rm, act_s_rm),
-        (k.mxg_l3, 256u32, MXG_L3_SHARED, slab_l3, act_c_l3, act_s_l3),
+    for (kern, blk, shm, slab_p, ac, as_, is_l3) in [
+        (mxg_orig, 128u32, 49_664u32, slab_rm, act_c_rm, act_s_rm, false),
+        (k.mxg_l3, 256u32, MXG_L3_SHARED, slab_l3, act_c_l3, act_s_l3, true),
     ] {
-        KernelLaunch::new(gpu, kern)
+        let mut l = KernelLaunch::new(gpu, kern)
             .grid([(inter_part / 64) as u32, 2, 1])
             .block([blk, 1, 1])
             .shared_mem(shm)
@@ -124,17 +124,27 @@ fn l3_mxg_prefill_matches_row_major_mxg() -> Result<()> {
             .arg_ptr(as_)
             .arg_ptr(wts_dev)
             .arg_f32(10.0)
-            .arg_u32(inter_part as u32)
-            .launch(stream)?;
+            .arg_u32(inter_part as u32);
+        if is_l3 {
+            l = l
+                .arg_ptr(DevicePtr::NULL)
+                .arg_ptr(DevicePtr::NULL)
+                .arg_u32(0)
+                .arg_u32(0)
+                .arg_u32(1)
+                .arg_u32(0)
+                .arg_u32(data_b as u32);
+        }
+        l.launch(stream)?;
     }
 
     // 2. Test w2 -> coalesced BF16 output
     let out_rm = gpu.alloc(rows * hidden * 2)?;
     let out_l3 = gpu.alloc(rows * hidden * 2)?;
     let w2_off = (2 * (data_b + scales_b)) as u32;
-    for (kern, blk, shm, slab_p, ac, as_, out_p) in [
+    for (kern, blk, shm, slab_p, ac, as_, out_p, is_l3) in [
         (
-            mxg_orig, 128u32, 49_664u32, slab_rm, act_c_rm, act_s_rm, out_rm,
+            mxg_orig, 128u32, 49_664u32, slab_rm, act_c_rm, act_s_rm, out_rm, false,
         ),
         (
             k.mxg_l3,
@@ -144,9 +154,10 @@ fn l3_mxg_prefill_matches_row_major_mxg() -> Result<()> {
             act_c_l3,
             act_s_l3,
             out_l3,
+            true,
         ),
     ] {
-        KernelLaunch::new(gpu, kern)
+        let mut l = KernelLaunch::new(gpu, kern)
             .grid([(hidden / 128) as u32, 2, 1])
             .block([blk, 1, 1])
             .shared_mem(shm)
@@ -172,8 +183,18 @@ fn l3_mxg_prefill_matches_row_major_mxg() -> Result<()> {
             .arg_ptr(DevicePtr::NULL)
             .arg_ptr(DevicePtr::NULL)
             .arg_f32(0.0)
-            .arg_u32(hidden as u32)
-            .launch(stream)?;
+            .arg_u32(hidden as u32);
+        if is_l3 {
+            l = l
+                .arg_ptr(DevicePtr::NULL)
+                .arg_ptr(DevicePtr::NULL)
+                .arg_u32(0)
+                .arg_u32(2)
+                .arg_u32(2)
+                .arg_u32(0)
+                .arg_u32(data_b as u32);
+        }
+        l.launch(stream)?;
     }
     gpu.synchronize(stream)?;
 

@@ -26,7 +26,8 @@ use crate::speculative::draft_tree::MAX_ROWS as TREE_MAX_ROWS;
 #[derive(Clone, Copy)]
 pub(crate) struct TreeGraphRun {
     pub(crate) compressed: DevicePtr,
-    pub(crate) index_keys: DevicePtr,
+    pub(crate) index_keys_data: DevicePtr,
+    pub(crate) index_keys_scales: DevicePtr,
     pub(crate) table: DevicePtr,
     pub(crate) flags: DevicePtr,
     pub(crate) keys_bucket: usize,
@@ -82,7 +83,8 @@ impl Layer {
             return None;
         }
         let compressed = handoff.rows[plan.rows - 1].compressed;
-        let index_keys = handoff.rows[plan.rows - 1].index_keys;
+        let index_keys_data = handoff.rows[plan.rows - 1].index_keys_data;
+        let index_keys_scales = handoff.rows[plan.rows - 1].index_keys_scales;
         if compressed.is_null() {
             return None;
         }
@@ -105,7 +107,7 @@ impl Layer {
         let keys = (WINDOW + total_visible.min(s.index_topk)).min(MAX_KEYS);
         let keys_bucket = if keys <= 256 { 256 } else { MAX_KEYS };
         let stride_bucket = if has_reader_indexer && total_visible > s.index_topk {
-            if index_keys.is_null() {
+            if index_keys_data.is_null() || index_keys_scales.is_null() {
                 return None;
             }
             total_visible
@@ -117,7 +119,8 @@ impl Layer {
         };
         Some(TreeGraphRun {
             compressed,
-            index_keys,
+            index_keys_data,
+            index_keys_scales,
             table,
             flags,
             keys_bucket,
@@ -320,7 +323,8 @@ impl Layer {
                 ])
                 .block([256, 1, 1])
                 .arg_ptr(sc.index_q)
-                .arg_ptr(run.index_keys)
+                .arg_ptr(run.index_keys_data)
+                .arg_ptr(run.index_keys_scales)
                 .arg_ptr(sc.index_weights)
                 .arg_ptr(sc.scores_f32)
                 .arg_u32(s.index_heads as u32)

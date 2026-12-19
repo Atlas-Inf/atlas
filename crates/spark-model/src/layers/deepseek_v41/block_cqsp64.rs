@@ -378,30 +378,20 @@ impl Block {
             gpu,
             sc.attended,
             held.keys_fp4.offset(first_group * CQ_FP4_KV_BYTES),
-            held.keys.offset(first_group * HEAD_DIM * 2),
-            held.index_keys.offset(first_group * INDEX_DIM * 2),
+            held.index_keys_data
+                .offset(first_group * super::ops::IK_DATA_BYTES),
+            held.index_keys_scales
+                .offset(first_group * super::ops::IK_SCALE_BYTES),
             total_groups,
             stream,
-        )?;
-        if held.fp4_valid < first_group {
-            let todo = first_group - held.fp4_valid;
-            cq.pack_bf16_to_fp4(
-                gpu,
-                held.keys.offset(held.fp4_valid * HEAD_DIM * 2),
-                held.keys_fp4.offset(held.fp4_valid * CQ_FP4_KV_BYTES),
-                todo,
-                stream,
-            )?;
-        }
-        held.fp4_valid = first_group + total_groups;
-        Ok(())
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn index_enc_cqsp64(
         &self,
         gpu: &dyn GpuBackend,
-        cq: Cqsp64Kernels,
+        _cq: Cqsp64Kernels,
         row: usize,
         rows: usize,
         state: &mut SeqState,
@@ -411,15 +401,6 @@ impl Block {
     ) -> Result<(DevicePtr, DevicePtr)> {
         let (s, k) = (&self.shared.shape, &self.shared.kernels);
         let topk = s.index_topk;
-        let stride = visible_groups(position + rows - 1, self.ratio);
-        if let Some(held) = state.compressed.as_mut()
-            && held.fp4_valid < stride
-        {
-            let off_bf = held.keys.offset(held.fp4_valid * HEAD_DIM * 2);
-            let off_fp4 = held.keys_fp4.offset(held.fp4_valid * CQ_FP4_KV_BYTES);
-            cq.pack_bf16_to_fp4(gpu, off_bf, off_fp4, stride - held.fp4_valid, stream)?;
-            held.fp4_valid = stride;
-        }
         let mut handoff = self.shared.handoff.lock().expect("handoff");
         if handoff.rows.len() < row + rows {
             handoff.rows.resize_with(row + rows, Default::default);
@@ -429,13 +410,17 @@ impl Block {
             .offset(row * topk * 4);
         if let Some(held) = &state.compressed {
             for hrow in &mut handoff.rows[0..row + rows] {
-                hrow.compressed = held.keys;
-                hrow.compressed_fp4 = held.keys_fp4;
-                hrow.index_keys = held.index_keys;
+                hrow.compressed = held.keys_fp4;
+                hrow.index_keys_data = held.index_keys_data;
+                hrow.index_keys_scales = held.index_keys_scales;
             }
         }
         let batch = &handoff.rows[row..row + rows];
-        let (comp_fp4, index_keys) = (batch[rows - 1].compressed_fp4, batch[rows - 1].index_keys);
+        let (comp_fp4, index_keys_data, index_keys_scales) = (
+            batch[rows - 1].compressed,
+            batch[rows - 1].index_keys_data,
+            batch[rows - 1].index_keys_scales,
+        );
         ensure!(
             !comp_fp4.is_null(),
             "layer {}: missing FP4 compressed keys for CQSP-64",
@@ -446,7 +431,7 @@ impl Block {
             return Ok((comp_fp4, table_mine));
         };
         ensure!(
-            !index_keys.is_null(),
+            !index_keys_data.is_null() && !index_keys_scales.is_null(),
             "layer {}: no index keys for row {row}",
             self.index
         );
@@ -477,7 +462,8 @@ impl Block {
             let ok = self.try_prefill_index(
                 gpu,
                 w,
-                index_keys,
+                index_keys_data,
+                index_keys_scales,
                 table,
                 0,
                 position,

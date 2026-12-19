@@ -8,6 +8,7 @@
 // `spark-model/src/layers/deepseek_v41/cache_recipe.rs`.
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include "dsv41_common.cuh"
 
@@ -79,6 +80,101 @@ extern "C" __global__ void dsv41_fp4_quant_dequant(
         const float scaled = fminf(fmaxf(__bfloat162float(p[i]) / scale, -6.0f), 6.0f);
         p[i] = __float2bfloat16(dsv41_round_fp4(scaled) * scale);
     }
+}
+
+static __device__ __forceinline__ unsigned char dsv41_cache_encode_fp4(float x) {
+    const float s = fmaxf(-6.0f, fminf(6.0f, x));
+    const unsigned char sign = (s < 0.0f) ? 8u : 0u;
+    const float a = fabsf(s);
+    unsigned char mag;
+    if (a <= 0.25f) mag = 0u;
+    else if (a < 0.75f) mag = 1u;
+    else if (a <= 1.25f) mag = 2u;
+    else if (a < 1.75f) mag = 3u;
+    else if (a <= 2.5f) mag = 4u;
+    else if (a < 3.5f) mag = 5u;
+    else if (a <= 5.0f) mag = 6u;
+    else mag = 7u;
+    return (unsigned char)(sign | mag);
+}
+
+// Pack [groups, 512] BF16 compressed keys -> [groups, 288] NVFP4 (256B nibbles + 32B E4M3 scales).
+// Matches `dsv41_fp4_quant_dequant(E4m3Per16)` and `dsv41_cqsp64_pack_bf16_to_fp4` bit for bit.
+// Grid: (ceil(groups / 8), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) dsv41_pack_kv_fp4(
+    const __nv_bfloat16* __restrict__ keys_bf16,
+    unsigned char* __restrict__ keys_fp4_out,
+    unsigned int groups) {
+    atlas_pdl_enter();
+    const unsigned int g = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (g >= groups) return;
+    const unsigned int lane = threadIdx.x & 31u;
+    const uint4* src = reinterpret_cast<const uint4*>(keys_bf16 + (size_t)g * 512ull);
+    const uint4 v0 = __ldg(src + lane * 2u + 0u);
+    const uint4 v1 = __ldg(src + lane * 2u + 1u);
+    const unsigned int w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float vals[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float2 fv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[i]));
+        vals[i * 2 + 0] = fv.x;
+        vals[i * 2 + 1] = fv.y;
+        amax = fmaxf(amax, fmaxf(fabsf(fv.x), fabsf(fv.y)));
+    }
+    const float sc_f = dsv41_round_e4m3(fmaxf(amax, 6.0f * 0x1p-9f) / 6.0f);
+    const unsigned char sc_u8 =
+        (unsigned char)__nv_cvt_float_to_fp8(sc_f, __NV_SATFINITE, __NV_E4M3);
+    unsigned char* dst = keys_fp4_out + (size_t)g * 288ull;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst[lane * 8u + i] =
+            (unsigned char)(dsv41_cache_encode_fp4(vals[i * 2 + 0] / sc_f) |
+                            (dsv41_cache_encode_fp4(vals[i * 2 + 1] / sc_f) << 4));
+    }
+    dst[256u + lane] = sc_u8;
+}
+
+// Pack [groups, 128] BF16 index keys -> SoA MXFP4 (`data [groups, 64]`, `scales [groups, 4]`).
+// Matches `dsv41_fp4_quant_dequant(PowerOfTwoPer32)` and `dsv41_pack_index_keys_fp4` bit for bit.
+// Grid: (ceil(groups * 4 / 256), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) dsv41_pack_ik_mxfp4(
+    const __nv_bfloat16* __restrict__ bf16_keys,
+    unsigned char* __restrict__ data_out,
+    unsigned char* __restrict__ scales_out,
+    unsigned int groups) {
+    atlas_pdl_enter();
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total_blks = (size_t)groups * 4ull;
+    if (tid >= total_blks) return;
+    const size_t g = tid >> 2;
+    const unsigned int blk = (unsigned int)(tid & 3u);
+    const __nv_bfloat16* p = bf16_keys + g * 128ull + blk * 32u;
+    float vals[32];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float v = __bfloat162float(p[i]);
+        vals[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const float q = fmaxf(amax, 6.0f * 0x1p-126f) * (1.0f / 6.0f);
+    const unsigned int bits = __float_as_uint(q);
+    int exp = (int)((bits >> 23) & 0xffu);
+    if ((bits & 0x7fffffu) != 0u && exp < 254) ++exp;
+    if (exp < 1) exp = 1;
+    if (exp > 254) exp = 254;
+    const unsigned char sc_u8 = (unsigned char)exp;
+    const float inv_sc = __uint_as_float((sc_u8 >= 254u ? 1u : (254u - (unsigned int)sc_u8)) << 23);
+    unsigned char pk[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const unsigned char n0 = dsv41_cache_encode_fp4(vals[2 * i] * inv_sc);
+        const unsigned char n1 = dsv41_cache_encode_fp4(vals[2 * i + 1] * inv_sc);
+        pk[i] = (unsigned char)(n0 | (n1 << 4));
+    }
+    *reinterpret_cast<uint4*>(data_out + g * 64ull + blk * 16u) = *reinterpret_cast<const uint4*>(pk);
+    scales_out[g * 4ull + blk] = sc_u8;
 }
 
 // The window ring: [128, 512] BF16, slot p % 128 the key of position p. A

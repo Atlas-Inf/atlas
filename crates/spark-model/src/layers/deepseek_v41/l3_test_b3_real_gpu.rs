@@ -395,6 +395,7 @@ fn wave_b3_real_1214_kernel_bench() -> Result<()> {
         scales: scales_b,
         l3: true,
         scale_code: DevicePtr::NULL,
+        scale_exc: DevicePtr::NULL,
         code_mat_stride: 0,
     };
     let (sc_ptr, sc_mat_stride) = build_scale_code(gpu, &k, &slab, experts, stream)?;
@@ -455,6 +456,7 @@ fn wave_b3_real_1214_kernel_bench() -> Result<()> {
                     .arg_f32(10.0)
                     .arg_ptr(slab.scale_code)
                     .arg_u32(slab.code_mat_stride as u32)
+                    .arg_ptr(slab.scale_exc)
                     .launch(stream)
             },
         )?;
@@ -484,6 +486,7 @@ fn wave_b3_real_1214_kernel_bench() -> Result<()> {
                     .arg_u32(0)
                     .arg_ptr(slab.scale_code)
                     .arg_u32(slab.code_mat_stride as u32)
+                    .arg_ptr(slab.scale_exc)
                     .launch(stream)
             },
         )?;

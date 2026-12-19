@@ -8,7 +8,7 @@ use atlas_core::numeric::f32_to_bf16;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::KernelLaunch;
 
-use crate::layers::deepseek_v41::ops::{self, HEAD_DIM, Turn};
+use crate::layers::deepseek_v41::ops::{self, FP4_KV_BYTES, HEAD_DIM, Turn};
 use crate::layers::deepseek_v41::test_support::{Rng, backend};
 
 fn rand_f32(n: usize, seed: u64) -> Vec<f32> {
@@ -57,11 +57,15 @@ fn multi_seq_attn_batch_parity_and_bench() {
     .unwrap();
 
     let ka_dev = gpu.alloc(n * 136 * HEAD_DIM * 2).unwrap();
-    let kb_dev = gpu.alloc(n * 256 * HEAD_DIM * 2).unwrap();
+    let kb_bf16 = gpu.alloc(n * 256 * HEAD_DIM * 2).unwrap();
+    let kb_dev = gpu.alloc(n * 256 * FP4_KV_BYTES).unwrap();
     gpu.copy_h2d(&bf16_bytes(&rand_f32(n * 136 * HEAD_DIM, 44)), ka_dev)
         .unwrap();
-    gpu.copy_h2d(&bf16_bytes(&rand_f32(n * 256 * HEAD_DIM, 55)), kb_dev)
+    gpu.copy_h2d(&bf16_bytes(&rand_f32(n * 256 * HEAD_DIM, 55)), kb_bf16)
         .unwrap();
+    ops::pack_kv_fp4(gpu, ck.pack_kv_fp4, kb_bf16, kb_dev, n * 256, stream).unwrap();
+    gpu.synchronize(stream).unwrap();
+    gpu.free(kb_bf16).unwrap();
 
     let mut idx = vec![-1i32; r_total * keys];
     let mut pos_all = vec![0u32; r_total];
@@ -75,7 +79,7 @@ fn multi_seq_attn_batch_parity_and_bench() {
             let pos = base_pos + r;
             pos_all[row] = pos as u32;
             ka_ptrs[row] = ka_dev.offset(i * 136 * HEAD_DIM * 2).0;
-            kb_ptrs[row] = kb_dev.offset(i * 256 * HEAD_DIM * 2).0;
+            kb_ptrs[row] = kb_dev.offset(i * 256 * FP4_KV_BYTES).0;
             let valid_w = (pos + 1).min(128);
             for j in 0..valid_w {
                 idx[row * keys + j] = (j + r) as i32;

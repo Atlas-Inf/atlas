@@ -52,6 +52,7 @@ pub enum GemvOutMode {
 pub struct L3Kernels {
     pub tile_fp4: KernelHandle,
     pub build_scale_code: KernelHandle,
+    pub build_scale_code_compact: KernelHandle,
     pub tile_fp8: KernelHandle,
     pub act_quant_mx: KernelHandle,
     pub act_quant_pieces_mx: KernelHandle,
@@ -77,10 +78,12 @@ pub struct L3Kernels {
     pub moe_shared_up_ks3: KernelHandle,
     pub moe_down_mx: KernelHandle,
     pub moe_down_w9_mx: KernelHandle,
+    pub moe_down_w12_mx: KernelHandle,
     pub moe_union_wide: KernelHandle,
     pub moe_up_mx_wide: KernelHandle,
     pub moe_down_wide_mx: KernelHandle,
     pub moe_down_w9_wide_mx: KernelHandle,
+    pub moe_down_w12_wide_mx: KernelHandle,
     pub pairs_sum_parts: KernelHandle,
     pub mxg_l3: KernelHandle,
     pub unpack_qk_parts: KernelHandle,
@@ -95,6 +98,7 @@ impl L3Kernels {
         Ok(Self {
             tile_fp4: k("dsv41_tile_fp4")?,
             build_scale_code: k("dsv41_build_scale_code")?,
+            build_scale_code_compact: k("dsv41_build_scale_code_compact")?,
             tile_fp8: k("dsv41_tile_fp8")?,
             act_quant_mx: k("dsv41_act_quant_mx")?,
             act_quant_pieces_mx: k("dsv41_act_quant_pieces_mx")?,
@@ -120,10 +124,12 @@ impl L3Kernels {
             moe_shared_up_ks3: k("dsv41_moe_shared_up_ks3")?,
             moe_down_mx: k("dsv41_moe_down_mx")?,
             moe_down_w9_mx: k("dsv41_moe_down_w9_mx")?,
+            moe_down_w12_mx: k("dsv41_moe_down_w12_mx")?,
             moe_union_wide: k("dsv41_moe_union_wide")?,
             moe_up_mx_wide: k("dsv41_moe_up_mx_wide")?,
             moe_down_wide_mx: k("dsv41_moe_down_wide_mx")?,
             moe_down_w9_wide_mx: k("dsv41_moe_down_w9_wide_mx")?,
+            moe_down_w12_wide_mx: k("dsv41_moe_down_w12_wide_mx")?,
             pairs_sum_parts: k("dsv41_pairs_sum_parts")?,
             mxg_l3: k("dsv41_mxg_l3")?,
             unpack_qk_parts: k("dsv41_unpack_qk_parts")?,
@@ -254,6 +260,19 @@ pub fn tile_fp8(
         .launch(stream)
 }
 
+/// Allocate `bytes` from the GB10 display carveout when available and large
+/// enough to avoid 64 KiB alignment waste (`>= 256 KiB`), otherwise system RAM.
+pub fn alloc_prefer_carveout(gpu: &dyn GpuBackend, bytes: usize) -> Result<DevicePtr> {
+    const MIN_CARVEOUT_ALLOC: usize = 256 << 10;
+    if bytes >= MIN_CARVEOUT_ALLOC
+        && gpu.carveout_capacity() >= bytes.next_multiple_of(64 << 10)
+        && let Ok(ptr) = gpu.alloc_carveout(bytes)
+    {
+        return Ok(ptr);
+    }
+    gpu.alloc(bytes)
+}
+
 /// Allocate and tile an FP8 slice `[n, cols]` into L1 layout.
 pub fn alloc_l1_fp8(
     gpu: &dyn GpuBackend,
@@ -263,7 +282,7 @@ pub fn alloc_l1_fp8(
     cols: usize,
     stream: u64,
 ) -> Result<Slice> {
-    let data = gpu.alloc(n * cols)?;
+    let data = alloc_prefer_carveout(gpu, n * cols)?;
     let scales = gpu.alloc(n * cols / 32)?;
     tile_fp8(gpu, k, src.data, src.scales, data, scales, n, cols, stream)?;
     Ok(Slice { data, scales })
@@ -279,7 +298,7 @@ pub fn alloc_l1_fp8_groups(
     cols: usize,
     stream: u64,
 ) -> Result<Slice> {
-    let data = gpu.alloc(groups * n * cols)?;
+    let data = alloc_prefer_carveout(gpu, groups * n * cols)?;
     let scales = gpu.alloc(groups * n * cols / 32)?;
     for g in 0..groups {
         let d_off = g * n * cols;
@@ -459,7 +478,8 @@ pub fn fp8_gemv_groups_mx_q(
 }
 
 pub use super::l3_wide::{
-    build_scale_code, rows_to_parts, scale_code_enabled, scale_code_mat_stride,
+    build_scale_code, build_scale_code_compact_mat, compact_scales_enabled, rows_to_parts,
+    scale_code_enabled, scale_code_mat_stride,
 };
 
 #[path = "l3_moe.rs"]

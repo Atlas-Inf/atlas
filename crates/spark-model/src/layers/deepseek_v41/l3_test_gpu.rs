@@ -309,6 +309,7 @@ fn l3_moe_decode_mx_matches_cpu_reference() -> Result<()> {
         scales: scales_b,
         l3: true,
         scale_code: DevicePtr::NULL,
+        scale_exc: DevicePtr::NULL,
         code_mat_stride: 0,
     };
 

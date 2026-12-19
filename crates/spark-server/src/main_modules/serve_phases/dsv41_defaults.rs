@@ -20,7 +20,6 @@ const COMMON: &[Lever] = &[
     ("ATLAS_EP_PROTOCOL", "v2"),
     ("ATLAS_MARCONI_EXACT", "1"),
     ("ATLAS_EXACT_DIRECT", "1"),
-    ("ATLAS_MARCONI_PREFILL_ONLY", "1"),
     ("ATLAS_GLM_PC_EVICT", "1"),
     ("ATLAS_GLM_PC_BRANCH", "1"),
     ("ATLAS_GLM_PC_BRANCH_MIN", "2048"),
@@ -94,16 +93,21 @@ fn apply(
 }
 
 const THREE_RANK: &[Lever] = &[
-    ("ATLAS_DSV41_ROWS", "12288"),
+    ("ATLAS_DSV41_ROWS", "32768"),
     ("ATLAS_DSV41_ENGRAM_CACHE_ROWS", "262144"),
-    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "64"),
-    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "160"),
+    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "512"),
+    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "1024"),
     ("ATLAS_OOM_WATCHDOG_MB", "1024"),
     ("NCCL_MAX_NCHANNELS", "1"),
     ("NCCL_MIN_NCHANNELS", "1"),
     ("NCCL_BUFFSIZE", "524288"),
     ("NCCL_P2P_DISABLE", "1"),
     ("NCCL_SHM_DISABLE", "1"),
+];
+
+const THREE_RANK_SPECULATIVE: &[Lever] = &[
+    ("ATLAS_DFLASH_TREE_COST", "24.0,4.2,3.6,6.0"),
+    ("ATLAS_DSV41_GATE_MS", "24.0,4.2"),
 ];
 
 /// Bound glibc per-thread arena hoarding and disable its dynamic 32 MiB
@@ -156,6 +160,13 @@ fn build_vars(
     }
     if speculative {
         vars.extend(SPECULATIVE.iter().map(|&(k, v)| (k, v.to_string())));
+        if three_rank {
+            vars.extend(
+                THREE_RANK_SPECULATIVE
+                    .iter()
+                    .map(|&(k, v)| (k, v.to_string())),
+            );
+        }
         vars.push(("ATLAS_MTP_K_LADDER", ladder_for(num_drafts)));
     }
     vars
@@ -221,14 +232,17 @@ mod tests {
     }
 
     #[test]
-    fn three_rank_defaults_select_12k_rows_without_forcing_ring() {
+    fn three_rank_defaults_select_32k_rows_without_forcing_ring() {
         let vars = build_vars(true, 7, true);
         let map: HashMap<_, _> = vars.into_iter().collect();
         assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
-        assert_eq!(map["ATLAS_DSV41_ROWS"], "12288");
+        assert_eq!(map["ATLAS_DSV41_ROWS"], "32768");
         assert_eq!(map["ATLAS_DSV41_ENGRAM_CACHE_ROWS"], "262144");
-        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "64");
-        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "160");
+        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "512");
+        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "1024");
+        assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "24.0,4.2,3.6,6.0");
+        assert_eq!(map["ATLAS_DSV41_GATE_MS"], "24.0,4.2");
+        assert!(!map.contains_key("ATLAS_MARCONI_PREFILL_ONLY"));
         assert_eq!(map["ATLAS_OOM_WATCHDOG_MB"], "1024");
         assert_eq!(map["NCCL_MAX_NCHANNELS"], "1");
         assert_eq!(map["NCCL_BUFFSIZE"], "524288");

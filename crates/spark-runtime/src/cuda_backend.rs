@@ -253,7 +253,8 @@ impl AtlasCudaBackend {
 
     fn own_sample() -> crate::own_footprint::Sample {
         #[cfg(unix)]
-        let driver = nvml::process_device_bytes();
+        let driver = nvml::process_device_bytes()
+            .map(|b| b.saturating_sub(display_carveout::nvml_mapped_bytes()));
         #[cfg(not(unix))]
         let driver = None;
         crate::own_footprint::Sample {

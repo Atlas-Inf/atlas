@@ -12,7 +12,7 @@ use super::cache_recipe::{group_position, window_slot};
 use super::hc;
 use super::index::INDEX_DIM;
 use super::moe;
-use super::ops::{self, Fp4Scale, HEAD_DIM};
+use super::ops::{self, FP4_KV_BYTES, HEAD_DIM, IK_DATA_BYTES, IK_SCALE_BYTES};
 use super::owned::{self, Owned};
 use super::profile;
 use super::shape::MAX_RATIO;
@@ -82,9 +82,9 @@ impl Block {
                     comm,
                     h,
                     o,
-                    held.keys.offset(position * HEAD_DIM * 2),
+                    held.keys_fp4.offset(position * FP4_KV_BYTES),
                     recv,
-                    HEAD_DIM * 2,
+                    FP4_KV_BYTES,
                     stream,
                 )?;
                 owned::gather_rows(
@@ -92,9 +92,19 @@ impl Block {
                     comm,
                     h,
                     o,
-                    held.index_keys.offset(position * INDEX_DIM * 2),
+                    held.index_keys_data.offset(position * IK_DATA_BYTES),
                     recv,
-                    INDEX_DIM * 2,
+                    IK_DATA_BYTES,
+                    stream,
+                )?;
+                owned::gather_rows(
+                    gpu,
+                    comm,
+                    h,
+                    o,
+                    held.index_keys_scales.offset(position * IK_SCALE_BYTES),
+                    recv,
+                    IK_SCALE_BYTES,
                     stream,
                 )
             } else {
@@ -295,7 +305,6 @@ impl Block {
         let (first, groups) = (position / ratio, (carried + rows) / ratio);
         let open = carried + rows - groups * ratio;
         held.reserve(gpu, first + groups, stream)?;
-        held.fp4_valid = held.fp4_valid.min(first);
         let held = &*held;
         let projections = [
             (
@@ -371,8 +380,10 @@ impl Block {
                 stream,
             )?,
         }
-        let keys = held.keys.offset(first * HEAD_DIM * 2);
-        self.norm(gpu, sc.pooled, w.norm, keys, groups, HEAD_DIM, stream)?;
+        // Reuse `sc.pool_kv` (FP32, dead after pooling/rounding) as temporary
+        // `[groups, 512]` BF16 latents before packing straight into 288B NVFP4.
+        let latents = sc.pool_kv;
+        self.norm(gpu, sc.pooled, w.norm, latents, groups, HEAD_DIM, stream)?;
         // A group is turned to its first token's position (`group * ratio`).
         // Avoid per-step pageable H2D copies by indexing precomputed tables.
         let group_positions = if ratio == 1 && first + groups <= sc.max_positions {
@@ -390,12 +401,14 @@ impl Block {
         };
         // The index key comes from the key as it is before its rotation.
         if let Some(index) = self.weights.indexer.as_ref().and_then(|i| i.key.as_ref()) {
-            let index_keys = held.index_keys.offset(first * INDEX_DIM * 2);
+            let idx_data = held.index_keys_data.offset(first * IK_DATA_BYTES);
+            let idx_scales = held.index_keys_scales.offset(first * IK_SCALE_BYTES);
             self.index_keys(
                 gpu,
                 index,
-                keys,
-                index_keys,
+                latents,
+                idx_data,
+                idx_scales,
                 group_positions,
                 groups,
                 stream,
@@ -404,7 +417,7 @@ impl Block {
         ops::rotate(
             gpu,
             k.cache.rotate,
-            keys,
+            latents,
             group_positions,
             self.freqs,
             groups,
@@ -414,26 +427,26 @@ impl Block {
             false,
             stream,
         )?;
-        ops::fp4_quant_dequant(
+        ops::pack_kv_fp4(
             gpu,
-            k.cache.fp4_quant_dequant,
-            keys,
-            groups * HEAD_DIM,
-            Fp4Scale::E4m3Per16,
+            k.cache.pack_kv_fp4,
+            latents,
+            held.keys_fp4.offset(first * FP4_KV_BYTES),
+            groups,
             stream,
         )
     }
 
-    /// `keys` (`[groups, 128]` BF16) = the index keys of the groups whose
-    /// compressed keys, normed and not yet rotated, are `latents`. Their
-    /// positions are in `group_positions`.
+    /// Pack SoA MXFP4 index keys (`idx_data [groups, 64]`, `idx_scales [groups, 4]`)
+    /// from unrotated normed compressed keys `latents` (`[groups, 512]` BF16).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn index_keys(
         &self,
         gpu: &dyn GpuBackend,
         w: &IndexKeyWeights,
         latents: DevicePtr,
-        keys: DevicePtr,
+        idx_data: DevicePtr,
+        idx_scales: DevicePtr,
         group_positions: DevicePtr,
         groups: usize,
         stream: u64,
@@ -461,11 +474,13 @@ impl Block {
             groups * INDEX_DIM,
             stream,
         )?;
-        self.norm(gpu, sc.index_key, w.norm, keys, groups, INDEX_DIM, stream)?;
+        // Reuse `sc.index_key_f32` (dead after round_bf16) for normed+rotated BF16.
+        let ik_bf16 = sc.index_key_f32;
+        self.norm(gpu, sc.index_key, w.norm, ik_bf16, groups, INDEX_DIM, stream)?;
         ops::rotate(
             gpu,
             k.cache.rotate,
-            keys,
+            ik_bf16,
             group_positions,
             self.freqs,
             groups,
@@ -475,12 +490,13 @@ impl Block {
             false,
             stream,
         )?;
-        ops::fp4_quant_dequant(
+        ops::pack_ik_mxfp4(
             gpu,
-            k.cache.fp4_quant_dequant,
-            keys,
-            groups * INDEX_DIM,
-            Fp4Scale::PowerOfTwoPer32,
+            k.cache.pack_ik_mxfp4,
+            ik_bf16,
+            idx_data,
+            idx_scales,
+            groups,
             stream,
         )
     }

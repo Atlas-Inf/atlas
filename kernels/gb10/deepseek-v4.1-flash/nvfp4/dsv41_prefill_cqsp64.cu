@@ -76,22 +76,10 @@ static __device__ __forceinline__ unsigned char cq_encode_fp4(float x) {
     return (unsigned char)(sign | mag);
 }
 
-static __device__ __forceinline__ float cq_decode_fp4(unsigned char nib) {
-    const float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float v = lut[nib & 7u];
-    return (nib & 8u) ? -v : v;
-}
-
 static __device__ __forceinline__ float2 cq_fp8x2_to_f2(unsigned short packed2) {
     unsigned int h2_bits;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed2));
     return __half22float2(*reinterpret_cast<const __half2*>(&h2_bits));
-}
-
-static __device__ __forceinline__ float cq_fp8_to_f32(unsigned char b) {
-    __nv_fp8_e4m3 f8;
-    *reinterpret_cast<unsigned char*>(&f8) = b;
-    return float(f8);
 }
 
 static __device__ __forceinline__ void cq_cp16(void* smem_ptr, const void* gmem_ptr) {
@@ -371,13 +359,13 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_cqsp64_pack_comp_356(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Unpack [pairs, 356] -> keys_fp4 [288], keys_bf16 [512], idx_bf16 [128]
+// 4. Unpack [pairs, 356] -> keys_fp4 [288], idx_data [64], idx_scales [4]
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(256) dsv41_cqsp64_unpack_comp_356(
     const unsigned char* __restrict__ in_356,
     unsigned char* __restrict__ keys_fp4_out,
-    __nv_bfloat16* __restrict__ keys_bf16_out,
-    __nv_bfloat16* __restrict__ idx_bf16_out,
+    unsigned char* __restrict__ idx_data_out,
+    unsigned char* __restrict__ idx_scales_out,
     unsigned int pairs) {
     atlas_pdl_enter();
     const unsigned int p = blockIdx.x * 8u + (threadIdx.x >> 5);
@@ -385,40 +373,20 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_cqsp64_unpack_comp_356(
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned char* src = in_356 + (size_t)p * CQ_PAIR_BYTES;
 
-    const unsigned char sc_u8 = __ldg(src + 256u + lane);
-    const float sc = cq_fp8_to_f32(sc_u8);
-    unsigned char pk8[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) pk8[i] = __ldg(src + lane * 8u + i);
-
     if (keys_fp4_out != nullptr) {
         unsigned char* fdst = keys_fp4_out + (size_t)p * CQ_FP4_KV_BYTES;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) fdst[lane * 8u + i] = pk8[i];
-        fdst[256u + lane] = sc_u8;
+        for (int i = 0; i < 8; ++i) fdst[lane * 8u + i] = __ldg(src + lane * 8u + i);
+        fdst[256u + lane] = __ldg(src + 256u + lane);
     }
-    if (keys_bf16_out != nullptr) {
-        __nv_bfloat162 b2[8];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            b2[i] = __floats2bfloat162_rn(
-                cq_decode_fp4(pk8[i] & 15u) * sc,
-                cq_decode_fp4(pk8[i] >> 4) * sc);
-        }
-        uint4* bdst = reinterpret_cast<uint4*>(keys_bf16_out + (size_t)p * CQ_DIM);
-        bdst[lane * 2u + 0u] = *reinterpret_cast<const uint4*>(&b2[0]);
-        bdst[lane * 2u + 1u] = *reinterpret_cast<const uint4*>(&b2[4]);
-    }
-    if (idx_bf16_out != nullptr) {
+    if (idx_data_out != nullptr && idx_scales_out != nullptr) {
         const unsigned char* ik_src = src + CQ_FP4_KV_BYTES;
-        const unsigned char p0 = __ldg(ik_src + lane * 2u + 0u);
-        const unsigned char p1 = __ldg(ik_src + lane * 2u + 1u);
-        const float ik_sc = cq_ue8m0_to_f32(__ldg(ik_src + 64u + (lane >> 3)));
-        __nv_bfloat162 ib[2];
-        ib[0] = __floats2bfloat162_rn(cq_decode_fp4(p0 & 15u) * ik_sc, cq_decode_fp4(p0 >> 4) * ik_sc);
-        ib[1] = __floats2bfloat162_rn(cq_decode_fp4(p1 & 15u) * ik_sc, cq_decode_fp4(p1 >> 4) * ik_sc);
-        reinterpret_cast<uint2*>(idx_bf16_out + (size_t)p * 128u)[lane] =
-            *reinterpret_cast<const uint2*>(ib);
+        unsigned char* idst = idx_data_out + (size_t)p * 64ull;
+        idst[lane * 2u + 0u] = __ldg(ik_src + lane * 2u + 0u);
+        idst[lane * 2u + 1u] = __ldg(ik_src + lane * 2u + 1u);
+        if (lane < 4u) {
+            idx_scales_out[(size_t)p * 4ull + lane] = __ldg(ik_src + 64u + lane);
+        }
     }
 }
 

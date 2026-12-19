@@ -1063,7 +1063,7 @@ fn tp3_engram_column_split_parity_on_layer1() -> Result<()> {
     let in_u16 = activations(&mut rng, max_tok * copies * hidden);
     let in_bytes = le_bytes(&in_u16, u16::to_le_bytes);
 
-    for &(tokens, use_owned) in &[(1usize, false), (8, false), (96, true)] {
+    for &(tokens, use_owned) in &[(1usize, false), (8, false), (96, true), (96, false)] {
         // Logical `[tokens, columns]` slot table (columns = 24).
         let grid: Vec<u32> = (0..tokens * columns)
             .map(|i| ((i * 37 + 5) % pool_rows) as u32)

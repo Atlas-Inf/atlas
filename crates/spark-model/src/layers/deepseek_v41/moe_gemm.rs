@@ -353,7 +353,7 @@ impl ExpertGemm {
         } else {
             (self.multiply, TILE as u32, SHARED)
         };
-        KernelLaunch::new(gpu, kern)
+        let mut launch = KernelLaunch::new(gpu, kern)
             .grid([(n / halves.row_step) as u32, tiles.len() as u32, 1])
             .block([blk, 1, 1])
             .shared_mem(shm)
@@ -379,8 +379,18 @@ impl ExpertGemm {
             .arg_ptr(act.map_or(DevicePtr::NULL, |act| act.scales))
             .arg_ptr(act.map_or(DevicePtr::NULL, |act| act.weights))
             .arg_f32(act.map_or(0.0, |act| act.limit))
-            .arg_u32(n as u32)
-            .launch(stream)
+            .arg_u32(n as u32);
+        if slab.l3 {
+            launch = launch
+                .arg_ptr(slab.scale_code)
+                .arg_ptr(slab.scale_exc)
+                .arg_u32(slab.code_mat_stride as u32)
+                .arg_u32(p0 as u32)
+                .arg_u32(p1 as u32)
+                .arg_u32((row_byte_off[0] >> 9) as u32)
+                .arg_u32(data as u32);
+        }
+        launch.launch(stream)
     }
 
     /// The way in, of the pairs of `tiles`: `gate_up` gets a pair's

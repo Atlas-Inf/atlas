@@ -190,6 +190,7 @@ fn l3_bandwidth_microbench() -> Result<()> {
         scales: scales_b,
         l3: true,
         scale_code: DevicePtr::NULL,
+        scale_exc: DevicePtr::NULL,
         code_mat_stride: 0,
     };
     let out = gpu.alloc(16 * hidden * 4)?;
@@ -272,14 +273,14 @@ fn l3_bandwidth_microbench() -> Result<()> {
     let tiles_b: Vec<u8> = tiles_h.iter().flat_map(|v| v.to_le_bytes()).collect();
     let tiles_d = gpu.alloc(tiles_b.len())?;
     gpu.copy_h2d(&tiles_b, tiles_d)?;
-    for (name, kern, shm, sl) in [
-        ("OLD mxg", mxg_orig, 49_664u32, slab_rm),
-        ("NEW mxg_l3", k.mxg_l3, MXG_L3_SHARED, slab_l3),
+    for (name, kern, shm, sl, is_l3) in [
+        ("OLD mxg", mxg_orig, 49_664u32, slab_rm, false),
+        ("NEW mxg_l3", k.mxg_l3, MXG_L3_SHARED, slab_l3, true),
     ] {
-        for _ in 0..2 {
-            KernelLaunch::new(gpu, kern)
+        let launch_in = |stream: u64| -> Result<()> {
+            let mut l = KernelLaunch::new(gpu, kern)
                 .grid([(inter_part / 64) as u32, experts as u32, 1])
-                .block([128, 1, 1])
+                .block([if is_l3 { 256 } else { 128 }, 1, 1])
                 .shared_mem(shm)
                 .arg_ptr(codes)
                 .arg_ptr(sfa)
@@ -303,40 +304,26 @@ fn l3_bandwidth_microbench() -> Result<()> {
                 .arg_ptr(act_s)
                 .arg_ptr(DevicePtr::NULL)
                 .arg_f32(10.0)
-                .arg_u32(inter_part as u32)
-                .launch(stream)?;
+                .arg_u32(inter_part as u32);
+            if is_l3 {
+                l = l
+                    .arg_ptr(DevicePtr::NULL)
+                    .arg_ptr(DevicePtr::NULL)
+                    .arg_u32(0)
+                    .arg_u32(0)
+                    .arg_u32(1)
+                    .arg_u32(0)
+                    .arg_u32(data_b as u32);
+            }
+            l.launch(stream)
+        };
+        for _ in 0..2 {
+            launch_in(stream)?;
         }
         gpu.synchronize(stream)?;
         let t0 = std::time::Instant::now();
         for _ in 0..10 {
-            KernelLaunch::new(gpu, kern)
-                .grid([(inter_part / 64) as u32, experts as u32, 1])
-                .block([128, 1, 1])
-                .shared_mem(shm)
-                .arg_ptr(codes)
-                .arg_ptr(sfa)
-                .arg_ptr(DevicePtr::NULL)
-                .arg_ptr(sl)
-                .arg_ptr(tiles_d)
-                .arg_ptr(DevicePtr::NULL)
-                .arg_ptr(DevicePtr::NULL)
-                .arg_u64(stride as u64)
-                .arg_u32(0)
-                .arg_u32((data_b + scales_b) as u32)
-                .arg_u32(data_b as u32)
-                .arg_u32((data_b + scales_b + data_b) as u32)
-                .arg_u32(64)
-                .arg_u32(0)
-                .arg_u32(hidden as u32)
-                .arg_u32(inter_part as u32)
-                .arg_u32(0)
-                .arg_u64(0)
-                .arg_ptr(act_c)
-                .arg_ptr(act_s)
-                .arg_ptr(DevicePtr::NULL)
-                .arg_f32(10.0)
-                .arg_u32(inter_part as u32)
-                .launch(stream)?;
+            launch_in(stream)?;
         }
         gpu.synchronize(stream)?;
         let ms_in = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
@@ -346,9 +333,9 @@ fn l3_bandwidth_microbench() -> Result<()> {
         gpu.synchronize(stream)?;
         let t1 = std::time::Instant::now();
         for _ in 0..10 {
-            KernelLaunch::new(gpu, kern)
+            let mut l = KernelLaunch::new(gpu, kern)
                 .grid([((hidden / 4) / 128) as u32, experts as u32, 1])
-                .block([128, 1, 1])
+                .block([if is_l3 { 256 } else { 128 }, 1, 1])
                 .shared_mem(shm)
                 .arg_ptr(act_c)
                 .arg_ptr(act_s)
@@ -372,8 +359,18 @@ fn l3_bandwidth_microbench() -> Result<()> {
                 .arg_ptr(DevicePtr::NULL)
                 .arg_ptr(DevicePtr::NULL)
                 .arg_f32(0.0)
-                .arg_u32((hidden / 4) as u32)
-                .launch(stream)?;
+                .arg_u32((hidden / 4) as u32);
+            if is_l3 {
+                l = l
+                    .arg_ptr(DevicePtr::NULL)
+                    .arg_ptr(DevicePtr::NULL)
+                    .arg_u32(0)
+                    .arg_u32(2)
+                    .arg_u32(2)
+                    .arg_u32(0)
+                    .arg_u32(data_b as u32);
+            }
+            l.launch(stream)?;
         }
         gpu.synchronize(stream)?;
         let ms_out = t1.elapsed().as_secs_f64() * 1e3 / 10.0;

@@ -136,8 +136,8 @@ impl Cqsp64Kernels {
         gpu: &dyn GpuBackend,
         in_356: DevicePtr,
         keys_fp4_out: DevicePtr,
-        keys_bf16_out: DevicePtr,
-        idx_bf16_out: DevicePtr,
+        idx_data_out: DevicePtr,
+        idx_scales_out: DevicePtr,
         pairs: usize,
         stream: u64,
     ) -> Result<()> {
@@ -149,8 +149,8 @@ impl Cqsp64Kernels {
             .block([256, 1, 1])
             .arg_ptr(in_356)
             .arg_ptr(keys_fp4_out)
-            .arg_ptr(keys_bf16_out)
-            .arg_ptr(idx_bf16_out)
+            .arg_ptr(idx_data_out)
+            .arg_ptr(idx_scales_out)
             .arg_u32(pairs as u32)
             .launch(stream)
     }

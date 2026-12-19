@@ -243,11 +243,11 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
     );
     let (o_rm, o_l3) = (gpu.alloc(rows * hidden * 2)?, gpu.alloc(rows * hidden * 2)?);
     let w2_off = (2 * (data_b + scales_b)) as u32;
-    for (kern, blk, shm, sl, ac, as_, op) in [
-        (mxg_orig, 128u32, 49_664u32, slab_rm, ac_rm, as_rm, o_rm),
-        (k.mxg_l3, 256u32, MXG_L3_SHARED, slab_l3, ac_l3, as_l3, o_l3),
+    for (kern, blk, shm, sl, ac, as_, op, is_l3) in [
+        (mxg_orig, 128u32, 49_664u32, slab_rm, ac_rm, as_rm, o_rm, false),
+        (k.mxg_l3, 256u32, MXG_L3_SHARED, slab_l3, ac_l3, as_l3, o_l3, true),
     ] {
-        KernelLaunch::new(gpu, kern)
+        let mut l1 = KernelLaunch::new(gpu, kern)
             .grid([(inter_part / 64) as u32, 2, 1])
             .block([blk, 1, 1])
             .shared_mem(shm)
@@ -273,9 +273,19 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
             .arg_ptr(as_)
             .arg_ptr(wts_d)
             .arg_f32(10.0)
-            .arg_u32(inter_part as u32)
-            .launch(stream)?;
-        KernelLaunch::new(gpu, kern)
+            .arg_u32(inter_part as u32);
+        if is_l3 {
+            l1 = l1
+                .arg_ptr(DevicePtr::NULL)
+                .arg_ptr(DevicePtr::NULL)
+                .arg_u32(0)
+                .arg_u32(0)
+                .arg_u32(1)
+                .arg_u32(0)
+                .arg_u32(data_b as u32);
+        }
+        l1.launch(stream)?;
+        let mut l2 = KernelLaunch::new(gpu, kern)
             .grid([(hidden / 128) as u32, 2, 1])
             .block([blk, 1, 1])
             .shared_mem(shm)
@@ -301,8 +311,18 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
             .arg_ptr(DevicePtr::NULL)
             .arg_ptr(DevicePtr::NULL)
             .arg_f32(0.0)
-            .arg_u32(hidden as u32)
-            .launch(stream)?;
+            .arg_u32(hidden as u32);
+        if is_l3 {
+            l2 = l2
+                .arg_ptr(DevicePtr::NULL)
+                .arg_ptr(DevicePtr::NULL)
+                .arg_u32(0)
+                .arg_u32(2)
+                .arg_u32(2)
+                .arg_u32(0)
+                .arg_u32(data_b as u32);
+        }
+        l2.launch(stream)?;
     }
     gpu.synchronize(stream)?;
     let (mut ob_rm, mut ob_l3) = (vec![0u8; rows * hidden * 2], vec![0u8; rows * hidden * 2]);
@@ -372,6 +392,7 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
         scales: scales_b,
         l3: true,
         scale_code: DevicePtr::NULL,
+        scale_exc: DevicePtr::NULL,
         code_mat_stride: 0,
     };
     let (sc_ptr, sc_mat_stride) = build_scale_code(gpu, &k, &slab_raw, experts, stream)?;
@@ -438,5 +459,557 @@ fn wave_b3_mxg_l3_and_moe_down_576_parity() -> Result<()> {
     eprintln!(
         "[Wave B3 dsv41_moe_down_mx inter_part=576 n_kp=9] M=1 & M=6 verified finite, non-zero & bit-exact scale_code parity!"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs GB10 GPU"]
+fn compact_scales_and_tp3_w12_bit_exact_parity() -> Result<()> {
+    let gpu = backend()?;
+    let stream = gpu.default_stream();
+    let k = L3Kernels::load(gpu)?;
+    let mut rng = Rng(0x7680_C0DE);
+
+    let (hidden, inter_part, experts, top_k) = (5120usize, 768usize, 8usize, 6usize);
+    let data_b = inter_part * hidden / 2;
+    let scales_b = inter_part * hidden / 32;
+    let stride_raw = 3 * (data_b + scales_b);
+    let stride_cmp = 3 * data_b;
+    let mat_stride = scale_code_mat_stride(scales_b);
+    let max_exc = experts * 3 * (scales_b / 32);
+
+    let slab_raw_base = gpu.alloc(experts * stride_raw)?;
+    let slab_cmp_base = gpu.alloc(experts * stride_cmp)?;
+    let sc_code = gpu.alloc(experts * 3 * mat_stride)?;
+    let exc_stage = gpu.alloc(max_exc * 32)?;
+    let exc_ctr = gpu.alloc(4)?;
+    gpu.memset_zero_async(exc_ctr, 4, stream)?;
+    let tmp_d = gpu.alloc(data_b)?;
+    let tmp_s = gpu.alloc(scales_b)?;
+
+    let mut d_buf = vec![0u8; data_b];
+    let mut s_buf = vec![0u8; scales_b];
+    for e in 0..experts {
+        for (p, (nr, nc)) in [
+            (0usize, (inter_part, hidden)),
+            (1, (inter_part, hidden)),
+            (2, (hidden, inter_part)),
+        ] {
+            for b in &mut d_buf {
+                *b = (rng.next() & 0xFF) as u8;
+            }
+            // ~94% in {126, 127}, ~6% multi-value exception tiles in {122..131}.
+            for (i, b) in s_buf.iter_mut().enumerate() {
+                let r = rng.next() & 0xFF;
+                *b = if (i % 97) == 0 || r < 4 {
+                    122 + (r % 10) as u8
+                } else {
+                    126 + (r & 1) as u8
+                };
+            }
+            gpu.copy_h2d(&d_buf, tmp_d)?;
+            gpu.copy_h2d(&s_buf, tmp_s)?;
+            let raw_d = slab_raw_base.offset(e * stride_raw + p * (data_b + scales_b));
+            let raw_s = raw_d.offset(data_b);
+            let cmp_d = slab_cmp_base.offset(e * stride_cmp + p * data_b);
+            tile_fp4(gpu, &k, tmp_d, tmp_s, raw_d, raw_s, nr, nc, stream)?;
+            gpu.copy_d2d(raw_d, cmp_d, data_b)?;
+            build_scale_code_compact_mat(
+                gpu,
+                &k,
+                raw_s,
+                sc_code.offset((e * 3 + p) * mat_stride),
+                exc_stage,
+                exc_ctr,
+                scales_b,
+                max_exc,
+                stream,
+            )?;
+        }
+    }
+    gpu.synchronize(stream)?;
+    let mut raw_cnt = [0u8; 4];
+    gpu.copy_d2h(exc_ctr, &mut raw_cnt)?;
+    let total_exc = u32::from_le_bytes(raw_cnt) as usize;
+    assert!(total_exc > 0 && total_exc < max_exc);
+    let scale_exc = gpu.alloc(total_exc * 32)?;
+    gpu.copy_d2d(exc_stage, scale_exc, total_exc * 32)?;
+    gpu.free(exc_stage)?;
+    gpu.free(exc_ctr)?;
+    gpu.free(tmp_d)?;
+    gpu.free(tmp_s)?;
+
+    let slab_raw = ExpertSlab {
+        base: slab_raw_base,
+        data: data_b,
+        scales: scales_b,
+        l3: true,
+        scale_code: DevicePtr::NULL,
+        scale_exc: DevicePtr::NULL,
+        code_mat_stride: 0,
+    };
+    let slab_cmp = ExpertSlab {
+        base: slab_cmp_base,
+        data: data_b,
+        scales: 0,
+        l3: true,
+        scale_code: sc_code,
+        scale_exc,
+        code_mat_stride: mat_stride,
+    };
+
+    // Shared expert L1 (w1, w3, w2)
+    let make_sh = |nr: usize, nc: usize, rng: &mut Rng| -> Result<Slice> {
+        let mut d = vec![0u8; nr * nc];
+        let mut s = vec![0u8; nr * nc / 32];
+        for b in &mut d {
+            *b = ((rng.next() % 0x70) as u8) | (((rng.next() & 1) as u8) << 7);
+        }
+        for b in &mut s {
+            *b = 125 + (rng.next() % 4) as u8;
+        }
+        let d_rm = upload(gpu, &d)?;
+        let s_rm = upload(gpu, &s)?;
+        let l1 = alloc_l1_fp8(gpu, &k, Slice { data: d_rm, scales: s_rm }, nr, nc, stream)?;
+        gpu.synchronize(stream)?;
+        gpu.free(d_rm)?;
+        gpu.free(s_rm)?;
+        Ok(l1)
+    };
+    let shared_l1 = [
+        make_sh(inter_part, hidden, &mut rng)?,
+        make_sh(inter_part, hidden, &mut rng)?,
+        make_sh(hidden, inter_part, &mut rng)?,
+    ];
+    let held_tp3 = Held {
+        first: 0,
+        count: 1,
+        total: 3,
+    };
+    let shape = Shape {
+        hidden,
+        heads: 64,
+        q_rank: 1280,
+        o_groups: 8,
+        o_rank: 1024,
+        rope: 64,
+        inter: inter_part * 3,
+        experts,
+        top_k,
+        route_scale: 1.0,
+        swiglu_limit: 10.0,
+        norm_eps: 1e-6,
+        index_topk: 512,
+        index_heads: 32,
+        candidate_blocks: 64,
+        candidate_block_size: 16,
+        image_token_id: 0,
+        hc: HcShape {
+            hidden,
+            copies: 4,
+            sinkhorn_iters: 20,
+            norm_eps: 1e-6,
+            hc_eps: 1e-4,
+        },
+    };
+    let sc = L3Scratch::alloc_for(gpu, &shape, held_tp3)?;
+    let max_m = 64usize;
+    let mut aq = vec![0u8; max_m * hidden];
+    let mut asf = vec![0u8; max_m * (hidden / 32)];
+    for b in &mut aq {
+        *b = ((rng.next() % 0x60) as u8) | (((rng.next() & 1) as u8) << 7);
+    }
+    for b in &mut asf {
+        *b = 125 + (rng.next() % 4) as u8;
+    }
+    gpu.copy_h2d(&aq, sc.act_q)?;
+    gpu.copy_h2d(&asf, sc.act_sf)?;
+    let mut ch = Vec::with_capacity(max_m * top_k);
+    let mut wt = Vec::with_capacity(max_m * top_k);
+    for r in 0..max_m {
+        for s in 0..top_k {
+            ch.push(((r * 3 + s) % experts) as u32);
+            wt.push(0.15 + 0.03 * s as f32);
+        }
+    }
+    let ch_d = upload(gpu, &le_bytes(&ch, u32::to_le_bytes))?;
+    let wt_d = upload(gpu, &le_bytes(&wt, f32::to_le_bytes))?;
+
+    // 1. Decode w12 (`moe_decode_mx`) M=1, M=6, M=16: compact (scales=0) vs raw!
+    let (out_a, out_b) = (gpu.alloc(max_m * hidden * 4)?, gpu.alloc(max_m * hidden * 4)?);
+    for &m in &[1usize, 6, 16] {
+        moe_decode_mx(gpu, &k, &sc, &slab_raw, shared_l1, ch_d, wt_d, out_a, m, &shape, true, stream)?;
+        moe_decode_mx(gpu, &k, &sc, &slab_cmp, shared_l1, ch_d, wt_d, out_b, m, &shape, true, stream)?;
+        gpu.synchronize(stream)?;
+        let (mut ba, mut bb) = (vec![0u8; m * hidden * 4], vec![0u8; m * hidden * 4]);
+        gpu.copy_d2h(out_a, &mut ba)?;
+        gpu.copy_d2h(out_b, &mut bb)?;
+        assert_eq!(ba, bb, "TP=3 w12 compact vs raw must be bit-exact at M={m}");
+    }
+
+    // 2. Wide fused w12_wide (`moe_wide_fused_mx`) M=24, M=48, M=64: compact vs raw!
+    for &m in &[24usize, 48, 64] {
+        super::super::l3_wide::moe_wide_fused_mx(
+            gpu, &k, &sc, &slab_raw, shared_l1, ch_d, wt_d, out_a, m, &shape, stream,
+        )?;
+        super::super::l3_wide::moe_wide_fused_mx(
+            gpu, &k, &sc, &slab_cmp, shared_l1, ch_d, wt_d, out_b, m, &shape, stream,
+        )?;
+        gpu.synchronize(stream)?;
+        let (mut ba, mut bb) = (vec![0u8; m * hidden * 2], vec![0u8; m * hidden * 2]);
+        gpu.copy_d2h(out_a, &mut ba)?;
+        gpu.copy_d2h(out_b, &mut bb)?;
+        assert_eq!(ba, bb, "TP=3 w12_wide compact vs raw must be bit-exact at M={m}");
+    }
+
+    // 3. PrefillMoE (`w1w3` + `w2_banded_k768` + `w2_fused_k768`) M=64: compact vs raw!
+    let pm = super::super::moe_prefill::PrefillMoe::try_alloc(gpu, &shape, max_m, held_tp3)?
+        .expect("PrefillMoe k768 available");
+    let act_c_a = gpu.alloc(max_m * top_k * inter_part)?;
+    let act_s_a = gpu.alloc(max_m * top_k * (inter_part / 32))?;
+    let act_c_b = gpu.alloc(max_m * top_k * inter_part)?;
+    let act_s_b = gpu.alloc(max_m * top_k * (inter_part / 32))?;
+    pm.plan(gpu, ch_d, wt_d, max_m, top_k, experts, inter_part, stream)?;
+    pm.w1w3(gpu, &slab_raw, sc.act_q, sc.act_sf, act_c_a, act_s_a, max_m, top_k, experts, inter_part, hidden, 10.0, stream)?;
+    pm.w1w3(gpu, &slab_cmp, sc.act_q, sc.act_sf, act_c_b, act_s_b, max_m, top_k, experts, inter_part, hidden, 10.0, stream)?;
+    gpu.synchronize(stream)?;
+    let (mut ca, mut cb) = (vec![0u8; max_m * top_k * inter_part], vec![0u8; max_m * top_k * inter_part]);
+    gpu.copy_d2h(act_c_a, &mut ca)?;
+    gpu.copy_d2h(act_c_b, &mut cb)?;
+    assert_eq!(ca, cb, "PrefillMoe w1w3 compact vs raw act_codes must be bit-exact!");
+    pm.w2_stripe(gpu, &slab_raw, act_c_a, act_s_a, DevicePtr::NULL, out_a, max_m, top_k, hidden, 0, false, stream)?;
+    pm.reset_w2_counters(gpu, stream)?;
+    pm.w2_stripe(gpu, &slab_cmp, act_c_b, act_s_b, DevicePtr::NULL, out_b, max_m, top_k, hidden, 0, false, stream)?;
+    gpu.synchronize(stream)?;
+    let part_n = hidden / PARTS;
+    let (mut ya, mut yb) = (vec![0u8; max_m * part_n * 2], vec![0u8; max_m * part_n * 2]);
+    gpu.copy_d2h(out_a, &mut ya)?;
+    gpu.copy_d2h(out_b, &mut yb)?;
+    assert_eq!(ya, yb, "PrefillMoe w2_banded_k768 compact vs raw must be bit-exact!");
+
+    eprintln!(
+        "[TP=3 Compact Scales + w12 + w12_wide + PrefillMoE k768] 100% BIT-EXACT ({total_exc}/{max_exc} exc tiles)!"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs GB10 GPU"]
+fn bench_tp3_prefill_moe_compact_vs_raw() -> Result<()> {
+    let gpu = backend()?;
+    let stream = gpu.default_stream();
+    let k = L3Kernels::load(gpu)?;
+    let mut rng = Rng(0x3276_8768);
+
+    // Exact TP=3 DeepSeek-V4.1-Flash 32K prefill dimensions!
+    let (rows, hidden, inter_part, experts, top_k) = (32768usize, 5120usize, 768usize, 384usize, 6usize);
+    let data_b = inter_part * hidden / 2;
+    let scales_b = inter_part * hidden / 32;
+    let stride_raw = 3 * (data_b + scales_b);
+    let stride_cmp = 3 * data_b;
+    let mat_stride = scale_code_mat_stride(scales_b);
+    let max_exc = experts * 3 * (scales_b / 32);
+
+    let slab_raw_base = gpu.alloc(experts * stride_raw)?;
+    let slab_cmp_base = gpu.alloc(experts * stride_cmp)?;
+    let sc_code = gpu.alloc(experts * 3 * mat_stride)?;
+    let exc_stage = gpu.alloc(max_exc * 32)?;
+    let exc_ctr = gpu.alloc(4)?;
+    gpu.memset_zero_async(exc_ctr, 4, stream)?;
+    let tmp_d = gpu.alloc(data_b)?;
+    let tmp_s = gpu.alloc(scales_b)?;
+
+    // Build 4 distinct synthetic experts (~4.2% exc tiles matching real checkpoint) and replicate to 384.
+    let mut d_buf = vec![0u8; data_b];
+    let mut s_buf = vec![0u8; scales_b];
+    for e in 0..4 {
+        for (p, (nr, nc)) in [
+            (0usize, (inter_part, hidden)),
+            (1, (inter_part, hidden)),
+            (2, (hidden, inter_part)),
+        ] {
+            for b in &mut d_buf {
+                *b = (rng.next() & 0xFF) as u8;
+            }
+            // ~96% tiles in {126, 127}, ~4.2% exception tiles (matching layers.0 = 4.18%)
+            for tile in 0..(scales_b / 32) {
+                let is_exc = (rng.next() % 1000) < 42;
+                let base = tile * 32;
+                for j in 0..32 {
+                    s_buf[base + j] = if is_exc && j == 0 {
+                        124
+                    } else {
+                        126 + ((rng.next() & 1) as u8)
+                    };
+                }
+            }
+            gpu.copy_h2d(&d_buf, tmp_d)?;
+            gpu.copy_h2d(&s_buf, tmp_s)?;
+            let raw_d = slab_raw_base.offset(e * stride_raw + p * (data_b + scales_b));
+            let raw_s = raw_d.offset(data_b);
+            let cmp_d = slab_cmp_base.offset(e * stride_cmp + p * data_b);
+            tile_fp4(gpu, &k, tmp_d, tmp_s, raw_d, raw_s, nr, nc, stream)?;
+            gpu.copy_d2d(raw_d, cmp_d, data_b)?;
+        }
+    }
+    for e in 4..experts {
+        let src_e = e & 3;
+        gpu.copy_d2d(slab_raw_base.offset(src_e * stride_raw), slab_raw_base.offset(e * stride_raw), stride_raw)?;
+        gpu.copy_d2d(slab_cmp_base.offset(src_e * stride_cmp), slab_cmp_base.offset(e * stride_cmp), stride_cmp)?;
+    }
+    for e in 0..experts {
+        for p in 0..3 {
+            let raw_s = slab_raw_base.offset(e * stride_raw + p * (data_b + scales_b) + data_b);
+            build_scale_code_compact_mat(
+                gpu,
+                &k,
+                raw_s,
+                sc_code.offset((e * 3 + p) * mat_stride),
+                exc_stage,
+                exc_ctr,
+                scales_b,
+                max_exc,
+                stream,
+            )?;
+        }
+    }
+    gpu.synchronize(stream)?;
+    let mut raw_cnt = [0u8; 4];
+    gpu.copy_d2h(exc_ctr, &mut raw_cnt)?;
+    let total_exc = u32::from_le_bytes(raw_cnt) as usize;
+    let scale_exc = gpu.alloc(total_exc.max(1) * 32)?;
+    gpu.copy_d2d(exc_stage, scale_exc, total_exc * 32)?;
+    gpu.free(exc_stage)?;
+    gpu.free(exc_ctr)?;
+    gpu.free(tmp_d)?;
+    gpu.free(tmp_s)?;
+
+    let slab_raw = ExpertSlab {
+        base: slab_raw_base,
+        data: data_b,
+        scales: scales_b,
+        l3: true,
+        scale_code: DevicePtr::NULL,
+        scale_exc: DevicePtr::NULL,
+        code_mat_stride: 0,
+    };
+    let slab_cmp = ExpertSlab {
+        base: slab_cmp_base,
+        data: data_b,
+        scales: 0,
+        l3: true,
+        scale_code: sc_code,
+        scale_exc,
+        code_mat_stride: mat_stride,
+    };
+
+    let held_tp3 = Held { first: 0, count: 1, total: 3 };
+    let shape = Shape {
+        hidden,
+        heads: 64,
+        q_rank: 1280,
+        o_groups: 8,
+        o_rank: 1024,
+        rope: 64,
+        inter: inter_part * 3,
+        experts,
+        top_k,
+        route_scale: 1.0,
+        swiglu_limit: 10.0,
+        norm_eps: 1e-6,
+        index_topk: 512,
+        index_heads: 32,
+        candidate_blocks: 64,
+        candidate_block_size: 16,
+        image_token_id: 0,
+        hc: HcShape { hidden, copies: 4, sinkhorn_iters: 20, norm_eps: 1e-6, hc_eps: 1e-4 },
+    };
+
+    let pm = super::super::moe_prefill::PrefillMoe::try_alloc(gpu, &shape, rows, held_tp3)?
+        .expect("PrefillMoe k768");
+    let codes = gpu.alloc(rows * hidden)?;
+    let sfa = gpu.alloc(rows * (hidden / 32))?;
+    gpu.memset(codes, 0x38, rows * hidden)?;
+    gpu.memset(sfa, 127, rows * (hidden / 32))?;
+    let mut ch = Vec::with_capacity(rows * top_k);
+    let mut wt = Vec::with_capacity(rows * top_k);
+    for r in 0..rows {
+        let mut exps: Vec<u32> = (0..top_k)
+            .map(|s| ((r * 17 + s * 61) % experts) as u32)
+            .collect();
+        exps.sort_unstable();
+        for (s, e) in exps.into_iter().enumerate() {
+            ch.push(e);
+            wt.push(1.0 / top_k as f32 + 0.001 * s as f32);
+        }
+    }
+    let ch_d = upload(gpu, &le_bytes(&ch, u32::to_le_bytes))?;
+    let wt_d = upload(gpu, &le_bytes(&wt, f32::to_le_bytes))?;
+    let act_c = gpu.alloc(rows * top_k * inter_part)?;
+    let act_s = gpu.alloc(rows * top_k * (inter_part / 32))?;
+    let sh_act_c = gpu.alloc(rows * inter_part)?;
+    let sh_act_s = gpu.alloc(rows * (inter_part / 32))?;
+    let sh_w2 = Slice {
+        data: gpu.alloc(hidden * inter_part)?,
+        scales: gpu.alloc(hidden * (inter_part / 32))?,
+    };
+    gpu.memset(sh_act_c, 0x38, rows * inter_part)?;
+    gpu.memset(sh_act_s, 127, rows * (inter_part / 32))?;
+    gpu.memset(sh_w2.data, 0x38, hidden * inter_part)?;
+    gpu.memset(sh_w2.scales, 127, hidden * (inter_part / 32))?;
+    let y_out = gpu.alloc(rows * (hidden / PARTS) * 2)?;
+
+    pm.plan(gpu, ch_d, wt_d, rows, top_k, experts, inter_part, stream)?;
+    gpu.synchronize(stream)?;
+
+    for (label, slab) in [("RAW_SCALES", &slab_raw), ("COMPACT_SCALES", &slab_cmp)] {
+        // Warmup
+        pm.w1w3(gpu, slab, codes, sfa, act_c, act_s, rows, top_k, experts, inter_part, hidden, 10.0, stream)?;
+        gpu.synchronize(stream)?;
+        let t0 = std::time::Instant::now();
+        let reps = 5;
+        for _ in 0..reps {
+            pm.w1w3(gpu, slab, codes, sfa, act_c, act_s, rows, top_k, experts, inter_part, hidden, 10.0, stream)?;
+        }
+        gpu.synchronize(stream)?;
+        let w1w3_ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        gpu.set_l2_persist_window(stream, pm.band_ptr(), pm.band_pin_bytes(rows))?;
+        let t1 = std::time::Instant::now();
+        for _ in 0..reps {
+            pm.reset_w2_counters(gpu, stream)?;
+            for stripe in 0..PARTS {
+                let part_n = hidden / PARTS;
+                pm.w2_sub_stripe_fused(
+                    gpu, slab, act_c, act_s, sh_act_c, sh_act_s, sh_w2, y_out,
+                    rows, top_k, stripe * part_n, part_n / 256, part_n, stripe, stream,
+                )?;
+            }
+        }
+        gpu.synchronize(stream)?;
+        let w2_fused_ms = t1.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        let t2 = std::time::Instant::now();
+        for _ in 0..reps {
+            pm.reset_w2_counters(gpu, stream)?;
+            for stripe in 0..PARTS {
+                pm.w2_stripe(
+                    gpu, slab, act_c, act_s, DevicePtr::NULL, y_out,
+                    rows, top_k, hidden, stripe, false, stream,
+                )?;
+            }
+        }
+        gpu.synchronize(stream)?;
+        let w2_band_ms = t2.elapsed().as_secs_f64() * 1e3 / reps as f64;
+        let _ = gpu.set_l2_persist_window(stream, DevicePtr::NULL, 0);
+
+        eprintln!(
+            "[BENCH TP=3 32K {label}] exc={total_exc}/{max_exc} ({:.2}%) | w1w3={w1w3_ms:.2}ms (40L={:.2}s) | w2_fused={w2_fused_ms:.2}ms (40L={:.2}s) | w2_band={w2_band_ms:.2}ms (40L={:.2}s) | MoE_tot={:.2}ms (40L={:.2}s)",
+            100.0 * total_exc as f64 / max_exc as f64,
+            w1w3_ms * 40.0 / 1000.0,
+            w2_fused_ms * 40.0 / 1000.0,
+            w2_band_ms * 40.0 / 1000.0,
+            w1w3_ms + w2_fused_ms,
+            (w1w3_ms + w2_fused_ms) * 40.0 / 1000.0,
+        );
+    }
+
+    // Also benchmark TP=3 decode (`w12` vs `moe_down_mx`) & wide (`w12_wide` vs `moe_wide_mx`)
+    let sc = L3Scratch::alloc_for(gpu, &shape, held_tp3)?;
+    let sh_l1 = [
+        Slice { data: gpu.alloc(inter_part * hidden)?, scales: gpu.alloc(inter_part * hidden / 32)? },
+        Slice { data: gpu.alloc(inter_part * hidden)?, scales: gpu.alloc(inter_part * hidden / 32)? },
+        Slice { data: gpu.alloc(hidden * inter_part)?, scales: gpu.alloc(hidden * inter_part / 32)? },
+    ];
+    for sl in sh_l1 {
+        gpu.memset(sl.data, 0x38, inter_part * hidden)?;
+        gpu.memset(sl.scales, 127, inter_part * hidden / 32)?;
+    }
+    let out_d = gpu.alloc(64 * hidden * 4)?;
+    for &m in &[1usize, 6, 8, 16] {
+        // Warmup + time `moe_decode_mx` (uses w12)
+        for (sl_name, slab) in [("RAW", &slab_raw), ("CMP", &slab_cmp)] {
+            moe_decode_mx(gpu, &k, &sc, slab, sh_l1, ch_d, wt_d, out_d, m, &shape, true, stream)?;
+            gpu.synchronize(stream)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..40 {
+                moe_decode_mx(gpu, &k, &sc, slab, sh_l1, ch_d, wt_d, out_d, m, &shape, true, stream)?;
+            }
+            gpu.synchronize(stream)?;
+            let us = t0.elapsed().as_secs_f64() * 1e6 / 40.0;
+            eprintln!("[BENCH TP=3 DECODE w12 {sl_name} M={m:2}] {us:7.1} us/layer (40L={:.2}ms)", us * 40.0 / 1000.0);
+        }
+    }
+    let sh_out_d = gpu.alloc(64 * hidden * 2)?;
+    for &m in &[24usize, 48, 64] {
+        for (sl_name, slab) in [("RAW", &slab_raw), ("CMP", &slab_cmp)] {
+            super::super::l3_wide::moe_wide_fused_mx(gpu, &k, &sc, slab, sh_l1, ch_d, wt_d, out_d, m, &shape, stream)?;
+            gpu.synchronize(stream)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                super::super::l3_wide::moe_wide_fused_mx(gpu, &k, &sc, slab, sh_l1, ch_d, wt_d, out_d, m, &shape, stream)?;
+            }
+            gpu.synchronize(stream)?;
+            let us_fused = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
+
+            super::super::l3_wide::moe_wide_mx(gpu, &k, &sc, slab, ch_d, wt_d, sh_out_d, out_d, m, &shape, stream)?;
+            gpu.synchronize(stream)?;
+            let t1 = std::time::Instant::now();
+            for _ in 0..20 {
+                super::super::l3_wide::moe_wide_mx(gpu, &k, &sc, slab, ch_d, wt_d, sh_out_d, out_d, m, &shape, stream)?;
+            }
+            gpu.synchronize(stream)?;
+            let us_wide = t1.elapsed().as_secs_f64() * 1e6 / 20.0;
+            eprintln!(
+                "[BENCH TP=3 WIDE {sl_name} M={m:2}] w12_fused={us_fused:7.1}us (40L={:.2}ms) | wide_old={us_wide:7.1}us (40L={:.2}ms)",
+                us_fused * 40.0 / 1000.0,
+                us_wide * 40.0 / 1000.0,
+            );
+        }
+    }
+
+    // Benchmark dsv41_attn_batch_tc BF16 vs 288B NVFP4 at 8160 rows x 24 heads x 640 keys
+    let cache_k = super::super::ops::Kernels::load(gpu)?;
+    let (arows, aheads, akeys, n_comp) = (8160usize, 24usize, 640usize, 8192usize);
+    let q_a = gpu.alloc(arows * aheads * 512 * 2)?;
+    let ka_d = gpu.alloc(128 * 512 * 2)?;
+    let kb_bf16 = gpu.alloc(n_comp * 512 * 2)?;
+    let kb_fp4 = gpu.alloc(n_comp * super::super::ops::FP4_KV_BYTES)?;
+    let sink_d = gpu.alloc(aheads * 4)?;
+    let out_a = gpu.alloc(arows * aheads * 512 * 2)?;
+    let mut idx_h = vec![0i32; arows * akeys];
+    for r in 0..arows {
+        for j in 0..128 {
+            idx_h[r * akeys + j] = j as i32;
+        }
+        for j in 128..akeys {
+            idx_h[r * akeys + j] = ((r + j * 7) % n_comp) as i32;
+        }
+    }
+    let idx_d = upload(gpu, &le_bytes(&idx_h, i32::to_le_bytes))?;
+    let pos_h: Vec<u32> = (0..arows as u32).collect();
+    let pos_d = upload(gpu, &le_bytes(&pos_h, u32::to_le_bytes))?;
+    let freqs_d = gpu.alloc(32 * 4)?;
+    let turn = super::super::ops::Turn { positions: pos_d, freqs: freqs_d, rope: 64 };
+    for (alabel, kb, sp) in [
+        ("BF16_KEYS", kb_bf16, 128 | super::super::ops::SPLIT_BF16_BIT),
+        ("FP4_288B ", kb_fp4, 128),
+    ] {
+        super::super::ops::sparse_attn_mx(
+            gpu, &cache_k, q_a, ka_d, kb, idx_d, sink_d, out_a, None, DevicePtr::NULL,
+            arows, aheads, akeys, sp, Some(turn), true, None, stream,
+        )?;
+        gpu.synchronize(stream)?;
+        let ta = std::time::Instant::now();
+        for _ in 0..5 {
+            super::super::ops::sparse_attn_mx(
+                gpu, &cache_k, q_a, ka_d, kb, idx_d, sink_d, out_a, None, DevicePtr::NULL,
+                arows, aheads, akeys, sp, Some(turn), true, None, stream,
+            )?;
+        }
+        gpu.synchronize(stream)?;
+        let ms = ta.elapsed().as_secs_f64() * 1e3 / 5.0;
+        eprintln!("[BENCH attn_batch_tc 8160x24x640 {alabel}] {ms:.2}ms/layer (20L={:.2}s)", ms * 20.0 / 1000.0);
+    }
     Ok(())
 }

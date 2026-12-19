@@ -158,7 +158,9 @@ impl TransformerModel {
         self.sync_dsv41_freed_gen();
         let mut seq_key = seq_key;
         if run.stride_bucket > 0 {
-            seq_key ^= run.index_keys.0;
+            seq_key ^= run.index_keys_data.0;
+            seq_key = seq_key.wrapping_mul(0x0000_0100_0000_01b3);
+            seq_key ^= run.index_keys_scales.0;
             seq_key = seq_key.wrapping_mul(0x0000_0100_0000_01b3);
             seq_key ^= run.flags.0;
             seq_key = seq_key.wrapping_mul(0x0000_0100_0000_01b3);

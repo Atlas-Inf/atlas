@@ -157,14 +157,51 @@ extern "C" __global__ void dsv41_tile_fp4(
     }
 }
 
-static __device__ __forceinline__ unsigned int l3_sc_flags_off(unsigned int slab_scales) {
-    const unsigned int num_tiles = slab_scales >> 5;
+static __device__ __forceinline__ unsigned int l3_sc_flags_off(unsigned int slab_data) {
+    const unsigned int num_tiles = slab_data >> 9;
     return 16u + (((num_tiles * 4u) + 15u) & ~15u);
 }
 
+static __device__ __forceinline__ uint4 l3_sc_decode_u4(
+    const unsigned char* c_mat,
+    const unsigned char* scale_exc,
+    unsigned int f_off,
+    size_t tile_idx,
+    unsigned int half16,
+    const unsigned char* raw_fallback) {
+    const unsigned int cw = l3_ld_u32(reinterpret_cast<const unsigned int*>(c_mat + 16u) + tile_idx);
+    const unsigned int rw =
+        (l3_ld_u32(reinterpret_cast<const unsigned int*>(c_mat + f_off) + (tile_idx >> 5)) >>
+         (tile_idx & 31u)) &
+        1u;
+    if (rw) {
+        const unsigned char* src =
+            scale_exc ? (scale_exc + (size_t)cw * 32ull + (size_t)half16 * 16ull) : raw_fallback;
+        return l3_ld_v4(src);
+    }
+    const unsigned int b = __ldg(reinterpret_cast<const unsigned int*>(c_mat));
+    const unsigned int g0 = half16 << 2;
+    return make_uint4(
+        ((cw >> (g0 + 0u)) & 0x01010101u) + b,
+        ((cw >> (g0 + 1u)) & 0x01010101u) + b,
+        ((cw >> (g0 + 2u)) & 0x01010101u) + b,
+        ((cw >> (g0 + 3u)) & 0x01010101u) + b);
+}
+
+static __device__ __forceinline__ unsigned int l3_sc_resolve_u32(
+    const unsigned char* scale_exc,
+    const unsigned char* ws_raw,
+    unsigned int cw,
+    unsigned int rw,
+    unsigned int b,
+    unsigned int g) {
+    if (!rw) return ((cw >> g) & 0x01010101u) + b;
+    return scale_exc ? l3_ld_u32(scale_exc + (size_t)cw * 32ull + g * 4u) : l3_ld_u32(ws_raw);
+}
+
 static __device__ __forceinline__ void l3_sc_load_down3(
-    const unsigned char* scale_code, unsigned int code_mat_stride,
-    unsigned int slab_scales, unsigned int e, size_t tile_off,
+    const unsigned char* scale_code, const unsigned char* scale_exc,
+    unsigned int code_mat_stride, unsigned int slab_data, unsigned int e, size_t tile_off,
     unsigned int kw, unsigned int g, unsigned int lane,
     const unsigned char* ws_raw,
     unsigned int& sb0, unsigned int& sb1, unsigned int& sb2) {
@@ -173,7 +210,7 @@ static __device__ __forceinline__ void l3_sc_load_down3(
         const unsigned int b2 = __ldg(reinterpret_cast<const unsigned int*>(c2));
         const unsigned int* codes = reinterpret_cast<const unsigned int*>(c2 + 16u);
         const unsigned int* flags =
-            reinterpret_cast<const unsigned int*>(c2 + l3_sc_flags_off(slab_scales));
+            reinterpret_cast<const unsigned int*>(c2 + l3_sc_flags_off(slab_data));
         unsigned int my_cw = 0u, my_rw = 0u;
         if (lane < 3u) {
             const size_t t = tile_off + kw + 3u * lane;
@@ -186,16 +223,88 @@ static __device__ __forceinline__ void l3_sc_load_down3(
         const unsigned int rw1 = __shfl_sync(0xffffffffu, my_rw, 1);
         const unsigned int cw2 = __shfl_sync(0xffffffffu, my_cw, 2);
         const unsigned int rw2 = __shfl_sync(0xffffffffu, my_rw, 2);
-        sb0 = rw0 ? l3_ld_u32(ws_raw + (size_t)kw * 32ull)
-                  : (((cw0 >> g) & 0x01010101u) + b2);
-        sb1 = rw1 ? l3_ld_u32(ws_raw + (size_t)(kw + 3u) * 32ull)
-                  : (((cw1 >> g) & 0x01010101u) + b2);
-        sb2 = rw2 ? l3_ld_u32(ws_raw + (size_t)(kw + 6u) * 32ull)
-                  : (((cw2 >> g) & 0x01010101u) + b2);
+        sb0 = l3_sc_resolve_u32(scale_exc, ws_raw + (size_t)kw * 32ull, cw0, rw0, b2, g);
+        sb1 = l3_sc_resolve_u32(scale_exc, ws_raw + (size_t)(kw + 3u) * 32ull, cw1, rw1, b2, g);
+        sb2 = l3_sc_resolve_u32(scale_exc, ws_raw + (size_t)(kw + 6u) * 32ull, cw2, rw2, b2, g);
     } else {
         sb0 = l3_ld_u32(ws_raw + (size_t)kw * 32ull);
         sb1 = l3_ld_u32(ws_raw + (size_t)(kw + 3u) * 32ull);
         sb2 = l3_ld_u32(ws_raw + (size_t)(kw + 6u) * 32ull);
+    }
+}
+
+// Build 1-bit lossless E8M0 scale code + compact exception pool for ONE L3
+// matrix from its temporary tiled scale buffer `src_scales` (`slab_scales` B).
+// When a tile exceeds `{b, b+1}`, `flags[t] = 1`, `codes[t] = exc_slot`, and
+// its 32 raw scale bytes are written to `exc_pool + exc_slot * 32`.
+// Grid: (1, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) dsv41_build_scale_code_compact(
+    const unsigned char* __restrict__ src_scales,
+    unsigned char* __restrict__ scale_code_mat,
+    unsigned char* __restrict__ exc_pool,
+    unsigned int* __restrict__ exc_counter,
+    unsigned int slab_scales,
+    unsigned int max_exc_tiles) {
+    const unsigned int tid = threadIdx.x;
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int best_b_sm;
+    hist[tid] = 0u;
+    __syncthreads();
+    for (unsigned int i = tid; i < slab_scales; i += 256u) {
+        atomicAdd(&hist[src_scales[i]], 1u);
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        unsigned int best_b = 0u, best_cnt = 0u;
+        for (unsigned int b = 0u; b < 255u; ++b) {
+            const unsigned int c = hist[b] + hist[b + 1u];
+            if (c > best_cnt) {
+                best_cnt = c;
+                best_b = b;
+            }
+        }
+        best_b_sm = best_b;
+        const unsigned int b4 = best_b | (best_b << 8) | (best_b << 16) | (best_b << 24);
+        *reinterpret_cast<unsigned int*>(scale_code_mat) = b4;
+    }
+    __syncthreads();
+    const unsigned int base_b = best_b_sm;
+    const unsigned int num_tiles = slab_scales >> 5;
+    const unsigned int flags_off = 16u + (((num_tiles * 4u) + 15u) & ~15u);
+    const unsigned int n_flag_words = (num_tiles + 31u) >> 5;
+    unsigned int* codes = reinterpret_cast<unsigned int*>(scale_code_mat + 16u);
+    unsigned int* flags = reinterpret_cast<unsigned int*>(scale_code_mat + flags_off);
+    for (unsigned int i = tid; i < n_flag_words; i += 256u) flags[i] = 0u;
+    __syncthreads();
+
+    for (unsigned int t = tid; t < num_tiles; t += 256u) {
+        const unsigned char* ts = src_scales + (size_t)t * 32u;
+        unsigned int cw = 0u;
+        unsigned int is_raw = 0u;
+        #pragma unroll
+        for (unsigned int g = 0u; g < 8u; ++g) {
+            const unsigned int word = *reinterpret_cast<const unsigned int*>(ts + g * 4u);
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                const unsigned int sb = (word >> (j * 8u)) & 0xFFu;
+                const unsigned int diff = sb - base_b;
+                if (diff > 1u) is_raw = 1u;
+                cw |= (diff & 1u) << (j * 8u + g);
+            }
+        }
+        if (is_raw) {
+            const unsigned int slot = atomicAdd(exc_counter, 1u);
+            codes[t] = slot;
+            atomicOr(&flags[t >> 5], 1u << (t & 31u));
+            if (slot < max_exc_tiles) {
+                const uint4* s4 = reinterpret_cast<const uint4*>(ts);
+                uint4* d4 = reinterpret_cast<uint4*>(exc_pool + (size_t)slot * 32ull);
+                d4[0] = s4[0];
+                d4[1] = s4[1];
+            }
+        } else {
+            codes[t] = cw;
+        }
     }
 }
 
@@ -243,7 +352,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_build_scale_code(
     __syncthreads();
     const unsigned int base_b = best_b_sm;
     const unsigned int num_tiles = slab_scales >> 5;
-    const unsigned int flags_off = l3_sc_flags_off(slab_scales);
+    const unsigned int flags_off = l3_sc_flags_off(slab_data);
     const unsigned int n_flag_words = (num_tiles + 31u) >> 5;
     unsigned int* codes = reinterpret_cast<unsigned int*>(dst + 16u);
     unsigned int* flags = reinterpret_cast<unsigned int*>(dst + flags_off);
@@ -2276,7 +2385,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_moe_up_mx(
     unsigned int slab_scales,
     float limit,
     const unsigned char* __restrict__ scale_code,
-    unsigned int code_mat_stride) {
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
     atlas_pdl_enter_serial();
     const bool shared_only = (slab == nullptr);
     const bool routed_only = (sw1_l1 == nullptr);
@@ -2321,12 +2431,12 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_moe_up_mx(
         const unsigned int e = u->experts[active_u];
         const unsigned char* ep = slab + (size_t)e * slab_stride;
         const unsigned char* w3_p = ep + (size_t)(slab_data + slab_scales);
-        const bool use_sc = (scale_code != nullptr && n_steps <= 32u);
+        const bool use_sc = (scale_code != nullptr);
         const unsigned char* c1 = use_sc ? (scale_code + (size_t)(e * 3u) * code_mat_stride) : nullptr;
         const unsigned char* c3 = use_sc ? (c1 + code_mat_stride) : nullptr;
         const unsigned int b1 = use_sc ? __ldg(reinterpret_cast<const unsigned int*>(c1)) : 0u;
         const unsigned int b3 = use_sc ? __ldg(reinterpret_cast<const unsigned int*>(c3)) : 0u;
-        const unsigned int f_off = use_sc ? l3_sc_flags_off(slab_scales) : 0u;
+        const unsigned int f_off = use_sc ? l3_sc_flags_off(slab_data) : 0u;
         const unsigned int* c1_c = use_sc ? reinterpret_cast<const unsigned int*>(c1 + 16u) : nullptr;
         const unsigned int* c1_f = use_sc ? reinterpret_cast<const unsigned int*>(c1 + f_off) : nullptr;
         const unsigned int* c3_c = use_sc ? reinterpret_cast<const unsigned int*>(c3 + 16u) : nullptr;
@@ -2345,63 +2455,65 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_moe_up_mx(
             const unsigned char* w3_s = w3_p + slab_data + tile_off * 32ull + g * 4u;
             if (p0 < p1) {
                 if (use_sc) {
-                    unsigned int my_cw1 = 0u, my_rw1 = 0u, my_cw3 = 0u, my_rw3 = 0u;
-                    if (lane < n_steps) {
-                        const size_t mt = tile_off + p0 + lane;
-                        my_cw1 = l3_ld_u32(c1_c + mt);
-                        my_rw1 = (l3_ld_u32(c1_f + (mt >> 5)) >> (mt & 31u)) & 1u;
-                        my_cw3 = l3_ld_u32(c3_c + mt);
-                        my_rw3 = (l3_ld_u32(c3_f + (mt >> 5)) >> (mt & 31u)) & 1u;
-                    }
                     uint4 w1_c = l3_ld_v4(w1_d + (size_t)p0 * 512ull);
                     uint4 w3_c = l3_ld_v4(w3_d + (size_t)p0 * 512ull);
-                    for (unsigned int step = 0u; step < n_steps; ++step) {
-                        const unsigned int kp = p0 + step;
-                        uint4 w1_n, w3_n;
-                        if (kp + 1u < p1) {
-                            w1_n = l3_ld_v4(w1_d + (size_t)(kp + 1u) * 512ull);
-                            w3_n = l3_ld_v4(w3_d + (size_t)(kp + 1u) * 512ull);
+                    for (unsigned int s_base = 0u; s_base < n_steps; s_base += 32u) {
+                        const unsigned int s_cnt =
+                            (n_steps - s_base < 32u) ? (n_steps - s_base) : 32u;
+                        unsigned int my_cw1 = 0u, my_rw1 = 0u, my_cw3 = 0u, my_rw3 = 0u;
+                        if (lane < s_cnt) {
+                            const size_t mt = tile_off + p0 + s_base + lane;
+                            my_cw1 = l3_ld_u32(c1_c + mt);
+                            my_rw1 = (l3_ld_u32(c1_f + (mt >> 5)) >> (mt & 31u)) & 1u;
+                            my_cw3 = l3_ld_u32(c3_c + mt);
+                            my_rw3 = (l3_ld_u32(c3_f + (mt >> 5)) >> (mt & 31u)) & 1u;
                         }
-                        const unsigned int cw1 = __shfl_sync(0xffffffffu, my_cw1, step);
-                        const unsigned int rw1 = __shfl_sync(0xffffffffu, my_rw1, step);
-                        const unsigned int cw3 = __shfl_sync(0xffffffffu, my_cw3, step);
-                        const unsigned int rw3 = __shfl_sync(0xffffffffu, my_rw3, step);
-                        const unsigned int s1_c = rw1
-                            ? l3_ld_u32(w1_s + (size_t)kp * 32ull)
-                            : (((cw1 >> g) & 0x01010101u) + b1);
-                        const unsigned int s3_c = rw3
-                            ? l3_ld_u32(w3_s + (size_t)kp * 32ull)
-                            : (((cw3 >> g) & 0x01010101u) + b3);
-                        unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
-                        const unsigned int k_off = kp << 6;
-                        if (r0_tok != 0xFFu) {
-                            const unsigned char* p0_a = act_q + (size_t)r0_tok * K + k_off;
-                            a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 4u * t));
-                            a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 16u + 4u * t));
-                            a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 32u + 4u * t));
-                            a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 48u + 4u * t));
+                        for (unsigned int s_off = 0u; s_off < s_cnt; ++s_off) {
+                            const unsigned int kp = p0 + s_base + s_off;
+                            uint4 w1_n, w3_n;
+                            if (kp + 1u < p1) {
+                                w1_n = l3_ld_v4(w1_d + (size_t)(kp + 1u) * 512ull);
+                                w3_n = l3_ld_v4(w3_d + (size_t)(kp + 1u) * 512ull);
+                            }
+                            const unsigned int cw1 = __shfl_sync(0xffffffffu, my_cw1, s_off);
+                            const unsigned int rw1 = __shfl_sync(0xffffffffu, my_rw1, s_off);
+                            const unsigned int cw3 = __shfl_sync(0xffffffffu, my_cw3, s_off);
+                            const unsigned int rw3 = __shfl_sync(0xffffffffu, my_rw3, s_off);
+                            const unsigned int s1_c = l3_sc_resolve_u32(
+                                scale_exc, w1_s + (size_t)kp * 32ull, cw1, rw1, b1, g);
+                            const unsigned int s3_c = l3_sc_resolve_u32(
+                                scale_exc, w3_s + (size_t)kp * 32ull, cw3, rw3, b3, g);
+                            unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+                            const unsigned int k_off = kp << 6;
+                            if (r0_tok != 0xFFu) {
+                                const unsigned char* p0_a = act_q + (size_t)r0_tok * K + k_off;
+                                a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 4u * t));
+                                a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 16u + 4u * t));
+                                a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 32u + 4u * t));
+                                a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p0_a + 48u + 4u * t));
+                            }
+                            if (r1_tok != 0xFFu) {
+                                const unsigned char* p1_a = act_q + (size_t)r1_tok * K + k_off;
+                                a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 4u * t));
+                                a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 16u + 4u * t));
+                                a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 32u + 4u * t));
+                                a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 48u + 4u * t));
+                            }
+                            const unsigned int sfa = (sf_tok != 0xFFu)
+                                ? (unsigned int)(__ldg(reinterpret_cast<const unsigned short*>(
+                                      act_sf + (size_t)sf_tok * sb_k + 2u * kp)))
+                                : 0u;
+                            l3_mma_fp4(acc_g0, a0, (w1_c.x & 0x0F0F0F0Fu) << 2, (w1_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 0);
+                            l3_mma_fp4(acc_g1, a0, (w1_c.y & 0x0F0F0F0Fu) << 2, (w1_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 1);
+                            l3_mma_fp4(acc_u0, a0, (w3_c.x & 0x0F0F0F0Fu) << 2, (w3_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 0);
+                            l3_mma_fp4(acc_u1, a0, (w3_c.y & 0x0F0F0F0Fu) << 2, (w3_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 1);
+                            l3_mma_fp4(acc_g0, a1, (w1_c.z & 0x0F0F0F0Fu) << 2, (w1_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 2);
+                            l3_mma_fp4(acc_g1, a1, (w1_c.w & 0x0F0F0F0Fu) << 2, (w1_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 3);
+                            l3_mma_fp4(acc_u0, a1, (w3_c.z & 0x0F0F0F0Fu) << 2, (w3_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 2);
+                            l3_mma_fp4(acc_u1, a1, (w3_c.w & 0x0F0F0F0Fu) << 2, (w3_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 3);
+                            w1_c = w1_n;
+                            w3_c = w3_n;
                         }
-                        if (r1_tok != 0xFFu) {
-                            const unsigned char* p1_a = act_q + (size_t)r1_tok * K + k_off;
-                            a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 4u * t));
-                            a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 16u + 4u * t));
-                            a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 32u + 4u * t));
-                            a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p1_a + 48u + 4u * t));
-                        }
-                        const unsigned int sfa = (sf_tok != 0xFFu)
-                            ? (unsigned int)(__ldg(reinterpret_cast<const unsigned short*>(
-                                  act_sf + (size_t)sf_tok * sb_k + 2u * kp)))
-                            : 0u;
-                        l3_mma_fp4(acc_g0, a0, (w1_c.x & 0x0F0F0F0Fu) << 2, (w1_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 0);
-                        l3_mma_fp4(acc_g1, a0, (w1_c.y & 0x0F0F0F0Fu) << 2, (w1_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 1);
-                        l3_mma_fp4(acc_u0, a0, (w3_c.x & 0x0F0F0F0Fu) << 2, (w3_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 0);
-                        l3_mma_fp4(acc_u1, a0, (w3_c.y & 0x0F0F0F0Fu) << 2, (w3_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 1);
-                        l3_mma_fp4(acc_g0, a1, (w1_c.z & 0x0F0F0F0Fu) << 2, (w1_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 2);
-                        l3_mma_fp4(acc_g1, a1, (w1_c.w & 0x0F0F0F0Fu) << 2, (w1_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 3);
-                        l3_mma_fp4(acc_u0, a1, (w3_c.z & 0x0F0F0F0Fu) << 2, (w3_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 2);
-                        l3_mma_fp4(acc_u1, a1, (w3_c.w & 0x0F0F0F0Fu) << 2, (w3_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 3);
-                        w1_c = w1_n;
-                        w3_c = w3_n;
                     }
                 } else {
                     uint4 w1_c = l3_ld_v4(w1_d + (size_t)p0 * 512ull);
@@ -2725,7 +2837,8 @@ extern "C" __global__ void __launch_bounds__(96) dsv41_moe_down_mx(
     unsigned int slab_scales,
     unsigned int out_f32,
     const unsigned char* __restrict__ scale_code,
-    unsigned int code_mat_stride) {
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
     atlas_pdl_enter();
     const unsigned int tid = threadIdx.x;
     const unsigned int kw = tid >> 5, lane = tid & 31u;  // 0..2: 3-way K-split
@@ -2753,7 +2866,8 @@ extern "C" __global__ void __launch_bounds__(96) dsv41_moe_down_mx(
         uint4 w2 = l3_ld_v4(wd0 + (size_t)(kw + 6u) * 512ull);
         unsigned int sb0 = 0u, sb1 = 0u, sb2 = 0u;
         l3_sc_load_down3(
-            scale_code, code_mat_stride, slab_scales, e0, tile_off, kw, g, lane, ws0, sb0, sb1, sb2);
+            scale_code, scale_exc, code_mat_stride, slab_data, e0, tile_off, kw, g, lane, ws0, sb0,
+            sb1, sb2);
         for (unsigned int ai = 0u; ai < n_active; ++ai) {
             uint4 nw0, nw1, nw2;
             unsigned int nsb0 = 0u, nsb1 = 0u, nsb2 = 0u;
@@ -2766,8 +2880,8 @@ extern "C" __global__ void __launch_bounds__(96) dsv41_moe_down_mx(
                 nw1 = l3_ld_v4(wdn + (size_t)(kw + 3u) * 512ull);
                 nw2 = l3_ld_v4(wdn + (size_t)(kw + 6u) * 512ull);
                 l3_sc_load_down3(
-                    scale_code, code_mat_stride, slab_scales, en, tile_off, kw, g, lane, wsn, nsb0,
-                    nsb1, nsb2);
+                    scale_code, scale_exc, code_mat_stride, slab_data, en, tile_off, kw, g, lane,
+                    wsn, nsb0, nsb1, nsb2);
             }
             const unsigned char s0_loc = (g < M) ? u->tok_slot[ai][g] : 0xFFu;
             const unsigned char s1_loc = (g + 8u < M) ? u->tok_slot[ai][g + 8u] : 0xFFu;
@@ -2817,16 +2931,30 @@ extern "C" __global__ void __launch_bounds__(96) dsv41_moe_down_mx(
         const unsigned char* w2p = slab + (size_t)e * slab_stride + w2_off;
         const unsigned char* wd = w2p + tile_off * 512ull + lane * 16u;
         const unsigned char* ws = w2p + slab_data + tile_off * 32ull + g * 4u;
+        const unsigned char* c2 =
+            scale_code ? (scale_code + (size_t)(e * 3u + 2u) * code_mat_stride) : nullptr;
+        const unsigned int b2 = c2 ? __ldg(reinterpret_cast<const unsigned int*>(c2)) : 0u;
+        const unsigned int f_off_d = c2 ? l3_sc_flags_off(slab_data) : 0u;
+        auto load_s = [&](unsigned int k_idx) -> unsigned int {
+            if (!c2) return l3_ld_u32(ws + (size_t)k_idx * 32ull);
+            const size_t mt = tile_off + k_idx;
+            const unsigned int cw = l3_ld_u32(reinterpret_cast<const unsigned int*>(c2 + 16u) + mt);
+            const unsigned int rw =
+                (l3_ld_u32(reinterpret_cast<const unsigned int*>(c2 + f_off_d) + (mt >> 5)) >>
+                 (mt & 31u)) &
+                1u;
+            return l3_sc_resolve_u32(scale_exc, ws + (size_t)k_idx * 32ull, cw, rw, b2, g);
+        };
         const size_t base_slot = (size_t)ai * 16ull;
         if (kw < n_kp) {
             uint4 w_c = l3_ld_v4(wd + (size_t)kw * 512ull);
-            unsigned int s_c = l3_ld_u32(ws + (size_t)kw * 32ull);
+            unsigned int s_c = load_s(kw);
             for (unsigned int kp = kw; kp < n_kp; kp += 3u) {
                 uint4 w_n;
                 unsigned int s_n = 0u;
                 if (kp + 3u < n_kp) {
                     w_n = l3_ld_v4(wd + (size_t)(kp + 3u) * 512ull);
-                    s_n = l3_ld_u32(ws + (size_t)(kp + 3u) * 32ull);
+                    s_n = load_s(kp + 3u);
                 }
                 unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
                 const unsigned int k_off = kp << 6;
@@ -2918,11 +3046,11 @@ extern "C" __global__ void __launch_bounds__(96) dsv41_moe_down_mx(
     }
 }
 
-// 9-warp (1 kp/warp for inter_part=576 -> n_kp=9) 2xN16 MoE down projection
-// (32 output cols/CTA -> grid = N/32 = 160, halving activation/union loads,
-// .ca.L2::256B + 1-deep prefetch -> 230.7 GB/s cold DRAM, bit-exact deterministic).
-// Grid: (N / 32, 1, 1), Block: 288 (9 warps).
-extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
+// NK-warp (1 kp/warp: NK=9 for TP=4 inter_part=576, NK=12 for TP=3 inter_part=768)
+// 2xN16 MoE down projection (32 output cols/CTA -> grid = N/32 = 160, halving
+// activation/union loads, .ca.L2::256B + 1-deep prefetch, bit-exact deterministic).
+template <unsigned int NK>
+static __device__ __forceinline__ void dsv41_moe_down_w_impl(
     const unsigned char* __restrict__ inner_q,
     const unsigned char* __restrict__ inner_sf,
     const unsigned char* __restrict__ shared_q,
@@ -2940,8 +3068,10 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
     unsigned int slab_scales,
     unsigned int out_f32,
     const unsigned char* __restrict__ scale_code,
-    unsigned int code_mat_stride) {
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
     atlas_pdl_enter_serial();
+    constexpr unsigned int BLOCK_THREADS = NK * 32u;
     const unsigned int tid = threadIdx.x;
     const unsigned int kp = tid >> 5, lane = tid & 31u;
     const unsigned int g = lane >> 2, t = lane & 3u;
@@ -2952,16 +3082,16 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
     const size_t t0 = n16_0 * n_kp + kp;
     const size_t t1 = n16_1 * n_kp + kp;
     const size_t w2_off = 2ull * (slab_data + slab_scales);
-    const unsigned int f_off = l3_sc_flags_off(slab_scales);
+    const unsigned int f_off = l3_sc_flags_off(slab_data);
     const bool hi_m = M > 8u;
     const unsigned int n_active = u->num_active;
     const unsigned int k_off = kp << 6;
 
-    __shared__ float sm[9][16][32];
+    __shared__ float sm[NK][16][32];
     __shared__ unsigned int s_exp[128];
     __shared__ unsigned char s_slot[128][16];
     if (tid < n_active) s_exp[tid] = u->experts[tid];
-    for (unsigned int i = tid; i < n_active * 16u; i += 288u)
+    for (unsigned int i = tid; i < n_active * 16u; i += BLOCK_THREADS)
         s_slot[i >> 4][i & 15u] = u->tok_slot[i >> 4][i & 15u];
     __syncthreads();
 
@@ -3012,10 +3142,12 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
                     const unsigned char* w2s =
                         slab + (size_t)s_exp[ai] * slab_stride + w2_off + slab_data;
                     const unsigned int sc0 = rw0
-                        ? l3_ld_u32_ca(w2s + t0 * 32ull + g * 4u)
+                        ? (scale_exc ? l3_ld_u32_ca(scale_exc + (size_t)cw0 * 32ull + g * 4u)
+                                     : l3_ld_u32_ca(w2s + t0 * 32ull + g * 4u))
                         : (((cw0 >> g) & 0x01010101u) + b2);
                     const unsigned int sc1 = rw1
-                        ? l3_ld_u32_ca(w2s + t1 * 32ull + g * 4u)
+                        ? (scale_exc ? l3_ld_u32_ca(scale_exc + (size_t)cw1 * 32ull + g * 4u)
+                                     : l3_ld_u32_ca(w2s + t1 * 32ull + g * 4u))
                         : (((cw1 >> g) & 0x01010101u) + b2);
                     const unsigned char s0_loc = (g < M) ? s_slot[ai][g] : 0xFFu;
                     const unsigned char s1_loc =
@@ -3147,11 +3279,18 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
 
     const unsigned int part_n = N >> 2;
     const unsigned int col_base = (unsigned int)(n32 * 32ull);
-    for (unsigned int idx = tid; idx < M * 32u; idx += 288u) {
+    for (unsigned int idx = tid; idx < M * 32u; idx += BLOCK_THREADS) {
         const unsigned int r = idx >> 5, c = idx & 31u;
-        const float sum = ((sm[0][r][c] + sm[1][r][c]) + (sm[2][r][c] + sm[3][r][c])) +
-                          (((sm[4][r][c] + sm[5][r][c]) + (sm[6][r][c] + sm[7][r][c])) +
-                           sm[8][r][c]);
+        float sum;
+        if constexpr (NK == 9u) {
+            sum = ((sm[0][r][c] + sm[1][r][c]) + (sm[2][r][c] + sm[3][r][c])) +
+                  (((sm[4][r][c] + sm[5][r][c]) + (sm[6][r][c] + sm[7][r][c])) + sm[8][r][c]);
+        } else {
+            const float s0 = ((sm[0][r][c] + sm[1][r][c]) + (sm[2][r][c] + sm[3][r][c]));
+            const float s1 = ((sm[4][r][c] + sm[5][r][c]) + (sm[6][r][c] + sm[7][r][c]));
+            const float s2 = ((sm[8][r][c] + sm[9][r][c]) + (sm[10][r][c] + sm[11][r][c]));
+            sum = (s0 + s1) + s2;
+        }
         const unsigned int col = col_base + c;
         if (out_f32) {
             reinterpret_cast<float*>(out)[(size_t)r * N + col] = sum;
@@ -3161,6 +3300,56 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
                 __float2bfloat16(sum);
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_mx(
+    const unsigned char* __restrict__ inner_q,
+    const unsigned char* __restrict__ inner_sf,
+    const unsigned char* __restrict__ shared_q,
+    const unsigned char* __restrict__ shared_sf,
+    const unsigned char* __restrict__ slab,
+    const Dsv41MoeUnion* __restrict__ u,
+    const unsigned char* __restrict__ sw2_l1,
+    const unsigned char* __restrict__ ss2_l1,
+    void* __restrict__ out,
+    unsigned int M,
+    unsigned int N,
+    unsigned int inter_part,
+    unsigned long long slab_stride,
+    unsigned int slab_data,
+    unsigned int slab_scales,
+    unsigned int out_f32,
+    const unsigned char* __restrict__ scale_code,
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
+    dsv41_moe_down_w_impl<9u>(
+        inner_q, inner_sf, shared_q, shared_sf, slab, u, sw2_l1, ss2_l1, out, M, N, inter_part,
+        slab_stride, slab_data, slab_scales, out_f32, scale_code, code_mat_stride, scale_exc);
+}
+
+extern "C" __global__ void __launch_bounds__(384, 2) dsv41_moe_down_w12_mx(
+    const unsigned char* __restrict__ inner_q,
+    const unsigned char* __restrict__ inner_sf,
+    const unsigned char* __restrict__ shared_q,
+    const unsigned char* __restrict__ shared_sf,
+    const unsigned char* __restrict__ slab,
+    const Dsv41MoeUnion* __restrict__ u,
+    const unsigned char* __restrict__ sw2_l1,
+    const unsigned char* __restrict__ ss2_l1,
+    void* __restrict__ out,
+    unsigned int M,
+    unsigned int N,
+    unsigned int inter_part,
+    unsigned long long slab_stride,
+    unsigned int slab_data,
+    unsigned int slab_scales,
+    unsigned int out_f32,
+    const unsigned char* __restrict__ scale_code,
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
+    dsv41_moe_down_w_impl<12u>(
+        inner_q, inner_sf, shared_q, shared_sf, slab, u, sw2_l1, ss2_l1, out, M, N, inter_part,
+        slab_stride, slab_data, slab_scales, out_f32, scale_code, code_mat_stride, scale_exc);
 }
 
 // ---------------------------------------------------------------------------
@@ -3231,7 +3420,14 @@ static __device__ __forceinline__ void dsv41_mxg_l3_body(
     float act_limit,
     unsigned int act_rows,
     const int* __restrict__ out_rows,
-    float* __restrict__ acc_f32) {
+    float* __restrict__ acc_f32,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int sc_mat0,
+    unsigned int sc_mat1,
+    unsigned int sc_tile_base,
+    unsigned int slab_data) {
     extern __shared__ __align__(16) unsigned char sm[];
     const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm);
     // In ACC_F32 mode, swap blockIdx.x (tiles) and blockIdx.y (col blocks) so
@@ -3280,6 +3476,13 @@ static __device__ __forceinline__ void dsv41_mxg_l3_body(
     const unsigned char* s_src_base =
         ((s_tid >> 2) ? s_m1 : s_m0) + (size_t)(s_tid & 3u) * n_kp * 32ull + s_h16 * 16u;
     const unsigned int s_sm_off = s_tid * 32u + s_h16 * 16u;
+    const unsigned int sc_f_off = scale_code ? l3_sc_flags_off(slab_data) : 0u;
+    const unsigned char* sc_c_mat = scale_code
+        ? (scale_code +
+           (size_t)(tile.expert * 3u + ((s_tid >> 2) ? sc_mat1 : sc_mat0)) * code_mat_stride)
+        : nullptr;
+    const size_t sc_tile_row =
+        (size_t)sc_tile_base + (size_t)(((s_tid >> 2) ? n16_1 : n16_0) + (s_tid & 3u)) * n_kp;
 
     const unsigned int ap0 = i >> 2, as0 = i & 3u;
     const unsigned int ap1 = (i + 256u) >> 2, as1 = (i + 256u) & 3u;
@@ -3295,9 +3498,15 @@ static __device__ __forceinline__ void dsv41_mxg_l3_body(
         mxg_l3_cp16(sm_at + MXGL3_W_AT + st * MXGL3_W_STAGE + sub * MXGL3_W_STEP + w_sm_off,
                     w_src_base + (size_t)kp * 512ull);
         if (i < 16u) {
-            mxg_l3_cp16(
-                sm_at + MXGL3_WSF_AT + st * MXGL3_WSF_STAGE + sub * MXGL3_WSF_STEP + s_sm_off,
-                s_src_base + (size_t)kp * 32ull);
+            const unsigned int sm_dst =
+                MXGL3_WSF_AT + st * MXGL3_WSF_STAGE + sub * MXGL3_WSF_STEP + s_sm_off;
+            if (sc_c_mat != nullptr) {
+                *reinterpret_cast<uint4*>(sm + sm_dst) = l3_sc_decode_u4(
+                    sc_c_mat, scale_exc, sc_f_off, sc_tile_row + kp, s_h16,
+                    s_src_base + (size_t)kp * 32ull);
+            } else {
+                mxg_l3_cp16(sm_at + sm_dst, s_src_base + (size_t)kp * 32ull);
+            }
         }
     };
 
@@ -3554,11 +3763,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_mxg_l3(
     unsigned char* __restrict__ act_sf,
     const float* __restrict__ act_weights,
     float act_limit,
-    unsigned int act_rows) {
+    unsigned int act_rows,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int sc_mat0,
+    unsigned int sc_mat1,
+    unsigned int sc_tile_base,
+    unsigned int slab_data) {
     dsv41_mxg_l3_body<false>(
         codes, sfa, a_rows, slab, tiles, out0, out1, stride, mat0, mat1, sc0, sc1, row_step,
         half_row, K, out_stride, run, run_stride, act_codes, act_sf, act_weights, act_limit,
-        act_rows, nullptr, nullptr);
+        act_rows, nullptr, nullptr, scale_code, scale_exc, code_mat_stride, sc_mat0, sc_mat1,
+        sc_tile_base, slab_data);
 }
 
 // Unpack TP-split wq_a+wkv gather buffer [4, M, qa_part + kv_part] BF16 into
@@ -4019,7 +4236,8 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_up_mx_wide(
     unsigned int slab_scales,
     float limit,
     const unsigned char* __restrict__ scale_code,
-    unsigned int code_mat_stride) {
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
     atlas_pdl_enter();
     const bool has_shared = (sw1_l1 != nullptr);
     const unsigned int tid = threadIdx.x;
@@ -4173,73 +4391,75 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_up_mx_wide(
 
         const unsigned int n_steps = p_hi - p_lo;
         if (p_lo < p_hi) {
-            if (scale_code != nullptr && n_steps <= 32u) {
+            if (scale_code != nullptr) {
                 const unsigned char* c1 = scale_code + (size_t)(e * 3u) * code_mat_stride;
                 const unsigned char* c3 = c1 + code_mat_stride;
                 const unsigned int b1 = __ldg(reinterpret_cast<const unsigned int*>(c1));
                 const unsigned int b3 = __ldg(reinterpret_cast<const unsigned int*>(c3));
-                const unsigned int f_off = l3_sc_flags_off(slab_scales);
+                const unsigned int f_off = l3_sc_flags_off(slab_data);
                 const unsigned int* c1_c = reinterpret_cast<const unsigned int*>(c1 + 16u);
                 const unsigned int* c1_f = reinterpret_cast<const unsigned int*>(c1 + f_off);
                 const unsigned int* c3_c = reinterpret_cast<const unsigned int*>(c3 + 16u);
                 const unsigned int* c3_f = reinterpret_cast<const unsigned int*>(c3 + f_off);
-                unsigned int my_cw1 = 0u, my_rw1 = 0u, my_cw3 = 0u, my_rw3 = 0u;
-                if (lane < n_steps) {
-                    const size_t mt = tile_off + p_lo + lane;
-                    my_cw1 = l3_ld_u32(c1_c + mt);
-                    my_rw1 = (l3_ld_u32(c1_f + (mt >> 5)) >> (mt & 31u)) & 1u;
-                    my_cw3 = l3_ld_u32(c3_c + mt);
-                    my_rw3 = (l3_ld_u32(c3_f + (mt >> 5)) >> (mt & 31u)) & 1u;
-                }
                 uint4 w1_c = l3_ld_v4(w1_d + (size_t)p_lo * 512ull);
                 uint4 w3_c = l3_ld_v4(w3_d + (size_t)p_lo * 512ull);
-                for (unsigned int step = 0u; step < n_steps; ++step) {
-                    const unsigned int kp = p_lo + step;
-                    uint4 w1_n, w3_n;
-                    if (kp + 1u < p_hi) {
-                        w1_n = l3_ld_v4(w1_d + (size_t)(kp + 1u) * 512ull);
-                        w3_n = l3_ld_v4(w3_d + (size_t)(kp + 1u) * 512ull);
+                for (unsigned int s_base = 0u; s_base < n_steps; s_base += 32u) {
+                    const unsigned int s_cnt =
+                        (n_steps - s_base < 32u) ? (n_steps - s_base) : 32u;
+                    unsigned int my_cw1 = 0u, my_rw1 = 0u, my_cw3 = 0u, my_rw3 = 0u;
+                    if (lane < s_cnt) {
+                        const size_t mt = tile_off + p_lo + s_base + lane;
+                        my_cw1 = l3_ld_u32(c1_c + mt);
+                        my_rw1 = (l3_ld_u32(c1_f + (mt >> 5)) >> (mt & 31u)) & 1u;
+                        my_cw3 = l3_ld_u32(c3_c + mt);
+                        my_rw3 = (l3_ld_u32(c3_f + (mt >> 5)) >> (mt & 31u)) & 1u;
                     }
-                    const unsigned int cw1 = __shfl_sync(0xffffffffu, my_cw1, step);
-                    const unsigned int rw1 = __shfl_sync(0xffffffffu, my_rw1, step);
-                    const unsigned int cw3 = __shfl_sync(0xffffffffu, my_cw3, step);
-                    const unsigned int rw3 = __shfl_sync(0xffffffffu, my_rw3, step);
-                    const unsigned int s1_c = rw1
-                        ? l3_ld_u32(w1_s + (size_t)kp * 32ull)
-                        : (((cw1 >> g) & 0x01010101u) + b1);
-                    const unsigned int s3_c = rw3
-                        ? l3_ld_u32(w3_s + (size_t)kp * 32ull)
-                        : (((cw3 >> g) & 0x01010101u) + b3);
-                    unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
-                    const unsigned int k_off = kp << 6;
-                    if (r0_tok != 0xFFu) {
-                        const unsigned char* p_a0 = act_q + (size_t)r0_tok * K + k_off;
-                        a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 4u * t));
-                        a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 16u + 4u * t));
-                        a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 32u + 4u * t));
-                        a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 48u + 4u * t));
+                    for (unsigned int s_off = 0u; s_off < s_cnt; ++s_off) {
+                        const unsigned int kp = p_lo + s_base + s_off;
+                        uint4 w1_n, w3_n;
+                        if (kp + 1u < p_hi) {
+                            w1_n = l3_ld_v4(w1_d + (size_t)(kp + 1u) * 512ull);
+                            w3_n = l3_ld_v4(w3_d + (size_t)(kp + 1u) * 512ull);
+                        }
+                        const unsigned int cw1 = __shfl_sync(0xffffffffu, my_cw1, s_off);
+                        const unsigned int rw1 = __shfl_sync(0xffffffffu, my_rw1, s_off);
+                        const unsigned int cw3 = __shfl_sync(0xffffffffu, my_cw3, s_off);
+                        const unsigned int rw3 = __shfl_sync(0xffffffffu, my_rw3, s_off);
+                        const unsigned int s1_c = l3_sc_resolve_u32(
+                            scale_exc, w1_s + (size_t)kp * 32ull, cw1, rw1, b1, g);
+                        const unsigned int s3_c = l3_sc_resolve_u32(
+                            scale_exc, w3_s + (size_t)kp * 32ull, cw3, rw3, b3, g);
+                        unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+                        const unsigned int k_off = kp << 6;
+                        if (r0_tok != 0xFFu) {
+                            const unsigned char* p_a0 = act_q + (size_t)r0_tok * K + k_off;
+                            a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 4u * t));
+                            a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 16u + 4u * t));
+                            a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 32u + 4u * t));
+                            a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 48u + 4u * t));
+                        }
+                        if (r1_tok != 0xFFu) {
+                            const unsigned char* p_a1 = act_q + (size_t)r1_tok * K + k_off;
+                            a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 4u * t));
+                            a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 16u + 4u * t));
+                            a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 32u + 4u * t));
+                            a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 48u + 4u * t));
+                        }
+                        const unsigned int sfa = (sf_tok != 0xFFu)
+                            ? (unsigned int)(__ldg(reinterpret_cast<const unsigned short*>(
+                                  act_sf + (size_t)sf_tok * sb_k + 2u * kp)))
+                            : 0u;
+                        l3_mma_fp4(acc_g0, a0, (w1_c.x & 0x0F0F0F0Fu) << 2, (w1_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 0);
+                        l3_mma_fp4(acc_g1, a0, (w1_c.y & 0x0F0F0F0Fu) << 2, (w1_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 1);
+                        l3_mma_fp4(acc_u0, a0, (w3_c.x & 0x0F0F0F0Fu) << 2, (w3_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 0);
+                        l3_mma_fp4(acc_u1, a0, (w3_c.y & 0x0F0F0F0Fu) << 2, (w3_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 1);
+                        l3_mma_fp4(acc_g0, a1, (w1_c.z & 0x0F0F0F0Fu) << 2, (w1_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 2);
+                        l3_mma_fp4(acc_g1, a1, (w1_c.w & 0x0F0F0F0Fu) << 2, (w1_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 3);
+                        l3_mma_fp4(acc_u0, a1, (w3_c.z & 0x0F0F0F0Fu) << 2, (w3_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 2);
+                        l3_mma_fp4(acc_u1, a1, (w3_c.w & 0x0F0F0F0Fu) << 2, (w3_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 3);
+                        w1_c = w1_n;
+                        w3_c = w3_n;
                     }
-                    if (r1_tok != 0xFFu) {
-                        const unsigned char* p_a1 = act_q + (size_t)r1_tok * K + k_off;
-                        a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 4u * t));
-                        a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 16u + 4u * t));
-                        a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 32u + 4u * t));
-                        a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 48u + 4u * t));
-                    }
-                    const unsigned int sfa = (sf_tok != 0xFFu)
-                        ? (unsigned int)(__ldg(reinterpret_cast<const unsigned short*>(
-                              act_sf + (size_t)sf_tok * sb_k + 2u * kp)))
-                        : 0u;
-                    l3_mma_fp4(acc_g0, a0, (w1_c.x & 0x0F0F0F0Fu) << 2, (w1_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 0);
-                    l3_mma_fp4(acc_g1, a0, (w1_c.y & 0x0F0F0F0Fu) << 2, (w1_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s1_c, 1);
-                    l3_mma_fp4(acc_u0, a0, (w3_c.x & 0x0F0F0F0Fu) << 2, (w3_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 0);
-                    l3_mma_fp4(acc_u1, a0, (w3_c.y & 0x0F0F0F0Fu) << 2, (w3_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, s3_c, 1);
-                    l3_mma_fp4(acc_g0, a1, (w1_c.z & 0x0F0F0F0Fu) << 2, (w1_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 2);
-                    l3_mma_fp4(acc_g1, a1, (w1_c.w & 0x0F0F0F0Fu) << 2, (w1_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s1_c, 3);
-                    l3_mma_fp4(acc_u0, a1, (w3_c.z & 0x0F0F0F0Fu) << 2, (w3_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 2);
-                    l3_mma_fp4(acc_u1, a1, (w3_c.w & 0x0F0F0F0Fu) << 2, (w3_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, s3_c, 3);
-                    w1_c = w1_n;
-                    w3_c = w3_n;
                 }
             } else {
                 uint4 w1_c = l3_ld_v4(w1_d + (size_t)p_lo * 512ull);
@@ -4340,7 +4560,8 @@ extern "C" __global__ void __launch_bounds__(192) dsv41_moe_down_wide_mx(
     unsigned int slab_data,
     unsigned int slab_scales,
     const unsigned char* __restrict__ scale_code,
-    unsigned int code_mat_stride) {
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
     atlas_pdl_enter();
     const unsigned int active_u = blockIdx.y;
     if (active_u >= u->num_active) return;
@@ -4375,7 +4596,8 @@ extern "C" __global__ void __launch_bounds__(192) dsv41_moe_down_wide_mx(
         const uint4 w2 = l3_ld_v4(wd + (size_t)(kw + 6u) * 512ull);
         unsigned int sb0 = 0u, sb1 = 0u, sb2 = 0u;
         l3_sc_load_down3(
-            scale_code, code_mat_stride, slab_scales, e, tile_off, kw, g, lane, ws, sb0, sb1, sb2);
+            scale_code, scale_exc, code_mat_stride, slab_data, e, tile_off, kw, g, lane, ws, sb0,
+            sb1, sb2);
         const uint4 ws_arr[3] = {w0, w1, w2};
         const unsigned int sf_arr[3] = {sb0, sb1, sb2};
         for (unsigned int base = 0u; base < cnt; base += 16u) {
@@ -4433,6 +4655,21 @@ extern "C" __global__ void __launch_bounds__(192) dsv41_moe_down_wide_mx(
         return;
     }
 
+    const unsigned char* c2_fb =
+        scale_code ? (scale_code + (size_t)(e * 3u + 2u) * code_mat_stride) : nullptr;
+    const unsigned int b2_fb = c2_fb ? __ldg(reinterpret_cast<const unsigned int*>(c2_fb)) : 0u;
+    const unsigned int f_off_fb = c2_fb ? l3_sc_flags_off(slab_data) : 0u;
+    auto load_s_fb = [&](unsigned int k_idx) -> unsigned int {
+        if (!c2_fb) return l3_ld_u32(ws + (size_t)k_idx * 32ull);
+        const size_t mt = tile_off + k_idx;
+        const unsigned int cw = l3_ld_u32(reinterpret_cast<const unsigned int*>(c2_fb + 16u) + mt);
+        const unsigned int rw =
+            (l3_ld_u32(reinterpret_cast<const unsigned int*>(c2_fb + f_off_fb) + (mt >> 5)) >>
+             (mt & 31u)) &
+            1u;
+        return l3_sc_resolve_u32(scale_exc, ws + (size_t)k_idx * 32ull, cw, rw, b2_fb, g);
+    };
+
     for (unsigned int base = 0u; base < cnt; base += 16u) {
         const unsigned int sub = (cnt - base < 16u) ? (cnt - base) : 16u;
         const size_t pbase = (size_t)(p0 + base);
@@ -4440,13 +4677,13 @@ extern "C" __global__ void __launch_bounds__(192) dsv41_moe_down_wide_mx(
         float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (kw < n_kp) {
             uint4 w_c = l3_ld_v4(wd + (size_t)kw * 512ull);
-            unsigned int s_c = l3_ld_u32(ws + (size_t)kw * 32ull);
+            unsigned int s_c = load_s_fb(kw);
             for (unsigned int kp = kw; kp < n_kp; kp += 3u) {
                 uint4 w_n;
                 unsigned int s_n = 0u;
                 if (kp + 3u < n_kp) {
                     w_n = l3_ld_v4(wd + (size_t)(kp + 3u) * 512ull);
-                    s_n = l3_ld_u32(ws + (size_t)(kp + 3u) * 32ull);
+                    s_n = load_s_fb(kp + 3u);
                 }
                 unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
                 const unsigned int k_off = kp << 6;
@@ -4495,12 +4732,12 @@ extern "C" __global__ void __launch_bounds__(192) dsv41_moe_down_wide_mx(
 }
 
 // Fused routed (L3 FP4) + shared (L1 FP8) Wide MoE down projection for 17 <= M <= 64,
-// inter_part == 576 (n_kp == 9): 320 software-pipelined CTAs (vs 40,960 cold CTAs!),
+// NK=9 (TP=4 inter_part=576) or NK=12 (TP=3 inter_part=768): 320 software-pipelined CTAs,
 // ZERO `wide_pair_out` (-240 MB/step DRAM), ZERO `pairs_sum_parts`, ZERO separate
 // shared_w2! Accumulates directly into BF16 SublayerParts [4, M, N/4] in exact
 // ascending-expert FP32 order (~240 GB/s).
-// Grid: (N / 16, 1, 1), Block: 288 (9 warps = 1 kp per warp).
-extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_wide_mx(
+template <unsigned int NK>
+static __device__ __forceinline__ void dsv41_moe_down_w_wide_impl(
     const unsigned char* __restrict__ inner_q,
     const unsigned char* __restrict__ inner_sf,
     const unsigned char* __restrict__ shared_q,
@@ -4518,8 +4755,10 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_wide_mx(
     unsigned int slab_data,
     unsigned int slab_scales,
     const unsigned char* __restrict__ scale_code,
-    unsigned int code_mat_stride) {
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
     atlas_pdl_enter_serial();
+    constexpr unsigned int BLOCK_THREADS = NK * 32u;
     const unsigned int tid = threadIdx.x;
     const unsigned int kp = tid >> 5, lane = tid & 31u;
     const unsigned int g = lane >> 2, t = lane & 3u;
@@ -4528,15 +4767,15 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_wide_mx(
     const size_t n16 = (size_t)blockIdx.x;
     const size_t t0 = n16 * n_kp + kp;
     const size_t w2_off = 2ull * (slab_data + slab_scales);
-    const unsigned int f_off = l3_sc_flags_off(slab_scales);
+    const unsigned int f_off = l3_sc_flags_off(slab_data);
     const unsigned int n_active = u->num_active;
     const unsigned int n_mt = (M + 15u) >> 4;
     const unsigned int k_off = kp << 6;
 
-    __shared__ float sm[9][16][16];
+    __shared__ float sm[NK][16][16];
     __shared__ unsigned short s_exp[512];
     __shared__ unsigned char s_mask[512];
-    for (unsigned int i = tid; i < n_active; i += 288u) {
+    for (unsigned int i = tid; i < n_active; i += BLOCK_THREADS) {
         s_exp[i] = u->experts[i];
         s_mask[i] = u->mt_mask[i];
     }
@@ -4623,9 +4862,8 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_wide_mx(
                     const unsigned int rw0 = __shfl_sync(0xffffffffu, my_rw0, j);
                     const unsigned char* w2s =
                         slab + (size_t)s_exp[ai] * slab_stride + w2_off + slab_data;
-                    const unsigned int sc = rw0
-                        ? l3_ld_u32(w2s + t0 * 32ull + g * 4u)
-                        : (((cw0 >> g) & 0x01010101u) + b2);
+                    const unsigned int sc = l3_sc_resolve_u32(
+                        scale_exc, w2s + t0 * 32ull + g * 4u, cw0, rw0, b2, g);
                     mma_expert(ai, wc, sc);
                     wc = wn;
                 }
@@ -4694,15 +4932,73 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_wide_mx(
         __syncthreads();
         if (tid < sub * 16u) {
             const unsigned int r = tid >> 4, c = tid & 15u;
-            const float sum = (((sm[0][r][c] + sm[1][r][c]) + (sm[2][r][c] + sm[3][r][c])) +
-                               ((sm[4][r][c] + sm[5][r][c]) + (sm[6][r][c] + sm[7][r][c]))) +
-                              sm[8][r][c];
+            float sum;
+            if constexpr (NK == 9u) {
+                sum = (((sm[0][r][c] + sm[1][r][c]) + (sm[2][r][c] + sm[3][r][c])) +
+                       ((sm[4][r][c] + sm[5][r][c]) + (sm[6][r][c] + sm[7][r][c]))) +
+                      sm[8][r][c];
+            } else {
+                const float s0 = (sm[0][r][c] + sm[1][r][c]) + (sm[2][r][c] + sm[3][r][c]);
+                const float s1 = (sm[4][r][c] + sm[5][r][c]) + (sm[6][r][c] + sm[7][r][c]);
+                const float s2 = (sm[8][r][c] + sm[9][r][c]) + (sm[10][r][c] + sm[11][r][c]);
+                sum = (s0 + s1) + s2;
+            }
             const unsigned int col = col_base + c;
             const unsigned int p = col / part_n, pcol = col % part_n;
             out_parts[((size_t)p * M + (r0 + r)) * part_n + pcol] = __float2bfloat16(sum);
         }
         if ((unsigned int)mt + 1u < n_mt) __syncthreads();
     }
+}
+
+extern "C" __global__ void __launch_bounds__(288, 2) dsv41_moe_down_w9_wide_mx(
+    const unsigned char* __restrict__ inner_q,
+    const unsigned char* __restrict__ inner_sf,
+    const unsigned char* __restrict__ shared_q,
+    const unsigned char* __restrict__ shared_sf,
+    const unsigned char* __restrict__ slab,
+    const Dsv41MoeWideUnion* __restrict__ u,
+    const unsigned short* __restrict__ row_pair,
+    const unsigned char* __restrict__ sw2_l1,
+    const unsigned char* __restrict__ ss2_l1,
+    __nv_bfloat16* __restrict__ out_parts,
+    unsigned int M,
+    unsigned int N,
+    unsigned int inter_part,
+    unsigned long long slab_stride,
+    unsigned int slab_data,
+    unsigned int slab_scales,
+    const unsigned char* __restrict__ scale_code,
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
+    dsv41_moe_down_w_wide_impl<9u>(
+        inner_q, inner_sf, shared_q, shared_sf, slab, u, row_pair, sw2_l1, ss2_l1, out_parts, M, N,
+        inter_part, slab_stride, slab_data, slab_scales, scale_code, code_mat_stride, scale_exc);
+}
+
+extern "C" __global__ void __launch_bounds__(384, 2) dsv41_moe_down_w12_wide_mx(
+    const unsigned char* __restrict__ inner_q,
+    const unsigned char* __restrict__ inner_sf,
+    const unsigned char* __restrict__ shared_q,
+    const unsigned char* __restrict__ shared_sf,
+    const unsigned char* __restrict__ slab,
+    const Dsv41MoeWideUnion* __restrict__ u,
+    const unsigned short* __restrict__ row_pair,
+    const unsigned char* __restrict__ sw2_l1,
+    const unsigned char* __restrict__ ss2_l1,
+    __nv_bfloat16* __restrict__ out_parts,
+    unsigned int M,
+    unsigned int N,
+    unsigned int inter_part,
+    unsigned long long slab_stride,
+    unsigned int slab_data,
+    unsigned int slab_scales,
+    const unsigned char* __restrict__ scale_code,
+    unsigned int code_mat_stride,
+    const unsigned char* __restrict__ scale_exc) {
+    dsv41_moe_down_w_wide_impl<12u>(
+        inner_q, inner_sf, shared_q, shared_sf, slab, u, row_pair, sw2_l1, ss2_l1, out_parts, M, N,
+        inter_part, slab_stride, slab_data, slab_scales, scale_code, code_mat_stride, scale_exc);
 }
 
 // Sum pair_out [pairs, N] BF16 (via u->pair_of) + shared_out [M, N] BF16 directly

@@ -25,12 +25,16 @@
 // arithmetic.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
 #include "../../common/mxfp8_act_quant.cuh"
 #include "dsv41_common.cuh"
 
 #define DSV41_DIM 512
+#define DSV41_FP4_KV_BYTES 288u
+#define DSV41_SPLIT_BF16_BIT 0x80000000u
 #define DSV41_MAX_KEYS 640
 #define DSV41_KEYS_PER_STEP 64
 #define DSV41_MAX_STEPS (DSV41_MAX_KEYS / DSV41_KEYS_PER_STEP)
@@ -43,12 +47,95 @@ static __device__ __forceinline__ unsigned int dsv41_tc_steps(unsigned int k) {
     return (k + DSV41_KEYS_PER_STEP - 1) / DSV41_KEYS_PER_STEP;
 }
 
-// Key `j` of a query's index row `ids`: its row of 512 values, or none.
-static __device__ __forceinline__ const __nv_bfloat16* dsv41_tc_key(
-    const __nv_bfloat16* keys_a, const __nv_bfloat16* keys_b, const int* ids, unsigned int j,
-    unsigned int k, unsigned int split) {
-    const int id = j < k ? ids[j] : -1;
-    return id < 0 ? nullptr : (j < split ? keys_a : keys_b) + (size_t)id * DSV41_DIM;
+// Decode 8 consecutive values (`dim_base` multiple of 8) from a 288B NVFP4 key into 1 uint4 (8 BF16).
+static __device__ __forceinline__ uint4 dsv41_fp4_load8(
+    const unsigned char* key_fp4, unsigned int dim_base) {
+    const unsigned int blk = dim_base >> 4;
+    const unsigned char sc_b = __ldg(key_fp4 + 256u + blk);
+    const __half_raw sc_hr = __nv_cvt_fp8_to_halfraw(sc_b, __NV_E4M3);
+    const __half2 sc_h2 = __half2half2(*reinterpret_cast<const __half*>(&sc_hr));
+    const unsigned int pk = __ldg(reinterpret_cast<const unsigned int*>(key_fp4 + (dim_base >> 1)));
+    __nv_bfloat162 b2[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2 h2 = __hmul2(
+            __nv_cvt_fp4x2_to_halfraw2((pk >> (i * 8)) & 0xFFu, __NV_E2M1), sc_h2);
+        const float2 v = __half22float2(h2);
+        b2[i] = __floats2bfloat162_rn(v.x, v.y);
+    }
+    return *reinterpret_cast<const uint4*>(b2);
+}
+
+// Decode 16 consecutive values (`dim_base` multiple of 16) from a 288B NVFP4 key into 2 uint4s.
+static __device__ __forceinline__ void dsv41_fp4_load16(
+    const unsigned char* key_fp4, unsigned int dim_base, uint4& out0, uint4& out1) {
+    const unsigned int blk = dim_base >> 4;
+    const unsigned char sc_b = __ldg(key_fp4 + 256u + blk);
+    const __half_raw sc_hr = __nv_cvt_fp8_to_halfraw(sc_b, __NV_E4M3);
+    const __half2 sc_h2 = __half2half2(*reinterpret_cast<const __half*>(&sc_hr));
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(key_fp4 + (dim_base >> 1)));
+    const unsigned int words[2] = {raw.x, raw.y};
+    uint4 out[2];
+    #pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const unsigned int pk = words[w];
+        __nv_bfloat162 b2[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 h2 = __hmul2(
+                __nv_cvt_fp4x2_to_halfraw2((pk >> (i * 8)) & 0xFFu, __NV_E2M1), sc_h2);
+            const float2 v = __half22float2(h2);
+            b2[i] = __floats2bfloat162_rn(v.x, v.y);
+        }
+        out[w] = *reinterpret_cast<const uint4*>(b2);
+    }
+    out0 = out[0];
+    out1 = out[1];
+}
+
+static __device__ __forceinline__ uint4 dsv41_attn_ld_ca(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.ca.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+// Load 16 BF16 key values at `at` (multiple of 16) from BF16 `keys_a` (`!is_b`),
+// BF16 `keys_b` (`is_b && !b_is_fp4`, draft stages), or 288B NVFP4 `keys_b` (`is_b && b_is_fp4`).
+static __device__ __forceinline__ void dsv41_tc_load16(
+    const __nv_bfloat16* keys_a, const unsigned char* keys_b,
+    int id, bool is_b, bool b_is_fp4, unsigned int at, uint4& w0, uint4& w1) {
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    if (id < 0) {
+        w0 = zero;
+        w1 = zero;
+    } else if (!is_b) {
+        const uint4* kp = (const uint4*)(keys_a + (size_t)id * DSV41_DIM + at);
+        w0 = dsv41_attn_ld_ca(kp);
+        w1 = dsv41_attn_ld_ca(kp + 1);
+    } else if (!b_is_fp4) {
+        const uint4* kp =
+            (const uint4*)(reinterpret_cast<const __nv_bfloat16*>(keys_b) + (size_t)id * DSV41_DIM + at);
+        w0 = dsv41_attn_ld_ca(kp);
+        w1 = dsv41_attn_ld_ca(kp + 1);
+    } else {
+        dsv41_fp4_load16(keys_b + (size_t)id * DSV41_FP4_KV_BYTES, at, w0, w1);
+    }
+}
+
+// Load 8 BF16 key values at `dim_off` (multiple of 8) from BF16 `keys_a` (`!is_b`),
+// BF16 `keys_b` (`is_b && !b_is_fp4`), or 288B NVFP4 `keys_b` (`is_b && b_is_fp4`).
+static __device__ __forceinline__ uint4 dsv41_tc_load8(
+    const __nv_bfloat16* keys_a, const unsigned char* keys_b,
+    int id, bool is_b, bool b_is_fp4, unsigned int dim_off) {
+    if (id < 0) return make_uint4(0u, 0u, 0u, 0u);
+    if (!is_b) return dsv41_attn_ld_ca(keys_a + (size_t)id * DSV41_DIM + dim_off);
+    if (!b_is_fp4) {
+        return dsv41_attn_ld_ca(
+            reinterpret_cast<const __nv_bfloat16*>(keys_b) + (size_t)id * DSV41_DIM + dim_off);
+    }
+    return dsv41_fp4_load8(keys_b + (size_t)id * DSV41_FP4_KV_BYTES, dim_off);
 }
 
 // One m16n8k16 BF16 MMA step into `acc` (FP32).
@@ -73,7 +160,7 @@ static __device__ __forceinline__ void dsv41_tc_mma(
 extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ keys_a,
-    const __nv_bfloat16* __restrict__ keys_b,
+    const unsigned char* __restrict__ keys_b,
     const int* __restrict__ idx,
     float* __restrict__ records,
     unsigned int h,
@@ -114,10 +201,12 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
     const int* ids = idx + (size_t)query * k;
     const unsigned int key_groups = dsv41_tc_steps(k) * (DSV41_KEYS_PER_STEP / 16);
     float* record = records + ((size_t)query * h + first) * DSV41_RECORD;
+    const bool b_is_fp4 = (split & DSV41_SPLIT_BF16_BIT) == 0u;
+    const unsigned int real_split = split & 0x7FFFFFFFu;
     for (unsigned int group = warp + 8u * blockIdx.x; group < key_groups; group += 8u * gridDim.x) {
         const unsigned int j[2] = {group * 16u + g, group * 16u + g + 8u};
-        const __nv_bfloat16* key[2] = {dsv41_tc_key(keys_a, keys_b, ids, j[0], k, split),
-                                       dsv41_tc_key(keys_a, keys_b, ids, j[1], k, split)};
+        const int id[2] = {j[0] < k ? ids[j[0]] : -1, j[1] < k ? ids[j[1]] : -1};
+        const bool is_b[2] = {j[0] >= real_split, j[1] >= real_split};
         // Two sets of eight heads.
         float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
         #pragma unroll 2
@@ -126,13 +215,8 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
             uint4 w[2][2];
             #pragma unroll
             for (int which = 0; which < 2; ++which) {
-                w[which][0] = zero;
-                w[which][1] = zero;
-                if (key[which]) {
-                    const uint4* kp = (const uint4*)(key[which] + at);
-                    w[which][0] = kp[0];
-                    w[which][1] = kp[1];
-                }
+                dsv41_tc_load16(
+                    keys_a, keys_b, id[which], is_b[which], b_is_fp4, at, w[which][0], w[which][1]);
             }
             const unsigned int w0[8] = {w[0][0].x, w[0][0].y, w[0][0].z, w[0][0].w,
                                         w[0][1].x, w[0][1].y, w[0][1].z, w[0][1].w};
@@ -161,7 +245,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
                     const unsigned int head = set * 8 + 2u * c + p;
                     if (head < valid) {
                         record[(size_t)head * DSV41_RECORD + j[which]] =
-                            key[which] ? acc[set][which * 2 + p] * scale : -INFINITY;
+                            id[which] >= 0 ? acc[set][which * 2 + p] * scale : -INFINITY;
                     }
                 }
             }
@@ -195,7 +279,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attn_logits_tc(
 
 extern "C" __global__ void __launch_bounds__(DSV41_FEW_THREADS) dsv41_attn_output_tc_few(
     const __nv_bfloat16* __restrict__ keys_a,
-    const __nv_bfloat16* __restrict__ keys_b,
+    const unsigned char* __restrict__ keys_b,
     const int* __restrict__ idx,
     const float* __restrict__ records,
     __nv_bfloat16* __restrict__ out,
@@ -220,15 +304,30 @@ extern "C" __global__ void __launch_bounds__(DSV41_FEW_THREADS) dsv41_attn_outpu
     const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
     const int* ids = idx + (size_t)query * k;
     const float* heads = records + ((size_t)query * h + first) * DSV41_RECORD;
-    const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
-    const __nv_bfloat16* any = first_key ? first_key : keys_a;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    const bool b_is_fp4 = (split & DSV41_SPLIT_BF16_BIT) == 0u;
+    const unsigned int real_split = split & 0x7FFFFFFFu;
     // A thread a key: the block's 32 values of it.
     for (unsigned int j = t; j < slots; j += DSV41_FEW_THREADS) {
-        const __nv_bfloat16* row = dsv41_tc_key(keys_a, keys_b, ids, j, k, split);
-        const uint4* from = (const uint4*)((row ? row : any) + base);
+        const int id = j < k ? ids[j] : -1;
         uint4* to = (uint4*)(skeys + (size_t)j * DSV41_FEW_VALUES);
-        #pragma unroll
-        for (int i = 0; i < DSV41_FEW_VALUES / 8; ++i) to[i] = from[i];
+        if (id < 0) {
+            #pragma unroll
+            for (int i = 0; i < DSV41_FEW_VALUES / 8; ++i) to[i] = zero;
+        } else if (j < real_split) {
+            const uint4* from = (const uint4*)(keys_a + (size_t)id * DSV41_DIM + base);
+            #pragma unroll
+            for (int i = 0; i < DSV41_FEW_VALUES / 8; ++i) to[i] = from[i];
+        } else if (!b_is_fp4) {
+            const uint4* from =
+                (const uint4*)(reinterpret_cast<const __nv_bfloat16*>(keys_b) + (size_t)id * DSV41_DIM + base);
+            #pragma unroll
+            for (int i = 0; i < DSV41_FEW_VALUES / 8; ++i) to[i] = from[i];
+        } else {
+            const unsigned char* kp = keys_b + (size_t)id * DSV41_FP4_KV_BYTES;
+            dsv41_fp4_load16(kp, base, to[0], to[1]);
+            dsv41_fp4_load16(kp, base + 16u, to[2], to[3]);
+        }
     }
     // A thread a (head, key): the weight as the multiply reads it.
     for (unsigned int i = t; i < DSV41_GROUP * slots; i += DSV41_FEW_THREADS) {
@@ -300,14 +399,6 @@ extern "C" __global__ void __launch_bounds__(DSV41_FEW_THREADS) dsv41_attn_outpu
 // of each matrix its row `l / 4`'s values `2 (l % 4)` and the one after
 // (the first operand's rows), or turned, its rows `2 (l % 4)` and the one
 // after at value `l / 4` (the second's columns).
-static __device__ __forceinline__ uint4 dsv41_attn_ld_ca(const void* p) {
-    uint4 v;
-    asm volatile("ld.global.ca.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
-    return v;
-}
-
 static __device__ __forceinline__ void dsv41_attn_rows(unsigned int (&r)[4], const void* row) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -360,7 +451,7 @@ static __device__ __forceinline__ void dsv41_attn_columns(unsigned int (&r)[4], 
 extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ keys_a,
-    const __nv_bfloat16* __restrict__ keys_b,
+    const unsigned char* __restrict__ keys_b,
     const int* __restrict__ idx,
     const float* __restrict__ sink,
     __nv_bfloat16* __restrict__ out,
@@ -378,8 +469,10 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
     unsigned int group_heads,
     unsigned int inner_pad) {
     const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
-    const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
+    const unsigned int query = blockIdx.x / groups, first = (blockIdx.x % groups) * DSV41_GROUP;
     const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
+    const bool b_is_fp4 = (split & DSV41_SPLIT_BF16_BIT) == 0u;
+    const unsigned int real_split = split & 0x7FFFFFFFu;
     const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const unsigned int g = lane >> 2, c = lane & 3u;
     __shared__ uint4 qs[DSV41_GROUP * DSV41_DIM / 8];
@@ -418,12 +511,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
 
     const int* ids = idx + (size_t)query * k;
     const unsigned int steps = dsv41_tc_steps(k);
-    const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
-    const __nv_bfloat16* any = first_key ? first_key : keys_a;
-    auto step_key = [&](unsigned int at_key, unsigned int off) -> const __nv_bfloat16* {
-        const int id = s_ids[off];
-        return id < 0 ? nullptr : (at_key + off < split ? keys_a : keys_b) + (size_t)id * DSV41_DIM;
-    };
     float acc[8][4];
     #pragma unroll
     for (int tile = 0; tile < 8; ++tile)
@@ -441,22 +528,19 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
         // using M=16 heads (A) x N=8 keys (B), cutting global key loads in half vs warp-pairs.
         {
             const unsigned int j = warp * 8u + g;
-            const __nv_bfloat16* key = step_key(at_key, j);
+            const int id = s_ids[j];
+            const bool is_b = (at_key + j >= real_split);
             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (__any_sync(0xffffffffu, key != nullptr)) {
-                uint4 w0 = zero, w1 = zero;
-                if (key) {
-                    const uint4* kp = (const uint4*)(key + 16u * c);
-                    w0 = dsv41_attn_ld_ca(kp);
-                    w1 = dsv41_attn_ld_ca(kp + 1);
-                }
+            if (__any_sync(0xffffffffu, id >= 0)) {
+                uint4 w0, w1;
+                dsv41_tc_load16(keys_a, keys_b, id, is_b, b_is_fp4, 16u * c, w0, w1);
                 #pragma unroll 2
                 for (unsigned int chunk = 0; chunk < DSV41_DIM / 64; ++chunk) {
                     uint4 wn0 = zero, wn1 = zero;
-                    if (chunk + 1u < DSV41_DIM / 64 && key) {
-                        const uint4* kp = (const uint4*)(key + (chunk + 1u) * 64u + 16u * c);
-                        wn0 = dsv41_attn_ld_ca(kp);
-                        wn1 = dsv41_attn_ld_ca(kp + 1);
+                    if (chunk + 1u < DSV41_DIM / 64 && id >= 0) {
+                        dsv41_tc_load16(
+                            keys_a, keys_b, id, is_b, b_is_fp4, (chunk + 1u) * 64u + 16u * c, wn0,
+                            wn1);
                     }
                     const unsigned int at = chunk * 64u + 16u * c;
                     const unsigned int kw[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
@@ -543,8 +627,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_tc(
                 #pragma unroll
                 for (int k4 = 0; k4 < 4; ++k4) {
                     const unsigned int kj = chunk * 16u + (unsigned int)k4 * 4u + lg;
-                    const __nv_bfloat16* row = step_key(at_key, kj);
-                    kv[k4] = dsv41_attn_ld_ca((row ? row : any) + warp * 64u + d8 * 8u);
+                    kv[k4] = dsv41_tc_load8(
+                        keys_a, keys_b, s_ids[kj], at_key + kj >= real_split, b_is_fp4,
+                        warp * 64u + d8 * 8u);
                 }
                 #pragma unroll
                 for (unsigned int quarter = 0; quarter < 4u; ++quarter) {
@@ -677,9 +762,11 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
     const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const unsigned int g = lane >> 2, c = lane & 3u;
     const __nv_bfloat16* keys_a = reinterpret_cast<const __nv_bfloat16*>(keys_a_ptrs[query]);
-    const __nv_bfloat16* keys_b = reinterpret_cast<const __nv_bfloat16*>(keys_b_ptrs[query]);
+    const unsigned char* keys_b = reinterpret_cast<const unsigned char*>(keys_b_ptrs[query]);
     const unsigned int k = row_keys[query];
-    const unsigned int pos = positions[query];
+    const unsigned int pos = (rope > 0u) ? positions[query] : 0u;
+    const bool b_is_fp4 = (split & DSV41_SPLIT_BF16_BIT) == 0u;
+    const unsigned int real_split = split & 0x7FFFFFFFu;
     __shared__ uint4 qs[DSV41_GROUP * DSV41_DIM / 8];
     __shared__ __align__(16) float logit[DSV41_GROUP][DSV41_KEYS_PER_STEP];
     __shared__ __align__(16) unsigned short weight[DSV41_GROUP][DSV41_KEYS_PER_STEP];
@@ -713,8 +800,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
 
     const int* ids = idx + (size_t)query * idx_stride;
     const unsigned int steps = dsv41_tc_steps(k);
-    const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
-    const __nv_bfloat16* any = first_key ? first_key : keys_a;
     float acc[8][4];
     #pragma unroll
     for (int tile = 0; tile < 8; ++tile) acc[tile][0] = acc[tile][1] = acc[tile][2] = acc[tile][3] = 0.0f;
@@ -730,23 +815,18 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
         {
             const unsigned int j = warp * 8u + g;
             const int id = s_ids[j];
-            const __nv_bfloat16* key =
-                id < 0 ? nullptr : (at_key + j < split ? keys_a : keys_b) + (size_t)id * DSV41_DIM;
+            const bool is_b = (at_key + j >= real_split);
             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (__any_sync(0xffffffffu, key != nullptr)) {
-                uint4 w0 = zero, w1 = zero;
-                if (key) {
-                    const uint4* kp = (const uint4*)(key + 16u * c);
-                    w0 = dsv41_attn_ld_ca(kp);
-                    w1 = dsv41_attn_ld_ca(kp + 1);
-                }
+            if (__any_sync(0xffffffffu, id >= 0)) {
+                uint4 w0, w1;
+                dsv41_tc_load16(keys_a, keys_b, id, is_b, b_is_fp4, 16u * c, w0, w1);
                 #pragma unroll 2
                 for (unsigned int chunk = 0; chunk < DSV41_DIM / 64; ++chunk) {
                     uint4 wn0 = zero, wn1 = zero;
-                    if (chunk + 1u < DSV41_DIM / 64 && key) {
-                        const uint4* kp = (const uint4*)(key + (chunk + 1u) * 64u + 16u * c);
-                        wn0 = dsv41_attn_ld_ca(kp);
-                        wn1 = dsv41_attn_ld_ca(kp + 1);
+                    if (chunk + 1u < DSV41_DIM / 64 && id >= 0) {
+                        dsv41_tc_load16(
+                            keys_a, keys_b, id, is_b, b_is_fp4, (chunk + 1u) * 64u + 16u * c, wn0,
+                            wn1);
                     }
                     const unsigned int at = chunk * 64u + 16u * c;
                     const unsigned int kw[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
@@ -828,11 +908,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
                 #pragma unroll
                 for (int k4 = 0; k4 < 4; ++k4) {
                     const unsigned int kj = chunk * 16u + (unsigned int)k4 * 4u + lg;
-                    const int kid = s_ids[kj];
-                    const __nv_bfloat16* row = kid < 0
-                        ? any
-                        : (at_key + kj < split ? keys_a : keys_b) + (size_t)kid * DSV41_DIM;
-                    kv[k4] = dsv41_attn_ld_ca(row + warp * 64u + d8 * 8u);
+                    kv[k4] = dsv41_tc_load8(
+                        keys_a, keys_b, s_ids[kj], at_key + kj >= real_split, b_is_fp4,
+                        warp * 64u + d8 * 8u);
                 }
                 #pragma unroll
                 for (unsigned int quarter = 0; quarter < 4u; ++quarter) {
@@ -885,7 +963,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_batch_multi_tc(
 static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* keys_a,
-    const __nv_bfloat16* keys_b,
+    const unsigned char* keys_b,
     const int* ids,
     float* __restrict__ records,
     unsigned int h,
@@ -898,6 +976,8 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
     const unsigned int groups = (h + DSV41_GROUP - 1u) / DSV41_GROUP;
     const unsigned int query = blockIdx.y / groups, first = (blockIdx.y % groups) * DSV41_GROUP;
     const unsigned int valid = min((unsigned int)DSV41_GROUP, h - first);
+    const bool b_is_fp4 = (split & DSV41_SPLIT_BF16_BIT) == 0u;
+    const unsigned int real_split = split & 0x7FFFFFFFu;
     const unsigned int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const unsigned int g = lane >> 2, c = lane & 3u;
     __shared__ uint4 qs[DSV41_GROUP * DSV41_DIM / 8];
@@ -932,8 +1012,6 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
     __syncthreads();
 
     const unsigned int steps = dsv41_tc_steps(k);
-    const __nv_bfloat16* first_key = dsv41_tc_key(keys_a, keys_b, ids, 0, k, split);
-    const __nv_bfloat16* any = first_key ? first_key : keys_a;
     float acc[8][4];
     #pragma unroll
     for (int tile = 0; tile < 8; ++tile)
@@ -952,23 +1030,18 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
         {
             const unsigned int j = warp * 8u + g;
             const int id = s_ids[j];
-            const __nv_bfloat16* key =
-                id < 0 ? nullptr : (at_key + j < split ? keys_a : keys_b) + (size_t)id * DSV41_DIM;
+            const bool is_b = (at_key + j >= real_split);
             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (__any_sync(0xffffffffu, key != nullptr)) {
-                uint4 w0 = zero, w1 = zero;
-                if (key) {
-                    const uint4* kp = (const uint4*)(key + 16u * c);
-                    w0 = dsv41_attn_ld_ca(kp);
-                    w1 = dsv41_attn_ld_ca(kp + 1);
-                }
+            if (__any_sync(0xffffffffu, id >= 0)) {
+                uint4 w0, w1;
+                dsv41_tc_load16(keys_a, keys_b, id, is_b, b_is_fp4, 16u * c, w0, w1);
                 #pragma unroll 2
                 for (unsigned int chunk = 0; chunk < DSV41_DIM / 64; ++chunk) {
                     uint4 wn0 = zero, wn1 = zero;
-                    if (chunk + 1u < DSV41_DIM / 64 && key) {
-                        const uint4* kp = (const uint4*)(key + (chunk + 1u) * 64u + 16u * c);
-                        wn0 = dsv41_attn_ld_ca(kp);
-                        wn1 = dsv41_attn_ld_ca(kp + 1);
+                    if (chunk + 1u < DSV41_DIM / 64 && id >= 0) {
+                        dsv41_tc_load16(
+                            keys_a, keys_b, id, is_b, b_is_fp4, (chunk + 1u) * 64u + 16u * c, wn0,
+                            wn1);
                     }
                     const unsigned int at = chunk * 64u + 16u * c;
                     const unsigned int kw[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
@@ -1050,11 +1123,9 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
                 #pragma unroll
                 for (int k4 = 0; k4 < 4; ++k4) {
                     const unsigned int kj = chunk * 16u + (unsigned int)k4 * 4u + lg;
-                    const int kid = s_ids[kj];
-                    const __nv_bfloat16* row = kid < 0
-                        ? any
-                        : (at_key + kj < split ? keys_a : keys_b) + (size_t)kid * DSV41_DIM;
-                    kv[k4] = dsv41_attn_ld_ca(row + warp * 64u + d8 * 8u);
+                    kv[k4] = dsv41_tc_load8(
+                        keys_a, keys_b, s_ids[kj], at_key + kj >= real_split, b_is_fp4,
+                        warp * 64u + d8 * 8u);
                 }
                 #pragma unroll
                 for (unsigned int quarter = 0; quarter < 4u; ++quarter) {
@@ -1099,7 +1170,7 @@ static __device__ __forceinline__ void dsv41_attn_splitk_tc_core(
 extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_tc(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ keys_a,
-    const __nv_bfloat16* __restrict__ keys_b,
+    const unsigned char* __restrict__ keys_b,
     const int* __restrict__ idx,
     float* __restrict__ records,
     unsigned int h,
@@ -1113,7 +1184,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_tc(
     const unsigned int query = blockIdx.y / ((h + DSV41_GROUP - 1u) / DSV41_GROUP);
     dsv41_attn_splitk_tc_core(
         q, keys_a, keys_b, idx + (size_t)query * k, records, h, k, split, scale,
-        positions[query], freqs, rope);
+        (rope > 0u) ? positions[query] : 0u, freqs, rope);
 }
 
 // Multi-sequence Split-K Flash-Decoding (for C=2/4 ragged verify: fills all 48 SMs
@@ -1122,7 +1193,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_tc(
 extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_multi_tc(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* const* __restrict__ keys_a_ptrs,
-    const __nv_bfloat16* const* __restrict__ keys_b_ptrs,
+    const unsigned char* const* __restrict__ keys_b_ptrs,
     const int* __restrict__ idx,
     float* __restrict__ records,
     unsigned int h,
@@ -1137,7 +1208,8 @@ extern "C" __global__ void __launch_bounds__(256, 3) dsv41_attn_splitk_multi_tc(
     const unsigned int query = blockIdx.y / ((h + DSV41_GROUP - 1u) / DSV41_GROUP);
     dsv41_attn_splitk_tc_core(
         q, keys_a_ptrs[query], keys_b_ptrs[query], idx + (size_t)query * idx_stride,
-        records, h, row_keys[query], split, scale, positions[query], freqs, rope);
+        records, h, row_keys[query], split, scale, (rope > 0u) ? positions[query] : 0u,
+        freqs, rope);
 }
 
 // Merge `splits` Split-K partial records, apply sink + inverse RoPE, write BF16

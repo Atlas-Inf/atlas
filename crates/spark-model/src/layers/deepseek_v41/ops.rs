@@ -11,6 +11,14 @@ use crate::layers::ops::{MxAct, mx_lt_inner_pad};
 
 /// Values in one key, and in one head's query.
 pub const HEAD_DIM: usize = 512;
+/// Packed NVFP4 compressed key row size (256B nibbles + 32B E4M3 scales per 16).
+pub const FP4_KV_BYTES: usize = 288;
+/// High bit on `split` telling the attention kernels that `keys_b` is BF16
+/// (`[rows, 512]` BF16, used by draft stages) instead of 288B NVFP4 compressed keys.
+pub const SPLIT_BF16_BIT: usize = 0x8000_0000;
+/// Packed MXFP4 index-key SoA sizes (`[capacity, 64]` nibbles + `[capacity, 4]` UE8M0 scales).
+pub const IK_DATA_BYTES: usize = 64;
+pub const IK_SCALE_BYTES: usize = 4;
 /// Max keys one query attends to: window plus selected compressed positions.
 pub const MAX_KEYS: usize = 640;
 
@@ -75,6 +83,8 @@ pub struct Kernels {
     pub window_commit_tree_batch: KernelHandle,
     pub window_restore: KernelHandle,
     pub fp4_quant_dequant: KernelHandle,
+    pub pack_kv_fp4: KernelHandle,
+    pub pack_ik_mxfp4: KernelHandle,
 }
 
 impl Kernels {
@@ -104,6 +114,8 @@ impl Kernels {
                 .kernel("dsv41_cache", "dsv41_window_commit_tree_batch")?,
             window_restore: gpu.kernel("dsv41_cache", "dsv41_window_restore")?,
             fp4_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp4_quant_dequant")?,
+            pack_kv_fp4: gpu.kernel("dsv41_cache", "dsv41_pack_kv_fp4")?,
+            pack_ik_mxfp4: gpu.kernel("dsv41_cache", "dsv41_pack_ik_mxfp4")?,
         })
     }
 }
@@ -394,7 +406,7 @@ pub fn sparse_attn_mx(
         let began = profile::begin(gpu, stream)?;
         turned(
             KernelLaunch::new(gpu, kernels.attn_batch)
-                .grid([1, groups, 1])
+                .grid([groups, 1, 1])
                 .block(block)
                 .arg_ptr(q)
                 .arg_ptr(keys_a)
@@ -489,7 +501,7 @@ pub fn sparse_attn_mx(
 
 #[path = "ops_quant.rs"]
 mod quant;
-pub use quant::{Fp4Scale, fp4_quant_dequant, fp8_quant_dequant, rotate};
+pub use quant::{Fp4Scale, fp4_quant_dequant, fp8_quant_dequant, pack_ik_mxfp4, pack_kv_fp4, rotate};
 
 #[cfg(test)]
 #[path = "front_test_gpu.rs"]

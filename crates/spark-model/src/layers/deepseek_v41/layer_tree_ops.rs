@@ -12,7 +12,9 @@ use super::super::block::Candidates;
 use super::super::cache_recipe::WINDOW;
 use super::super::index::{self, INDEX_DIM};
 use super::super::moe;
-use super::super::ops::{self, Fp4Scale, HEAD_DIM, MAX_KEYS};
+use super::super::ops::{
+    self, FP4_KV_BYTES, Fp4Scale, HEAD_DIM, IK_DATA_BYTES, IK_SCALE_BYTES, MAX_KEYS,
+};
 use super::super::side;
 use super::super::state::SeqState;
 use super::Layer;
@@ -58,9 +60,9 @@ impl Layer {
                 rows * HEAD_DIM,
                 stream,
             )?;
-            let keys = held.keys.offset(first * HEAD_DIM * 2);
+            let latents = sc.pool_kv;
             self.block
-                .norm(gpu, sc.pooled, cw.norm, keys, rows, HEAD_DIM, stream)?;
+                .norm(gpu, sc.pooled, cw.norm, latents, rows, HEAD_DIM, stream)?;
             if let Some(ik) = self
                 .block
                 .weights
@@ -68,14 +70,23 @@ impl Layer {
                 .as_ref()
                 .and_then(|i| i.key.as_ref())
             {
-                let ikeys = held.index_keys.offset(first * INDEX_DIM * 2);
-                self.block
-                    .index_keys(gpu, ik, keys, ikeys, sc.step_positions, rows, stream)?;
+                let ik_data = held.index_keys_data.offset(first * IK_DATA_BYTES);
+                let ik_scales = held.index_keys_scales.offset(first * IK_SCALE_BYTES);
+                self.block.index_keys(
+                    gpu,
+                    ik,
+                    latents,
+                    ik_data,
+                    ik_scales,
+                    sc.step_positions,
+                    rows,
+                    stream,
+                )?;
             }
             ops::rotate(
                 gpu,
                 k.cache.rotate,
-                keys,
+                latents,
                 sc.step_positions,
                 self.block.freqs,
                 rows,
@@ -85,12 +96,12 @@ impl Layer {
                 false,
                 stream,
             )?;
-            return ops::fp4_quant_dequant(
+            return ops::pack_kv_fp4(
                 gpu,
-                k.cache.fp4_quant_dequant,
-                keys,
-                rows * HEAD_DIM,
-                Fp4Scale::E4m3Per16,
+                k.cache.pack_kv_fp4,
+                latents,
+                held.keys_fp4.offset(first * FP4_KV_BYTES),
+                rows,
                 stream,
             );
         }
@@ -178,9 +189,9 @@ impl Layer {
             HEAD_DIM,
             stream,
         )?;
-        let keys = held.keys.offset(first * HEAD_DIM * 2);
+        let latents = sc.pool_kv;
         self.block
-            .norm(gpu, sc.pooled, cw.norm, keys, groups, HEAD_DIM, stream)?;
+            .norm(gpu, sc.pooled, cw.norm, latents, groups, HEAD_DIM, stream)?;
         gpu.copy_h2d_async(&gpos_bytes, sc.group_positions, stream)?;
         if let Some(ik) = self
             .block
@@ -189,14 +200,23 @@ impl Layer {
             .as_ref()
             .and_then(|i| i.key.as_ref())
         {
-            let ikeys = held.index_keys.offset(first * INDEX_DIM * 2);
-            self.block
-                .index_keys(gpu, ik, keys, ikeys, sc.group_positions, groups, stream)?;
+            let ik_data = held.index_keys_data.offset(first * IK_DATA_BYTES);
+            let ik_scales = held.index_keys_scales.offset(first * IK_SCALE_BYTES);
+            self.block.index_keys(
+                gpu,
+                ik,
+                latents,
+                ik_data,
+                ik_scales,
+                sc.group_positions,
+                groups,
+                stream,
+            )?;
         }
         ops::rotate(
             gpu,
             k.cache.rotate,
-            keys,
+            latents,
             sc.group_positions,
             self.block.freqs,
             groups,
@@ -206,12 +226,12 @@ impl Layer {
             false,
             stream,
         )?;
-        ops::fp4_quant_dequant(
+        ops::pack_kv_fp4(
             gpu,
-            k.cache.fp4_quant_dequant,
-            keys,
-            groups * HEAD_DIM,
-            Fp4Scale::E4m3Per16,
+            k.cache.pack_kv_fp4,
+            latents,
+            held.keys_fp4.offset(first * FP4_KV_BYTES),
+            groups,
             stream,
         )
     }
@@ -250,12 +270,14 @@ impl Layer {
             h.rows
                 .resize(rows, super::super::state::RowHandoff::default());
             for r in &mut h.rows[..rows] {
-                r.compressed = held.keys;
-                r.index_keys = held.index_keys;
+                r.compressed = held.keys_fp4;
+                r.index_keys_data = held.index_keys_data;
+                r.index_keys_scales = held.index_keys_scales;
             }
         }
         let compressed = h.rows[rows - 1].compressed;
-        let index_keys = h.rows[rows - 1].index_keys;
+        let index_keys_data = h.rows[rows - 1].index_keys_data;
+        let index_keys_scales = h.rows[rows - 1].index_keys_scales;
         let flag_base = h.flag_base;
         drop(h);
 
@@ -317,7 +339,8 @@ impl Layer {
                 .grid([div_ceil(stride as u32, 128), div_ceil(rows as u32, 4), 1])
                 .block([256, 1, 1])
                 .arg_ptr(sc.index_q)
-                .arg_ptr(index_keys)
+                .arg_ptr(index_keys_data)
+                .arg_ptr(index_keys_scales)
                 .arg_ptr(sc.index_weights)
                 .arg_ptr(sc.scores_f32)
                 .arg_u32(s.index_heads as u32)
@@ -526,20 +549,29 @@ impl Layer {
         if let Some(cw) = &self.block.weights.compressor
             && let Some(held) = &state.compressed
         {
-            let (key_b, ikey_b) = (HEAD_DIM * 2, INDEX_DIM * 2);
             if cw.ratio == 1 {
                 for (d, &row) in path.iter().enumerate() {
                     if row != d {
                         gpu.copy_d2d_async(
-                            held.keys.offset((plan.r1_prefix + row) * key_b),
-                            held.keys.offset((plan.r1_prefix + d) * key_b),
-                            key_b,
+                            held.keys_fp4.offset((plan.r1_prefix + row) * FP4_KV_BYTES),
+                            held.keys_fp4.offset((plan.r1_prefix + d) * FP4_KV_BYTES),
+                            FP4_KV_BYTES,
                             stream,
                         )?;
                         gpu.copy_d2d_async(
-                            held.index_keys.offset((plan.r1_prefix + row) * ikey_b),
-                            held.index_keys.offset((plan.r1_prefix + d) * ikey_b),
-                            ikey_b,
+                            held.index_keys_data
+                                .offset((plan.r1_prefix + row) * IK_DATA_BYTES),
+                            held.index_keys_data
+                                .offset((plan.r1_prefix + d) * IK_DATA_BYTES),
+                            IK_DATA_BYTES,
+                            stream,
+                        )?;
+                        gpu.copy_d2d_async(
+                            held.index_keys_scales
+                                .offset((plan.r1_prefix + row) * IK_SCALE_BYTES),
+                            held.index_keys_scales
+                                .offset((plan.r1_prefix + d) * IK_SCALE_BYTES),
+                            IK_SCALE_BYTES,
                             stream,
                         )?;
                     }
@@ -555,29 +587,44 @@ impl Layer {
                 }
                 for (oi, &gs) in accepted_gs.iter().enumerate() {
                     gpu.copy_d2d_async(
-                        held.keys.offset((plan.r2_prefix + gs) * key_b),
-                        sc.pooled.offset(oi * key_b),
-                        key_b,
+                        held.keys_fp4.offset((plan.r2_prefix + gs) * FP4_KV_BYTES),
+                        sc.pooled.offset(oi * FP4_KV_BYTES),
+                        FP4_KV_BYTES,
                         stream,
                     )?;
                     gpu.copy_d2d_async(
-                        held.index_keys.offset((plan.r2_prefix + gs) * ikey_b),
-                        sc.index_key.offset(oi * ikey_b),
-                        ikey_b,
+                        held.index_keys_data
+                            .offset((plan.r2_prefix + gs) * IK_DATA_BYTES),
+                        sc.index_key.offset(oi * IK_DATA_BYTES),
+                        IK_DATA_BYTES,
+                        stream,
+                    )?;
+                    gpu.copy_d2d_async(
+                        held.index_keys_scales
+                            .offset((plan.r2_prefix + gs) * IK_SCALE_BYTES),
+                        sc.index_key_f32.offset(oi * IK_SCALE_BYTES),
+                        IK_SCALE_BYTES,
                         stream,
                     )?;
                 }
                 if !accepted_gs.is_empty() {
                     gpu.copy_d2d_async(
                         sc.pooled,
-                        held.keys.offset(plan.r2_prefix * key_b),
-                        accepted_gs.len() * key_b,
+                        held.keys_fp4.offset(plan.r2_prefix * FP4_KV_BYTES),
+                        accepted_gs.len() * FP4_KV_BYTES,
                         stream,
                     )?;
                     gpu.copy_d2d_async(
                         sc.index_key,
-                        held.index_keys.offset(plan.r2_prefix * ikey_b),
-                        accepted_gs.len() * ikey_b,
+                        held.index_keys_data.offset(plan.r2_prefix * IK_DATA_BYTES),
+                        accepted_gs.len() * IK_DATA_BYTES,
+                        stream,
+                    )?;
+                    gpu.copy_d2d_async(
+                        sc.index_key_f32,
+                        held.index_keys_scales
+                            .offset(plan.r2_prefix * IK_SCALE_BYTES),
+                        accepted_gs.len() * IK_SCALE_BYTES,
                         stream,
                     )?;
                 }

@@ -324,7 +324,7 @@ impl Block {
                 .arg_u32(heads as u32)
                 .arg_ptr(rk_dev)
                 .arg_u32(keys as u32)
-                .arg_u32(WINDOW as u32)
+                .arg_u32((WINDOW | ops::SPLIT_BF16_BIT) as u32)
                 .arg_f32(scale)
                 .arg_ptr(pos_dev)
                 .arg_ptr(self.freqs)

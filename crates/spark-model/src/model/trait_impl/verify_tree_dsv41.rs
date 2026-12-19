@@ -238,7 +238,9 @@ impl TransformerModel {
         }
         self.sync_dsv41_freed_gen();
         if run.stride_bucket > 0 {
-            win_hash ^= run.index_keys.0;
+            win_hash ^= run.index_keys_data.0;
+            win_hash = win_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            win_hash ^= run.index_keys_scales.0;
             win_hash = win_hash.wrapping_mul(0x0000_0100_0000_01b3);
             win_hash ^= run.flags.0;
             win_hash = win_hash.wrapping_mul(0x0000_0100_0000_01b3);

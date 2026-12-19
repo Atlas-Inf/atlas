@@ -409,7 +409,11 @@ impl Block {
                 rows,
                 heads,
                 keys,
-                WINDOW,
+                if self.ratio == 0 {
+                    WINDOW | ops::SPLIT_BF16_BIT
+                } else {
+                    WINDOW
+                },
                 Some(turn),
                 self.tensor_cores,
                 coded,
