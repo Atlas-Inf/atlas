@@ -13,6 +13,50 @@ extern "C" __global__ void nano_conv_rows(const B *x,const B *w,const B *hist,B 
            +float(z)*float(w[4*i+2])+float(a)*float(w[4*i+3]);
     y[r*dim+i]=B(s*sig(s));
 }
+// Packed multi-request 4-tap conv1d. Grid: (dim/256, max_len, batch), Block: 256.
+// segs[4*b + {0,1,2,3}] = {slot, tok0, len, parity}.
+extern "C" __global__ void nano_conv_varlen(
+    const B *__restrict__ x, const B *__restrict__ w,
+    const B *__restrict__ hist_base, const B *__restrict__ saved_base,
+    B *__restrict__ y, const int *__restrict__ segs, int dim
+) {
+    const int b = blockIdx.z;
+    const int slot = segs[4 * b], tok0 = segs[4 * b + 1], len = segs[4 * b + 2], parity = segs[4 * b + 3];
+    const int r = blockIdx.y;
+    if (r >= len) return;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const B *hist = (parity ? saved_base : hist_base) + (size_t)slot * (NANO_REC / 2);
+    const B *xs = x + (size_t)tok0 * dim;
+    const B a = xs[(size_t)r * dim + i];
+    const B u = r >= 3 ? xs[(size_t)(r - 3) * dim + i] : hist[r * dim + i];
+    const B v = r >= 2 ? xs[(size_t)(r - 2) * dim + i] : hist[(r + 1) * dim + i];
+    const B z = r >= 1 ? xs[(size_t)(r - 1) * dim + i] : hist[(r + 2) * dim + i];
+    const float s = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+                  + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
+    y[(size_t)(tok0 + r) * dim + i] = B(s * sig(s));
+}
+// Race-free conv1d history commit for packed multi-request batches (handles len >= 1).
+// Grid: (dim/256, batch, 1), Block: 256.
+extern "C" __global__ void nano_conv_hist_varlen(
+    const B *__restrict__ x, B *__restrict__ hist_base, B *__restrict__ saved_base,
+    const int *__restrict__ segs, int dim
+) {
+    const int b = blockIdx.y;
+    const int slot = segs[4 * b], tok0 = segs[4 * b + 1], len = segs[4 * b + 2], parity = segs[4 * b + 3];
+    if (len <= 0) return;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    B *hist = (parity ? saved_base : hist_base) + (size_t)slot * (NANO_REC / 2);
+    const B old0 = hist[i], old1 = hist[i + dim], old2 = hist[i + 2 * dim];
+    auto tap = [&](int k) -> B {
+        const int idx = len - 3 + k;
+        if (idx >= 0) return x[(size_t)(tok0 + idx) * dim + i];
+        return idx == -3 ? old0 : (idx == -2 ? old1 : old2);
+    };
+    const B n0 = tap(0), n1 = tap(1), n2 = tap(2);
+    hist[i] = n0;
+    hist[i + dim] = n1;
+    hist[i + 2 * dim] = n2;
+}
 // Compute each K/Q norm, beta and decay once per head rather than
 // repeating the reductions and exponentials across 64 state columns.
 extern "C" __global__ void nano_factors(const B *q,const B *k,const B *beta,const B *decay,

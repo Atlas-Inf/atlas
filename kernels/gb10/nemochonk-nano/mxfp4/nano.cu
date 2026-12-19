@@ -118,8 +118,29 @@ extern "C" __global__ void nano_conv(B *x,const B *w,B *hist,B *saved,int dim,in
     conv_step(x,w,hist,saved,dim,rows);
 }
 extern "C" __global__ void nano_conv_lanes(B *x,const B *w,B *hist,B *saved,const int *p,int dim) {
-    int l=blockIdx.y, shift=p[2+l*3]*(NANO_REC/2);
-    conv_step(x+l*2*dim,w,hist+shift,saved+shift,dim,2);
+    int step=-p[0], l=blockIdx.y, slot=p[2+l*4], parity=p[5+l*4];
+    size_t shift=size_t(slot)*(NANO_REC/2);
+    B *src=(parity?saved:hist)+shift;
+    B *alt=(parity?hist:saved)+shift;
+    if(step==1) {
+        conv_step(x+l*dim,w,src,nullptr,dim,1);
+        return;
+    }
+    int i=blockIdx.x*256+threadIdx.x;
+    B u=src[i],v=src[i+dim],z=src[i+dim*2];
+    B *xl=x+l*2*dim;
+    // Row 0 -> write rollback-safe state back to src; Row 1 -> write accepted state to alt.
+    B a0=xl[i];
+    float s0=float(u)*float(w[4*i])+float(v)*float(w[4*i+1])
+            +float(z)*float(w[4*i+2])+float(a0)*float(w[4*i+3]);
+    xl[i]=B(s0*sig(s0));
+    u=v; v=z; z=a0;
+    src[i]=u; src[i+dim]=v; src[i+dim*2]=z;
+    B a1=xl[dim+i];
+    float s1=float(u)*float(w[4*i])+float(v)*float(w[4*i+1])
+            +float(z)*float(w[4*i+2])+float(a1)*float(w[4*i+3]);
+    xl[dim+i]=B(s1*sig(s1));
+    alt[i]=v; alt[i+dim]=z; alt[i+dim*2]=a1;
 }
 // SparkLing-style register-resident state. One warp owns a [128] column,
 // one state read/write for all three updates and the whole prompt tile.
@@ -163,9 +184,46 @@ extern "C" __global__ void nano_gdp(const B *q,const B *k,const B *v,const B *be
 }
 extern "C" __global__ void nano_gdp_lanes(const B *q,const B *k,const B *v,const B *beta,
     const B *decay,const B *alog,const B *bias,float *state,float *y,float *saved,const int *p) {
-    int l=blockIdx.z,t=l*2,shift=p[2+l*3]*(NANO_REC/4);
-    gdp_step(q+t*3072,k+t*9216,v+t*4608,beta+t*72,decay+t*24,alog,bias,
-        state+shift,y+t*1536,saved+shift,2);
+    int step=-p[0], l=blockIdx.z, slot=p[2+l*4], parity=p[5+l*4];
+    int t=l*step;
+    size_t shift=size_t(slot)*(NANO_REC/4);
+    float *src=(parity?saved:state)+shift;
+    float *alt=(parity?state:saved)+shift;
+    if(step==1) {
+        gdp_step(q+t*3072,k+t*9216,v+t*4608,beta+t*72,decay+t*24,alog,bias,
+            src,y+t*1536,nullptr,1);
+        return;
+    }
+    int h=blockIdx.x, lane=threadIdx.x%32, c=blockIdx.y*8+threadIdx.x/32;
+    size_t col=size_t(h*64+c)*128+lane;
+    float a[4];
+    for(int i=0;i<4;i++) a[i]=src[col+32*i];
+    q+=t*3072; k+=t*9216; v+=t*4608; beta+=t*72; decay+=t*24; y+=t*1536;
+    for(int row=0;row<2;row++){
+        int head=row*H+h;
+        float dt=float(decay[head])+float(bias[h]);
+        float g=expf(-expf(float(alog[h]))*(fmaxf(dt,0.f)+log1pf(expf(-fabsf(dt)))));
+        for(int i=0;i<4;i++) a[i]*=g;
+        #pragma unroll
+        for(int j=0;j<3;j++) {
+            int r=head*3+j;
+            float key[4],n=0,dot=0;
+            for(int i=0;i<4;i++) {
+                key[i]=float(k[r*128+32*i+lane]); n+=key[i]*key[i]; dot+=a[i]*key[i];
+            }
+            float inv=rsqrtf(sum32(n)+1.e-6f);
+            float d=(float(v[r*64+c])-sum32(dot)*inv)*sig(float(beta[r]))*inv;
+            for(int i=0;i<4;i++) a[i]=fmaf(d,key[i],a[i]);
+        }
+        float *dst=(row==0?src:alt)+col;
+        for(int i=0;i<4;i++) dst[32*i]=a[i];
+        float dot=0,n=0;
+        for(int i=0;i<4;i++) {
+            float x=float(q[head*128+32*i+lane]); dot+=a[i]*x; n+=x*x;
+        }
+        float z=sum32(dot)*rsqrtf((sum32(n)+1.e-6f)*128.f);
+        if(!lane) y[head*64+c]=z;
+    }
 }
 extern "C" __global__ void nano_gate(const float *y,const B *gate,const B *norm,B *out) {
     int i=blockIdx.x*64+threadIdx.x;
@@ -275,12 +333,12 @@ extern "C" __global__ void nano_scores(const B *q,const B *g,const B *cache,floa
             }
             total+=fmaxf(sum32(s),0.f)*float(g[4*r+h]);
         }
-        if(lane==0) scores[r*cap+j]=total;
+        if(lane==0) scores[(size_t)r*cap+j]=total;
     }
 }
 extern "C" __global__ void nano_select(const float *scores,int *ids,const int *pos,int cap) {
     int t=blockIdx.x,n=nano_pos(pos,t)+1;
-    if(n>2048) qsa_radix_select(scores+t*cap,ids+t*2048,n,2048,1,n,n);
+    if(n>2048) qsa_radix_select(scores+(size_t)t*cap,ids+(size_t)t*2048,n,2048,1,n,n);
 }
 // One CTA per 128-token partition, head and row. Store stable softmax partials.
 extern "C" __global__ void nano_mqa(const B *q,const B *cache,const int *ids,const int *pos,float *p) {
@@ -354,6 +412,38 @@ extern "C" __global__ void nano_best(const float *logits,const float *screen,
         }
     }
     if(!t) *token=isfinite(v)?id:-1;
+}
+// Batched argmax across `gridDim.x` rows in a single launch.
+// When `reverse` is nonzero, row i writes to token[gridDim.x - 1 - i] (verify_pair).
+extern "C" __global__ void nano_best_batch(const float *logits,const float *screen,
+    const unsigned *counts,const unsigned *candidates,int *token,int reverse) {
+    __shared__ float best[32]; __shared__ int ids[32];
+    int row=blockIdx.x, t=threadIdx.x, id=0;
+    float v=-INFINITY;
+    const float *row_logits=logits+(size_t)row*262144;
+    const float *row_screen=screen?screen+(size_t)row*2048:nullptr;
+    const unsigned *row_cnt=counts+(size_t)row*2;
+    const unsigned *row_cand=candidates+(size_t)row*2048;
+    int a=row_screen?min(512u,row_cnt[0]):0, n=row_screen?a+min(1536u,row_cnt[1]):262144;
+    for(int i=t;i<n;i+=1024){
+        int j=row_screen?row_cand[i<a?i:512+i-a]:i;
+        float z=row_screen?row_screen[i]:row_logits[j];
+        if(z>v||(z==v&&j<id)){id=j;v=z;}
+    }
+    for(int pass=0;pass<2;pass++) {
+        for(int k=16;k;k>>=1){
+            float z=__shfl_xor_sync(0xffffffff,v,k);
+            int j=__shfl_xor_sync(0xffffffff,id,k);
+            if(z>v||(z==v&&j<id)){id=j;v=z;}
+        }
+        if(!pass) {
+            if(t%32==0){best[t/32]=v; ids[t/32]=id;}
+            __syncthreads();
+            if(t>=32) return;
+            v=best[t];id=ids[t];
+        }
+    }
+    if(!t) token[reverse?(gridDim.x-1-row):row]=isfinite(v)?id:-1;
 }
 // Apply checkpoint E8M0 weight scales on upload for the W8A16 fast path.
 extern "C" __global__ void nano_pack(const B *x,const float *s,unsigned char *w,unsigned char *e,int n){
@@ -444,6 +534,106 @@ extern "C" __global__ void nano_refine(const B *x,const B *w,float *out,
                                       const unsigned *counts,const unsigned *ids) {
     vocab_dot<1,true>(x,w,out,counts,ids);
 }
+// Full-vocab per-row GPU sampler (temp > 0 with min_p, or exact greedy argmax when temp == 0).
+// params[row*4 + 0..3] = {temp, min_p, u_lo_bits, u_hi_bits} (u in [0,1) as IEEE f64).
+// 512 threads (16 warps x 16384 tokens/warp = 262144).
+extern "C" __global__ __launch_bounds__(512) void nano_sample_batch(
+    const float *__restrict__ logits,
+    const unsigned *__restrict__ params,
+    int *__restrict__ out
+) {
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, row_id = blockIdx.x;
+    const float *row = logits + (size_t)row_id * 262144u;
+    float best = -INFINITY;
+    int best_i = 0, bad = 0;
+    const int base = w * 16384 + lane;
+    for (int k = 0; k < 512; ++k) {
+        int idx = base + k * 32;
+        float v = row[idx];
+        if (!isfinite(v)) bad = 1;
+        else if (v > best || (v == best && idx < best_i)) { best = v; best_i = idx; }
+    }
+    for (int d = 16; d > 0; d >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best, d);
+        int oi = __shfl_down_sync(0xffffffff, best_i, d);
+        bad |= __shfl_down_sync(0xffffffff, bad, d);
+        if (ov > best || (ov == best && oi < best_i)) { best = ov; best_i = oi; }
+    }
+    __shared__ float s_max[16];
+    __shared__ int s_idx[16], s_bad[16];
+    if (lane == 0) { s_max[w] = best; s_idx[w] = best_i; s_bad[w] = bad; }
+    __syncthreads();
+    __shared__ float g_max;
+    __shared__ int g_arg, g_bad;
+    if (w == 0) {
+        float v = lane < 16 ? s_max[lane] : -INFINITY;
+        int i = lane < 16 ? s_idx[lane] : 0;
+        int b = lane < 16 ? s_bad[lane] : 0;
+        for (int d = 8; d > 0; d >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, v, d);
+            int oi = __shfl_down_sync(0xffffffff, i, d);
+            b |= __shfl_down_sync(0xffffffff, b, d);
+            if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+        }
+        if (lane == 0) { g_max = v; g_arg = i; g_bad = b | (!isfinite(v)); }
+    }
+    __syncthreads();
+    if (g_bad) { if (tid == 0) out[row_id] = 262144; return; }
+    const unsigned *p = params + row_id * 4;
+    float temp = __uint_as_float(p[0]);
+    if (temp <= 0.0f) { if (tid == 0) out[row_id] = g_arg; return; }
+    double inv_t = 1.0 / (double)temp;
+    double min_p = (double)__uint_as_float(p[1]);
+    unsigned long long ubits = ((unsigned long long)p[3] << 32) | (unsigned long long)p[2];
+    double u = __longlong_as_double((long long)ubits);
+    double top = (double)g_max, ws = 0.0;
+    for (int k = 0; k < 512; ++k) {
+        double pr = exp(((double)row[base + k * 32] - top) * inv_t);
+        if (pr >= min_p) ws += pr;
+    }
+    for (int d = 16; d > 0; d >>= 1) ws += __shfl_down_sync(0xffffffff, ws, d);
+    __shared__ double s_wsum[16];
+    if (lane == 0) s_wsum[w] = ws;
+    __syncthreads();
+    __shared__ int g_win_w;
+    __shared__ double g_rem;
+    if (tid == 0) {
+        double total = 0.0;
+        for (int i = 0; i < 16; ++i) total += s_wsum[i];
+        double cut = u * total, acc = 0.0, rem = 0.0, last_acc = 0.0;
+        int win = -1, last_w = 0;
+        for (int i = 0; i < 16; ++i) {
+            if (s_wsum[i] > 0.0) {
+                last_w = i; last_acc = acc;
+                if (win < 0 && cut < acc + s_wsum[i]) { win = i; rem = cut - acc; }
+            }
+            acc += s_wsum[i];
+        }
+        if (win < 0) { win = last_w; rem = cut - last_acc; }
+        g_win_w = win; g_rem = rem;
+    }
+    __syncthreads();
+    if (w != g_win_w) return;
+    double rem = g_rem;
+    int last_tok = g_arg;
+    for (int k = 0; k < 512; ++k) {
+        int idx = w * 16384 + k * 32 + lane;
+        double pr = exp(((double)row[idx] - top) * inv_t);
+        if (pr < min_p) pr = 0.0;
+        double c = pr;
+        for (int d = 1; d < 32; d <<= 1) {
+            double up = __shfl_up_sync(0xffffffff, c, d);
+            if (lane >= d) c += up;
+        }
+        double chunk_tot = __shfl_sync(0xffffffff, c, 31);
+        unsigned nz = __ballot_sync(0xffffffff, pr > 0.0);
+        if (nz) last_tok = w * 16384 + k * 32 + (31 - __clz(nz));
+        unsigned hit = __ballot_sync(0xffffffff, pr > 0.0 && c > rem);
+        if (hit) { if (lane == 0) out[row_id] = w * 16384 + k * 32 + (__ffs(hit) - 1); return; }
+        rem -= chunk_tot;
+    }
+    if (lane == 0) out[row_id] = last_tok;
+}
 
 #include "prompt.cuh"
 #include "prompt_mqa.cuh"
@@ -488,3 +678,6 @@ extern "C" __global__ void nano_expert_pair(const B *x,const unsigned char *w,co
     }
 }
 #include "logprobs.cuh"
+#include "router_tc.cuh"
+#include "moe_tc.cuh"
+#include "gdp_chunk_tc.cuh"

@@ -53,7 +53,20 @@ impl Engine<'_> {
                 512,
                 3072,
             )?;
-            if self.wide(m) {
+            if self.seg_count > 0 {
+                for (seg_idx, &[slot, pos_start, tok0, len]) in self.seg_meta.iter().enumerate() {
+                    if pos_start + len > 2048 {
+                        let bank = cache.offset(slot * 9 * self.cap as usize * 1280);
+                        self.window_index_seg(
+                            bank,
+                            pos_start as u32,
+                            tok0 as u32,
+                            len as u32,
+                            seg_idx,
+                        )?;
+                    }
+                }
+            } else if self.wide(m) {
                 self.window_index(cache, m)?;
             } else {
                 self.op(
@@ -76,7 +89,7 @@ impl Engine<'_> {
                 )?;
             }
         }
-        if self.wide(m) && !self.w.nv4.is_empty() {
+        if !self.w.nv4.is_empty() && (self.wide(m) || self.seg_count > 0) {
             self.op(
                 "nano_online_mqa",
                 1,

@@ -2,19 +2,22 @@
 //! Shape-checked consolidated checkpoint router. Coalesce 57,344 expert
 //! fragments directly into final GPU storage. Never materialize BF16 experts.
 use super::*;
+mod quant;
 use memmap2::MmapOptions;
+use quant::{finalize_mx, pack_mx, quantize_mxfp8, quantize_nv4_mse};
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::HashMap, fs::File, path::Path};
 pub struct Weights {
-    ptrs: HashMap<String, P>,
+    pub(self) ptrs: HashMap<String, P>,
     pub mx: HashMap<String, P>,
     pub dense: HashMap<String, P>,
     pub nv4: HashMap<String, P>,
     pub tiled: bool,
     pub fp8: HashMap<String, (P, P)>,
-    shapes: HashMap<String, (usize, usize)>,
+    pub(self) shapes: HashMap<String, (usize, usize)>,
 }
 struct Slot {
+    base: P,
     addr: P,
     dtype: Dtype,
     dims: Vec<usize>,
@@ -41,6 +44,7 @@ impl Loader<'_> {
         self.slots.insert(
             k.into(),
             Slot {
+                base: addr,
                 addr,
                 dtype: d,
                 dims: shape.into(),
@@ -150,6 +154,7 @@ impl Loader<'_> {
                         self.slots.insert(
                             format!("{f}.experts.{e}.{proj}.{suffix}"),
                             Slot {
+                                base: addr,
                                 addr: addr.offset(e * n * stride),
                                 dtype: Dtype::U8,
                                 dims: vec![n, stride],
@@ -186,18 +191,45 @@ impl Loader<'_> {
                         "invalid MX scale in {key}"
                     );
                 }
-                chunks.push((v.data().as_ptr() as usize, slot.addr, v.data()));
+                chunks.push((slot.base.0, slot.addr, v.data()));
             } else if key.starts_with("layers.") {
                 bail!("unknown or duplicated trunk tensor {key}");
             }
         }
-        chunks.sort_unstable_by_key(|x| x.0);
-        for (_, ptr, bytes) in chunks {
-            for (i, chunk) in bytes.chunks(16 << 20).enumerate() {
-                self.gpu.copy_h2d(chunk, ptr.offset(i * (16 << 20)))?;
-            }
+        #[cfg(target_os = "linux")]
+        // SAFETY: advisory prefetch for sequential shard reads.
+        unsafe {
+            libc::madvise(data.as_ptr() as *mut _, data.len(), libc::MADV_WILLNEED);
         }
-        // Release mapped pages before moving to the next shard.
+        chunks.sort_unstable_by_key(|x| (x.0, x.1.0));
+        let mut stage = Vec::with_capacity(64 << 20);
+        let mut i = 0;
+        while i < chunks.len() {
+            let alloc = chunks[i].0;
+            let base = chunks[i].1;
+            let mut dst_end = base.0 + chunks[i].2.len() as u64;
+            let mut j = i + 1;
+            while j < chunks.len()
+                && chunks[j].0 == alloc
+                && chunks[j].1.0 == dst_end
+                && (dst_end - base.0) as usize + chunks[j].2.len() <= (64 << 20)
+            {
+                dst_end += chunks[j].2.len() as u64;
+                j += 1;
+            }
+            if j == i + 1 {
+                for (k, chunk) in chunks[i].2.chunks(16 << 20).enumerate() {
+                    self.gpu.copy_h2d(chunk, base.offset(k * (16 << 20)))?;
+                }
+            } else {
+                stage.clear();
+                for c in &chunks[i..j] {
+                    stage.extend_from_slice(c.2);
+                }
+                self.gpu.copy_h2d(&stage, base)?;
+            }
+            i = j;
+        }
         drop(tensors);
         drop(data);
         #[cfg(target_os = "linux")]
@@ -211,6 +243,17 @@ impl Loader<'_> {
         Ok(())
     }
 }
+const GDP_PROJ: [(&str, usize, usize); 5] = [
+    ("wq", 3072, 3072),
+    ("wk", 9216, 3072),
+    ("wv", 4608, 3072),
+    ("wo_gate", 1536, 3072),
+    ("wo", 3072, 1536),
+];
+const ROUTED_PROJ: [(&str, usize, usize); 2] = [
+    ("routed_expert_down_proj", 768, 3072),
+    ("routed_expert_up_proj", 3072, 768),
+];
 impl Weights {
     pub fn at(&self, k: &str) -> P {
         self.ptrs[k]
@@ -243,7 +286,7 @@ impl Weights {
                 mx: HashMap::new(),
                 dense: HashMap::new(),
                 nv4: HashMap::new(),
-                tiled: options.tiled && !options.nv4,
+                tiled: options.tiled || options.nv4,
                 fp8: HashMap::new(),
                 shapes: HashMap::new(),
             },
@@ -257,14 +300,12 @@ impl Weights {
             l.block(b, false)?;
         }
         if draft {
-            l.block(
-                &Block {
-                    idx: 0,
-                    sparse: true,
-                    ffn: Some(b'E'),
-                },
-                true,
-            )?;
+            let b = Block {
+                idx: 0,
+                sparse: true,
+                ffn: Some(b'E'),
+            };
+            l.block(&b, true)?;
             for name in ["mtp_norm", "mtp_norm_e", "mtp_norm_h"] {
                 l.bf(&format!("{name}.weight"), &[3072])?;
             }
@@ -288,195 +329,87 @@ impl Weights {
         );
         let mut weights = l.weights;
         if options.nv4 {
-            for (base, _) in scales {
-                gpu.free(
-                    weights
-                        .ptrs
-                        .remove(&format!("{base}.qscale_weight"))
-                        .unwrap(),
-                )?;
-            }
-            // Start with the consolidated BF16 data, without an intermediate W8 round.
-            let mut dense = Vec::new();
-            let mut experts = Vec::new();
-            for (key, &(n, k)) in &weights.shapes {
-                if n % 128 == 0 && n >= 256 && !key.ends_with(".gate.weight") {
-                    dense.push((key.clone(), n, k));
-                }
-            }
-            for (key, &p) in &weights.ptrs {
-                if key.ends_with(".weight_scale")
-                    && key.contains(".experts.")
-                    && options.width > 8
-                    && !key.starts_with("mtp_")
+            // Hybrid Spark mode: sensitive layers + MTP draft keep official MXFP8; 32 GDP layers use MSE-NVFP4.
+            let nv4_shared = std::env::var("NANO_NV4_SHARED").as_deref() == Ok("1");
+            let nv4_mtp = std::env::var("NANO_NV4_MTP").as_deref() == Ok("1");
+            let mut mx_shapes = Vec::new();
+            for (base, blocks_cnt) in scales {
+                let key = format!("{base}.weight");
+                let s = weights
+                    .ptrs
+                    .remove(&format!("{base}.qscale_weight"))
+                    .unwrap();
+                if (nv4_mtp && key.starts_with("mtp_"))
+                    || (nv4_shared && key.contains(".shared_experts."))
                 {
-                    experts.push((key.clone(), p));
+                    let (n, k) = weights.shapes[&key];
+                    quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                } else {
+                    let count = pack_mx(gpu, &mut weights, key.clone(), s, blocks_cnt)?;
+                    mx_shapes.push((key, count));
+                }
+                gpu.free(s)?;
+            }
+            for b in blocks {
+                if !b.sparse {
+                    for (name, n, k) in GDP_PROJ {
+                        let key = format!("layers.{}.attention.{name}.weight", b.idx);
+                        quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                    }
+                }
+                if b.ffn == Some(b'E') {
+                    let f = b.ffn_key();
+                    for (name, n, k) in ROUTED_PROJ {
+                        let key = format!("layers.{f}.{name}.weight");
+                        quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
+                        mx_shapes.push((key, n * k));
+                    }
                 }
             }
-            for (key, n, k) in dense {
-                let old = weights.at(&key);
-                let w = gpu.alloc(n * k / 2)?;
-                let sf = gpu.alloc(n * k / 8)?;
-                KernelLaunch::new(
-                    gpu,
-                    gpu.kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4_weight_rne")?,
-                )
-                .grid([n as u32, 1, 1])
-                .block([256, 1, 1])
-                .arg_ptr(old)
-                .arg_ptr(w)
-                .arg_ptr(sf)
-                .arg_f32(1. / 256.)
-                .arg_u32(n as u32)
-                .arg_u32(k as u32)
-                .launch(gpu.default_stream())?;
-                // GEMV uses row-major scales. Dense GEMM shares the codes
-                // and consumes a second, Lt-tiled plane.
-                let inner = (k / 16) as u32;
-                launch(
-                    gpu,
-                    "mxfp8_act_quant",
-                    "mxfp8_lt_scale_tile",
-                    [(n as u32 * inner).div_ceil(256), 1, 1],
-                    256,
-                    &[sf, sf.offset(n * k / 16)],
-                    &[n as u32, inner, inner, inner],
-                )?;
-                gpu.synchronize(gpu.default_stream())?;
-                weights.nv4.insert(key.clone(), sf);
-                weights.ptrs.insert(key, w);
-                gpu.free(old)?;
+            if draft {
+                for (name, n, k) in ROUTED_PROJ {
+                    let key = format!("mtp_layers.0.{name}.weight");
+                    if nv4_mtp {
+                        quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                    } else {
+                        quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
+                        mx_shapes.push((key, n * k));
+                    }
+                }
             }
-            for (key, p) in experts {
-                let count = 512 * 4096 * 768 / 32;
-                let sf = gpu.alloc(count * 2)?;
-                launch(
-                    gpu,
-                    "nano_w4",
-                    "nano_expert_scales",
-                    [(count / 256) as u32, 1, 1],
-                    256,
-                    &[p, sf],
-                    &[count as u32],
-                )?;
-                weights.nv4.insert(key, sf);
-            }
-            gpu.synchronize(gpu.default_stream())?;
+            finalize_mx(gpu, &mut weights, &mx_shapes, true, true, false)?;
             return Ok(weights);
         }
         let mut shapes = Vec::new();
-        for (base, blocks) in scales {
+        for (base, blocks_cnt) in scales {
             let key = format!("{base}.weight");
-            let scale = format!("{base}.qscale_weight");
-            let s = weights.ptrs.remove(&scale).unwrap();
+            let s = weights
+                .ptrs
+                .remove(&format!("{base}.qscale_weight"))
+                .unwrap();
             if fast {
-                let old = weights.at(&key);
-                let w = gpu.alloc(blocks * 32)?;
-                let e = gpu.alloc(blocks)?;
-                launch(
-                    gpu,
-                    "nano",
-                    "nano_pack",
-                    [blocks.div_ceil(8) as u32, 1, 1],
-                    256,
-                    &[old, s, w, e],
-                    &[(blocks * 32) as u32],
-                )?;
-                gpu.synchronize(gpu.default_stream())?;
-                shapes.push((key.clone(), blocks * 32));
-                weights.mx.insert(key.clone(), e);
-                weights.ptrs.insert(key, w);
-                gpu.free(old)?;
+                let count = pack_mx(gpu, &mut weights, key.clone(), s, blocks_cnt)?;
+                shapes.push((key, count));
             }
             gpu.free(s)?;
         }
-        // Separate opt-in: GDP has no supplied scales. Use the GLM W8A16 packer
-        // only for large projections. Keep the decay, beta and routers in BF16.
         if turbo {
             for b in blocks.iter().filter(|b| !b.sparse) {
-                for (name, n, k) in [
-                    ("wq", 3072, 3072),
-                    ("wk", 9216, 3072),
-                    ("wv", 4608, 3072),
-                    ("wo_gate", 1536, 3072),
-                    ("wo", 3072, 1536),
-                ] {
+                for (name, n, k) in GDP_PROJ {
                     let key = format!("layers.{}.attention.{name}.weight", b.idx);
-                    let old = weights.at(&key);
-                    let blocks = n * k / 32;
-                    let w = gpu.alloc(n * k)?;
-                    let e = gpu.alloc(blocks)?;
-                    KernelLaunch::new(gpu, gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?)
-                        .grid([blocks.div_ceil(256) as u32, 1, 1])
-                        .block([256, 1, 1])
-                        .arg_ptr(old)
-                        .arg_ptr(w)
-                        .arg_ptr(e)
-                        .arg_u64(blocks as u64)
-                        .launch(gpu.default_stream())?;
-                    gpu.synchronize(gpu.default_stream())?;
-                    weights.mx.insert(key.clone(), e);
-                    shapes.push((key.clone(), n * k));
-                    weights.ptrs.insert(key, w);
-                    gpu.free(old)?;
+                    quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
+                    shapes.push((key, n * k));
                 }
             }
         }
-        for (key, count) in shapes {
-            let (w, e) = (weights.at(&key), weights.mx[&key]);
-            if options.fp8 {
-                let (n, k) = weights.shapes[&key];
-                let inner = k / 32;
-                ensure!(n % 128 == 0 && k % 128 == 0, "unpadded MX shape");
-                let sf = gpu.alloc(n * inner)?;
-                launch(
-                    gpu,
-                    "mxfp8_act_quant",
-                    "mxfp8_lt_scale_tile",
-                    [(n * inner).div_ceil(256) as u32, 1, 1],
-                    256,
-                    &[e, sf],
-                    &[n as u32, inner as u32, inner as u32, inner as u32],
-                )?;
-                weights.fp8.insert(key.clone(), (w, sf));
-            } else if options.width > 8 {
-                // Expand from the rounded MXFP8 values to ensure the prefill
-                // and decode projections see exactly the same weights.
-                let twin = gpu.alloc(2 * count)?;
-                launch(
-                    gpu,
-                    "nano",
-                    "nano_expand",
-                    [count.div_ceil(256) as u32, 1, 1],
-                    256,
-                    &[w, e, twin],
-                    &[count as u32],
-                )?;
-                weights.dense.insert(key.clone(), twin);
-            }
-            if options.tiled {
-                let (n, k) = weights.shapes[&key];
-                ensure!(n % 16 == 0 && k % 64 == 0, "unsupported MX tile");
-                let (wt, et) = (gpu.alloc(count)?, gpu.alloc(count / 32)?);
-                launch(
-                    gpu,
-                    "mxfp8_gemv",
-                    "mxfp8_tile16",
-                    [(count / 32).div_ceil(256) as u32, 1, 1],
-                    256,
-                    &[w, e, wt, et],
-                    &[n as u32, k as u32],
-                )?;
-                gpu.synchronize(gpu.default_stream())?;
-                weights.mx.insert(key.clone(), et);
-                weights.ptrs.insert(key, wt);
-                if !options.fp8 {
-                    gpu.free(w)?;
-                }
-                gpu.free(e)?;
-            }
-        }
-        gpu.synchronize(gpu.default_stream())?;
+        finalize_mx(
+            gpu,
+            &mut weights,
+            &shapes,
+            options.fp8,
+            options.tiled,
+            options.width > 8,
+        )?;
         Ok(weights)
     }
 }

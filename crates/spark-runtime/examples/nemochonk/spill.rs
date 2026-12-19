@@ -10,6 +10,36 @@ use std::{
     path::PathBuf,
 };
 const CHUNK: usize = 8 << 20;
+pub(super) struct Key {
+    pub(super) scope: [u8; 32],
+    pub(super) ids: Vec<u32>,
+}
+fn scope_id(scope: Option<&str>) -> [u8; 32] {
+    Sha256::digest(scope.unwrap_or("").as_bytes()).into()
+}
+impl Key {
+    pub(super) fn new(scope: Option<&str>, ids: &[u32]) -> Self {
+        // MTP key at p also incorporates x[p+1]. Match that token but
+        // recompute its target row. A closed thinking block can disappear
+        // when the assistant reply is rendered back into the chat template.
+        let n = if ids.ends_with(&[34, 35]) && ids.len() > 3 {
+            ids.len() - 2
+        } else {
+            ids.len()
+        };
+        Self {
+            scope: scope_id(scope),
+            ids: ids[..n].to_vec(),
+        }
+    }
+    pub(super) fn matches(&self, scope: Option<&str>, ids: &[u32]) -> usize {
+        if self.scope == scope_id(scope) && ids.starts_with(&self.ids) {
+            self.ids.len() - 1
+        } else {
+            0
+        }
+    }
+}
 pub(super) struct Disk {
     root: PathBuf,
     budget: u64,

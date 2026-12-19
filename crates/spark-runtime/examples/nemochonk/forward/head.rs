@@ -4,9 +4,16 @@
 use super::*;
 impl Engine<'_> {
     pub fn head(&self, row: u32, screen: bool) -> Result<()> {
-        self.score(row, 1, screen, VOCAB)
+        self.score(row, 1, screen, VOCAB, false)
     }
-    pub(crate) fn score(&self, start: u32, rows: u32, screen: bool, scan: u32) -> Result<()> {
+    pub(crate) fn score(
+        &self,
+        start: u32,
+        rows: u32,
+        screen: bool,
+        scan: u32,
+        reverse: bool,
+    ) -> Result<()> {
         let x = self.slot(2).offset(start as usize * 6144);
         let w = self.w.at("output.weight");
         // Reuse the attention scratch once all trunk layers have finished.
@@ -28,15 +35,24 @@ impl Engine<'_> {
                 &[max, count],
                 &[rows],
             )?;
-            launch(
-                self.gpu,
-                Q2,
-                "lm_head_q2_screen",
-                [scan / 128, 1, 1],
-                256,
-                &[x, self.codes, self.scales, out, max],
-                &[rows, scan, 3072, VOCAB],
-            )?;
+            for base in (0..rows).step_by(32) {
+                let batch = (rows - base).min(32);
+                launch(
+                    self.gpu,
+                    Q2,
+                    "lm_head_q2_screen",
+                    [scan / 128, 1, 1],
+                    256,
+                    &[
+                        x.offset(base as usize * 6144),
+                        self.codes,
+                        self.scales,
+                        out.offset(base as usize * VOCAB as usize * 2),
+                        max.offset(base as usize * 4),
+                    ],
+                    &[batch, scan, 3072, VOCAB],
+                )?;
+            }
             launch(
                 self.gpu,
                 Q2,
@@ -57,6 +73,16 @@ impl Engine<'_> {
             )?;
         } else if rows == 2 {
             self.op("nano_head_pair", VOCAB / 4, 1, 1, 256, &[x, w, out], &[])?;
+        } else if rows > 2 {
+            spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
+                x.0,
+                w.0,
+                out.0,
+                rows,
+                VOCAB,
+                3072,
+                self.gpu.default_stream(),
+            )?;
         } else {
             launch(
                 self.gpu,
@@ -68,33 +94,58 @@ impl Engine<'_> {
                 &[VOCAB, 3072],
             )?;
         }
-        for i in 0..rows as usize {
-            // The next token is always at offset zero. In verify mode offset
-            // four contains the first target choice for the acceptance test.
-            self.op(
-                "nano_best",
-                1,
-                1,
-                1,
-                1024,
-                &[
-                    out.offset(i * VOCAB as usize * 4),
-                    if screen {
-                        refined.offset(i * 8192)
-                    } else {
-                        P::NULL
-                    },
-                    count.offset(i * 8),
-                    ids.offset(i * 8192),
-                    self.token().offset(if self.parallel > 0 {
-                        i * 4
-                    } else {
-                        (rows as usize - 1 - i) * 4
-                    }),
-                ],
-                &[],
+        self.op(
+            "nano_best_batch",
+            rows,
+            1,
+            1,
+            1024,
+            &[
+                out,
+                if screen { refined } else { P::NULL },
+                count,
+                ids,
+                self.token(),
+            ],
+            &[u32::from(reverse)],
+        )
+    }
+
+    pub(crate) fn score_sample(&self, start: u32, rows: u32) -> Result<()> {
+        let x = self.slot(2).offset(start as usize * 6144);
+        let w = self.w.at("output.weight");
+        let out = self.slot(13);
+        if rows == 2 {
+            self.op("nano_head_pair", VOCAB / 4, 1, 1, 256, &[x, w, out], &[])?;
+        } else if rows > 2 {
+            spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
+                x.0,
+                w.0,
+                out.0,
+                rows,
+                VOCAB,
+                3072,
+                self.gpu.default_stream(),
+            )?;
+        } else {
+            launch(
+                self.gpu,
+                "gemv",
+                "dense_gemv_bf16_fp32out",
+                [VOCAB / 4, 1, 1],
+                256,
+                &[x, w, out],
+                &[VOCAB, 3072],
             )?;
         }
-        Ok(())
+        self.op(
+            "nano_sample_batch",
+            rows,
+            1,
+            1,
+            512,
+            &[out, self.sample_params, self.token()],
+            &[],
+        )
     }
 }

@@ -24,7 +24,7 @@ impl Engine<'_> {
         self.draft(indexed)?;
         stage("nano_lanes_pair", 1, 32, &[self.token(), self.pos()], &[n])?;
         self.trunk(n * 2, indexed)?;
-        self.score(0, n * 2, true, VOCAB)?;
+        self.score(0, n * 2, true, VOCAB, false)?;
         stage("nano_lanes_pick", 1, 32, &[self.token(), self.pos()], &[n])?;
         stage(
             "nano_lanes_hidden",
@@ -49,6 +49,35 @@ impl Engine<'_> {
         // are immutable. No rejected proposal can enter the visible prefix.
         self.prime(n)
     }
+    fn verify_lanes_direct(&self, indexed: bool, sample: bool) -> Result<()> {
+        let g = self.gpu;
+        let n = self.parallel;
+        let stage = |name, blocks, threads, p: &[P], args: &[u32]| {
+            launch(g, "nano", name, [blocks, 1, 1], threads, p, args)
+        };
+        stage(
+            "nano_lanes_input",
+            n,
+            256,
+            &[self.slot(2), self.slot(25), self.token(), self.pos()],
+            &[],
+        )?;
+        self.prime(n)?;
+        stage("nano_lanes_step1", 1, 32, &[self.token(), self.pos()], &[n])?;
+        self.trunk(n, indexed)?;
+        if sample {
+            self.score_sample(0, n)?;
+        } else {
+            self.score(0, n, true, VOCAB, false)?;
+        }
+        stage(
+            "nano_lanes_save_hidden",
+            n,
+            256,
+            &[self.slot(2), self.slot(25), self.pos()],
+            &[],
+        )
+    }
 }
 pub(super) struct Lane {
     pub(super) req: Request,
@@ -57,6 +86,7 @@ pub(super) struct Lane {
     pub(super) end: f64,
     pub(super) drafted: usize,
     pub(super) accepted: usize,
+    pub(super) parity: u8,
 }
 impl Lane {
     pub(super) fn active(&self) -> bool {
@@ -67,21 +97,34 @@ impl Lane {
     }
 }
 impl Session<'_> {
-    fn lane_graph(&mut self, n: usize, indexed: bool) -> Result<()> {
-        let idx = 13 + (n - 1) * 2 + usize::from(indexed);
+    fn lane_graph(&mut self, n: usize, indexed: bool, mode: u8) -> Result<()> {
         let g = self.engine.gpu;
         let stream = g.default_stream();
-        if self.graphs[idx].is_none() {
+        let run_step = |e: &Engine<'_>| match mode {
+            1 => e.verify_lanes(indexed),
+            2 => e.verify_lanes_direct(indexed, true),
+            _ => e.verify_lanes_direct(indexed, false),
+        };
+        if g.debug_sync_kernels() {
             self.engine.parallel = n as u32;
-            let capture = (|| -> Result<GraphHandle> {
-                g.begin_capture(stream)?;
-                self.engine.verify_lanes(indexed)?;
-                g.end_capture(stream)
-            })();
+            let res = run_step(&self.engine);
             self.engine.parallel = 0;
-            self.graphs[idx] = Some(capture?);
+            return res;
         }
-        g.launch_graph(self.graphs[idx].unwrap(), stream)
+        let key = (n, indexed, mode);
+        if let Some(&handle) = self.lane_graphs.get(&key) {
+            return g.launch_graph(handle, stream);
+        }
+        self.engine.parallel = n as u32;
+        let capture = (|| -> Result<GraphHandle> {
+            g.begin_capture(stream)?;
+            run_step(&self.engine)?;
+            g.end_capture(stream)
+        })();
+        self.engine.parallel = 0;
+        let handle = capture?;
+        self.lane_graphs.insert(key, handle);
+        g.launch_graph(handle, stream)
     }
 
     pub(super) fn verify_rows(
@@ -90,23 +133,51 @@ impl Session<'_> {
     ) -> Result<()> {
         let bank = 9 * self.engine.cap as usize;
         let g = self.engine.gpu;
-        let stream = g.default_stream();
-        let mut cmd = vec![u32::MAX, bank as u32];
+        let any_sample = live.iter().any(|(_, _, _, l)| l.req.sample.is_some());
+        let use_mtp = !any_sample && live.len() <= self.mtp_max_lanes;
+        let mode = if any_sample { 2 } else { u8::from(use_mtp) };
+        if any_sample {
+            let specs: Vec<_> = live.iter().map(|(_, _, _, l)| l.req.sample).collect();
+            let params = sampling::pack_params(&specs)?;
+            g.copy_h2d(&params, self.engine.sample_params)?;
+        }
+        let mut cmd = Vec::with_capacity(2 + 4 * live.len());
+        cmd.extend([u32::MAX, bank as u32]);
         let mut indexed = false;
         for &(i, _, _, ref l) in live.iter() {
             let pos = l.position();
-            indexed |= pos + 2 > 2048;
-            cmd.extend([i as u32, (pos - 1) as u32, *l.ids.last().unwrap()]);
+            indexed |= pos + 1 + usize::from(use_mtp) > 2048;
+            cmd.extend([
+                i as u32,
+                (pos - 1) as u32,
+                *l.ids.last().unwrap(),
+                u32::from(l.parity),
+            ]);
         }
         let bytes: Vec<_> = cmd.into_iter().flat_map(u32::to_le_bytes).collect();
         g.copy_h2d(&bytes, self.engine.pos())?;
-        self.lane_graph(live.len(), indexed)?;
-        let mut results = [0u8; 48];
+        self.lane_graph(live.len(), indexed, mode)?;
+        if !use_mtp {
+            let mut results = [0u8; 32 * 4];
+            g.copy_d2h(self.engine.token(), &mut results[..live.len() * 4])?;
+            for ((_, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(4)) {
+                let first = u32::from_le_bytes(row.try_into()?);
+                ensure!(first < VOCAB, "invalid batch logits");
+                let begin = l.ids.len();
+                l.ids.push(first);
+                l.end = start.elapsed().as_secs_f64();
+                if l.req.stream {
+                    emit(*tag, &l.ids[begin..]);
+                }
+            }
+            return Ok(());
+        }
+        let mut results = [0u8; 32 * 12];
         g.copy_d2h(
-            self.engine.token().offset(64),
+            self.engine.token().offset(96 * 4),
             &mut results[..live.len() * 12],
         )?;
-        for ((i, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(12)) {
+        for ((_, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(12)) {
             let first = u32::from_le_bytes(row[..4].try_into()?);
             let bonus = u32::from_le_bytes(row[4..8].try_into()?);
             let proposal = u32::from_le_bytes(row[8..].try_into()?);
@@ -117,26 +188,17 @@ impl Session<'_> {
             let begin = l.ids.len();
             l.drafted += 1;
             l.ids.push(first);
-            if l.active() {
-                if first == proposal {
-                    l.accepted += 1;
-                    l.ids.push(bonus);
-                } else {
-                    let e = &self.engine;
-                    g.copy_d2d_async(
-                        e.saved.offset(*i * REC),
-                        e.recurrent.offset(*i * REC),
-                        REC,
-                        stream,
-                    )?;
-                }
+            if l.active() && first == proposal {
+                l.accepted += 1;
+                l.ids.push(bonus);
+                // Accepted: switch active state bank to alt (zero rollback copy on miss!).
+                l.parity ^= 1;
             }
             l.end = start.elapsed().as_secs_f64();
             if l.req.stream {
                 emit(*tag, &l.ids[begin..]);
             }
         }
-
         Ok(())
     }
     pub(super) fn batch(&mut self, requests: Vec<Request>) -> Result<serde_json::Value> {
@@ -169,6 +231,7 @@ impl Session<'_> {
                 end: 0.,
                 accepted: 0,
                 drafted: 0,
+                parity: 0,
             })
             .collect();
         let start = Instant::now();

@@ -322,3 +322,6 @@ fn device_prompt_mqa() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "tests_varlen.rs"]
+mod varlen;
