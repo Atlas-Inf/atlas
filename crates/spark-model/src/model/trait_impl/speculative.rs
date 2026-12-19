@@ -357,6 +357,9 @@ impl TransformerModel {
         rows: &[usize],
         _stream: u64,
     ) -> Result<()> {
+        if self.config.model_type == "deepseek_v41" {
+            return Ok(());
+        }
         anyhow::ensure!(
             !self.verify_hidden_stash.is_null(),
             "stash_verify_hidden_rows: verify_hidden_stash not allocated (no MTP proposer)"
@@ -439,6 +442,9 @@ impl TransformerModel {
         idx: usize,
         _stream: u64,
     ) -> Result<()> {
+        if self.config.model_type == "deepseek_v41" {
+            return Ok(());
+        }
         anyhow::ensure!(
             !self.verify_hidden_stash.is_null(),
             "save_hidden_for_mtp_from_stash: verify_hidden_stash not allocated"
@@ -555,8 +561,12 @@ impl TransformerModel {
         if crate::speculative::draft_conf_tau() > 0.0 {
             return Ok(None);
         }
-        if self.verify_hidden_stash.is_null() {
+        let is_dsv41 = self.config.model_type == "deepseek_v41";
+        if !is_dsv41 && self.verify_hidden_stash.is_null() {
             return Ok(None);
+        }
+        if is_dsv41 {
+            crate::layers::deepseek_v41::draft_seq::select_batch_from_seqs(seqs);
         }
         let stream = self.gpu.default_stream();
         let ctx = ForwardContext {
@@ -595,41 +605,45 @@ impl TransformerModel {
         // ctx_slot_bytes (5 hiddens) from it let each seq's ctx append
         // pick up the NEXT seqs' stash slots (garbage ctx → accept 0).
         // MTP/EAGLE proposers keep the stash path (single hidden).
-        let hiddens: Vec<spark_runtime::gpu::DevicePtr> = match self.dflash_hidden_save {
-            Some(base) if !self.dflash_capture_layers.is_empty() => {
-                let kmax = self.dflash_hidden_save_rows;
-                let slot_bytes = self.dflash_capture_layers.len() * h * 2;
-                seqs.iter()
-                    .map(|seq| -> Result<spark_runtime::gpu::DevicePtr> {
-                        let acc = seq
-                            .proposer_state
-                            .as_ref()
-                            .and_then(|s| {
-                                s.as_any()
-                                    .downcast_ref::<crate::layers::DflashProposerState>()
-                            })
-                            .map(|d| d.last_num_accepted)
-                            .unwrap_or(0)
-                            .min(kmax.saturating_sub(1));
-                        // The region this step's verify captured into: the
-                        // sequence's live slot (`dflash_hidden_save_slot`).
-                        let slot = seq.dflash_hidden_save_slot()?;
-                        anyhow::ensure!(
-                            slot < self.dflash_hidden_save_nseq,
-                            "DFlash re-propose owner slot {slot} exceeds capacity {}",
-                            self.dflash_hidden_save_nseq
-                        );
-                        Ok(base.offset((slot * kmax + acc) * slot_bytes))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            }
-            _ => {
-                // A pre-mixer drafter reads its rows' streams, not the hidden.
-                self.restore_stream_rows_from_stash(stash_idx)?;
-                stash_idx
-                    .iter()
-                    .map(|&i| self.verify_hidden_stash.offset(i * h * 2))
-                    .collect()
+        let hiddens: Vec<spark_runtime::gpu::DevicePtr> = if is_dsv41 {
+            vec![spark_runtime::gpu::DevicePtr::NULL; tokens.len()]
+        } else {
+            match self.dflash_hidden_save {
+                Some(base) if !self.dflash_capture_layers.is_empty() => {
+                    let kmax = self.dflash_hidden_save_rows;
+                    let slot_bytes = self.dflash_capture_layers.len() * h * 2;
+                    seqs.iter()
+                        .map(|seq| -> Result<spark_runtime::gpu::DevicePtr> {
+                            let acc = seq
+                                .proposer_state
+                                .as_ref()
+                                .and_then(|s| {
+                                    s.as_any()
+                                        .downcast_ref::<crate::layers::DflashProposerState>()
+                                })
+                                .map(|d| d.last_num_accepted)
+                                .unwrap_or(0)
+                                .min(kmax.saturating_sub(1));
+                            // The region this step's verify captured into: the
+                            // sequence's live slot (`dflash_hidden_save_slot`).
+                            let slot = seq.dflash_hidden_save_slot()?;
+                            anyhow::ensure!(
+                                slot < self.dflash_hidden_save_nseq,
+                                "DFlash re-propose owner slot {slot} exceeds capacity {}",
+                                self.dflash_hidden_save_nseq
+                            );
+                            Ok(base.offset((slot * kmax + acc) * slot_bytes))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+                _ => {
+                    // A pre-mixer drafter reads its rows' streams, not the hidden.
+                    self.restore_stream_rows_from_stash(stash_idx)?;
+                    stash_idx
+                        .iter()
+                        .map(|&i| self.verify_hidden_stash.offset(i * h * 2))
+                        .collect()
+                }
             }
         };
         let mut states: Vec<&mut dyn crate::speculative::ProposerState> = Vec::new();

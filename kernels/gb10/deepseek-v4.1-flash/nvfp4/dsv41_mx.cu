@@ -15,6 +15,7 @@
 #include <cuda_fp8.h>
 
 #include "../../common/mxfp8_act_quant.cuh"
+#include "../../common/rdma_rs_fused.cuh"
 #include "dsv41_common.cuh"
 
 // q[m, k] = the code of x[m, k], sf the scales. Row m of x starts `a_stride`
@@ -160,8 +161,8 @@ extern "C" __global__ void dsv41_mx_scales_rows(
 // The MoE's output from its experts' when a GEMM left them in pair order:
 // y[row, d] = BF16(sum over a row's chosen experts of out[pair_of[row, slot],
 // d], then shared[row, d]), added in FP32 in that order, as
-// `dsv41_slots_sum` adds them. out [pairs, n] BF16, pair_of [rows, top_k],
-// shared [rows, n] BF16.
+// `dsv41_slots_sum` adds them. Vectorized 8 BF16s/thread (`uint4`, 16-byte
+// coalesced loads/stores, 8x fewer pair_of reads; bit-exact FP32 sum order).
 extern "C" __global__ void dsv41_pairs_sum(
     const __nv_bfloat16* __restrict__ out,
     const int* __restrict__ pair_of,
@@ -169,13 +170,110 @@ extern "C" __global__ void dsv41_pairs_sum(
     __nv_bfloat16* __restrict__ y,
     unsigned int top_k,
     unsigned int n,
-    unsigned int rows) {
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (size_t)rows * n) return;
-    const size_t row = i / n, d = i % n;
-    float total = 0.0f;
-    for (unsigned int slot = 0; slot < top_k; ++slot)
-        total += __bfloat162float(out[(size_t)pair_of[row * top_k + slot] * n + d]);
-    total += __bfloat162float(shared[i]);
-    y[i] = __float2bfloat16(total);
+    unsigned int rows,
+    unsigned int shared_stride,
+    unsigned int shared_col,
+    unsigned int accumulate) {
+    const unsigned int n8 = n >> 3;
+    const size_t vec = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (vec >= (size_t)rows * n8) return;
+    const size_t row = vec / n8;
+    const unsigned int d8 = (unsigned int)(vec % n8);
+    float t[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (accumulate) {
+        const uint4 prev = reinterpret_cast<const uint4*>(y)[vec];
+        dsv41_unpack2(prev.x, t[0], t[1]);
+        dsv41_unpack2(prev.y, t[2], t[3]);
+        dsv41_unpack2(prev.z, t[4], t[5]);
+        dsv41_unpack2(prev.w, t[6], t[7]);
+    }
+    const uint4* out8 = reinterpret_cast<const uint4*>(out);
+    for (unsigned int slot = 0; slot < top_k; ++slot) {
+        const size_t p = (size_t)pair_of[row * top_k + slot];
+        const uint4 v = out8[p * n8 + d8];
+        float a0, a1, a2, a3, a4, a5, a6, a7;
+        dsv41_unpack2(v.x, a0, a1);
+        dsv41_unpack2(v.y, a2, a3);
+        dsv41_unpack2(v.z, a4, a5);
+        dsv41_unpack2(v.w, a6, a7);
+        t[0] += a0; t[1] += a1; t[2] += a2; t[3] += a3;
+        t[4] += a4; t[5] += a5; t[6] += a6; t[7] += a7;
+    }
+    const uint4 sh = *reinterpret_cast<const uint4*>(
+        shared + row * shared_stride + shared_col + (d8 << 3));
+    float s0, s1, s2, s3, s4, s5, s6, s7;
+    dsv41_unpack2(sh.x, s0, s1);
+    dsv41_unpack2(sh.y, s2, s3);
+    dsv41_unpack2(sh.z, s4, s5);
+    dsv41_unpack2(sh.w, s6, s7);
+    uint4 res;
+    res.x = dsv41_pack2(t[0] + s0, t[1] + s1);
+    res.y = dsv41_pack2(t[2] + s2, t[3] + s3);
+    res.z = dsv41_pack2(t[4] + s4, t[5] + s5);
+    res.w = dsv41_pack2(t[6] + s6, t[7] + s7);
+    reinterpret_cast<uint4*>(y)[vec] = res;
+}
+
+// Fused MoE stripe reduction + RDMA ReduceScatter producer (`block_moe_big.rs`):
+// exact same arithmetic as `dsv41_pairs_sum` (`accumulate == 0`), walking the
+// `RsFusedPlan` pieces in wire order so the NIC begins sending each piece the
+// microsecond it lands (zero SM staging pass, zero inter-chunk barriers).
+// Grid: (96, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) dsv41_pairs_sum_rs_fused(
+    const __nv_bfloat16* __restrict__ out,
+    const int* __restrict__ pair_of,
+    const __nv_bfloat16* __restrict__ shared,
+    const __nv_bfloat16* __restrict__ y_base,
+    unsigned int top_k,
+    unsigned int n,
+    unsigned int shared_stride,
+    unsigned int shared_col,
+    const RsFusedPlan plan) {
+    rs_fused_begin_dev(plan);
+    const unsigned int n8 = n >> 3;
+    const unsigned long long row_bytes = (unsigned long long)n * 2ull;
+    const unsigned int piece_rows = (unsigned int)(plan.piece_bytes / row_bytes);
+    const uint4* out8 = reinterpret_cast<const uint4*>(out);
+    for (unsigned int i = 0u; i < plan.npieces; ++i) {
+        const unsigned int t0 =
+            (unsigned int)((plan.piece[i].out - (unsigned long long)y_base) / row_bytes);
+        unsigned char* to = rs_fused_piece_dst(plan, i);
+        const bool wt = rs_fused_piece_raw(plan, i) && plan.mode == 1u;
+        for (unsigned int r = blockIdx.x; r < piece_rows; r += gridDim.x) {
+            const size_t row = (size_t)(t0 + r);
+            uint4* dst8 = reinterpret_cast<uint4*>(to + (size_t)r * row_bytes);
+            for (unsigned int d8 = threadIdx.x; d8 < n8; d8 += blockDim.x) {
+                float t[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                for (unsigned int slot = 0u; slot < top_k; ++slot) {
+                    const size_t p = (size_t)pair_of[row * top_k + slot];
+                    const uint4 v = out8[p * n8 + d8];
+                    float a0, a1, a2, a3, a4, a5, a6, a7;
+                    dsv41_unpack2(v.x, a0, a1);
+                    dsv41_unpack2(v.y, a2, a3);
+                    dsv41_unpack2(v.z, a4, a5);
+                    dsv41_unpack2(v.w, a6, a7);
+                    t[0] += a0; t[1] += a1; t[2] += a2; t[3] += a3;
+                    t[4] += a4; t[5] += a5; t[6] += a6; t[7] += a7;
+                }
+                const uint4 sh = *reinterpret_cast<const uint4*>(
+                    shared + row * shared_stride + shared_col + (d8 << 3));
+                float s0, s1, s2, s3, s4, s5, s6, s7;
+                dsv41_unpack2(sh.x, s0, s1);
+                dsv41_unpack2(sh.y, s2, s3);
+                dsv41_unpack2(sh.z, s4, s5);
+                dsv41_unpack2(sh.w, s6, s7);
+                uint4 res;
+                res.x = dsv41_pack2(t[0] + s0, t[1] + s1);
+                res.y = dsv41_pack2(t[2] + s2, t[3] + s3);
+                res.z = dsv41_pack2(t[4] + s4, t[5] + s5);
+                res.w = dsv41_pack2(t[6] + s6, t[7] + s7);
+                if (wt) {
+                    oneshot_st_v4(dst8 + d8, res, 1u);
+                } else {
+                    dst8[d8] = res;
+                }
+            }
+        }
+        rs_fused_piece_done(plan, i, gridDim.x);
+    }
 }

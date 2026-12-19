@@ -20,21 +20,33 @@ pub(super) const RS_PIECES: usize = 8;
 /// A reduce-scatter piece is cut no finer than this.
 const RS_PIECE: usize = 128 << 10;
 
-/// Pieces a segment of a `bytes` four-rank reduce-scatter op is cut into:
+/// Pieces a segment of a `bytes` `ranks`-rank reduce-scatter op is cut into:
 /// 8, 4 or 2, the most that leaves every piece whole 64-byte units of at
 /// least [`RS_PIECE`] (2 below that), the same on every rank.
-pub(super) fn rs_per_segment(bytes: usize) -> usize {
-    let seg = bytes / MAX_RANKS;
+pub(super) fn rs_per_segment_for(bytes: usize, ranks: usize) -> usize {
+    let seg = bytes / ranks;
     [8, 4]
         .into_iter()
         .find(|&k| seg.is_multiple_of(k * 64) && seg / k >= RS_PIECE)
         .unwrap_or(2)
 }
 
+/// Pieces a segment of a `bytes` four-rank reduce-scatter op is cut into.
+pub(super) fn rs_per_segment(bytes: usize) -> usize {
+    rs_per_segment_for(bytes, MAX_RANKS)
+}
+
+/// A reduce-scatter op's pieces for `ranks` ranks: [`rs_per_segment_for`]
+/// equal 64-byte multiples of each segment, in segment order.
+pub(super) fn rs_pieces_for(bytes: usize, ranks: usize) -> Vec<(usize, usize)> {
+    stripes(bytes, ranks * rs_per_segment_for(bytes, ranks), 0)
+}
+
 /// A reduce-scatter op's pieces: [`rs_per_segment`] equal 64-byte
 /// multiples of each segment, in segment order.
+#[cfg(test)]
 pub(super) fn rs_pieces(bytes: usize) -> Vec<(usize, usize)> {
-    stripes(bytes, MAX_RANKS * rs_per_segment(bytes), 0)
+    rs_pieces_for(bytes, MAX_RANKS)
 }
 
 /// An all-to-all op's size field: [`RS_BIT`] and this bit, which a
@@ -50,10 +62,19 @@ pub(super) const FP8_BIT: usize = 2;
 /// and the payload in 512-byte units from bit 3 ([`fused::code`]): one op of
 /// a whole seam is larger than the plain size field.
 pub(super) const FUSED_BIT: usize = 4;
+/// Parity bank bit (0 or 1) carried in a fused reduce-scatter's size field
+/// (bit 1, unused when `FUSED_BIT` is set) so consecutive fused ops alternate
+/// between two disjoint banks without waiting for an intermediate op.
+pub(super) const FUSED_BANK_BIT: usize = 2;
 
 /// Whether size field `code` names a fused reduce-scatter.
 pub(super) fn is_fused(code: usize) -> bool {
     code & RS_BIT != 0 && code & (A2A_BIT | FUSED_BIT) == FUSED_BIT
+}
+
+/// Whether size field `code` names an FP8 reduce-scatter.
+pub(super) fn is_fp8(code: usize) -> bool {
+    code & RS_BIT != 0 && code & (A2A_BIT | FUSED_BIT | FP8_BIT) == FP8_BIT
 }
 
 /// Wire bytes of `bytes` of BF16 (a multiple of 1024) as E4M3 values and
@@ -63,11 +84,10 @@ pub(super) fn fp8_wire(bytes: usize) -> usize {
 }
 
 /// The `(offset, len)` pieces on the wire of the reduce-scatter or
-/// all-to-all op whose size field is `code`: [`rs_pieces`], or under
-/// [`FP8_BIT`] their [`fp8_wire`] images.
-pub(super) fn rs_wire_pieces(code: usize) -> Vec<(usize, usize)> {
-    let parts = rs_pieces(decode_size(code).0);
-    if code & RS_BIT != 0 && code & (A2A_BIT | FP8_BIT) == FP8_BIT {
+/// all-to-all op whose size field is `code` for `ranks` ranks.
+pub(super) fn rs_wire_pieces_for(code: usize, ranks: usize) -> Vec<(usize, usize)> {
+    let parts = rs_pieces_for(decode_size(code).0, ranks);
+    if code & RS_BIT != 0 && code & (A2A_BIT | FUSED_BIT | FP8_BIT) == FP8_BIT {
         parts
             .into_iter()
             .map(|(o, l)| (fp8_wire(o), fp8_wire(l)))
@@ -75,6 +95,12 @@ pub(super) fn rs_wire_pieces(code: usize) -> Vec<(usize, usize)> {
     } else {
         parts
     }
+}
+
+/// The `(offset, len)` pieces on the wire of the four-rank reduce-scatter or
+/// all-to-all op whose size field is `code`.
+pub(super) fn rs_wire_pieces(code: usize) -> Vec<(usize, usize)> {
+    rs_wire_pieces_for(code, MAX_RANKS)
 }
 
 /// What a flag's or `stage`'s size field names.

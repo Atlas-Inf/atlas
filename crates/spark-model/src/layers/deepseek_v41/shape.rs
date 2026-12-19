@@ -7,10 +7,12 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 
 use super::beside::Beside;
-use super::cache_recipe::{WINDOW, rope_freqs};
+use super::cache_recipe::WINDOW;
+pub use super::cache_recipe::ladder;
 use super::gemm::GemmScratch;
 use super::hc::{HcKernels, HcShape};
 use super::index::{INDEX_DIM, IndexKernels};
+use super::l3::{L3Kernels, L3Scratch};
 use super::moe::MoeKernels;
 use super::moe_gemm::{ExpertGemm, expert_gemm_rows};
 use super::moe_grouped::GroupedScratch;
@@ -39,6 +41,8 @@ pub struct Shape {
     /// positions.
     pub candidate_blocks: usize,
     pub candidate_block_size: usize,
+    /// Raw token ID for `<｜deepseek_image｜>` (0 when vision is absent).
+    pub image_token_id: u32,
     pub hc: HcShape,
 }
 
@@ -95,6 +99,7 @@ impl Shape {
             index_heads: c.index_n_heads,
             candidate_blocks: c.candidate_topk_blocks,
             candidate_block_size: c.candidate_block_size,
+            image_token_id: c.vision.as_ref().map_or(0, |v| v.image_pad_token_id),
             hc: HcShape {
                 hidden: c.hidden_size,
                 copies: c.hc_mult,
@@ -110,8 +115,10 @@ impl Shape {
 #[derive(Clone, Copy)]
 pub struct BlockKernels {
     pub cache: Kernels,
+    pub cqsp64: Option<super::cqsp64::Cqsp64Kernels>,
     pub hc: HcKernels,
     pub index: IndexKernels,
+    pub l3: L3Kernels,
     pub moe: MoeKernels,
     pub parts: PartKernels,
     pub side: SideKernels,
@@ -122,8 +129,10 @@ impl BlockKernels {
     pub fn load(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             cache: Kernels::load(gpu)?,
+            cqsp64: super::cqsp64::Cqsp64Kernels::try_load(gpu)?,
             hc: HcKernels::load(gpu)?,
             index: IndexKernels::load(gpu)?,
+            l3: L3Kernels::load(gpu)?,
             moe: MoeKernels::load(gpu)?,
             parts: PartKernels::load(gpu)?,
             side: SideKernels::load(gpu)?,
@@ -174,6 +183,8 @@ pub struct Scratch {
     /// The routed experts of a large batch as grouped GEMMs, where batches
     /// are that large.
     pub(super) expert_gemm: Option<ExpertGemm>,
+    /// SM121 L1/L3 decode scratch buffers (`1 <= M <= 16`).
+    pub(super) l3: L3Scratch,
     /// `[128 + rows, 512]` BF16: the window's keys in position order and
     /// then the batch's own, when a batch is more than one row.
     pub(super) chunk_keys: DevicePtr,
@@ -185,11 +196,23 @@ pub struct Scratch {
     /// indexer's read, rounding it to FP8 on the way in.
     pub(super) q_low_normed: DevicePtr,
     pub(super) q: DevicePtr,
+    pub(super) q_bytes: usize,
     pub(super) key: DevicePtr,
     pub(super) idx: DevicePtr,
     /// `[max_positions]` u32, each its own index: the word a rotation reads
     /// for a position, with nothing to upload.
     pub(super) positions: DevicePtr,
+    /// `[max_positions / 2]` u32 (`0, 2, 4, ...`): precomputed group positions
+    /// for `ratio == 2` compressors so `compress_from` never needs H2D copies.
+    pub(super) even_positions: DevicePtr,
+    /// `[128]` u32 per-step row positions & `[4]` u32 `[pos, swa_floor, 0, 0]`
+    /// uploaded once before graph replay so graphed kernels take no position scalar.
+    pub(super) step_positions: DevicePtr,
+    pub(super) step_meta: DevicePtr,
+    /// Race-free per-layer metadata staging (`bank0` event-gated zero-copy for
+    /// graphed multi-seq; `eager` stream-ordered H2D for eager/tree/draft calls).
+    pub(super) multi_meta: super::seen::MultiMeta,
+    pub(super) max_positions: usize,
     pub(super) attended: DevicePtr,
     /// What the attention keeps of one part's heads between its launches.
     pub(super) attn_records: DevicePtr,
@@ -278,23 +301,136 @@ impl Scratch {
         rows: usize,
         held: Held,
     ) -> Result<Self> {
+        Self::alloc_rows_inner(gpu, s, max_positions, rows, held, true)
+    }
+
+    /// Window-only scratch for draft stages (`ratio == 0`, no indexer or
+    /// compressor): skips ~206 MiB of unused indexer score tables and
+    /// compressor scratch while retaining full `positions` for RoPE.
+    pub fn alloc_draft(
+        gpu: &dyn GpuBackend,
+        s: &Shape,
+        max_positions: usize,
+        rows: usize,
+        held: Held,
+    ) -> Result<Self> {
+        Self::alloc_rows_inner(gpu, s, max_positions, rows, held, false)
+    }
+
+    fn alloc_rows_inner(
+        gpu: &dyn GpuBackend,
+        s: &Shape,
+        max_positions: usize,
+        rows: usize,
+        held: Held,
+        has_indexer: bool,
+    ) -> Result<Self> {
         ensure!(rows > 0, "deepseek_v41: batches of no rows");
-        let max_groups = max_positions.max(1);
-        let score_rows = (SCORES / max_groups).clamp(1, rows);
+        // Align multi-rank prefill scratch to a multiple of `held.total * 16`
+        // (48 on TP=3 -> 32768 rounds up to 32784 = 3 * PM_BAND_M; 64 on TP=4)
+        // so `Layer::owned`, CQSP-64, pipelined AllGather, and ReduceScatter
+        // stay active regardless of the requested `ATLAS_DSV41_ROWS`.
+        let rows = if !held.is_whole() && rows >= 1024 {
+            rows.next_multiple_of(held.total * 16)
+        } else {
+            rows
+        };
+        let max_groups = if has_indexer { max_positions.max(1) } else { 1 };
+        let score_rows = if has_indexer {
+            (SCORES / max_groups).clamp(1, rows)
+        } else {
+            1
+        };
         let bf16 = |values: usize| gpu.alloc(values * 2);
         let f32s = |values: usize| gpu.alloc(values * 4);
         let copies = s.hc.copies;
+        let held_heads = held.held_heads_range(s.heads, s.o_groups).len();
+        let held_groups = held.held_group_range(s.o_groups).len();
+        let inter_part = held.part_even(s.inter);
+        // On 3-rank Rank 0 (`held_heads = 16`), CQSP-64 runs all 64 heads on
+        // `rows / 3` owned rows (`21.33 * rows` head-rows > `16 * rows`); size
+        // `q` to cover `s.heads.div_ceil(held.total)` = 22 heads when CQSP-64
+        // is enabled. On 4-rank and Ranks 1-2 (`24 >= 22`), `q_heads == held_heads`.
+        let q_heads = if held.is_three() && !super::cqsp64::disabled_by_env() {
+            held_heads.max(s.heads.div_ceil(held.total))
+        } else {
+            held_heads
+        };
+        let q_bytes = rows * (q_heads * HEAD_DIM) * 2;
+        let attended_bytes = rows * (held_heads * HEAD_DIM) * 2;
+        let q = gpu.alloc(q_bytes)?;
+        let attended = gpu.alloc(attended_bytes)?;
+        let expert_gemm = match expert_gemm_rows() {
+            from if from > 0 && rows >= from => Some(ExpertGemm::alloc_with_alias(
+                gpu,
+                s,
+                rows,
+                held,
+                Some((q, q_bytes)),
+            )?),
+            _ => None,
+        };
+        let has_expert_gemm = expert_gemm.is_some();
+        let gu_rows = expert_gemm
+            .as_ref()
+            .filter(|_| rows > ROWS)
+            .map_or(rows, |b| {
+                b.from.max(super::moe_grouped::DEVICE_ROWS).min(rows)
+            });
+        // MoE-only buffers (`inner_parts`, `shared_gate_up`, `route_scores`)
+        // and Indexer-only score buffers (`scores_f32`, `scores`) never overlap
+        // with Attention (`attended`) or with each other; alias them into
+        // `attended` when large enough (saves ~650-850 MiB at prefill sizes).
+        let align256 = |n: usize| n.next_multiple_of(256);
+        let inner_bytes = rows * (s.top_k + 1) * (inter_part * held.count) * 2;
+        let shared_gu_bytes = rows * 2 * inter_part * 2;
+        let route_bytes = rows * s.experts * 4;
+        let moe_alias_need = align256(inner_bytes) + align256(shared_gu_bytes) + route_bytes;
+        let (inner_parts, shared_gate_up, route_scores) = if moe_alias_need <= attended_bytes {
+            let off_gu = align256(inner_bytes);
+            let off_rt = off_gu + align256(shared_gu_bytes);
+            (attended, attended.offset(off_gu), attended.offset(off_rt))
+        } else {
+            (
+                gpu.alloc(inner_bytes)?,
+                gpu.alloc(shared_gu_bytes)?,
+                gpu.alloc(route_bytes)?,
+            )
+        };
+        let scores_f32_bytes = score_rows * max_groups * 4;
+        let scores_bf16_bytes = score_rows * max_groups * 2;
+        let (scores_f32, scores) = if align256(scores_f32_bytes) + scores_bf16_bytes
+            <= attended_bytes
+        {
+            (attended, attended.offset(align256(scores_f32_bytes)))
+        } else {
+            (gpu.alloc(scores_f32_bytes)?, gpu.alloc(scores_bf16_bytes)?)
+        };
+        // `shared_out` (`[rows, hidden]` BF16) is only live during MoE (or
+        // pre-attention batched compress), never overlapping with `q` or with
+        // `ExpertGemm`'s `(codes, sf)` at the front of `q`.
+        let eg_alias_used = if has_expert_gemm {
+            let codes_bytes = rows.next_multiple_of(held.total) * s.hidden;
+            let sf_bytes = rows * s.top_k * s.inter / 32;
+            align256(codes_bytes) + align256(sf_bytes)
+        } else {
+            0
+        };
+        let shared_out_bytes = rows * s.hidden * 2;
+        let shared_out = if eg_alias_used + shared_out_bytes <= q_bytes {
+            q.offset(eg_alias_used)
+        } else {
+            gpu.alloc(shared_out_bytes)?
+        };
         Ok(Self {
             rows,
             word: gpu.alloc(64)?,
-            grouped: GroupedScratch::alloc(gpu, rows, s.top_k, s.experts, s.inter / PARTS)?,
-            shared_gate_up: bf16(rows * 2 * s.inter / PARTS)?,
+            grouped: GroupedScratch::alloc(gpu, rows, gu_rows, s.top_k, s.experts, inter_part)?,
+            shared_gate_up,
             gemm: GemmScratch::alloc(gpu, rows, s.hidden.max(s.o_groups * s.o_rank))?,
-            shared_out: bf16(rows * s.hidden / PARTS)?,
-            expert_gemm: match expert_gemm_rows() {
-                from if from > 0 && rows >= from => Some(ExpertGemm::alloc(gpu, s, rows)?),
-                _ => None,
-            },
+            shared_out,
+            expert_gemm,
+            l3: L3Scratch::alloc_for(gpu, s, held)?,
             chunk_keys: bf16((WINDOW + rows) * HEAD_DIM)?,
             x: bf16(rows * (s.hidden))?,
             normed: bf16(rows * (s.hidden))?,
@@ -302,7 +438,8 @@ impl Scratch {
             q_low: bf16(rows * (s.q_rank))?,
             q_low_normed: bf16(rows * (s.q_rank))?,
             // The heads of the parts held, the first of them first.
-            q: bf16(rows * (s.heads / PARTS * held.count * HEAD_DIM))?,
+            q,
+            q_bytes,
             key: bf16(rows * (HEAD_DIM))?,
             idx: f32s(rows * (MAX_KEYS))?,
             positions: {
@@ -313,66 +450,155 @@ impl Scratch {
                 gpu.copy_h2d(&words, table)?;
                 table
             },
-            attended: bf16(rows * (s.heads / PARTS * held.count * HEAD_DIM))?,
-            attn_records: gpu.alloc(attn_records(rows, s.heads / PARTS))?,
+            even_positions: if has_indexer {
+                let count = max_positions.div_ceil(2).max(1);
+                let table = f32s(count)?;
+                let words: Vec<u8> = (0..count as u32)
+                    .flat_map(|g| (g * 2).to_le_bytes())
+                    .collect();
+                gpu.copy_h2d(&words, table)?;
+                table
+            } else {
+                f32s(1)?
+            },
+            step_positions: f32s(128)?,
+            step_meta: f32s(4)?,
+            multi_meta: super::seen::MultiMeta::alloc(gpu)?,
+            max_positions,
+            attended,
+            // Skip `attn_records` past 64 rows at prefill sizes (`dsv41_attn_batch_tc` ignores it).
+            attn_records: gpu.alloc(attn_records(
+                if rows >= 2048 { 64 } else { rows },
+                held_heads,
+            ))?,
             o_low: bf16(rows * (s.o_groups * s.o_rank))?,
-            gate_up: bf16((s.top_k + 1) * 2 * s.inter / PARTS)?,
-            inner_parts: bf16(rows * (s.top_k + 1) * s.inter)?,
-            slot_out: bf16(rows * (s.top_k + 1) * s.hidden / PARTS)?,
+            gate_up: bf16((s.top_k + 1) * 2 * inter_part)?,
+            // Column-split `w2` computes only held parts' hidden activations (no
+            // inter-rank `inner_parts` gather), saving 3/4 of this buffer on TP=4.
+            inner_parts,
+            // When `expert_gemm` handles large batches (`rows > DEVICE_ROWS`),
+            // `slot_out` is only used by small-batch `moe_grouped` (`<= DEVICE_ROWS`).
+            slot_out: {
+                let slot_rows = if has_expert_gemm {
+                    rows.min(super::moe_grouped::DEVICE_ROWS)
+                } else {
+                    rows
+                };
+                gpu.alloc(
+                    (slot_rows * (s.top_k + 1) * (s.hidden / PARTS) * 2).max(
+                        rows.min(super::moe_grouped::DEVICE_ROWS) * (s.top_k + 1) * s.hidden * 4,
+                    ),
+                )?
+            },
             attn_out: bf16(rows * s.hidden)?,
             moe_out: bf16(rows * s.hidden)?,
             attn_partial: f32s(PARTS * rows.min(PARTIAL_ROWS) * s.hidden)?,
-            attn_scales: gpu
-                .alloc(held.count * (s.o_groups / PARTS) * Self::attn_scale_bytes(s, rows))?,
+            attn_scales: gpu.alloc(held_groups * Self::attn_scale_bytes(s, rows))?,
             beside: Beside::alloc(gpu)?,
-            gather_recv: bf16(
-                (rows * ((s.top_k + 1) * s.inter).max(s.o_groups * s.o_rank))
-                    .max(rows.min(PARTIAL_ROWS) * PARTS * s.hidden * 2),
-            )?,
-            route_scores: f32s(rows * (s.experts))?,
+            gather_recv: {
+                let flag_rows = if super::tail::ced_enabled() {
+                    rows.min(WINDOW)
+                } else {
+                    rows
+                };
+                let flags = (has_indexer && s.candidate_block_size > 0)
+                    .then(|| flag_rows * max_groups.div_ceil(s.candidate_block_size))
+                    .unwrap_or(0);
+                let wide_part = if held.count == 1 && has_expert_gemm {
+                    s.o_groups * s.o_rank
+                } else {
+                    ((s.top_k + 1) * s.inter).max(s.o_groups * s.o_rank)
+                };
+                let bytes = (rows * wide_part * 2)
+                    .max(rows.min(PARTIAL_ROWS) * PARTS * s.hidden * 4)
+                    .max(if has_indexer {
+                        rows * s.index_topk * 4
+                    } else {
+                        0
+                    })
+                    .max(flags);
+                gpu.alloc(bytes)?
+            },
+            route_scores,
             chosen: f32s(rows * (s.top_k))?,
             weights: f32s(rows * (s.top_k))?,
-            pool_kv: f32s((rows + MAX_RATIO) * HEAD_DIM)?,
-            pool_score: f32s((rows + MAX_RATIO) * HEAD_DIM)?,
-            pooled: bf16(rows * HEAD_DIM)?,
-            group_positions: f32s(rows)?,
+            pool_kv: f32s(if has_indexer {
+                (rows + MAX_RATIO) * HEAD_DIM
+            } else {
+                1
+            })?,
+            pool_score: f32s(if has_indexer {
+                (rows + MAX_RATIO) * HEAD_DIM
+            } else {
+                1
+            })?,
+            pooled: bf16(if has_indexer { rows * HEAD_DIM } else { 1 })?,
+            group_positions: f32s(if has_indexer { rows } else { 1 })?,
             site_pre: f32s(rows * (copies))?,
             hc_partials: gpu.alloc(s.hc.partials(rows))?,
             hc_sums: f32s(rows * 3 * super::hc::mix_rows(copies))?,
             post: f32s(rows * (copies))?,
             comb: f32s(rows * (copies * copies))?,
-            index_q: bf16(score_rows * s.index_heads * INDEX_DIM)?,
-            index_weights_f32: f32s(score_rows * s.index_heads)?,
-            index_weights: bf16(score_rows * s.index_heads)?,
-            index_key_f32: f32s(rows * INDEX_DIM)?,
-            index_key: bf16(rows * INDEX_DIM)?,
-            scores_f32: f32s(score_rows * max_groups)?,
-            scores: bf16(score_rows * max_groups)?,
+            index_q: bf16(if has_indexer {
+                score_rows * s.index_heads * INDEX_DIM
+            } else {
+                1
+            })?,
+            index_weights_f32: f32s(if has_indexer {
+                score_rows * s.index_heads
+            } else {
+                1
+            })?,
+            index_weights: bf16(if has_indexer {
+                score_rows * s.index_heads
+            } else {
+                1
+            })?,
+            index_key_f32: f32s(if has_indexer { rows * INDEX_DIM } else { 1 })?,
+            index_key: bf16(if has_indexer { rows * INDEX_DIM } else { 1 })?,
+            scores_f32,
+            scores,
             max_groups,
             score_rows,
         })
     }
-}
 
-/// A rotary ladder on the device: `[rope / 2]` FP32 radians per position,
-/// YaRN-scaled from `original` positions when that is not 0.
-pub fn ladder(
-    gpu: &dyn GpuBackend,
-    config: &ModelConfig,
-    rope: usize,
-    original: usize,
-    theta: f64,
-) -> Result<DevicePtr> {
-    let freqs = rope_freqs(
-        rope,
-        original,
-        theta as f32,
-        config.yarn_factor,
-        config.yarn_beta_fast,
-        config.yarn_beta_slow,
-    );
-    let bytes: Vec<u8> = freqs.iter().flat_map(|f| f.to_le_bytes()).collect();
-    let p = gpu.alloc(bytes.len())?;
-    gpu.copy_h2d(&bytes, p)?;
-    Ok(p)
+    /// Legacy hook retained for multi-seq step boundaries (`MultiMeta` uses
+    /// event-gated bank 0 for graphs and stream-ordered H2D for eager calls).
+    pub(super) fn flip_multi_meta_bank(&self) {}
+
+    /// Fixed device pointer of bank-0 slot `(layer_idx % 48, sub_slot)`.
+    pub(super) fn multi_meta_ptr(&self, bank: usize, layer: usize, sub: usize) -> DevicePtr {
+        debug_assert_eq!(bank, 0, "multi_meta_ptr only addresses bank 0");
+        self.multi_meta.ptr_bank0(layer, sub)
+    }
+
+    /// Stage `bytes` into an explicit bank/slot of `multi_meta`.
+    pub(super) fn stage_multi_meta_bank(
+        &self,
+        gpu: &dyn GpuBackend,
+        bank: usize,
+        layer: usize,
+        sub: usize,
+        bytes: &[u8],
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        if bank == 0 {
+            self.multi_meta.stage_bank0(gpu, layer, sub, bytes, stream)
+        } else {
+            self.multi_meta.stage_eager(gpu, layer, sub, bytes, stream)
+        }
+    }
+
+    /// Stage `bytes` via stream-ordered H2D for eager/tree/draft callers.
+    pub(super) fn stage_multi_meta(
+        &self,
+        gpu: &dyn GpuBackend,
+        layer: usize,
+        sub: usize,
+        bytes: &[u8],
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        self.multi_meta.stage_eager(gpu, layer, sub, bytes, stream)
+    }
 }

@@ -176,7 +176,7 @@ impl RdmaChain {
         let fused_at =
             (cmd_at + if cmd_on { cmd_ring::REGION_BYTES } else { 0 }).next_multiple_of(4096);
         let fused_cap = if ranks == MAX_RANKS { cfg.fused_seg } else { 0 };
-        let bytes = fused_at + oneshot::fused::entries(rank) * fused_cap;
+        let bytes = fused_at + 2 * oneshot::fused::entries(rank) * fused_cap;
         let (host, dev) = pinned(bytes, "RDMA chain")?;
         let mut sides = [None, None];
         for (side, names) in sides.iter_mut().zip(&names) {
@@ -231,7 +231,8 @@ impl RdmaChain {
                     shape,
                     host as usize + c * chan_bytes,
                     dev + (c * chan_bytes) as u64,
-                )?;
+                )?
+                .with_topology(topology);
                 if c == 0 && fused_cap > 0 {
                     os.with_fused(dev + fused_at as u64, fused_cap)
                 } else {
@@ -378,10 +379,19 @@ fn serve(
 ) -> Result<()> {
     let mut idle = Idle::from_env(true, cmd.is_some());
     loop {
-        link::reap(links)?;
+        // When an own send is draining, reap first so `stage` clears at once;
+        // otherwise check `STAGE` and forward incoming flags BEFORE polling CQs
+        // so outgoing decode packets never wait behind idle CQ polls.
+        let was_busy = relays.iter().any(Relay::busy);
+        if was_busy {
+            link::reap(links)?;
+        }
         let mut worked = false;
         for relay in relays.iter_mut() {
             worked |= relay.serve(links)?;
+        }
+        if !was_busy {
+            link::reap(links)?;
         }
         if let Some(cmd) = cmd.as_mut() {
             worked |= cmd.serve(&mut CmdWire {
@@ -457,5 +467,13 @@ mod tests {
         );
         assert!(chain_rails(3, 4, Topology::Ring, &left).is_err());
         assert!(chain_rails(0, 4, Topology::Ring, &empty).is_err());
+
+        // A three-rank K3 ring requires both sides on every rank (0, 1, 2).
+        for rank in 0..3 {
+            let r = chain_rails(rank, 3, Topology::Ring, &both).unwrap();
+            assert_eq!(r[0].len(), 2);
+            assert_eq!(r[1].len(), 1);
+            assert!(chain_rails(rank, 3, Topology::Ring, &left).is_err());
+        }
     }
 }

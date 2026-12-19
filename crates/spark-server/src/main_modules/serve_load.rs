@@ -466,8 +466,9 @@ pub(crate) fn load_model(
     // tower to text-only; image inputs are unsupported until the target is
     // rebuilt with vision.
     let missing_vision_module = config.vision.as_ref().and_then(|vision| {
-        let required = required_vision_module(vision.is_glm5_next);
-        (!target_has_required_vision_module(vision.is_glm5_next, &ptx_set.modules))
+        let is_dsv41 = vision.is_deepseek_v41();
+        let required = required_vision_module(vision.is_glm5_next, is_dsv41);
+        (!target_has_required_vision_module(vision.is_glm5_next, is_dsv41, &ptx_set.modules))
             .then_some(required)
     });
     if let Some(required_vision) = missing_vision_module {
@@ -527,19 +528,21 @@ pub(crate) fn load_model(
     // and the OS handles memory pressure via Metal's working-set policy,
     // so the dedicated watchdog isn't needed.
     #[cfg(feature = "cuda")]
+    let oom_watchdog_mb = std::env::var("ATLAS_OOM_WATCHDOG_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2048);
+    #[cfg(feature = "cuda")]
     let _oom_watchdog = spark_runtime::cuda_backend::spawn_oom_watchdog(
         // ATLAS_OOM_WATCHDOG_MB overrides the 2 GB floor — on UMA boxes
         // (Strix Halo) that run the GPU near-full by design, the default trips
         // during peak construction even when the load fits, and exit(1) reads
         // as a GPU fault. 0 disables.
-        std::env::var("ATLAS_OOM_WATCHDOG_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2048),
+        oom_watchdog_mb,
         std::time::Duration::from_secs(2),
     );
     #[cfg(feature = "cuda")]
-    tracing::info!("OOM watchdog started (threshold: 2 GB, interval: 2s)");
+    tracing::info!("OOM watchdog started (threshold: {oom_watchdog_mb} MB, interval: 2s)");
 
     // 2b. Resolve TP / EP topology and set on model config.
     spark_runtime::progress::phase(4, "topology");
@@ -1547,11 +1550,17 @@ pub(crate) fn load_model(
         glm_tool_boundary: tokenizer_limits.glm_tool_boundary,
         inkling_markers,
         think_start_token_id: think_start_token,
-        tool_max_tokens: args.tool_max_tokens,
+        tool_max_tokens: crate::cli::resolve_tool_max_tokens(
+            args.tool_max_tokens,
+            &config.model_type,
+        ),
         sampling_presets,
         tool_call_start_token_id: tool_call_start_token,
         auto_compact_threshold: args.auto_compact,
-        request_timeout: args.request_timeout,
+        request_timeout: crate::cli::resolve_request_timeout(
+            args.request_timeout,
+            &config.model_type,
+        ),
         // Behavior and effective_context from MODEL.toml, embedded at build time.
         effective_context: 0, // TODO: embed effective_context in TargetPtxSet
         behavior: {

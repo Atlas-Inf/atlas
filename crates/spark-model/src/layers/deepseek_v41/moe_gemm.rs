@@ -22,14 +22,16 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
+use super::l3::{self, L3_DECODE_MAX_M, MXG_L3_SHARED};
 use super::moe_grouped::Plan;
-use super::parts::PARTS;
+use super::moe_prefill::PrefillMoe;
+use super::parts::{Held, PARTS};
 use super::shape::Shape;
 use super::weights::ExpertSlab;
 
 /// The fewest rows a batch's routed experts go through these with, unless
 /// `ATLAS_DSV41_EXPERT_GEMM_ROWS` names another (0 for never).
-const EXPERT_GEMM_ROWS: usize = 2048;
+const EXPERT_GEMM_ROWS: usize = 256;
 
 /// A tile's pairs, a block's threads and its shared memory
 /// (`MXG_THREADS`, `MXG_SHARED` in `dsv41_mxg.cu`).
@@ -41,7 +43,13 @@ pub fn expert_gemm_rows() -> usize {
     std::env::var("ATLAS_DSV41_EXPERT_GEMM_ROWS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(EXPERT_GEMM_ROWS)
+        .unwrap_or_else(|| {
+            if l3::enabled() {
+                L3_DECODE_MAX_M + 1
+            } else {
+                EXPERT_GEMM_ROWS
+            }
+        })
 }
 
 /// A plan's pairs as the tiles of a launch: up to `TILE` of an expert's
@@ -49,17 +57,15 @@ pub fn expert_gemm_rows() -> usize {
 pub struct Runs {
     /// `[tiles, 3]` u32: expert, first pair, pairs.
     tiles: Vec<u32>,
-    pairs: usize,
-    /// `[rows, top_k]`: the pair of each row's each chosen expert.
+    /// `[rows, top_k]` i32: pair index for `(row, slot)`.
     pair_of: Vec<i32>,
+    pairs: usize,
 }
 
 impl Runs {
     /// `plan` is of `rows` rows, each with `top_k` chosen experts among its
     /// `slots` outputs.
     pub fn new(plan: &Plan, rows: usize, top_k: usize, slots: usize) -> Self {
-        // The plan's tiles are an expert's run cut small: join them, and cut
-        // the run again.
         let mut runs: Vec<[usize; 3]> = Vec::new();
         for tile in plan.tiles.chunks_exact(3) {
             let (expert, first, count) = (tile[0] as usize, tile[1] as usize, tile[2] as usize);
@@ -75,14 +81,14 @@ impl Runs {
             }
         }
         let mut pair_of = vec![0i32; rows * top_k];
-        for (pair, &out_row) in plan.out_row.iter().enumerate() {
-            let (row, slot) = (out_row as usize / slots, out_row as usize % slots);
-            pair_of[row * top_k + slot] = pair as i32;
+        for (pair, &out) in plan.out_row.iter().enumerate() {
+            let out = out as usize;
+            pair_of[out / slots * top_k + out % slots] = pair as i32;
         }
         Self {
             tiles,
-            pairs: plan.pairs(),
             pair_of,
+            pairs: plan.pairs(),
         }
     }
 
@@ -119,8 +125,8 @@ impl Sent {
         }
     }
 
-    /// The shared expert's `rows` rows of a part, from [`Self::shared`] on,
-    /// as the GEMM that projects them out reads what the ranks gathered.
+    /// The shared expert's `rows` rows of a part, from [`Self::shared`] on.
+    #[allow(dead_code)]
     pub fn shared_rows(&self, rows: usize, part_rows: usize) -> super::gemm::Sent {
         super::gemm::Sent {
             groups: 1,
@@ -160,21 +166,24 @@ pub struct Act {
 /// `rows` rows.
 pub struct ExpertGemm {
     quant: KernelHandle,
-    scales_rows: KernelHandle,
     multiply: KernelHandle,
+    multiply_l3: KernelHandle,
     pairs_sum: KernelHandle,
-    /// The batch's input as E4M3 codes, `[rows, hidden]`; and scales, its
-    /// `[rows, hidden / 32]` on the way in and the pairs' `[pairs, inter /
-    /// 32]` on the way out.
+    pub(super) pairs_sum_rs_fused: KernelHandle,
+    /// The batch's input as E4M3 codes, `[rows, hidden]`; and its scales
+    /// `[rows, hidden / 32]` on the way in.
     codes: DevicePtr,
     sf: DevicePtr,
-    tiles: DevicePtr,
-    pair_of: DevicePtr,
-    /// `[pairs, hidden / PARTS]` BF16: one part of each pair's output.
-    pair_out: DevicePtr,
+    pub(super) tiles: DevicePtr,
+    pub(super) pair_of: DevicePtr,
+    /// `[pairs, hidden / PARTS]` BF16 stripe output in pair order.
+    pub(super) pair_out: DevicePtr,
+    /// Fast GPU-planned, L2-banded prefill MoE path on L3 slabs.
+    pub(super) prefill: Option<PrefillMoe>,
     /// The fewest rows of a batch this takes.
     pub from: usize,
-    /// Eighths of the pairs in the first span ([`Runs::halves`]).
+    /// Kept for span tests (`moe_spans.rs`).
+    #[allow(dead_code)]
     pub first_span: usize,
     pairs: usize,
     max_tiles: usize,
@@ -182,7 +191,21 @@ pub struct ExpertGemm {
 
 impl ExpertGemm {
     pub fn alloc(gpu: &dyn GpuBackend, s: &Shape, rows: usize) -> Result<Self> {
-        let (pairs, part_rows, part_n) = (rows * s.top_k, s.inter / PARTS, s.hidden / PARTS);
+        Self::alloc_with_alias(gpu, s, rows, Held::ALL, None)
+    }
+
+    /// Like [`Self::alloc`], optionally aliasing `codes` and `sf` into a dead
+    /// attention scratch region (`alias = Some((ptr, bytes))`, e.g. `sc.q`)
+    /// since MoE and Attention phases never overlap.
+    pub fn alloc_with_alias(
+        gpu: &dyn GpuBackend,
+        s: &Shape,
+        rows: usize,
+        held: Held,
+        alias: Option<(DevicePtr, usize)>,
+    ) -> Result<Self> {
+        let (pairs, part_rows, part_n) =
+            (rows * s.top_k, held.part_even(s.inter), s.hidden / PARTS);
         ensure!(
             s.hidden.is_multiple_of(128)
                 && s.inter.is_multiple_of(128)
@@ -194,17 +217,34 @@ impl ExpertGemm {
         );
         // An expert's run ends in at most one tile that is not full.
         let max_tiles = s.experts + pairs / TILE;
+        let prefill = PrefillMoe::try_alloc(gpu, s, rows, held)?;
+        let pair_out = if prefill.is_some() && rows > 4096 {
+            DevicePtr::NULL
+        } else {
+            gpu.alloc(pairs * part_n * 2)?
+        };
+        let codes_bytes = rows.next_multiple_of(held.total) * s.hidden;
+        let sf_bytes = pairs * s.inter / 32;
+        let align256 = |n: usize| n.next_multiple_of(256);
+        let (codes, sf) = match alias {
+            Some((base, cap)) if align256(codes_bytes) + sf_bytes <= cap => {
+                (base, base.offset(align256(codes_bytes)))
+            }
+            _ => (gpu.alloc(codes_bytes)?, gpu.alloc(sf_bytes)?),
+        };
         Ok(Self {
             quant: gpu.kernel("dsv41_mx", "dsv41_mx_quant")?,
-            scales_rows: gpu.kernel("dsv41_mx", "dsv41_mx_scales_rows")?,
             multiply: gpu.kernel("dsv41_mxg", "dsv41_mxg")?,
+            multiply_l3: gpu.kernel("dsv41_l3", "dsv41_mxg_l3")?,
             pairs_sum: gpu.kernel("dsv41_mx", "dsv41_pairs_sum")?,
+            pairs_sum_rs_fused: gpu.kernel("dsv41_mx", "dsv41_pairs_sum_rs_fused")?,
             // Rows gathered a part each fill whole parts.
-            codes: gpu.alloc(rows.next_multiple_of(PARTS) * s.hidden)?,
-            sf: gpu.alloc(pairs * s.inter / 32)?,
+            codes,
+            sf,
             tiles: gpu.alloc(max_tiles * 3 * 4)?,
             pair_of: gpu.alloc(pairs * 4)?,
-            pair_out: gpu.alloc(pairs * part_n * 2)?,
+            pair_out,
+            prefill,
             from: expert_gemm_rows(),
             first_span: spans::first_span(),
             pairs,
@@ -212,8 +252,15 @@ impl ExpertGemm {
         })
     }
 
-    /// Put `runs` on the device. Nothing queued may still read the last.
+    /// Put `runs` on the device synchronously (used by tests).
+    #[cfg(test)]
     pub fn upload(&self, gpu: &dyn GpuBackend, runs: &Runs) -> Result<()> {
+        self.upload_async(gpu, runs, gpu.default_stream())?;
+        gpu.synchronize(gpu.default_stream())
+    }
+
+    /// Put `runs` on the device asynchronously on `stream`.
+    pub fn upload_async(&self, gpu: &dyn GpuBackend, runs: &Runs, stream: u64) -> Result<()> {
         ensure!(
             runs.pairs <= self.pairs && runs.tile_count() <= self.max_tiles,
             "deepseek_v41: {} pairs in {} tiles, room for {} in {}",
@@ -222,10 +269,16 @@ impl ExpertGemm {
             self.pairs,
             self.max_tiles
         );
-        let tiles: Vec<u8> = runs.tiles.iter().flat_map(|r| r.to_le_bytes()).collect();
-        let pairs: Vec<u8> = runs.pair_of.iter().flat_map(|p| p.to_le_bytes()).collect();
-        gpu.copy_h2d(&tiles, self.tiles)?;
-        gpu.copy_h2d(&pairs, self.pair_of)
+        let mut tiles = Vec::with_capacity(runs.tiles.len() * 4);
+        for &r in &runs.tiles {
+            tiles.extend_from_slice(&r.to_le_bytes());
+        }
+        let mut pair_of = Vec::with_capacity(runs.pair_of.len() * 4);
+        for &p in &runs.pair_of {
+            pair_of.extend_from_slice(&p.to_le_bytes());
+        }
+        gpu.copy_h2d_async(&tiles, self.tiles, stream)?;
+        gpu.copy_h2d_async(&pair_of, self.pair_of, stream)
     }
 
     /// Rows `first..first + rows` of the batch's input as codes and scales,
@@ -278,9 +331,11 @@ impl ExpertGemm {
         slab: &ExpertSlab,
         tiles: Range<usize>,
         codes: DevicePtr,
+        sf: DevicePtr,
         piece: [usize; 2],
         a_rows: DevicePtr,
         halves: Halves,
+        row_byte_off: [usize; 2],
         n: usize,
         k: usize,
         out_stride: usize,
@@ -293,22 +348,27 @@ impl ExpertGemm {
         let at = |projection: usize| (projection * (data + scales)) as u32;
         let [p0, p1] = halves.projections;
         let act = halves.act;
-        KernelLaunch::new(gpu, self.multiply)
+        let (kern, blk, shm) = if slab.l3 {
+            (self.multiply_l3, 256u32, MXG_L3_SHARED)
+        } else {
+            (self.multiply, TILE as u32, SHARED)
+        };
+        let mut launch = KernelLaunch::new(gpu, kern)
             .grid([(n / halves.row_step) as u32, tiles.len() as u32, 1])
-            .block([TILE as u32, 1, 1])
-            .shared_mem(SHARED)
+            .block([blk, 1, 1])
+            .shared_mem(shm)
             .arg_ptr(codes)
-            .arg_ptr(self.sf)
+            .arg_ptr(sf)
             .arg_ptr(a_rows)
             .arg_ptr(slab.base)
             .arg_ptr(self.tiles.offset(tiles.start * 3 * 4))
             .arg_ptr(halves.out[0])
             .arg_ptr(halves.out[1])
             .arg_u64(slab.stride() as u64)
-            .arg_u32(at(p0))
-            .arg_u32(at(p1))
-            .arg_u32(at(p0) + data as u32)
-            .arg_u32(at(p1) + data as u32)
+            .arg_u32(at(p0) + row_byte_off[0] as u32)
+            .arg_u32(at(p1) + row_byte_off[0] as u32)
+            .arg_u32(at(p0) + data as u32 + row_byte_off[1] as u32)
+            .arg_u32(at(p1) + data as u32 + row_byte_off[1] as u32)
             .arg_u32(halves.row_step as u32)
             .arg_u32(halves.half_row as u32)
             .arg_u32(k as u32)
@@ -319,8 +379,18 @@ impl ExpertGemm {
             .arg_ptr(act.map_or(DevicePtr::NULL, |act| act.scales))
             .arg_ptr(act.map_or(DevicePtr::NULL, |act| act.weights))
             .arg_f32(act.map_or(0.0, |act| act.limit))
-            .arg_u32(n as u32)
-            .launch(stream)
+            .arg_u32(n as u32);
+        if slab.l3 {
+            launch = launch
+                .arg_ptr(slab.scale_code)
+                .arg_ptr(slab.scale_exc)
+                .arg_u32(slab.code_mat_stride as u32)
+                .arg_u32(p0 as u32)
+                .arg_u32(p1 as u32)
+                .arg_u32((row_byte_off[0] >> 9) as u32)
+                .arg_u32(data as u32);
+        }
+        launch.launch(stream)
     }
 
     /// The way in, of the pairs of `tiles`: `gate_up` gets a pair's
@@ -358,9 +428,11 @@ impl ExpertGemm {
             slab,
             tiles,
             self.codes,
+            self.sf,
             [0, 0],
             row_of,
             halves,
+            [0, 0],
             part_rows,
             hidden,
             part_rows,
@@ -368,9 +440,8 @@ impl ExpertGemm {
         )
     }
 
-    /// The way out, of the pairs of `span`: one part of a pair's output,
-    /// kept here for [`Self::sum`]. `inner` is every part of the pairs'
-    /// hidden activations as the ranks sent them ([`Sent`]).
+    /// Striped column-split down projection: writes `[pairs, hidden / PARTS]`
+    /// BF16 into `self.pair_out` for `stripe`.
     #[allow(clippy::too_many_arguments)]
     pub fn project_out(
         &self,
@@ -381,25 +452,15 @@ impl ExpertGemm {
         sent: Sent,
         part_rows: usize,
         hidden: usize,
+        stripe: usize,
         stream: u64,
     ) -> Result<()> {
-        let (inter, part_n) = (part_rows * PARTS, hidden / PARTS);
+        let part_n = hidden / PARTS;
         if span.pairs.is_empty() {
             return Ok(());
         }
-        // A pair's scales in one run; its codes are read where they are.
-        let first = span.pairs.start;
-        KernelLaunch::new(gpu, self.scales_rows)
-            .grid([div_ceil((span.pairs.len() * inter / 32) as u32, 256), 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(inner.offset(sent.scales + first * part_rows / 32))
-            .arg_ptr(self.sf.offset(first * inter / 32))
-            .arg_u32(span.pairs.len() as u32)
-            .arg_u32((part_rows / 32) as u32)
-            .arg_u32(PARTS as u32)
-            .arg_u64(sent.bytes as u64)
-            .launch(stream)?;
-        // 128 rows of the down projection a block.
+        let row_start = stripe * part_n;
+        let row_byte_off = [row_start * (part_rows / 2), row_start * (part_rows / 32)];
         let halves = Halves {
             projections: [2, 2],
             row_step: 128,
@@ -412,33 +473,40 @@ impl ExpertGemm {
             slab,
             span.tiles.clone(),
             inner,
-            [part_rows, sent.bytes],
+            inner.offset(sent.scales),
+            [0, 0],
             DevicePtr::NULL,
             halves,
+            row_byte_off,
             part_n,
-            inter,
+            part_rows,
             part_n,
             stream,
         )
     }
 
-    /// `y` (`[rows, n]` BF16) = each row's experts' outputs and then the
-    /// shared expert's (`shared`, `[rows, n]` BF16), added as
-    /// `parts::slots_sum` adds them.
+    /// Sum `self.pair_out` (`[pairs, n]` BF16) + `shared` into `y` (`[rows, n]`
+    /// BF16) using 8-wide vectorized `dsv41_pairs_sum` (bit-exact FP32 sum order).
     #[allow(clippy::too_many_arguments)]
     pub fn sum(
         &self,
         gpu: &dyn GpuBackend,
         shared: DevicePtr,
+        shared_stride: usize,
+        shared_col: usize,
         y: DevicePtr,
         rows: usize,
         top_k: usize,
         n: usize,
+        accumulate: bool,
         stream: u64,
     ) -> Result<()> {
-        ensure!(!shared.is_null(), "dsv41_pairs_sum: no shared expert");
+        ensure!(
+            n.is_multiple_of(8) && shared_stride.is_multiple_of(8) && shared_col.is_multiple_of(8),
+            "dsv41_pairs_sum: n {n}, shared_stride {shared_stride}, shared_col {shared_col}"
+        );
         KernelLaunch::new(gpu, self.pairs_sum)
-            .grid([div_ceil((rows * n) as u32, 256), 1, 1])
+            .grid([div_ceil((rows * (n / 8)) as u32, 256), 1, 1])
             .block([256, 1, 1])
             .arg_ptr(self.pair_out)
             .arg_ptr(self.pair_of)
@@ -447,6 +515,9 @@ impl ExpertGemm {
             .arg_u32(top_k as u32)
             .arg_u32(n as u32)
             .arg_u32(rows as u32)
+            .arg_u32(shared_stride as u32)
+            .arg_u32(shared_col as u32)
+            .arg_u32(u32::from(accumulate))
             .launch(stream)
     }
 }

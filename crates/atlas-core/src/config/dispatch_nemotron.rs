@@ -243,6 +243,7 @@ pub fn parse_nemotron_h_omni(raw: &serde_json::Value) -> Result<ModelConfig> {
                     .and_then(serde_json::Value::as_f64)
                     .unwrap_or(1e-6),
             }),
+            deepseek_v41: None,
         });
     }
     Ok(config)

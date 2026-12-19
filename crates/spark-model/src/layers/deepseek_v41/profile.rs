@@ -34,6 +34,11 @@ fn totals() -> Option<&'static Mutex<Totals>> {
     .as_ref()
 }
 
+/// Whether `ATLAS_DSV41_PROFILE=1` stage profiling is active.
+pub(crate) fn active() -> bool {
+    totals().is_some()
+}
+
 /// Run `body` as stage `name`.
 pub(super) fn stage<T>(
     gpu: &dyn GpuBackend,

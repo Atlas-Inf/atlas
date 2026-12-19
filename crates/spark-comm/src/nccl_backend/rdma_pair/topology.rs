@@ -26,8 +26,8 @@ impl Topology {
 
     pub(in crate::nccl_backend) fn check(self, ranks: usize) -> Result<()> {
         ensure!(
-            self != Self::Ring || ranks == 4,
-            "RDMA ring requires four ranks, got {ranks}"
+            self != Self::Ring || ranks == 3 || ranks == 4,
+            "RDMA ring requires three or four ranks, got {ranks}"
         );
         Ok(())
     }
@@ -69,10 +69,12 @@ impl Topology {
         }
     }
 
-    /// A flood sends to both neighbors. In a four-rank ring only the
-    /// clockwise neighbor forwards, once, to the opposite rank. Each peer
-    /// receives exactly once in at most two hops, with equal load per link.
-    /// A chain forwards away from the origin until it reaches an endpoint.
+    /// A flood sends to both neighbors. In a three-rank ring (K3 triangle),
+    /// every rank is directly connected to both peers so nothing is forwarded.
+    /// In a four-rank ring only the clockwise neighbor forwards, once, to the
+    /// opposite rank. Each peer receives exactly once in at most two hops, with
+    /// equal load per link. A chain forwards away from the origin until it
+    /// reaches an endpoint.
     pub(in crate::nccl_backend) fn flood_forward(
         self,
         rank: usize,
@@ -80,11 +82,32 @@ impl Topology {
         ranks: usize,
     ) -> Option<usize> {
         match self {
+            Self::Ring if ranks == 3 => None,
             Self::Ring => (rank == (origin + 1) % ranks).then_some(1),
             Self::Chain => {
                 let side = usize::from(origin < rank);
                 self.neighbor(rank, ranks, side).map(|_| side)
             }
+        }
+    }
+
+    /// Piece-balanced flood forwarding on a four-rank ring: even pieces go
+    /// clockwise (`origin -> origin+1 -> origin+2`, side 1) and odd pieces
+    /// counter-clockwise (`origin -> origin+3 -> origin+2`, side 0), splitting
+    /// 2-hop relay traffic 50/50 across both cables and rails (`-25%` peak
+    /// link load). Three-rank rings (K3 triangles) never forward; chains and
+    /// single-piece ops (`piece == 0`) match `flood_forward`.
+    pub(in crate::nccl_backend) fn flood_forward_piece(
+        self,
+        rank: usize,
+        origin: usize,
+        ranks: usize,
+        piece: usize,
+    ) -> Option<usize> {
+        match self {
+            Self::Ring if ranks == 3 => None,
+            Self::Ring if (piece & 1) == 1 => (rank == (origin + ranks - 1) % ranks).then_some(0),
+            _ => self.flood_forward(rank, origin, ranks),
         }
     }
 }

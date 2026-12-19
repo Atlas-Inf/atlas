@@ -35,10 +35,17 @@ fn inkling2_conv_state_rides_snapshots() {
 }
 
 #[test]
-fn aux_prefix_state_only_for_inkling2() {
-    let config = ModelConfig::qwen3_next_80b_nvfp4();
+fn aux_prefix_state_only_for_inkling2_and_deepseek_v41() {
+    let mut config = ModelConfig::qwen3_next_80b_nvfp4();
     assert!(!config.aux_prefix_state());
     assert_eq!(config.snapshot_prefix_state(), config.num_ssm_layers() > 0);
+
+    config.model_type = "deepseek_v41".to_string();
+    config.layer_types.clear();
+    assert!(!config.kv_only_prefix_cache_is_safe());
+    assert!(config.aux_prefix_state());
+    assert!(config.snapshot_prefix_state());
+    assert_eq!(config.tail_split_min_tokens(), 512);
 }
 
 #[test]

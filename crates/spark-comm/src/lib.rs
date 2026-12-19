@@ -161,6 +161,13 @@ pub trait CommBackend: Send + Sync {
         1
     }
 
+    /// Device pointers `(started_seq, arrived_seq)` (`u64` words) updated by
+    /// the active one-shot RDMA collective kernel when a collective starts and
+    /// when all peers arrive, so side-stream L2 prefetch can stop immediately.
+    fn collective_progress_ptrs(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Whether [`Self::gather_async`] can serve parts of `bytes`.
     fn supports_gather_async(&self, _bytes: usize) -> bool {
         false

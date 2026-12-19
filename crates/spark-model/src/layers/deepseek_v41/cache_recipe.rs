@@ -194,6 +194,29 @@ pub fn visible_groups(position: usize, ratio: usize) -> usize {
     (position + 1) / ratio
 }
 
+/// A rotary ladder on the device: `[rope / 2]` FP32 radians per position,
+/// YaRN-scaled from `original` positions when that is not 0.
+pub fn ladder(
+    gpu: &dyn spark_runtime::gpu::GpuBackend,
+    config: &atlas_core::config::ModelConfig,
+    rope: usize,
+    original: usize,
+    theta: f64,
+) -> anyhow::Result<spark_runtime::gpu::DevicePtr> {
+    let freqs = rope_freqs(
+        rope,
+        original,
+        theta as f32,
+        config.yarn_factor,
+        config.yarn_beta_fast,
+        config.yarn_beta_slow,
+    );
+    let bytes: Vec<u8> = freqs.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let p = gpu.alloc(bytes.len())?;
+    gpu.copy_h2d(&bytes, p)?;
+    Ok(p)
+}
+
 #[cfg(test)]
 #[path = "cache_recipe_tests.rs"]
 mod tests;

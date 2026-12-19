@@ -266,6 +266,9 @@ impl TransformerModel {
             comm: split_comm.or(tp_comm),
             ..ctx
         };
+        if self.config.model_type == "deepseek_v41" {
+            crate::layers::deepseek_v41::draft_seq::select_from_states(&seq.layer_states);
+        }
         let drafts = proposer.propose(
             token,
             self.mtp_hidden_save,

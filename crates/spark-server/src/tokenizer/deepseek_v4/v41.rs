@@ -8,23 +8,65 @@ use serde_json::{Value, json};
 
 use super::preprocess::role;
 
-/// One image in the prompt. The vision path replaces it with the image's
-/// tokens; text may not spell it.
-const IMAGE: &str = "<｜deepseek_image｜>";
+/// One image in the prompt. Real image blocks emit this as an `allow_special`
+/// control span (`IMAGE_BLOCK_MARKER`) so the vision path replaces token 129264
+/// with patch embeddings; literal occurrences in text/tool results go through
+/// `allow_special = false` (`plain_tokenizer`) as ordinary BPE tokens.
+pub(super) const IMAGE: &str = "<｜deepseek_image｜>";
 
-/// Before any merging: refuse text that spells the image token, and lower
-/// OpenAI's `developer` role to the system message V4.1 accepts anywhere.
-pub(super) fn prepare(messages: &mut [Value]) -> Result<()> {
-    for message in messages {
-        for field in ["content", "reasoning_content"] {
-            if message
-                .get(field)
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.contains(IMAGE))
-            {
-                bail!("DeepSeek-V4.1 message {field} contains the image token '{IMAGE}'");
+/// Internal tag placed on image-placeholder blocks created by
+/// [`replace_image_blocks`] so the segment renderer emits `IMAGE` as a
+/// special control span (matching DeepSeek-V4.1-Flash-1214 `encoding.py`).
+pub(super) const IMAGE_BLOCK_MARKER: &str = "_v41_image";
+
+/// Grounding markers that the assistant may generate and pass back in
+/// assistant content, reasoning, and tool-call parameters (1214 `encoding.py`).
+const GROUNDING_TOKENS: &[&str] = &[
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
+/// Push assistant-authored text into segments, isolating the eight V4.1-1214
+/// grounding markers as `allow_special = true` spans while keeping all other
+/// text literal (`allow_special = false`).
+pub(super) fn push_assistant_content(
+    segs: &mut Vec<crate::tokenizer::qwen4::EncodeSegment>,
+    text: &str,
+) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next = GROUNDING_TOKENS
+            .iter()
+            .filter_map(|&tok| rest.find(tok).map(|pos| (pos, tok)))
+            .min_by_key(|&(pos, tok)| (pos, std::cmp::Reverse(tok.len())));
+        match next {
+            Some((pos, tok)) => {
+                if pos > 0 {
+                    super::render::push_data(segs, &rest[..pos]);
+                }
+                super::render::push_special(segs, tok);
+                rest = &rest[pos + tok.len()..];
+            }
+            None => {
+                super::render::push_data(segs, rest);
+                break;
             }
         }
+    }
+}
+
+/// Before any merging: lower OpenAI's `developer` role to the system message
+/// V4.1 accepts anywhere. Literal occurrences of `IMAGE` in plain text/tool
+/// results are kept intact and encoded via `allow_special = false` data
+/// segments (`plain_tokenizer`), so they never collide with real image blocks.
+pub(super) fn prepare(messages: &mut [Value]) -> Result<()> {
+    for message in messages {
         if role(message) == Some("developer") {
             message["role"] = json!("system");
         }
@@ -92,7 +134,7 @@ fn replace_image_blocks(blocks: &mut [Value]) -> Result<()> {
                 if !has_source {
                     bail!("DeepSeek-V4.1 image block does not contain a valid source");
                 }
-                *block = json!({"type": "text", "text": IMAGE});
+                *block = json!({"type": "text", "text": IMAGE, IMAGE_BLOCK_MARKER: true});
             }
             Some("tool_result") => {
                 if let Some(nested) = block.get_mut("content").and_then(Value::as_array_mut) {
@@ -100,12 +142,10 @@ fn replace_image_blocks(blocks: &mut [Value]) -> Result<()> {
                 }
             }
             Some("text") => {
-                if block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| text.contains(IMAGE))
-                {
-                    bail!("DeepSeek-V4.1 text block contains the image token '{IMAGE}'");
+                // Strip any client-supplied internal marker so literal text
+                // blocks can never emit an `allow_special` image token.
+                if let Some(obj) = block.as_object_mut() {
+                    obj.remove(IMAGE_BLOCK_MARKER);
                 }
             }
             _ => {}

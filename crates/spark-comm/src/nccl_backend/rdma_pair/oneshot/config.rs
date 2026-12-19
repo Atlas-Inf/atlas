@@ -4,10 +4,10 @@
 
 use super::{MAX_LIMIT, MIN_MAX, RS_BIT, SPLIT_MIN};
 
-/// The fused reduce-scatter's segment capacity on the four-rank chain: 16
-/// MiB (whole 64 KiB), the four-rank profile's. Each rank pins
-/// `fused::entries` of these after its command ring.
-pub(in crate::nccl_backend::rdma_pair) const RS_FUSED_SEG: usize = 16 << 20;
+/// The fused reduce-scatter's segment capacity on the four-rank chain: 20
+/// MiB (whole 64 KiB), covering 32K-row prefill stripes (`8192 * 1280 * 2` B).
+/// Each rank pins `fused::entries` of these after its command ring.
+pub(in crate::nccl_backend::rdma_pair) const RS_FUSED_SEG: usize = 20 << 20;
 const _: () = assert!(RS_FUSED_SEG.is_multiple_of(64 << 10));
 
 /// One-shot settings; read from the shared profile, and checked equal on both

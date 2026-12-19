@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Launchers for the DeepSeek-V4.1 attention kernels (`dsv41_attn.cu`,
-//! `dsv41_cache.cu`).
+//! Launchers for DeepSeek-V4.1 attention kernels (`dsv41_attn.cu`, `dsv41_cache.cu`).
 
 use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
-use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::profile;
 use crate::layers::ops::{MxAct, mx_lt_inner_pad};
 
 /// Values in one key, and in one head's query.
 pub const HEAD_DIM: usize = 512;
-/// The most keys one query attends to: the window and the selected
-/// compressed positions.
+/// Packed NVFP4 compressed key row size (256B nibbles + 32B E4M3 scales per 16).
+pub const FP4_KV_BYTES: usize = 288;
+/// High bit on `split` telling the attention kernels that `keys_b` is BF16
+/// (`[rows, 512]` BF16, used by draft stages) instead of 288B NVFP4 compressed keys.
+pub const SPLIT_BF16_BIT: usize = 0x8000_0000;
+/// Packed MXFP4 index-key SoA sizes (`[capacity, 64]` nibbles + `[capacity, 4]` UE8M0 scales).
+pub const IK_DATA_BYTES: usize = 64;
+pub const IK_SCALE_BYTES: usize = 4;
+/// Max keys one query attends to: window plus selected compressed positions.
 pub const MAX_KEYS: usize = 640;
 
 const THREADS: u32 = 256;
@@ -47,6 +53,7 @@ const ATTN_RECORD: usize = 656;
 #[derive(Clone, Copy)]
 pub struct Kernels {
     pub front: KernelHandle,
+    pub front_multi: KernelHandle,
     /// The attention with a block a head, and with the heads sharing the
     /// keys they read, in three launches.
     pub sparse_attn: KernelHandle,
@@ -59,18 +66,32 @@ pub struct Kernels {
     attn_output_few: KernelHandle,
     /// A batch's logits, schedule and output in one launch.
     attn_batch: KernelHandle,
+    /// Multi-sequence ragged-row batched attention in one launch.
+    pub attn_batch_multi: KernelHandle,
+    /// Single-pass Split-K Flash-Decoding (`1 <= queries <= 16`) + fused MXFP8 combine.
+    pub attn_splitk: KernelHandle,
+    pub attn_splitk_multi: KernelHandle,
+    pub attn_splitk_combine: KernelHandle,
     pub rotate: KernelHandle,
     pub fp8_quant_dequant: KernelHandle,
     /// A batch's window out of the ring, and a verify's refused rows back.
     pub window_unroll: KernelHandle,
+    pub window_unroll_dev: KernelHandle,
+    pub window_unroll_multi: KernelHandle,
+    pub window_unroll_tree: KernelHandle,
+    pub window_commit_tree: KernelHandle,
+    pub window_commit_tree_batch: KernelHandle,
     pub window_restore: KernelHandle,
     pub fp4_quant_dequant: KernelHandle,
+    pub pack_kv_fp4: KernelHandle,
+    pub pack_ik_mxfp4: KernelHandle,
 }
 
 impl Kernels {
     pub fn load(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             front: gpu.kernel("dsv41_front", "dsv41_attn_front")?,
+            front_multi: gpu.kernel("dsv41_front", "dsv41_attn_front_multi")?,
             sparse_attn: gpu.kernel("dsv41_attn", "dsv41_sparse_attn")?,
             attn_logits: gpu.kernel("dsv41_attn", "dsv41_attn_logits")?,
             attn_schedule: gpu.kernel("dsv41_attn", "dsv41_attn_schedule")?,
@@ -78,11 +99,23 @@ impl Kernels {
             attn_logits_tc: gpu.kernel("dsv41_attn_tc", "dsv41_attn_logits_tc")?,
             attn_output_few: gpu.kernel("dsv41_attn_tc", "dsv41_attn_output_tc_few")?,
             attn_batch: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_tc")?,
+            attn_batch_multi: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_multi_tc")?,
+            attn_splitk: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_tc")?,
+            attn_splitk_multi: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_multi_tc")?,
+            attn_splitk_combine: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_combine")?,
             rotate: gpu.kernel("dsv41_cache", "dsv41_rotate")?,
             fp8_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp8_quant_dequant")?,
             window_unroll: gpu.kernel("dsv41_cache", "dsv41_window_unroll")?,
+            window_unroll_dev: gpu.kernel("dsv41_cache", "dsv41_window_unroll_dev")?,
+            window_unroll_multi: gpu.kernel("dsv41_cache", "dsv41_window_unroll_multi")?,
+            window_unroll_tree: gpu.kernel("dsv41_cache", "dsv41_window_unroll_tree")?,
+            window_commit_tree: gpu.kernel("dsv41_cache", "dsv41_window_commit_tree")?,
+            window_commit_tree_batch: gpu
+                .kernel("dsv41_cache", "dsv41_window_commit_tree_batch")?,
             window_restore: gpu.kernel("dsv41_cache", "dsv41_window_restore")?,
             fp4_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp4_quant_dequant")?,
+            pack_kv_fp4: gpu.kernel("dsv41_cache", "dsv41_pack_kv_fp4")?,
+            pack_ik_mxfp4: gpu.kernel("dsv41_cache", "dsv41_pack_ik_mxfp4")?,
         })
     }
 }
@@ -96,14 +129,6 @@ pub struct Turn {
     pub rope: usize,
 }
 
-/// What each of `rows` tokens' attention does between its first two
-/// projections and its heads, in one launch (`dsv41_front.cu`): `q_normed`
-/// (`[rows, q_rank]` BF16) = the FP8 form of the norm of `q_low` under
-/// `q_weight`, which is what the heads' projection reads, and `slot`
-/// (`[rows, 512]` BF16) = the FP8 form of the norm of `key` under
-/// `key_weight` turned to the token's position (`turn.positions`, a row a
-/// token). The bytes of [`rotate`], [`fp8_quant_dequant`] and the RMS norm
-/// launched one at a time.
 #[allow(clippy::too_many_arguments)]
 pub fn front(
     gpu: &dyn GpuBackend,
@@ -120,11 +145,62 @@ pub fn front(
     eps: f32,
     stream: u64,
 ) -> Result<()> {
+    front_mx(
+        gpu, kernel, q_low, q_weight, q_normed, key, key_weight, slot, turn, q_rank, rows, eps,
+        None, stream,
+    )
+}
+
+/// [`front`] with optional fused MXFP8 E4M3+E8M0 output for `q_normed`.
+#[allow(clippy::too_many_arguments)]
+pub fn front_mx(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q_low: DevicePtr,
+    q_weight: DevicePtr,
+    q_normed: DevicePtr,
+    key: DevicePtr,
+    key_weight: DevicePtr,
+    slot: DevicePtr,
+    turn: Turn,
+    q_rank: usize,
+    rows: usize,
+    eps: f32,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    stream: u64,
+) -> Result<()> {
+    front_mx_ring(
+        gpu, kernel, q_low, q_weight, q_normed, key, key_weight, slot, turn, q_rank, rows, eps,
+        mx_out, 0, stream,
+    )
+}
+
+/// [`front_mx`] with optional ring addressing (`window_ring = 128` writes row `t`
+/// directly to `slot[(position[t] % 128) * 512]` for graph capture).
+#[allow(clippy::too_many_arguments)]
+pub fn front_mx_ring(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q_low: DevicePtr,
+    q_weight: DevicePtr,
+    q_normed: DevicePtr,
+    key: DevicePtr,
+    key_weight: DevicePtr,
+    slot: DevicePtr,
+    turn: Turn,
+    q_rank: usize,
+    rows: usize,
+    eps: f32,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    window_ring: usize,
+    stream: u64,
+) -> Result<()> {
     ensure!(
         q_rank.is_multiple_of(64) && q_rank <= 2048 && turn.rope <= HEAD_DIM,
         "dsv41_attn_front: q_rank {q_rank}, rope {}",
         turn.rope
     );
+    let (q_codes, q_scales) = mx_out.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
     KernelLaunch::new(gpu, kernel)
         .grid([rows as u32, 1, 1])
         .block([1024, 1, 1])
@@ -139,6 +215,9 @@ pub fn front(
         .arg_u32(q_rank as u32)
         .arg_u32(turn.rope as u32)
         .arg_f32(eps)
+        .arg_ptr(q_codes)
+        .arg_ptr(q_scales)
+        .arg_u32(window_ring as u32)
         .launch(stream)
 }
 
@@ -215,9 +294,14 @@ pub fn sparse_attn_plain(
         .launch(stream)
 }
 
-/// Bytes of the scratch [`sparse_attn`] keeps between its launches.
+/// Bytes of the scratch [`sparse_attn`] keeps between its launches (covers both
+/// legacy 3-launch records and Split-K decode partials for up to 16 queries × 8 splits).
 pub fn attn_records(queries: usize, heads: usize) -> usize {
-    queries * heads * ATTN_RECORD * 4
+    let splitk_min = (queries.min(16) * heads.div_ceil(ATTN_GROUP).max(1) * 10)
+        * ATTN_GROUP
+        * (HEAD_DIM + 2)
+        * 4;
+    (queries * heads * ATTN_RECORD * 4).max(splitk_min)
 }
 
 /// [`sparse_attn_plain`] with the heads of a query sharing the keys they
@@ -255,6 +339,34 @@ pub fn sparse_attn(
     coded: Option<Coded>,
     stream: u64,
 ) -> Result<()> {
+    sparse_attn_mx(
+        gpu, kernels, q, keys_a, keys_b, idx, sink, out, None, records, queries, heads, keys,
+        split, turn, batch, coded, stream,
+    )
+}
+
+/// [`sparse_attn`] with optional fused MXFP8 `(out_q, out_sf)` on Split-K decode (`1..=16`).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_mx(
+    gpu: &dyn GpuBackend,
+    kernels: &Kernels,
+    q: DevicePtr,
+    keys_a: DevicePtr,
+    keys_b: DevicePtr,
+    idx: DevicePtr,
+    sink: DevicePtr,
+    out: DevicePtr,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    records: DevicePtr,
+    queries: usize,
+    heads: usize,
+    keys: usize,
+    split: usize,
+    turn: Option<Turn>,
+    batch: bool,
+    coded: Option<Coded>,
+    stream: u64,
+) -> Result<()> {
     ensure!(
         coded.is_none() || in_one_launch(queries, batch),
         "dsv41_attn: {queries} queries do not leave their output in codes"
@@ -265,20 +377,25 @@ pub fn sparse_attn(
         rope: 0,
     });
     ensure!(
-        keys <= MAX_KEYS && heads.is_multiple_of(ATTN_GROUP) && turn.rope.is_multiple_of(32),
+        keys <= MAX_KEYS && heads > 0 && heads.is_multiple_of(8) && turn.rope.is_multiple_of(32),
         "dsv41_attn: {keys} keys, {heads} heads, rope {}",
         turn.rope
     );
-    // A block is 16 heads of a query, by 16 keys and then by 16 values.
-    let groups = (queries * heads / ATTN_GROUP) as u32;
+    let groups = (queries * heads.div_ceil(ATTN_GROUP)) as u32;
     let block = [(ATTN_GROUP * ATTN_GROUP) as u32, 1, 1];
     let steps = keys.div_ceil(64) as u32;
-    // The turn's arguments, which end every launch here but one.
     fn turned<'a>(launch: KernelLaunch<'a>, turn: &Turn) -> KernelLaunch<'a> {
         launch
             .arg_ptr(turn.positions)
             .arg_ptr(turn.freqs)
             .arg_u32(turn.rope as u32)
+    }
+    // Single-pass Split-K Flash-Decoding for decode/verify (`1 <= queries <= 16`).
+    if batch && queries <= 16 && coded.is_none() {
+        return quant::launch_attn_splitk(
+            gpu, kernels, q, keys_a, keys_b, idx, sink, out, mx_out, records, heads, keys, split,
+            groups, steps, &turn, stream,
+        );
     }
     // A block a (query, heads) fills the GPU with a batch; a few queries
     // are spread over more blocks.
@@ -289,7 +406,7 @@ pub fn sparse_attn(
         let began = profile::begin(gpu, stream)?;
         turned(
             KernelLaunch::new(gpu, kernels.attn_batch)
-                .grid([1, groups, 1])
+                .grid([groups, 1, 1])
                 .block(block)
                 .arg_ptr(q)
                 .arg_ptr(keys_a)
@@ -382,111 +499,16 @@ pub fn sparse_attn(
     profile::end(gpu, stream, "attention: output", began)
 }
 
-/// Rotate the last `rope` values of every vector of `x` (`[rows, vectors,
-/// dim]` BF16) to its row's position (`positions`, `[rows]` u32), in place.
-/// `freqs` is `[rope / 2]` FP32, radians per position. `inverse` undoes it.
-#[allow(clippy::too_many_arguments)]
-pub fn rotate(
-    gpu: &dyn GpuBackend,
-    kernel: KernelHandle,
-    x: DevicePtr,
-    positions: DevicePtr,
-    freqs: DevicePtr,
-    rows: usize,
-    vectors: usize,
-    dim: usize,
-    rope: usize,
-    inverse: bool,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        rope <= dim && rope.is_multiple_of(2),
-        "dsv41_rotate: rope {rope} of {dim}"
-    );
-    let pairs = (rows * vectors * rope / 2) as u32;
-    KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(pairs, THREADS), 1, 1])
-        .block([THREADS, 1, 1])
-        .arg_ptr(x)
-        .arg_ptr(positions)
-        .arg_ptr(freqs)
-        .arg_u32(rows as u32)
-        .arg_u32(vectors as u32)
-        .arg_u32(dim as u32)
-        .arg_u32(rope as u32)
-        .arg_u32(u32::from(inverse))
-        .launch(stream)
-}
-
-/// FP8 under a power-of-two scale per 32 values, as BF16: `values` BF16
-/// values of `src` into `dst`, which may be `src`.
-pub fn fp8_quant_dequant(
-    gpu: &dyn GpuBackend,
-    kernel: KernelHandle,
-    src: DevicePtr,
-    dst: DevicePtr,
-    values: usize,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        values.is_multiple_of(32),
-        "dsv41_fp8_quant_dequant: {values} values"
-    );
-    let blocks = (values / 32) as u32;
-    // A thread two values.
-    KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(blocks * 16, THREADS), 1, 1])
-        .block([THREADS, 1, 1])
-        .arg_ptr(src)
-        .arg_ptr(dst)
-        .arg_u32(blocks)
-        .launch(stream)
-}
-
-/// The scale an FP4 group is quantized under.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fp4Scale {
-    /// A power of two per 32 values: index keys.
-    PowerOfTwoPer32,
-    /// An E4M3 value per 16 values: compressed keys.
-    E4m3Per16,
-}
-
-/// FP4 under `scale`, back as BF16, over `values` BF16 values of `x` in place.
-pub fn fp4_quant_dequant(
-    gpu: &dyn GpuBackend,
-    kernel: KernelHandle,
-    x: DevicePtr,
-    values: usize,
-    scale: Fp4Scale,
-    stream: u64,
-) -> Result<()> {
-    let width = match scale {
-        Fp4Scale::PowerOfTwoPer32 => 32,
-        Fp4Scale::E4m3Per16 => 16,
-    };
-    ensure!(
-        values.is_multiple_of(width),
-        "dsv41_fp4_quant_dequant: {values} values"
-    );
-    let groups = (values / width) as u32;
-    KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(groups, THREADS), 1, 1])
-        .block([THREADS, 1, 1])
-        .arg_ptr(x)
-        .arg_u32(groups)
-        .arg_u32(u32::from(scale == Fp4Scale::E4m3Per16))
-        .launch(stream)
-}
-
-#[cfg(test)]
-#[path = "ops_test_gpu.rs"]
-mod test_gpu;
-
-#[cfg(test)]
-#[path = "proj_test_gpu.rs"]
-mod proj_test_gpu;
+#[path = "ops_quant.rs"]
+mod quant;
+pub use quant::{Fp4Scale, fp4_quant_dequant, fp8_quant_dequant, pack_ik_mxfp4, pack_kv_fp4, rotate};
 
 #[cfg(test)]
 #[path = "front_test_gpu.rs"]
 mod front_test_gpu;
+#[cfg(test)]
+#[path = "proj_test_gpu.rs"]
+mod proj_test_gpu;
+#[cfg(test)]
+#[path = "ops_test_gpu.rs"]
+mod test_gpu;

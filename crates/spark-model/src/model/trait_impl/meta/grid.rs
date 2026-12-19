@@ -95,7 +95,10 @@ impl TransformerModel {
     /// The tail-split checkpoint (`prefill_chunk_dispatch_with`) runs only
     /// with snapshots on and the pass grid off (the grid replaces it).
     pub(in super::super) fn tail_split_snapshots(&self) -> bool {
-        self.prefill_grid() == 0 && self.ssm_snapshots.is_enabled()
+        self.prefill_grid() == 0
+            && self.ssm_snapshots.is_enabled()
+            && (self.config.model_type != "deepseek_v41"
+                || crate::model::mtp_carry::marconi_prefill_only())
     }
 
     /// R11 fix 1 (`finalize_last`): under the pass grid only KV written by

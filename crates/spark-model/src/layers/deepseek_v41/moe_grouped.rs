@@ -58,28 +58,44 @@ impl Plan {
         slots: usize,
         experts: usize,
     ) -> Self {
-        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); experts];
-        for (pair, &expert) in chosen.iter().enumerate() {
-            by_expert[expert as usize].push((pair / top_k, pair % top_k));
+        let n = chosen.len();
+        let mut counts = vec![0usize; experts];
+        for &expert in chosen {
+            counts[expert as usize] += 1;
         }
-        let mut plan = Self {
-            tiles: Vec::new(),
-            row_of: Vec::with_capacity(chosen.len()),
-            out_row: Vec::with_capacity(chosen.len()),
-            weights: Vec::with_capacity(chosen.len()),
-        };
-        for (expert, pairs) in by_expert.iter().enumerate() {
-            for tile in pairs.chunks(TILE) {
-                plan.tiles
-                    .extend([expert as u32, plan.row_of.len() as u32, tile.len() as u32]);
-                for &(row, slot) in tile {
-                    plan.row_of.push(row as i32);
-                    plan.out_row.push((row * slots + slot) as i32);
-                    plan.weights.push(weights[row * top_k + slot]);
-                }
+        let mut starts = vec![0usize; experts];
+        let mut total = 0usize;
+        for (e, &c) in counts.iter().enumerate() {
+            starts[e] = total;
+            total += c;
+        }
+        let mut cursor = starts.clone();
+        let mut row_of = vec![0i32; n];
+        let mut out_row = vec![0i32; n];
+        let mut out_weights = vec![0f32; n];
+        for (pair, &expert) in chosen.iter().enumerate() {
+            let pos = cursor[expert as usize];
+            cursor[expert as usize] = pos + 1;
+            let (row, slot) = (pair / top_k, pair % top_k);
+            row_of[pos] = row as i32;
+            out_row[pos] = (row * slots + slot) as i32;
+            out_weights[pos] = weights[pair];
+        }
+        let mut tiles = Vec::with_capacity((experts + n / TILE) * 3);
+        for (expert, (&start, &count)) in starts.iter().zip(&counts).enumerate() {
+            let mut at = 0usize;
+            while at < count {
+                let len = (count - at).min(TILE);
+                tiles.extend([expert as u32, (start + at) as u32, len as u32]);
+                at += len;
             }
         }
-        plan
+        Self {
+            tiles,
+            row_of,
+            out_row,
+            weights: out_weights,
+        }
     }
 
     pub fn tile_count(&self) -> usize {
@@ -153,6 +169,7 @@ impl GroupedScratch {
     pub fn alloc(
         gpu: &dyn GpuBackend,
         rows: usize,
+        gate_up_rows: usize,
         top_k: usize,
         experts: usize,
         part_rows: usize,
@@ -160,6 +177,7 @@ impl GroupedScratch {
         // The shared expert's rows follow the pairs where a few rows take it
         // beside the routed experts.
         let (pairs, all) = (rows * top_k, rows * (top_k + 1));
+        let gate_up_all = gate_up_rows * (top_k + 1);
         Ok(Self {
             // An expert's run ends in at most one tile that is not full; and
             // a few rows sorted on the device have a tile a pair.
@@ -167,19 +185,47 @@ impl GroupedScratch {
             row_of: gpu.alloc(pairs * 4)?,
             out_row: gpu.alloc(all * 4)?,
             weights: gpu.alloc(all * 4)?,
-            gate_up: gpu.alloc(all * 2 * part_rows * 2)?,
+            gate_up: gpu.alloc(gate_up_all * 2 * part_rows * 2)?,
         })
     }
 
-    /// Put `plan` on the device. Nothing queued may still read the last.
+    /// Put `plan` on the device synchronously (used by tests).
+    #[cfg(test)]
     pub fn upload(&self, gpu: &dyn GpuBackend, plan: &Plan) -> Result<()> {
-        let words = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        let ints = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        let floats: Vec<u8> = plan.weights.iter().flat_map(|w| w.to_le_bytes()).collect();
-        gpu.copy_h2d(&words(&plan.tiles), self.tiles)?;
-        gpu.copy_h2d(&ints(&plan.row_of), self.row_of)?;
-        gpu.copy_h2d(&ints(&plan.out_row), self.out_row)?;
-        gpu.copy_h2d(&floats, self.weights)
+        self.upload_async(gpu, plan, false, gpu.default_stream())?;
+        gpu.synchronize(gpu.default_stream())
+    }
+
+    /// Put `plan` on the device asynchronously on `stream`. When `big_only`,
+    /// skips `tiles` and `out_row` which `ExpertGemm` does not read.
+    pub fn upload_async(
+        &self,
+        gpu: &dyn GpuBackend,
+        plan: &Plan,
+        big_only: bool,
+        stream: u64,
+    ) -> Result<()> {
+        let ints = |v: &[i32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &w in v {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let mut floats = Vec::with_capacity(plan.weights.len() * 4);
+        for &w in &plan.weights {
+            floats.extend_from_slice(&w.to_le_bytes());
+        }
+        if !big_only {
+            let mut words = Vec::with_capacity(plan.tiles.len() * 4);
+            for &w in &plan.tiles {
+                words.extend_from_slice(&w.to_le_bytes());
+            }
+            gpu.copy_h2d_async(&words, self.tiles, stream)?;
+            gpu.copy_h2d_async(&ints(&plan.out_row), self.out_row, stream)?;
+        }
+        gpu.copy_h2d_async(&ints(&plan.row_of), self.row_of, stream)?;
+        gpu.copy_h2d_async(&floats, self.weights, stream)
     }
 }
 
@@ -228,9 +274,14 @@ pub fn experts_in(
     };
     let ([w1, w3], shared_rows) = shared.unwrap_or(([none; 2], 0));
     let own = if shared_rows > 0 { 2 } else { 0 };
+    let kernel = if shared_rows > 0 && shared_rows <= 8 {
+        kernels.experts_in_m8
+    } else {
+        kernels.experts_in
+    };
     layout(
         slab,
-        KernelLaunch::new(gpu, kernels.experts_in)
+        KernelLaunch::new(gpu, kernel)
             .grid([div_ceil(part_rows as u32, 16), 2 * tiles + own, 1])
             .block([256, 1, 1])
             .arg_ptr(x)
@@ -261,22 +312,17 @@ pub fn experts_in(
     )
 }
 
-/// One part of the way out of them: `out` (`[rows * slots, n]` BF16) gets,
-/// at each pair's output row, the part's `n` rows of that expert's output.
-/// `inner` is every part of the pairs' hidden activations, as
-/// [`experts_in`] left each and the ranks gathered them: a part
-/// `piece_stride` values after the last. With `shared`, the part's rows of
-/// the shared expert's w2 and the batch's rows, as [`experts_in`] takes
-/// them: its output goes to each row's last slot.
+/// One part's column-split contribution out of a small batch (`rows <= DEVICE_ROWS`):
+/// `out` (`[rows * slots, n]` FP32) = w2_col (`[n, part_rows]`) . local `inner`.
+/// With `shared`, the part's columns of `shared_w2` ride the same launch.
 #[allow(clippy::too_many_arguments)]
-pub fn experts_out(
+pub fn experts_out_f32(
     gpu: &dyn GpuBackend,
     kernels: &MoeKernels,
     slab: &ExpertSlab,
     plan: Counts,
     scratch: &GroupedScratch,
     inner: DevicePtr,
-    piece_stride: usize,
     out: DevicePtr,
     part_rows: usize,
     n: usize,
@@ -285,7 +331,7 @@ pub fn experts_out(
 ) -> Result<()> {
     ensure!(
         part_rows.is_multiple_of(64),
-        "dsv41_experts_out: {part_rows} hidden rows a part"
+        "dsv41_experts_out_f32: {part_rows} hidden rows a part"
     );
     let tiles = plan.tiles as u32;
     if tiles == 0 {
@@ -296,14 +342,65 @@ pub fn experts_out(
         scales: DevicePtr::NULL,
     };
     let (w2, shared_rows) = shared.unwrap_or((none, 0));
+    let (kernel, grid_x, block) = if part_rows <= 640 {
+        let k = if shared_rows > 0 && shared_rows <= 8 {
+            kernels.experts_out_f32_short
+        } else {
+            kernels.experts_out_f32_short_m32
+        };
+        (k, div_ceil(n as u32, 32), 64)
+    } else {
+        (kernels.experts_out_f32, div_ceil(n as u32, 16), 256)
+    };
+    layout(
+        slab,
+        KernelLaunch::new(gpu, kernel)
+            .grid([grid_x, tiles + u32::from(shared_rows > 0), 1])
+            .block([block, 1, 1])
+            .arg_ptr(inner)
+            .arg_ptr(slab.base)
+            .arg_ptr(scratch.tiles)
+            .arg_ptr(scratch.out_row)
+            .arg_ptr(out)
+            .arg_u32(n as u32)
+            .arg_u32(part_rows as u32),
+    )
+    .arg_ptr(w2.data)
+    .arg_ptr(w2.scales)
+    .arg_u32(plan.pairs as u32)
+    .arg_u32(shared_rows as u32)
+    .launch(stream)
+}
+
+/// Striped BF16 column-split output for medium batches (`rows > DEVICE_ROWS`):
+/// writes output rows `row_start..row_start + n` of each routed expert into
+/// `out` (`[rows * slots, n]` BF16) from this part's local `inner`.
+#[allow(clippy::too_many_arguments)]
+pub fn experts_out(
+    gpu: &dyn GpuBackend,
+    kernels: &MoeKernels,
+    slab: &ExpertSlab,
+    plan: Counts,
+    scratch: &GroupedScratch,
+    inner: DevicePtr,
+    out: DevicePtr,
+    part_rows: usize,
+    n: usize,
+    row_start: usize,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        part_rows.is_multiple_of(64) && row_start.is_multiple_of(16),
+        "dsv41_experts_out: {part_rows} hidden rows, row_start {row_start}"
+    );
+    let tiles = plan.tiles as u32;
+    if tiles == 0 {
+        return Ok(());
+    }
     layout(
         slab,
         KernelLaunch::new(gpu, kernels.experts_out)
-            .grid([
-                div_ceil(n as u32, 16),
-                tiles + u32::from(shared_rows > 0),
-                1,
-            ])
+            .grid([div_ceil(n as u32, 16), tiles, 1])
             .block([256, 1, 1])
             .arg_ptr(inner)
             .arg_ptr(slab.base)
@@ -313,11 +410,7 @@ pub fn experts_out(
             .arg_u32(n as u32)
             .arg_u32(part_rows as u32),
     )
-    .arg_u64(piece_stride as u64)
-    .arg_ptr(w2.data)
-    .arg_ptr(w2.scales)
-    .arg_u32(plan.pairs as u32)
-    .arg_u32(shared_rows as u32)
+    .arg_u32(row_start as u32)
     .launch(stream)
 }
 

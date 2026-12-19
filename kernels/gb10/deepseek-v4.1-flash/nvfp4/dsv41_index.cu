@@ -39,7 +39,8 @@ static __device__ __forceinline__ float dsv41_index_bf16(float v) {
 // BF16(weights[h] * weight_scale). Grid (ceil(stride / 256), rows).
 extern "C" __global__ void __launch_bounds__(DSV41_INDEX_THREADS) dsv41_index_score(
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
+    const unsigned char* __restrict__ keys_data,
+    const unsigned char* __restrict__ keys_scales,
     const __nv_bfloat16* __restrict__ weights,
     float* __restrict__ partial,
     unsigned int heads,
@@ -60,12 +61,23 @@ extern "C" __global__ void __launch_bounds__(DSV41_INDEX_THREADS) dsv41_index_sc
     __syncthreads();
     const unsigned int t = blockIdx.x * DSV41_INDEX_THREADS + threadIdx.x;
     if (t >= (position + blockIdx.y + 1) / ratio || t >= stride) return;
-    const __nv_bfloat16* key = keys + (size_t)t * width;
+    const float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const unsigned char* kd = keys_data + (size_t)t * (width >> 1);
+    const unsigned char* ks = keys_scales + (size_t)t * (width >> 5);
     float total = 0.0f;
     for (unsigned int h = 0; h < heads; ++h) {
         double dot = 0.0;
-        for (unsigned int d = 0; d < width; ++d)
-            dot += (double)qs[h * width + d] * (double)__bfloat162float(key[d]);
+        for (unsigned int d = 0; d < width; ++d) {
+            const unsigned char byte = kd[d >> 1];
+            const unsigned char nib = (d & 1u) ? (byte >> 4) : (byte & 15u);
+            const float mag = lut[nib & 7u];
+            const float v = (nib & 8u) ? -mag : mag;
+            const unsigned char sc_b = ks[d >> 5];
+            const float sc = (sc_b == 255u) ? 0.0f
+                : (sc_b == 0u ? __uint_as_float(0x00400000u)
+                              : __uint_as_float((unsigned int)sc_b << 23));
+            dot += (double)qs[h * width + d] * (double)dsv41_index_bf16(v * sc);
+        }
         const float head = fmaxf(dsv41_index_bf16((float)dot), 0.0f);
         total += dsv41_index_bf16(head * ws[h]);
     }

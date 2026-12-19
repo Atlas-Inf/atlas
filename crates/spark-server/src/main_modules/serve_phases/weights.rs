@@ -160,6 +160,7 @@ pub(crate) fn load_weight_store(
             loader.defer_ling_experts = ling;
             loader.peak_memory_multiplier = mult;
             loader.expert_tp = config.expert_tp;
+            loader.defer_mtp_experts = config.expert_tp && config.model_type == "deepseek_v41";
             loader.demand_paged_patterns = demand_paged_patterns(config);
             if !loader.demand_paged_patterns.is_empty() {
                 tracing::info!(

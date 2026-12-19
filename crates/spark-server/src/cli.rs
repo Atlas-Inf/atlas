@@ -15,7 +15,14 @@ mod serve_args;
 mod tool_guard_args;
 mod validate;
 pub use bench_args::BenchmarkArgs;
-pub use serve_args::{DEFAULT_DFLASH_GAMMA, DEFAULT_KV_CACHE_DTYPE, DEFAULT_NUM_DRAFTS, ServeArgs};
+pub use serve_args::{
+    DEFAULT_DFLASH_GAMMA, DEFAULT_KV_CACHE_DTYPE, DEFAULT_NUM_DRAFTS, ServeArgs,
+    resolve_request_timeout, resolve_tool_max_tokens,
+};
+#[cfg(test)]
+pub use serve_args::{
+    DEFAULT_DSV41_TOOL_MAX_TOKENS, DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_TOOL_MAX_TOKENS,
+};
 pub use validate::validate_serve_args;
 
 /// The user-facing release string, e.g. `1.0.0-beta-preview`.

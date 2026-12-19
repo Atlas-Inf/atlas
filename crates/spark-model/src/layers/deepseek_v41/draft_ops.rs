@@ -2,28 +2,241 @@
 
 //! Launchers for the draft head's own kernels (`dsv41_draft.cu`).
 
+use std::ops::Range;
+
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
-use super::parts::PARTS;
+use super::parts::{Held, PARTS};
 
 /// Tokens a block of a Markov round takes (`DSV41_MARKOV_THREADS`).
-const MARKOV_THREADS: usize = 256;
+pub(super) const MARKOV_THREADS: usize = 256;
 
 #[derive(Clone, Copy)]
 pub struct DraftKernels {
     parts_rows: KernelHandle,
+    parts_rows_clip: KernelHandle,
+    draft_idx: KernelHandle,
+    pub(super) draft_idx_batch: KernelHandle,
     markov: KernelHandle,
+    markov_fp8: KernelHandle,
+    pub(super) markov_fp8_batch: KernelHandle,
+    markov_reduce: KernelHandle,
+    pub(super) markov_reduce_batch: KernelHandle,
+    pub(super) markov_close_batch: KernelHandle,
+    pub(super) markov_topk_local: KernelHandle,
+    pub(super) markov_chain_local: KernelHandle,
+    pub(super) markov_tree_fp8: KernelHandle,
+    pub(super) markov_tree_reduce: KernelHandle,
+    fp4_gemv_mx: KernelHandle,
+    fp4_gemm_mx_wide: KernelHandle,
+    fp6_gemv_mx: KernelHandle,
+    fp6_gemm_mx_wide: KernelHandle,
+    confidence: KernelHandle,
+    pub(super) confidence_batch: KernelHandle,
 }
 
 impl DraftKernels {
     pub fn load(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             parts_rows: gpu.kernel("dsv41_draft", "dsv41_parts_rows")?,
+            parts_rows_clip: gpu.kernel("dsv41_draft", "dsv41_parts_rows_clip")?,
+            draft_idx: gpu.kernel("dsv41_draft", "dsv41_draft_idx")?,
+            draft_idx_batch: gpu.kernel("dsv41_draft", "dsv41_draft_idx_batch")?,
             markov: gpu.kernel("dsv41_draft", "dsv41_markov_round")?,
+            markov_fp8: gpu.kernel("dsv41_draft", "dsv41_markov_round_fp8")?,
+            markov_fp8_batch: gpu.kernel("dsv41_draft", "dsv41_markov_round_fp8_batch")?,
+            markov_reduce: gpu.kernel("dsv41_draft", "dsv41_markov_reduce")?,
+            markov_reduce_batch: gpu.kernel("dsv41_draft", "dsv41_markov_reduce_batch")?,
+            markov_close_batch: gpu.kernel("dsv41_draft", "dsv41_markov_close_batch")?,
+            markov_topk_local: gpu.kernel("dsv41_draft", "dsv41_markov_topk_local")?,
+            markov_chain_local: gpu.kernel("dsv41_draft", "dsv41_markov_chain_local")?,
+            markov_tree_fp8: gpu.kernel("dsv41_draft", "dsv41_markov_tree_fp8")?,
+            markov_tree_reduce: gpu.kernel("dsv41_draft", "dsv41_markov_tree_reduce")?,
+            fp4_gemv_mx: gpu.kernel("dsv41_l3", "dsv41_fp4_gemv_mx")?,
+            fp4_gemm_mx_wide: gpu.kernel("dsv41_l3", "dsv41_fp4_gemm_mx_wide")?,
+            fp6_gemv_mx: gpu.kernel("dsv41_head", "dsv41_fp6_gemv_mx")?,
+            fp6_gemm_mx_wide: gpu.kernel("dsv41_head", "dsv41_fp6_gemm_mx_wide")?,
+            confidence: gpu.kernel("dsv41_l3", "dsv41_draft_confidence")?,
+            confidence_batch: gpu.kernel("dsv41_l3", "dsv41_draft_confidence_batch")?,
         })
     }
+}
+
+/// MXFP4 L3 GEMV/GEMM (`1 <= m <= 80`) outputting FP32 `[m, out_stride]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fp4_gemv_mx(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    act_q: DevicePtr,
+    act_sf: DevicePtr,
+    w_l3: DevicePtr,
+    s_l3: DevicePtr,
+    out: DevicePtr,
+    m: usize,
+    n: usize,
+    cols: usize,
+    out_stride: usize,
+    stream: u64,
+) -> Result<()> {
+    for start in (0..m).step_by(80) {
+        let sub = (m - start).min(80);
+        let kern = if sub > 16 {
+            kernels.fp4_gemm_mx_wide
+        } else {
+            kernels.fp4_gemv_mx
+        };
+        KernelLaunch::new(gpu, kern)
+            .grid([(n / 16) as u32, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(act_q.offset(start * cols))
+            .arg_ptr(act_sf.offset(start * (cols / 32)))
+            .arg_ptr(w_l3)
+            .arg_ptr(s_l3)
+            .arg_ptr(out.offset(start * out_stride * 4))
+            .arg_u32(sub as u32)
+            .arg_u32(n as u32)
+            .arg_u32(cols as u32)
+            .arg_u32(out_stride as u32)
+            .launch(stream)?;
+    }
+    Ok(())
+}
+
+/// Shared MXFP6 E2M3 GEMV/GEMM (`1 <= m <= 80` per launch) outputting FP32 `[m, out_stride]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fp6_gemv_mx(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    act_q: DevicePtr,
+    act_sf: DevicePtr,
+    w_lo: DevicePtr,
+    w_hi: DevicePtr,
+    w_sf: DevicePtr,
+    out: DevicePtr,
+    m: usize,
+    n: usize,
+    cols: usize,
+    out_stride: usize,
+    stream: u64,
+) -> Result<()> {
+    for start in (0..m).step_by(80) {
+        let sub = (m - start).min(80);
+        let kern = if sub > 16 {
+            kernels.fp6_gemm_mx_wide
+        } else {
+            kernels.fp6_gemv_mx
+        };
+        KernelLaunch::new(gpu, kern)
+            .grid([(n / 16) as u32, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(act_q.offset(start * cols))
+            .arg_ptr(act_sf.offset(start * (cols / 32)))
+            .arg_ptr(w_lo)
+            .arg_ptr(w_hi)
+            .arg_ptr(w_sf)
+            .arg_ptr(out.offset(start * out_stride * 4))
+            .arg_u32(sub as u32)
+            .arg_u32(n as u32)
+            .arg_u32(cols as u32)
+            .arg_u32(out_stride as u32)
+            .launch(stream)?;
+    }
+    Ok(())
+}
+
+/// Compute DSpark per-row confidence logits on GPU (`[rows]` f32).
+#[allow(clippy::too_many_arguments)]
+pub fn draft_confidence(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    x: DevicePtr,
+    embed: DevicePtr,
+    conf_w: DevicePtr,
+    drafts: DevicePtr,
+    out_conf: DevicePtr,
+    rows: usize,
+    first_token: u32,
+    hidden: usize,
+    rank: usize,
+    vocab: usize,
+    stream: u64,
+) -> Result<()> {
+    draft_confidence_ptr(
+        gpu,
+        kernels,
+        x,
+        embed,
+        conf_w,
+        drafts,
+        out_conf,
+        rows,
+        first_token,
+        DevicePtr::NULL,
+        hidden,
+        rank,
+        vocab,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draft_confidence_ptr(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    x: DevicePtr,
+    embed: DevicePtr,
+    conf_w: DevicePtr,
+    drafts: DevicePtr,
+    out_conf: DevicePtr,
+    rows: usize,
+    first_token: u32,
+    token_ptr: DevicePtr,
+    hidden: usize,
+    rank: usize,
+    vocab: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernels.confidence)
+        .grid([rows as u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(x)
+        .arg_ptr(embed)
+        .arg_ptr(conf_w)
+        .arg_ptr(drafts)
+        .arg_ptr(out_conf)
+        .arg_u32(first_token)
+        .arg_u32(hidden as u32)
+        .arg_u32(rank as u32)
+        .arg_u32(vocab as u32)
+        .arg_ptr(token_ptr)
+        .launch(stream)
+}
+
+/// Populate the draft block's `[rows, window + rows]` attention key index
+/// table on GPU once per pass (eliminates per-stage host Vec + H2D copy).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_draft_idx(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    idx: DevicePtr,
+    rows: usize,
+    seen_start: usize,
+    seen_len: usize,
+    window: usize,
+    stream: u64,
+) -> Result<()> {
+    let total = (rows * (window + rows)) as u32;
+    KernelLaunch::new(gpu, kernels.draft_idx)
+        .grid([div_ceil(total, 256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(idx)
+        .arg_u32(rows as u32)
+        .arg_u32(seen_start as u32)
+        .arg_u32(seen_len as u32)
+        .arg_u32(window as u32)
+        .launch(stream)
 }
 
 /// `out` (`[rows, 4 * part_n]` BF16) = a projection the ranks computed a
@@ -45,6 +258,32 @@ pub fn rows_of_parts(
         .arg_u32(rows as u32)
         .arg_u32(part_n as u32)
         .arg_u32(PARTS as u32)
+        .launch(stream)
+}
+
+/// Like [`rows_of_parts`], unpacking `num_parts` padded shards `[num_parts,
+/// rows, part_n]` into `[rows, out_n]` (`out_n <= num_parts * part_n`).
+#[allow(clippy::too_many_arguments)]
+pub fn rows_of_parts_clip(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    parts: DevicePtr,
+    out: DevicePtr,
+    rows: usize,
+    part_n: usize,
+    num_parts: usize,
+    out_n: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernels.parts_rows_clip)
+        .grid([div_ceil((rows * out_n) as u32, 256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(parts)
+        .arg_ptr(out)
+        .arg_u32(rows as u32)
+        .arg_u32(part_n as u32)
+        .arg_u32(num_parts as u32)
+        .arg_u32(out_n as u32)
         .launch(stream)
 }
 
@@ -73,6 +312,26 @@ impl Markov {
     pub fn bytes(&self) -> usize {
         self.candidates() * 8
     }
+
+    /// Vocab token range of `part` under `held`.
+    pub fn part_range(&self, held: Held, part: usize) -> Range<usize> {
+        held.vocab_range(self.vocab, part)
+    }
+
+    /// Largest vocab shard length across all parts of `held`.
+    pub fn max_share(&self, held: Held) -> usize {
+        held.max_vocab_part(self.vocab)
+    }
+
+    /// Block candidate count for a shard of `share` tokens.
+    pub fn candidates_for(&self, share: usize) -> usize {
+        share.div_ceil(MARKOV_THREADS)
+    }
+
+    /// Max candidate bytes for one part under `held`.
+    pub fn max_bytes(&self, held: Held) -> usize {
+        self.candidates_for(self.max_share(held)) * 8
+    }
 }
 
 /// Part `part`'s round of one row of a draft block (`dsv41_markov_round`):
@@ -94,22 +353,214 @@ pub fn markov_round(
     token: u32,
     stream: u64,
 ) -> Result<()> {
-    let (share, rank) = (markov.share(), markov.rank);
+    markov_round_count(
+        gpu,
+        kernels,
+        markov,
+        part,
+        logits,
+        before,
+        mine,
+        chosen,
+        PARTS * markov.candidates(),
+        token,
+        stream,
+    )
+}
+
+/// Like [`markov_round`] with an explicit candidate `count` in `before`.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_count(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    part: usize,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    before_count: usize,
+    token: u32,
+    stream: u64,
+) -> Result<()> {
+    let share = markov.share();
+    markov_round_count_range(
+        gpu,
+        kernels,
+        markov,
+        part * share..(part + 1) * share,
+        logits,
+        before,
+        mine,
+        chosen,
+        before_count,
+        token,
+        stream,
+    )
+}
+
+/// Like [`markov_round_count`] over an explicit vocab `range` (supporting uneven 3-rank shards).
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_count_range(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    range: Range<usize>,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    before_count: usize,
+    token: u32,
+    stream: u64,
+) -> Result<()> {
+    let (first, share, rank) = (range.start, range.len(), markov.rank);
     KernelLaunch::new(gpu, kernels.markov)
-        .grid([markov.candidates() as u32, 1, 1])
+        .grid([markov.candidates_for(share) as u32, 1, 1])
         .block([MARKOV_THREADS as u32, 1, 1])
         .arg_ptr(logits)
-        .arg_ptr(markov.head.offset(part * share * rank * 2))
+        .arg_ptr(markov.head.offset(first * rank * 2))
         .arg_ptr(markov.embed)
         .arg_ptr(before)
         .arg_ptr(mine)
         .arg_ptr(chosen)
         .arg_u32(share as u32)
         .arg_u32(rank as u32)
-        .arg_u32((part * share) as u32)
-        .arg_u32((PARTS * markov.candidates()) as u32)
+        .arg_u32(first as u32)
+        .arg_u32(before_count as u32)
         .arg_u32(token)
         .arg_u32(markov.vocab as u32)
+        .arg_ptr(DevicePtr::NULL)
+        .launch(stream)
+}
+
+/// FP8 L2-resident Markov head round (`dsv41_markov_round_fp8`).
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_fp8(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    part: usize,
+    head_q: DevicePtr,
+    head_sf: DevicePtr,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    before_count: usize,
+    token: u32,
+    stream: u64,
+) -> Result<()> {
+    let share = markov.share();
+    markov_round_fp8_ptr_range(
+        gpu,
+        kernels,
+        markov,
+        part * share..(part + 1) * share,
+        head_q,
+        head_sf,
+        logits,
+        before,
+        mine,
+        chosen,
+        before_count,
+        token,
+        DevicePtr::NULL,
+        stream,
+    )
+}
+
+/// Graph-capturable [`markov_round_fp8`] reading row-0 token from `token_ptr`.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_fp8_ptr(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    part: usize,
+    head_q: DevicePtr,
+    head_sf: DevicePtr,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    before_count: usize,
+    token: u32,
+    token_ptr: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    let share = markov.share();
+    markov_round_fp8_ptr_range(
+        gpu,
+        kernels,
+        markov,
+        part * share..(part + 1) * share,
+        head_q,
+        head_sf,
+        logits,
+        before,
+        mine,
+        chosen,
+        before_count,
+        token,
+        token_ptr,
+        stream,
+    )
+}
+
+/// Like [`markov_round_fp8_ptr`] over an explicit vocab `range`.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_fp8_ptr_range(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    range: Range<usize>,
+    head_q: DevicePtr,
+    head_sf: DevicePtr,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    before_count: usize,
+    token: u32,
+    token_ptr: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    let (first, share, rank) = (range.start, range.len(), markov.rank);
+    KernelLaunch::new(gpu, kernels.markov_fp8)
+        .grid([markov.candidates_for(share) as u32, 1, 1])
+        .block([MARKOV_THREADS as u32, 1, 1])
+        .arg_ptr(logits)
+        .arg_ptr(head_q)
+        .arg_ptr(head_sf)
+        .arg_ptr(markov.embed)
+        .arg_ptr(before)
+        .arg_ptr(mine)
+        .arg_ptr(chosen)
+        .arg_u32(share as u32)
+        .arg_u32(rank as u32)
+        .arg_u32(first as u32)
+        .arg_u32(before_count as u32)
+        .arg_u32(token)
+        .arg_u32(markov.vocab as u32)
+        .arg_ptr(token_ptr)
+        .launch(stream)
+}
+
+/// Reduce `count` per-block Markov candidates to 1 single 8-byte winner.
+pub fn markov_reduce(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    candidates: DevicePtr,
+    winner: DevicePtr,
+    count: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernels.markov_reduce)
+        .grid([1, 1, 1])
+        .block([MARKOV_THREADS as u32, 1, 1])
+        .arg_ptr(candidates)
+        .arg_ptr(winner)
+        .arg_u32(count as u32)
         .launch(stream)
 }
 
@@ -120,6 +571,27 @@ pub fn markov_close(
     kernels: &DraftKernels,
     markov: &Markov,
     before: DevicePtr,
+    chosen: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    markov_close_count(
+        gpu,
+        kernels,
+        markov,
+        before,
+        PARTS * markov.candidates(),
+        chosen,
+        stream,
+    )
+}
+
+/// Like [`markov_close`] with an explicit candidate `count` in `before`.
+pub fn markov_close_count(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    before: DevicePtr,
+    count: usize,
     chosen: DevicePtr,
     stream: u64,
 ) -> Result<()> {
@@ -135,9 +607,10 @@ pub fn markov_close(
         .arg_u32(0)
         .arg_u32(0)
         .arg_u32(0)
-        .arg_u32((PARTS * markov.candidates()) as u32)
+        .arg_u32(count as u32)
         .arg_u32(0)
         .arg_u32(markov.vocab as u32)
+        .arg_ptr(DevicePtr::NULL)
         .launch(stream)
 }
 

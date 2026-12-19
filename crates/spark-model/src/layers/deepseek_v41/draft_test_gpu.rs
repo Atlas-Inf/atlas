@@ -194,3 +194,217 @@ fn a_layers_means_land_in_the_ring_across_its_wrap() -> Result<()> {
     assert_eq!(seq.plan(position + rows + 1), None);
     seq.free(gpu)
 }
+
+#[test]
+#[ignore = "needs a GB10 GPU and the deepseek-v4.1-flash target"]
+fn local_markov_chain_matches_host_for_single_and_batched() -> Result<()> {
+    use crate::layers::deepseek_v41::draft_ops_batch::{
+        MARKOV_LOCAL_K, markov_chain_local, markov_topk_local,
+    };
+    let gpu = backend()?;
+    let (stream, k) = (gpu.default_stream(), DraftKernels::load(gpu)?);
+    let (batch, rows, share, rank) = (3usize, 5usize, 128usize, 16usize);
+    let total_rows = batch * rows;
+    let vocab = PARTS * share;
+    let mut rng = Rng(0x71c9_4a23);
+    let mut vals = |n: usize, scale: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| ((rng.next() % 65) as f32 - 32.0) * scale)
+            .collect()
+    };
+    let embed = vals(vocab * rank, 0.015625);
+    let head = vals(vocab * rank, 0.015625);
+    let mut logits = vals(total_rows * vocab, 0.25);
+    // Boost a few tokens per row so the true winner is cleanly inside top-32/part.
+    for r in 0..total_rows {
+        for j in 0..8 {
+            let v = (rng.next() as usize) % vocab;
+            logits[r * vocab + v] += 8.0 + j as f32 * 0.5;
+        }
+    }
+    let bf16 = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| exact(x)).collect() };
+    let markov = Markov {
+        embed: upload(gpu, &le_bytes(&bf16(&embed), u16::to_le_bytes))?,
+        head: upload(gpu, &le_bytes(&bf16(&head), u16::to_le_bytes))?,
+        vocab,
+        rank,
+    };
+    let part_logits: Vec<DevicePtr> = (0..PARTS)
+        .map(|part| {
+            let mine: Vec<f32> = (0..total_rows)
+                .flat_map(|row| {
+                    let from = row * vocab + part * share;
+                    logits[from..from + share].to_vec()
+                })
+                .collect();
+            upload(gpu, &le_bytes(&mine, f32::to_le_bytes))
+        })
+        .collect::<Result<_>>()?;
+    let cand_bytes = total_rows * MARKOV_LOCAL_K * 8;
+    let cands = gpu.alloc(PARTS * cand_bytes)?;
+    for (part, &pl) in part_logits.iter().enumerate() {
+        markov_topk_local(
+            gpu,
+            &k,
+            &markov,
+            part,
+            pl,
+            cands.offset(part * cand_bytes),
+            total_rows,
+            stream,
+        )?;
+    }
+    let init_tokens = [7u32, 131u32, 405u32];
+    let tok_dev = upload(gpu, &le_bytes(&init_tokens, u32::to_le_bytes))?;
+    let drafts = gpu.alloc(total_rows * 4)?;
+    markov_chain_local(
+        gpu, &k, &markov, cands, tok_dev, drafts, batch, rows, 0, stream,
+    )?;
+    gpu.synchronize(stream)?;
+    let mut raw = vec![0u8; total_rows * 4];
+    gpu.copy_d2h(drafts, &mut raw)?;
+    let got: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut want = Vec::with_capacity(total_rows);
+    for (b, &first) in init_tokens.iter().enumerate() {
+        let mut before = first as usize;
+        for row in 0..rows {
+            let r = b * rows + row;
+            let from = &embed[before * rank..(before + 1) * rank];
+            let score = |v: usize| -> f32 {
+                let g: f32 = (0..rank).map(|i| from[i] * head[v * rank + i]).sum();
+                logits[r * vocab + v] + g
+            };
+            let best = (0..vocab).fold(0, |best, v| if score(v) > score(best) { v } else { best });
+            want.push(best as u32);
+            before = best;
+        }
+    }
+    assert_eq!(got, want, "batched local Markov chain mismatch");
+    for p in [markov.embed, markov.head, cands, tok_dev, drafts]
+        .into_iter()
+        .chain(part_logits)
+    {
+        gpu.free(p)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a GB10 GPU and the deepseek-v4.1-flash target"]
+fn the_markov_tree_fp8_matches_exact_host_top_k() -> Result<()> {
+    use crate::layers::deepseek_v41::draft_tree_dsv41::{TREE_REC_BYTES, merge_parent_records};
+    use crate::layers::deepseek_v41::l3;
+    use spark_runtime::kernel_args::KernelLaunch;
+
+    let gpu = backend()?;
+    let (stream, k, l3k) = (
+        gpu.default_stream(),
+        DraftKernels::load(gpu)?,
+        l3::L3Kernels::load(gpu)?,
+    );
+    let (share, rank, p_cnt) = (320usize, 64usize, 3usize);
+    let vocab = PARTS * share;
+    let mut rng = Rng(0x7c1d_4a91);
+    let mut vals = |n: usize, span: u64| -> Vec<f32> {
+        (0..n)
+            .map(|_| (rng.next() % span) as f32 / 8.0 - span as f32 / 16.0)
+            .collect()
+    };
+    let embed = vals(vocab * rank, 17);
+    let head = vals(vocab * rank, 17);
+    let logits = vals(vocab, 33);
+    let parents = [5u32, 137u32, 901u32];
+    let bf16 = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| exact(x)).collect() };
+    let embed_dev = upload(gpu, &le_bytes(&bf16(&embed), u16::to_le_bytes))?;
+    let head_bf16 = upload(gpu, &le_bytes(&bf16(&head), u16::to_le_bytes))?;
+    let head_q = gpu.alloc(vocab * rank)?;
+    let head_sf = gpu.alloc(vocab * rank / 32)?;
+    l3::act_quant_mx(gpu, &l3k, head_bf16, head_q, head_sf, vocab, rank, stream)?;
+    let markov = Markov {
+        embed: embed_dev,
+        head: head_bf16,
+        vocab,
+        rank,
+    };
+    let parents_dev = upload(gpu, &le_bytes(&parents, u32::to_le_bytes))?;
+    let part_logits: Vec<DevicePtr> = (0..PARTS)
+        .map(|part| {
+            let s = &logits[part * share..(part + 1) * share];
+            upload(gpu, &le_bytes(s, f32::to_le_bytes))
+        })
+        .collect::<Result<_>>()?;
+    let blocks = markov.candidates() as u32;
+    let found = gpu.alloc(p_cnt * markov.candidates() * TREE_REC_BYTES)?;
+    let winners = gpu.alloc(PARTS * p_cnt * TREE_REC_BYTES)?;
+    for (part, &pl) in part_logits.iter().enumerate() {
+        let at = part * share * rank;
+        KernelLaunch::new(gpu, k.markov_tree_fp8)
+            .grid([blocks, p_cnt as u32, 1])
+            .block([MARKOV_THREADS as u32, 1, 1])
+            .arg_ptr(pl)
+            .arg_ptr(head_q.offset(at))
+            .arg_ptr(head_sf.offset(at / 32))
+            .arg_ptr(embed_dev)
+            .arg_ptr(parents_dev)
+            .arg_ptr(found)
+            .arg_u32(share as u32)
+            .arg_u32(rank as u32)
+            .arg_u32((part * share) as u32)
+            .arg_u32(vocab as u32)
+            .launch(stream)?;
+        KernelLaunch::new(gpu, k.markov_tree_reduce)
+            .grid([1, p_cnt as u32, 1])
+            .block([MARKOV_THREADS as u32, 1, 1])
+            .arg_ptr(found)
+            .arg_ptr(winners.offset(part * p_cnt * TREE_REC_BYTES))
+            .arg_u32(blocks)
+            .launch(stream)?;
+    }
+    gpu.synchronize(stream)?;
+    let mut raw = vec![0u8; PARTS * p_cnt * TREE_REC_BYTES];
+    gpu.copy_d2h(winners, &mut raw)?;
+    let words: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    for (pi, &par) in parents.iter().enumerate() {
+        let got = merge_parent_records(&words, pi, p_cnt, vocab as u32, 1.0);
+        assert_eq!(got.len(), 4);
+        let from = &embed[par as usize * rank..(par as usize + 1) * rank];
+        let mut scores: Vec<(f64, u32)> = (0..vocab)
+            .map(|v| {
+                let g: f32 = (0..rank).map(|i| from[i] * head[v * rank + i]).sum();
+                ((logits[v] + g) as f64, v as u32)
+            })
+            .collect();
+        let gmax = scores.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+        let z: f64 = scores.iter().map(|s| (s.0 - gmax).exp()).sum();
+        scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        assert_eq!(got[0].0, scores[0].1, "parent {pi} top-1 token mismatch");
+        let want_p0 = (scores[0].0 - gmax).exp() / z;
+        assert!(
+            (got[0].1 - want_p0).abs() < 0.03,
+            "parent {pi} top-1 prob mismatch: got={} want={}",
+            got[0].1,
+            want_p0
+        );
+    }
+    for p in [
+        embed_dev,
+        head_bf16,
+        head_q,
+        head_sf,
+        parents_dev,
+        found,
+        winners,
+    ]
+    .into_iter()
+    .chain(part_logits)
+    {
+        gpu.free(p)?;
+    }
+    Ok(())
+}

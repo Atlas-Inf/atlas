@@ -16,11 +16,12 @@ use anyhow::Result;
 use super::*;
 use crate::layers::deepseek_v41::cache_recipe::{completed_group, visible_groups};
 use crate::layers::deepseek_v41::index::INDEX_DIM;
-use crate::layers::deepseek_v41::ops::HEAD_DIM;
+use crate::layers::deepseek_v41::ops::{FP4_KV_BYTES, HEAD_DIM, IK_DATA_BYTES, IK_SCALE_BYTES};
 use crate::layers::deepseek_v41::parts::Held;
 use crate::layers::deepseek_v41::test_support::{
-    Recording, SHAPE, backend, bf16s, block, chosen, closeness, download, free_store, hand_choice,
-    hand_keys, role, rows_of, source_keys,
+    Recording, SHAPE, backend, bf16s, block, chosen, closeness, decode_ik_mxfp4_row,
+    decode_kv_fp4_row, download, free_store, hand_choice, hand_keys, role, rows_of, source_keys,
+    upload_ik_mxfp4, upload_kv_fp4,
 };
 
 /// 200 tokens: past the 128 the window holds, so the ring has wrapped.
@@ -94,7 +95,7 @@ fn blocks_replay_the_reference_token_by_token() -> Result<()> {
                 hand_choice(&block, &role, &theirs, visible_groups(position, ratio));
             }
             block.attend(
-                gpu, 0, 1, streams, pre, &mut state, position, None, None, stream,
+                gpu, 0, 1, streams, pre, &mut state, position, None, None, false, true, stream,
             )?;
             attended.extend(download(gpu, block.attention_out(gpu, stream)?, hidden)?);
             // A key is FP4: one rounding step in it is a large step, and
@@ -103,25 +104,53 @@ fn blocks_replay_the_reference_token_by_token() -> Result<()> {
             if let (Some(held), Some(group)) =
                 (&state.compressed, completed_group(position, ratio.max(1)))
             {
-                for (mine, theirs, width, differ) in [
-                    (held.keys, &keys, HEAD_DIM, &mut key_differ),
-                    (
-                        held.index_keys,
-                        &index_keys,
-                        INDEX_DIM,
-                        &mut index_key_differ,
-                    ),
-                ] {
-                    let theirs = &theirs[group * width * 2..(group + 1) * width * 2];
-                    let slot = mine.offset(group * width * 2);
-                    let mine = download(gpu, slot, width)?;
-                    *differ += mine
-                        .iter()
-                        .zip(bf16s(theirs))
-                        .filter(|(a, b)| *a != b)
-                        .count();
-                    gpu.copy_h2d(theirs, slot)?;
-                }
+                let ck = &block.shared.kernels.cache;
+                let mut fp4_row = vec![0u8; FP4_KV_BYTES];
+                gpu.synchronize(stream)?;
+                gpu.copy_d2h(held.keys_fp4.offset(group * FP4_KV_BYTES), &mut fp4_row)?;
+                let theirs_k = &keys[group * HEAD_DIM * 2..(group + 1) * HEAD_DIM * 2];
+                key_differ += decode_kv_fp4_row(&fp4_row)
+                    .iter()
+                    .zip(bf16s(theirs_k))
+                    .filter(|(a, b)| *a != b)
+                    .count();
+                let packed_k = upload_kv_fp4(gpu, ck.pack_kv_fp4, theirs_k)?;
+                gpu.copy_d2d(
+                    packed_k,
+                    held.keys_fp4.offset(group * FP4_KV_BYTES),
+                    FP4_KV_BYTES,
+                )?;
+                gpu.free(packed_k)?;
+
+                let mut ik_d = vec![0u8; IK_DATA_BYTES];
+                let mut ik_s = vec![0u8; IK_SCALE_BYTES];
+                gpu.copy_d2h(
+                    held.index_keys_data.offset(group * IK_DATA_BYTES),
+                    &mut ik_d,
+                )?;
+                gpu.copy_d2h(
+                    held.index_keys_scales.offset(group * IK_SCALE_BYTES),
+                    &mut ik_s,
+                )?;
+                let theirs_ik = &index_keys[group * INDEX_DIM * 2..(group + 1) * INDEX_DIM * 2];
+                index_key_differ += decode_ik_mxfp4_row(&ik_d, &ik_s)
+                    .iter()
+                    .zip(bf16s(theirs_ik))
+                    .filter(|(a, b)| *a != b)
+                    .count();
+                let (pd, ps) = upload_ik_mxfp4(gpu, ck.pack_ik_mxfp4, theirs_ik)?;
+                gpu.copy_d2d(
+                    pd,
+                    held.index_keys_data.offset(group * IK_DATA_BYTES),
+                    IK_DATA_BYTES,
+                )?;
+                gpu.copy_d2d(
+                    ps,
+                    held.index_keys_scales.offset(group * IK_SCALE_BYTES),
+                    IK_SCALE_BYTES,
+                )?;
+                gpu.free(pd)?;
+                gpu.free(ps)?;
                 groups += 1;
             }
             // The rest of the block from DeepSeek's own attention output, so
@@ -130,7 +159,7 @@ fn blocks_replay_the_reference_token_by_token() -> Result<()> {
                 gpu,
                 &attention[position * hidden * 2..(position + 1) * hidden * 2],
             )?;
-            block.finish(gpu, 1, streams, pre, None, None, stream)?;
+            block.finish(gpu, 1, streams, pre, None, None, None, stream)?;
             got.extend(download(gpu, streams, copies * hidden)?);
             let mut out = vec![0u8; copies * 4];
             gpu.copy_d2h(pre, &mut out)?;

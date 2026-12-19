@@ -88,7 +88,8 @@ fn main() -> Result<()> {
     // The GB10 auto-profile writes `ATLAS_*` defaults into the environment;
     // it must run while the process is still single-threaded, so it happens
     // strictly before the multi-thread runtime is built below.
-    let defaults_note = main_modules::serve_phases::qwen4_defaults::maybe_apply(&cli);
+    let defaults_note = main_modules::serve_phases::qwen4_defaults::maybe_apply(&cli)
+        .or_else(|| main_modules::serve_phases::dsv41_defaults::maybe_apply(&cli));
     if let Command::DisplayCarveout(args) = cli.command {
         tracing_subscriber::fmt().with_env_filter("info").init();
         return display_carveout::run(args);

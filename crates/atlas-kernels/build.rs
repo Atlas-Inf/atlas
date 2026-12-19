@@ -559,6 +559,18 @@ fn main() {
 
     if nvcc_invocations > 0 {
         let compute = &*compute_target;
+        let disk_cache_dir: Option<std::path::PathBuf> = std::env::var_os("ATLAS_KERNEL_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let compiler_id = if disk_cache_dir.is_some() {
+            if let Some(ref dir) = disk_cache_dir {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            compute.compiler_id()
+        } else {
+            None
+        };
+        let disk_hits = std::sync::atomic::AtomicUsize::new(0);
         let errors_mutex: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
 
@@ -567,6 +579,9 @@ fn main() {
                 let next_idx = &next_idx;
                 let compile_jobs = &compile_jobs;
                 let errors_mutex = &errors_mutex;
+                let disk_cache_dir = &disk_cache_dir;
+                let compiler_id = &compiler_id;
+                let disk_hits = &disk_hits;
                 s.spawn(move || {
                     loop {
                         let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -574,6 +589,30 @@ fn main() {
                             break;
                         }
                         let job = &compile_jobs[i];
+                        let cached_path = match (disk_cache_dir.as_ref(), compiler_id.as_ref()) {
+                            (Some(dir), Some(comp)) => {
+                                let inputs = atlas_closure::ClosureInputs {
+                                    sources: vec![job.cu_file.clone()],
+                                    configs: Vec::new(),
+                                    include_paths: Vec::new(),
+                                    arch: job.arch.clone(),
+                                    compiler: comp.clone(),
+                                    flags: job.extra_flags.clone(),
+                                };
+                                atlas_closure::hash_with_report(workspace_root, &inputs)
+                                    .ok()
+                                    .filter(|c| c.unresolved.is_empty())
+                                    .map(|c| dir.join(format!("{}.{output_ext}", c.digest)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(ref cp) = cached_path
+                            && cp.exists()
+                            && std::fs::copy(cp, &job.out_file).is_ok()
+                        {
+                            disk_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
                         if let Err(e) = compute.compile(
                             &job.cu_file,
                             &job.out_file,
@@ -581,11 +620,23 @@ fn main() {
                             &job.extra_flags,
                         ) {
                             errors_mutex.lock().unwrap().push(e);
+                        } else if let Some(ref cp) = cached_path {
+                            let tmp = cp.with_extension(format!("tmp.{}.{i}", std::process::id()));
+                            if std::fs::copy(&job.out_file, &tmp).is_ok() {
+                                let _ = std::fs::rename(&tmp, cp);
+                            }
                         }
                     }
                 });
             }
         });
+
+        let dh = disk_hits.load(std::sync::atomic::Ordering::Relaxed);
+        if dh > 0 {
+            println!(
+                "cargo:warning=atlas-kernels: disk cache reused {dh}/{nvcc_invocations} compiled kernels"
+            );
+        }
 
         let errors = errors_mutex.into_inner().unwrap();
         if !errors.is_empty() {

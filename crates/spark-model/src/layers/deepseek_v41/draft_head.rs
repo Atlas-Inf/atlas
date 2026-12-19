@@ -101,6 +101,80 @@ impl HostHead {
     }
 }
 
+/// Default `(base_ms, row_ms)` for closed-form expected-throughput gating
+/// (`gate_choice`), overrideable via `ATLAS_DSV41_GATE_MS=base,row`.
+/// Calibrated to measured 4x GB10 TP=4 end-to-end step time (`23.5 ms` at
+/// `M=1` plus concave `2.85 * k^0.84` ms matching MoE union sublinearity).
+const DEFAULT_BASE_MS: f32 = 23.5;
+const DEFAULT_ROW_MS: f32 = 2.85;
+
+fn gate_params() -> (f32, f32) {
+    static PARAMS: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *PARAMS.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_GATE_MS")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once(',')?;
+                Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))
+            })
+            .filter(|&(a, b)| a > 0.0 && b > 0.0)
+            .unwrap_or((DEFAULT_BASE_MS, DEFAULT_ROW_MS))
+    })
+}
+
+fn floor_override() -> Option<f32> {
+    static SAID: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *SAID.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_DRAFT_FLOOR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+/// How many drafts to verify by maximizing exact expected throughput:
+/// `argmax_{k in 0..=most} (1 + sum_{j<k} S_j) / (base_ms + row_ms * k^0.84)`,
+/// where `S_j = prod_{i<=j} sigmoid(confidence[i])`.
+pub fn worth_rate(confidence: &[f32], most: usize, base_ms: f32, row_ms: f32) -> usize {
+    let limit = confidence.len().min(most);
+    let mut best_k = 0usize;
+    let mut best_rate = 1.0f32 / base_ms;
+    let mut survives = 1.0f32;
+    let mut exp_tokens = 1.0f32;
+    for (i, &logit) in confidence.iter().take(limit).enumerate() {
+        survives *= 1.0 / (1.0 + (-logit).exp());
+        exp_tokens += survives;
+        let k = i + 1;
+        let rate = exp_tokens / (base_ms + row_ms * (k as f32).powf(0.84));
+        if rate > best_rate {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    best_k
+}
+
+/// Choose draft count using `ATLAS_DSV41_DRAFT_FLOOR` if explicitly set, or
+/// exact batch-aware expected-throughput gating (`worth_rate`) otherwise.
+///
+/// At `batch == 1`, verify cost grows linearly (`base_ms + k * row_ms`).
+/// At `batch >= 2`, sequences share dense weights and the MoE expert union
+/// grows sublinearly (`r^0.85`), so marginal draft cost is much lower than
+/// `B * row_ms` (`wide64`: ~1.2–1.5 ms/row vs ~2.8 ms/row at `B == 1`).
+pub fn gate_choice(confidence: &[f32], most: usize, batch: usize) -> usize {
+    if let Some(floor) = floor_override() {
+        return worth(confidence, floor, most);
+    }
+    let (base_ms, row_ms) = gate_params();
+    let min_k = usize::from(most > 0 && !confidence.is_empty());
+    if batch <= 1 {
+        return worth_rate(confidence, most, base_ms, row_ms).max(min_k);
+    }
+    let b = batch as f32;
+    let batch_base = base_ms * (1.0 + 0.35 * (b - 1.0));
+    let batch_row = row_ms * b.powf(0.45);
+    worth_rate(confidence, most, batch_base, batch_row).max(min_k)
+}
+
 /// How many of a pass's drafts to verify: while the chance that a draft
 /// and all before it are accepted stays at `floor` or above, and at most
 /// `most`. A verified row costs a row of the model, and a refused one buys
@@ -119,7 +193,7 @@ pub fn worth(confidence: &[f32], floor: f32, most: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostHead, worth};
+    use super::{HostHead, worth, worth_rate};
 
     /// BF16 bits of a value BF16 holds exactly.
     fn bf16(v: f32) -> u16 {
@@ -163,5 +237,16 @@ mod tests {
         assert_eq!(worth(&confidence, 0.3, 3), 3);
         assert_eq!(worth(&confidence, 0.9, 5), 0);
         assert_eq!(worth(&[], 0.1, 5), 0);
+    }
+
+    #[test]
+    fn expected_rate_gate_adapts_cutoff_to_cumulative_survival() {
+        // High survival: strong drafts kept, low marginal tail (p=0.27) dropped.
+        assert_eq!(worth_rate(&[4.0, 4.0, 4.0, -1.0], 4, 21.5, 2.8), 3);
+        // Low survival: weak first draft (p=0.10 < 2.8/21.5=0.13) rejected; p=0.25 kept.
+        assert_eq!(worth_rate(&[-2.2], 4, 21.5, 2.8), 0);
+        assert_eq!(worth_rate(&[-1.1], 4, 21.5, 2.8), 1);
+        // Strong 7-draft chain keeps all 7.
+        assert_eq!(worth_rate(&[3.0; 7], 7, 21.5, 2.8), 7);
     }
 }

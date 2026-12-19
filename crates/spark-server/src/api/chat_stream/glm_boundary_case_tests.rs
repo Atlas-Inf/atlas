@@ -117,6 +117,7 @@ fn an_over_cap_image_is_refused_through_prepare_chat_prompt_with_vision_too_larg
             video_pixels: None,
             token_budgets: atlas_core::config::VisionTokenBudgets::default(),
             omni: None,
+            deepseek_v41: None,
         });
         s.vision_limits = Some(spark_model::vision_limits::VisionRowLimits {
             window_rows: 65_536,

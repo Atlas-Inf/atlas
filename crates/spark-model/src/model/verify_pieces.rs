@@ -403,6 +403,26 @@ impl<K: Eq + Hash + Debug> Pieces<K> {
             }
         }
     }
+
+    /// Destroy and remove every cached entry whose key matches `pred`.
+    pub(crate) fn evict(&self, gpu: &dyn GpuBackend, mut pred: impl FnMut(&K) -> bool) {
+        let mut map = self.map.lock();
+        let mut doomed = Vec::new();
+        map.retain(|k, v| {
+            if pred(k) {
+                if let Entry::Captured(steps) = std::mem::replace(v, Entry::Warm) {
+                    doomed.push(steps);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        drop(map);
+        for steps in doomed {
+            destroy(&steps, gpu);
+        }
+    }
 }
 
 #[cfg(test)]

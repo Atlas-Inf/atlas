@@ -92,6 +92,25 @@ extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_fp8_gemv_
     dsv41_gemv_tc_impl<1, false, true>(sh, A, W, S, C, M, N, K, out_stride, blockIdx.x, K);
 }
 
+// Staged form of `dsv41_fp8_gemv_tc8_f32` for cold wide-K matrices that do not
+// fit in L2 (the 165 MB FP8 LM head in `HeadPick` and `Draft`): same FP32 sum
+// order, ~25% faster on cold K=5120 rows via 3-stage cp.async.
+extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_fp8_gemv_tc8_f32_staged(
+    const __nv_bfloat16* __restrict__ A,
+    const unsigned char* __restrict__ W,
+    const unsigned char* __restrict__ S,
+    float* __restrict__ C,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K,
+    unsigned int out_stride) {
+    atlas_pdl_enter();
+    __shared__ F4Shared<1> sh;
+    __shared__ F4Staged<false> staged;
+    dsv41_gemv_staged_impl<1, false, true>(sh, staged, A, W, S, C, M, N, K, out_stride,
+                                           blockIdx.x, K);
+}
+
 // The same with the input rounded to FP8 on the way in (`F4_QUANT` in
 // `dsv41_tc.cuh`): `A` is BF16 as it was computed, and the bytes are those
 // of `dsv41_fp8_quant_dequant` and then the entry above.

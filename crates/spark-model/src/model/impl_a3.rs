@@ -395,8 +395,10 @@ impl TransformerModel {
                 v,
                 stream,
             )?;
-        } else if self.config.model_type == "ricursive" {
-            // BF16 head over the verify rows: cuBLASLt streams the 1 GB weight
+        } else if self.config.model_type == "ricursive"
+            || (self.config.model_type == "deepseek_v41" && num_tokens >= 9)
+        {
+            // BF16 head over wide/prompt-logprobs rows: cuBLASLt streams the head
             // ~6x faster than the scalar `dense_gemm` tile kernel.
             let w = self.lm_head_weight.weight.0;
             ops::bf16_gemm(hidden, w, logits, num_tokens, v, h, stream)?;

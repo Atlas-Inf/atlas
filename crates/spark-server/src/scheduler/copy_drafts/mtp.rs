@@ -119,7 +119,11 @@ pub(in crate::scheduler) fn propose(
     a: &mut ActiveSeq,
     ceiling: usize,
 ) -> bool {
-    lane(model, sched) && propose_with(model, a, ceiling, knobs())
+    if lane(model, sched) {
+        propose_with(model, a, ceiling, knobs())
+    } else {
+        super::skip::propose_dsv41(model, a)
+    }
 }
 
 fn propose_with(model: &dyn Model, a: &mut ActiveSeq, ceiling: usize, s: &Settings) -> bool {
@@ -142,7 +146,7 @@ fn propose_with(model: &dyn Model, a: &mut ActiveSeq, ceiling: usize, s: &Settin
 /// a copy, for the verdict ([`trim_proposer`], [`settle`]). No-op off the
 /// lane.
 pub(in crate::scheduler) fn begin_verify(model: &dyn Model, sched: &SchedCtx, a: &mut ActiveSeq) {
-    if lane(model, sched) {
+    if lane(model, sched) || model.verify_max_drafts().is_some_and(|m| m >= 32) {
         let conf = a.draft_conf();
         let copy = conf.first().copied().filter(|_| is_copy(conf));
         a.spec_adapt.copy.verifying = copy;

@@ -6,6 +6,7 @@
 
 mod build;
 mod config;
+pub(crate) mod dsv41_defaults;
 mod fp4_local_precision;
 mod kernel_gate;
 mod kv_cache;

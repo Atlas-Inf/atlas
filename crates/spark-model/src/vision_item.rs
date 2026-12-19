@@ -79,6 +79,11 @@ impl VisionItem {
         let sms = spatial_merge_size.max(1);
         self.t_len() * (self.grid_h / sms) * (self.grid_w / sms)
     }
+
+    /// Prompt tokens (and encoder output rows) this item occupies under `vcfg`.
+    pub fn pad_count_for(&self, vcfg: &atlas_core::config::VisionConfig) -> usize {
+        self.t_len() * vcfg.token_count(self.grid_h, self.grid_w)
+    }
 }
 
 /// SHA-256 over the grid and every group's pixels, truncated to 128 bits.

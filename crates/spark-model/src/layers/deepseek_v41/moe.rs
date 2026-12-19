@@ -11,14 +11,8 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use super::weights::{ExpertSlab, Slice};
 
 const THREADS: u32 = 256;
-/// The experts one block of `dsv41_moe_scores` scores. With a block an
-/// expert the GPU cannot hold a token's 384 at once, and the kernels after
-/// it start only as it ends: the experts' then have no time to read their
-/// weights ahead.
 const SCORED_BY_A_BLOCK: u32 = 4;
-/// The rows of a batch such a block scores at once (`DSV41_SCORED_ROWS`).
 const SCORED_ROWS: u32 = 3;
-/// The widest activation a kernel here stages in shared memory.
 const MAX_K: usize = 5120;
 
 #[derive(Clone, Copy)]
@@ -27,6 +21,10 @@ pub struct MoeKernels {
     pub route: KernelHandle,
     /// The same in two launches, a block per (expert, token).
     pub scores: KernelHandle,
+    pub scores_tc: KernelHandle,
+    pub scores_vec_bf16: KernelHandle,
+    pub tile_bf16_8x64: KernelHandle,
+    pub scores_tc_tiled: KernelHandle,
     pub pick: KernelHandle,
     /// A batch's scores from its logits.
     pub soften: KernelHandle,
@@ -34,12 +32,17 @@ pub struct MoeKernels {
     pub expert_in: KernelHandle,
     pub expert_act: KernelHandle,
     pub expert_out: KernelHandle,
+    pub expert_out_short: KernelHandle,
     /// The same for a batch of rows, grouped by expert (`moe_grouped.rs`).
     pub experts_plan: KernelHandle,
     pub experts_in: KernelHandle,
+    pub experts_in_m8: KernelHandle,
     pub experts_act: KernelHandle,
     pub experts_act_codes: KernelHandle,
     pub experts_out: KernelHandle,
+    pub experts_out_f32: KernelHandle,
+    pub experts_out_f32_short: KernelHandle,
+    pub experts_out_f32_short_m32: KernelHandle,
     /// The plain projection, one thread per row.
     pub fp4_gemv: KernelHandle,
     /// The same on tensor cores, for up to 8 rows (`dsv41_fp4_tc.cu`).
@@ -57,16 +60,26 @@ impl MoeKernels {
         Ok(Self {
             route: kernel("dsv41_moe_route")?,
             scores: kernel("dsv41_moe_scores")?,
+            scores_tc: kernel("dsv41_moe_scores_tc")?,
+            scores_vec_bf16: kernel("dsv41_moe_scores_vec_bf16")?,
+            tile_bf16_8x64: kernel("dsv41_tile_bf16_8x64")?,
+            scores_tc_tiled: kernel("dsv41_moe_scores_tc_tiled")?,
             pick: kernel("dsv41_moe_pick")?,
             soften: kernel("dsv41_moe_soften")?,
             expert_in: gpu.kernel("dsv41_expert", "dsv41_expert_in")?,
             expert_act: gpu.kernel("dsv41_expert", "dsv41_expert_act")?,
             expert_out: gpu.kernel("dsv41_expert", "dsv41_expert_out")?,
+            expert_out_short: gpu.kernel("dsv41_expert", "dsv41_expert_out_short")?,
             experts_plan: gpu.kernel("dsv41_expert", "dsv41_experts_plan")?,
             experts_in: gpu.kernel("dsv41_expert", "dsv41_experts_in")?,
+            experts_in_m8: gpu.kernel("dsv41_expert", "dsv41_experts_in_m8")?,
             experts_act: gpu.kernel("dsv41_expert", "dsv41_experts_act")?,
             experts_act_codes: gpu.kernel("dsv41_expert", "dsv41_experts_act_codes")?,
             experts_out: gpu.kernel("dsv41_expert", "dsv41_experts_out")?,
+            experts_out_f32: gpu.kernel("dsv41_expert", "dsv41_experts_out_f32")?,
+            experts_out_f32_short: gpu.kernel("dsv41_expert", "dsv41_experts_out_f32_short")?,
+            experts_out_f32_short_m32: gpu
+                .kernel("dsv41_expert", "dsv41_experts_out_f32_short_m32")?,
             fp4_gemv: kernel("dsv41_fp4_gemv")?,
             fp4_gemv_tc: gpu.kernel("dsv41_tc", "dsv41_fp4_gemv_tc8")?,
             plain_fp4: std::env::var("ATLAS_DSV41_PLAIN_FP4").is_ok_and(|v| v == "1"),
@@ -116,18 +129,32 @@ pub fn route(
         .launch(stream)
 }
 
-/// [`route`] as the block runs it: the same choice, the scores summed in
-/// another order. `scores` is `[tokens, experts]` FP32 scratch. `by_expert`
-/// leaves the chosen in ascending expert order, each with its weight, which
-/// is the order their outputs are added in. `batch` takes the scores as one
-/// GEMM, in yet another order.
+/// Router gate weight: row-major BF16 `[experts, hidden]` plus optional 8×64 L2 tile.
+#[derive(Clone, Copy)]
+pub struct GateWeight {
+    pub row_major: DevicePtr,
+    pub l2: Option<DevicePtr>,
+}
+impl From<DevicePtr> for GateWeight {
+    fn from(row_major: DevicePtr) -> Self {
+        Self {
+            row_major,
+            l2: None,
+        }
+    }
+}
+
+/// [`route`] as the block runs it (`by_expert` sorts chosen ascending; `batch` uses GEMM).
 #[allow(clippy::too_many_arguments)]
 pub fn route_fast(
     gpu: &dyn GpuBackend,
     kernels: &MoeKernels,
     x: DevicePtr,
-    gate: DevicePtr,
+    gate: impl Into<GateWeight>,
     bias: DevicePtr,
+    bias_vl: DevicePtr,
+    token_ids: DevicePtr,
+    image_token_id: u32,
     scores: DevicePtr,
     chosen: DevicePtr,
     weights: DevicePtr,
@@ -140,6 +167,7 @@ pub fn route_fast(
     batch: bool,
     stream: u64,
 ) -> Result<()> {
+    let gate = gate.into();
     ensure!(
         experts <= 512 && top_k <= 8,
         "dsv41_moe_pick: {experts} experts, top {top_k}"
@@ -148,11 +176,31 @@ pub fn route_fast(
         // The logits as one GEMM, in FP32.
         true => {
             let (m, n, k) = (tokens as u32, experts as u32, hidden as u32);
-            crate::layers::ops::bf16_gemm_f32out(x, gate.0, scores, m, n, k, stream)?;
+            crate::layers::ops::bf16_gemm_f32out(x, gate.row_major.0, scores, m, n, k, stream)?;
             elementwise(gpu, kernels.soften, tokens * experts)
                 .arg_ptr(scores)
                 .arg_u32((tokens * experts) as u32)
                 .launch(stream)?;
+        }
+        false
+            if (1..=16).contains(&tokens)
+                && experts.is_multiple_of(8)
+                && hidden.is_multiple_of(64) =>
+        {
+            let (kern, weight, blk) = match gate.l2 {
+                Some(l2) => (kernels.scores_tc_tiled, l2, 256u32),
+                None => (kernels.scores_tc, gate.row_major, THREADS),
+            };
+            KernelLaunch::new(gpu, kern)
+                .grid([(experts / 8) as u32, 1, 1])
+                .block([blk, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(weight)
+                .arg_ptr(scores)
+                .arg_u32(hidden as u32)
+                .arg_u32(experts as u32)
+                .arg_u32(tokens as u32)
+                .launch(stream)?
         }
         false => KernelLaunch::new(gpu, kernels.scores)
             .grid([
@@ -162,7 +210,7 @@ pub fn route_fast(
             ])
             .block([THREADS, 1, 1])
             .arg_ptr(x)
-            .arg_ptr(gate)
+            .arg_ptr(gate.row_major)
             .arg_ptr(scores)
             .arg_u32(hidden as u32)
             .arg_u32(experts as u32)
@@ -174,6 +222,9 @@ pub fn route_fast(
         .block([512, 1, 1])
         .arg_ptr(scores)
         .arg_ptr(bias)
+        .arg_ptr(bias_vl)
+        .arg_ptr(token_ids)
+        .arg_u32(image_token_id)
         .arg_ptr(chosen)
         .arg_ptr(weights)
         .arg_u32(experts as u32)
@@ -394,11 +445,9 @@ pub fn experts_in(
         .launch(stream)
 }
 
-/// One part of the way out of every expert of one token: `out` (`[top_k +
-/// 1, n]` BF16) = the part's `n` rows of each expert's output. `inner` is
-/// every part of the hidden activations, as [`experts_in`] left each and the
-/// ranks gathered them: `rows` values a slot, and a part `piece_stride`
-/// values after the last.
+/// One part's column-split contribution out of every expert of one token:
+/// `out` (`[top_k + 1, n]` FP32) = w2_col (`[n, rows]`) . local `inner`
+/// (`[top_k + 1, rows]` BF16, contiguous). No inter-rank `inner` gather.
 #[allow(clippy::too_many_arguments)]
 pub fn experts_out(
     gpu: &dyn GpuBackend,
@@ -406,7 +455,6 @@ pub fn experts_out(
     part: &ExpertPart,
     chosen: DevicePtr,
     inner: DevicePtr,
-    piece_stride: usize,
     out: DevicePtr,
     top_k: usize,
     rows: usize,
@@ -414,14 +462,19 @@ pub fn experts_out(
     stream: u64,
 ) -> Result<()> {
     ensure!(
-        rows.is_multiple_of(64) && rows * super::parts::PARTS <= super::parts::STAGED_K,
+        rows.is_multiple_of(64) && rows <= super::parts::STAGED_K,
         "dsv41_expert_out: {rows} hidden rows a part"
     );
     let w2 = part.shared[2];
+    let (kernel, grid_x, block) = if rows <= 640 {
+        (kernels.expert_out_short, div_ceil(n as u32, 32), 64)
+    } else {
+        (kernels.expert_out, div_ceil(n as u32, 16), 256)
+    };
     part.layout(
-        KernelLaunch::new(gpu, kernels.expert_out)
-            .grid([div_ceil(n as u32, 16), top_k as u32 + 1, 1])
-            .block([256, 1, 1])
+        KernelLaunch::new(gpu, kernel)
+            .grid([grid_x, top_k as u32 + 1, 1])
+            .block([block, 1, 1])
             .arg_ptr(inner)
             .arg_ptr(part.slab.base)
             .arg_ptr(chosen)
@@ -432,7 +485,6 @@ pub fn experts_out(
             .arg_u32(n as u32)
             .arg_u32(rows as u32),
     )
-    .arg_u64(piece_stride as u64)
     .launch(stream)
 }
 

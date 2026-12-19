@@ -31,8 +31,17 @@ fn tree_for(
     raw: bool,
 ) -> Option<DraftTree> {
     let rows = rows_lever();
+    let tree_ok = if raw {
+        exact_picks(raw, model.verify_bit_exact())
+    } else {
+        model.dflash_tree_supported()
+            && a.repetition_penalty == 1.0
+            && a.frequency_penalty == 0.0
+            && a.presence_penalty == 0.0
+            && a.logit_bias.is_empty()
+    };
     if rows == 0
-        || !exact_picks(raw, model.verify_bit_exact())
+        || !tree_ok
         || model.native_mtp_enabled()
         || a.grammar_state.is_some()
         || a.top_logprobs.is_some()
@@ -72,6 +81,24 @@ pub(super) fn try_step_verify_tree(
     }
     let step_timing = std::env::var("ATLAS_DFLASH_STEP_TIMING").ok().as_deref() == Some("1");
     let k = tree.rows();
+    if model.is_ep() {
+        if let Err(e) = model.ep_broadcast_cmd_for_seq(a.seq.slot_idx as u32, 0xFFFFFFF9) {
+            a.abort_on_engine_error(format_args!("EP broadcast tree cmd: {e:#}"));
+            return true;
+        }
+        if let Err(e) = model.ep_broadcast_cmd(k as u32) {
+            a.abort_on_engine_error(format_args!("EP broadcast tree k: {e:#}"));
+            return true;
+        }
+        let mut meta = Vec::with_capacity(k * 3);
+        meta.extend_from_slice(&tree.tokens);
+        meta.extend(tree.parent.iter().map(|&p| p as u32));
+        meta.extend(tree.depth.iter().map(|&d| u32::from(d)));
+        if let Err(e) = model.ep_broadcast_tokens(&meta) {
+            a.abort_on_engine_error(format_args!("EP broadcast tree meta: {e:#}"));
+            return true;
+        }
+    }
     let t_verify = std::time::Instant::now();
     let argmax = match model.decode_verify_dflash_tree(&tree, &mut a.seq) {
         Ok(v) => v,
@@ -120,7 +147,21 @@ pub(super) fn try_step_verify_tree(
         .min(verified.len().saturating_sub(1));
     stats::record(a, sched, (&drafts, &[]), &verified, num_accepted, raw);
 
-    if let Err(e) = model.commit_dflash_tree(&mut a.seq, &raw_path[..=num_accepted]) {
+    let accepted_path = &raw_path[..=num_accepted];
+    if model.is_ep() {
+        let mut msg = Vec::with_capacity(1 + accepted_path.len());
+        msg.push(accepted_path.len() as u32);
+        msg.extend(accepted_path.iter().map(|&r| r as u32));
+        if let Err(e) = model.ep_broadcast_cmd(msg[0]) {
+            a.abort_on_engine_error(format_args!("EP broadcast tree path len: {e:#}"));
+            return true;
+        }
+        if let Err(e) = model.ep_broadcast_tokens(&msg[1..]) {
+            a.abort_on_engine_error(format_args!("EP broadcast tree path: {e:#}"));
+            return true;
+        }
+    }
+    if let Err(e) = model.commit_dflash_tree(&mut a.seq, accepted_path) {
         a.abort_on_engine_error(format_args!("commit_dflash_tree: {e:#}"));
         return true;
     }

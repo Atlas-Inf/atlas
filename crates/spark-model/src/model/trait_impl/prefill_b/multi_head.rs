@@ -49,6 +49,25 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<bool> {
         let n = last.len();
+        let (h, v) = (self.config.hidden_size, self.config.vocab_size);
+        let gathered = base.offset(cap * v * 2);
+        let hidden = self.buffers.hidden_states();
+        if self.config.model_type == "deepseek_v41" {
+            for (i, &row) in last.iter().enumerate() {
+                self.final_norm_rows(
+                    hidden.offset(row * h * 2),
+                    gathered.offset(i * h * 2),
+                    1,
+                    stream,
+                )?;
+            }
+            if !self.head_rows_in_shares(gathered, n, stream)? {
+                return Ok(false);
+            }
+            self.gpu
+                .copy_d2d_async(self.buffers.logits(), base, n * v * 2, stream)?;
+            return Ok(true);
+        }
         if n < 2
             || self.lm_head_fp8.is_some()
             || self.lm_head_nvfp4.is_some()
@@ -58,9 +77,6 @@ impl TransformerModel {
         {
             return Ok(false);
         }
-        let (h, v) = (self.config.hidden_size, self.config.vocab_size);
-        let gathered = base.offset(cap * v * 2);
-        let hidden = self.buffers.hidden_states();
         for (i, &row) in last.iter().enumerate() {
             self.final_norm_rows(
                 hidden.offset(row * h * 2),

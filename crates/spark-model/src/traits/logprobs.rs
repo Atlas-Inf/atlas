@@ -63,6 +63,49 @@ pub fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
 /// Extract one position's `PromptTokenLogprob` from a BF16 `[vocab]`
 /// logits slice (the layout `lm_head_batched` writes per row).
 pub fn extract_bf16(bf16: &[u8], target: u32, k: usize, vocab: usize) -> PromptTokenLogprob {
+    if k <= 8 {
+        let mut max_logit = f32::NEG_INFINITY;
+        let mut top_buf = [(0u32, f32::NEG_INFINITY); 8];
+        let mut top_len = 0usize;
+        for j in 0..vocab {
+            let l = bf16_to_f32(bf16[j * 2], bf16[j * 2 + 1]);
+            if l > max_logit {
+                max_logit = l;
+            }
+            if k > 0 && (top_len < k || l > top_buf[top_len - 1].1) {
+                let mut pos = top_len.min(k - 1);
+                if top_len < k {
+                    top_len += 1;
+                }
+                while pos > 0 && l > top_buf[pos - 1].1 {
+                    top_buf[pos] = top_buf[pos - 1];
+                    pos -= 1;
+                }
+                top_buf[pos] = (j as u32, l);
+            }
+        }
+        let mut sum_exp = 0.0f32;
+        for j in 0..vocab {
+            let l = bf16_to_f32(bf16[j * 2], bf16[j * 2 + 1]);
+            sum_exp += (l - max_logit).exp();
+        }
+        let log_sum_exp = max_logit + sum_exp.ln();
+        let target_logprob = if (target as usize) < vocab {
+            let t = target as usize;
+            bf16_to_f32(bf16[t * 2], bf16[t * 2 + 1]) - log_sum_exp
+        } else {
+            f32::NEG_INFINITY
+        };
+        let top = top_buf[..top_len]
+            .iter()
+            .map(|&(id, l)| (id, l - log_sum_exp))
+            .collect();
+        return PromptTokenLogprob {
+            token_id: target,
+            logprob: target_logprob,
+            top,
+        };
+    }
     let f32_logits: Vec<f32> = (0..vocab)
         .map(|j| bf16_to_f32(bf16[j * 2], bf16[j * 2 + 1]))
         .collect();

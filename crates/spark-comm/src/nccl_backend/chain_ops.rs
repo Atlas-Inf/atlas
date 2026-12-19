@@ -151,7 +151,10 @@ impl NcclBackend {
     pub(super) fn chain_rs_ready(&self) -> bool {
         #[cfg(atlas_rdma_verbs)]
         if self.chain.is_some() {
-            return rdma_pair::chain::RdmaChain::rs_slice(self.chain_oneshot_max_bytes()) > 0;
+            return rdma_pair::chain::RdmaChain::rs_slice_for(
+                self.chain_oneshot_max_bytes(),
+                self.world_size,
+            ) > 0;
         }
         false
     }
@@ -190,6 +193,15 @@ impl NcclBackend {
             return chain.channels().len();
         }
         1
+    }
+
+    /// Device `(started_seq, arrived_seq)` pointers for the active chain channel.
+    pub(super) fn chain_progress_ptrs(&self) -> Option<(u64, u64)> {
+        #[cfg(atlas_rdma_verbs)]
+        if let Some(chain) = &self.chain {
+            return Some(chain.oneshot().progress_ptrs());
+        }
+        None
     }
 
     /// The RDMA chain for three or four ranks when `ATLAS_RDMA_ALLREDUCE=1`,

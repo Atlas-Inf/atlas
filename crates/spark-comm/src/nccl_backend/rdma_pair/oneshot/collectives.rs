@@ -66,8 +66,10 @@ impl OneShot {
         fp8: bool,
         stream: u64,
     ) -> Result<bool> {
-        if self.shape.ranks != MAX_RANKS
-            || !bytes.is_multiple_of(RS_PIECES * 64)
+        let ranks = self.shape.ranks;
+        let rs3 = ranks == 3 && !fp8;
+        if (ranks != MAX_RANKS && !rs3)
+            || !bytes.is_multiple_of(ranks * 2 * 64)
             || bytes >= RS_BIT
             || !seg0.is_multiple_of(16)
             || stride % 16 != 0
@@ -75,25 +77,25 @@ impl OneShot {
         {
             return Ok(false);
         }
-        // The kernel takes `add` as the reduce-scatter's FP8 switch.
-        self.launch(
-            seg0,
-            seg0,
-            bytes,
-            fp8,
-            Land::ReduceScatter(stride),
-            self.cfg.timeout_ns,
-            stream,
-        )
+        // The kernel takes `add` as the reduce-scatter's FP8 switch; on a 3- or
+        // 4-rank ring, BF16 reduce-scatter uses the zero-forward 1-hop schedule.
+        let land = if !fp8 && self.topology == Topology::Ring {
+            Land::ReduceScatterRing(stride)
+        } else {
+            Land::ReduceScatter(stride)
+        };
+        self.launch(seg0, seg0, bytes, fp8, land, self.cfg.timeout_ns, stream)
     }
 
-    /// The four-rank chain's all-to-all of `a2a` (`CommBackend::
-    /// all_to_all_async`, one op: its four segments within the one-shot
+    /// The three-rank ring or four-rank chain all-to-all (`CommBackend::
+    /// all_to_all_async`, one op: its `ranks` segments within the one-shot
     /// maximum) on `stream`, capturable; `false` as for [`Self::enqueue`],
-    /// and unless four ranks and a shape [`A2a::valid`] admits.
+    /// and unless four ranks (or three-rank ring) and a shape [`A2a::valid`] admits.
     pub(in crate::nccl_backend) fn all_to_all(&self, a2a: A2a, stream: u64) -> Result<bool> {
-        let bytes = MAX_RANKS * a2a.segment();
-        if self.shape.ranks != MAX_RANKS || !a2a.valid() || bytes >= RS_BIT {
+        let ranks = self.shape.ranks;
+        let a2a3 = ranks == 3;
+        let bytes = ranks * a2a.segment();
+        if (ranks != MAX_RANKS && !a2a3) || !a2a.valid() || bytes >= RS_BIT {
             return Ok(false);
         }
         self.launch(
@@ -133,10 +135,11 @@ impl OneShot {
             || !seg0.is_multiple_of(16)
             || stride % 16 != 0
             || (stride.unsigned_abs() as usize) < seg
-            || self.fused_last.load(Ordering::Relaxed)
         {
             return Ok(None);
         }
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let bank = (epoch & 1) as usize;
         let rank = self.shape.rank;
         let role = relay::rs_role(rank);
         let ctrl = self.dev + ctrl_off(self.cfg.max, self.shape.origins()) as u64;
@@ -146,7 +149,7 @@ impl OneShot {
             stage: ctrl + STAGE as u64,
             poison: ctrl + POISON as u64,
             timeout_ns: self.cfg.timeout_ns,
-            code: fused::code(bytes) as u32,
+            code: fused::code(bytes, bank) as u32,
             npieces: (MAX_RANKS * k) as u32,
             piece_bytes: piece as u32,
             mode: self.cfg.sm_stage.max(1),
@@ -171,7 +174,8 @@ impl OneShot {
                     *slot = crate::RsFusedPiece {
                         out: seg0.wrapping_add_signed(g as i64 * stride) + (j * piece) as u64,
                         s: if raw {
-                            f.dev + (fused::raw_index(rank, g) * f.cap + j * piece) as u64
+                            let s_idx = fused::slot(rank, bank, fused::raw_index(rank, g));
+                            f.dev + (s_idx * f.cap + j * piece) as u64
                         } else {
                             0
                         },
@@ -181,7 +185,6 @@ impl OneShot {
                 }
             }
         }
-        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Some(crate::RsFused {
             plan,
             done: f.done,

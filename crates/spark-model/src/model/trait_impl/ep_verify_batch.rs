@@ -39,6 +39,9 @@ impl TransformerModel {
     /// communicator: the exact-batching lane with exact verify rows on a
     /// qwen4_exp pair speaking the v2 protocol, MTP (not DFlash).
     pub(in crate::model) fn batched_verify_under_comm(&self) -> bool {
+        if self.config.model_type == "deepseek_v41" {
+            return self.ep_protocol_v2 && self.multi_rank_protocol_active();
+        }
         self.levers.qwen4exp_batch_fast
             && self.levers.qwen4exp_exact_verify
             && self.ep_protocol_v2
@@ -116,7 +119,9 @@ impl TransformerModel {
         let mut refs = self.ep_worker_slot_refs(&seq_ids, slots)?;
         let stream = self.gpu.default_stream();
         self.wait_secondary_dispatch()?;
-        self.ssm_pool.require_verify_rollback_supported()?;
+        if self.config.model_type != "deepseek_v41" {
+            self.ssm_pool.require_verify_rollback_supported()?;
+        }
         for (seq, &k) in refs.iter_mut().zip(&ks) {
             self.mark_gdn_deferred_commit(seq, k)?;
         }

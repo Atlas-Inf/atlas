@@ -468,6 +468,12 @@ impl Model for TransformerModel {
     }
 
     fn align_prefill_chunk(&self, offset: usize, len: usize, total: usize) -> usize {
+        if self.config.model_type == "deepseek_v41" {
+            let cap = crate::layers::deepseek_v41::batch_rows();
+            if len > cap && offset + len < total {
+                return cap;
+            }
+        }
         if self.prefill_grid() == 0
             || offset + len >= total
             || std::env::var("ATLAS_PREFILL_CHUNK_ALIGN").as_deref() == Ok("0")

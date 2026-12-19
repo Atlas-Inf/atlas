@@ -17,7 +17,21 @@
 //! the rings hold.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+static NEXT_DRAFT_SEQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Queue of freed `DraftSeq::seq_id`s so `Draft` can evict their CUDA graphs.
+fn forgotten_queue() -> &'static Mutex<Vec<u64>> {
+    static Q: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(super) fn drain_forgotten_ids() -> Vec<u64> {
+    let mut q = forgotten_queue().lock().expect("forgotten draft seqs");
+    std::mem::take(&mut *q)
+}
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
@@ -39,19 +53,86 @@ pub fn tap() -> &'static Tap {
     TAP.get_or_init(Tap::default)
 }
 
-/// The sequence whose target layers ran last.
+/// The sequence(s) whose target layers ran last.
 #[derive(Default)]
 pub struct Tap {
     current: Mutex<Option<Arc<Mutex<DraftSeq>>>>,
+    batch: Mutex<Vec<Arc<Mutex<DraftSeq>>>>,
+    selected: Mutex<Option<usize>>,
+    selected_batch: Mutex<Option<Vec<usize>>>,
 }
 
 impl Tap {
     pub fn set(&self, seq: &Arc<Mutex<DraftSeq>>) {
         *self.current.lock().expect("draft tap") = Some(seq.clone());
+        self.batch.lock().expect("draft tap batch").clear();
+        *self.selected.lock().expect("draft tap selected") = None;
+        *self
+            .selected_batch
+            .lock()
+            .expect("draft tap selected batch") = None;
     }
 
     pub fn current(&self) -> Option<Arc<Mutex<DraftSeq>>> {
         self.current.lock().expect("draft tap").clone()
+    }
+
+    pub fn set_batch(&self, seqs: Vec<Arc<Mutex<DraftSeq>>>) {
+        if let Some(last) = seqs.last() {
+            *self.current.lock().expect("draft tap") = Some(last.clone());
+        }
+        *self.batch.lock().expect("draft tap batch") = seqs;
+        *self.selected.lock().expect("draft tap selected") = None;
+        *self
+            .selected_batch
+            .lock()
+            .expect("draft tap selected batch") = None;
+    }
+
+    pub fn batch_at(&self, index: usize) -> Option<Arc<Mutex<DraftSeq>>> {
+        self.batch
+            .lock()
+            .expect("draft tap batch")
+            .get(index)
+            .cloned()
+    }
+
+    /// Point `current` at `seq` and record its index inside the last multi-seq
+    /// batch (if any) so `Draft::agree` broadcasts the matching index to workers.
+    pub fn select_seq(&self, seq: &Arc<Mutex<DraftSeq>>) {
+        let idx = self
+            .batch
+            .lock()
+            .expect("draft tap batch")
+            .iter()
+            .position(|held| Arc::ptr_eq(held, seq));
+        *self.current.lock().expect("draft tap") = Some(seq.clone());
+        *self.selected.lock().expect("draft tap selected") = idx;
+    }
+
+    pub fn selected_batch_idx(&self) -> Option<usize> {
+        *self.selected.lock().expect("draft tap selected")
+    }
+
+    /// Map a list of `DraftSeq`s to their indices inside the last multi-seq
+    /// batch (returns `None` if any sequence is missing from `batch`).
+    pub fn select_batch(&self, seqs: &[Arc<Mutex<DraftSeq>>]) {
+        let batch = self.batch.lock().expect("draft tap batch");
+        let indices: Option<Vec<usize>> = seqs
+            .iter()
+            .map(|seq| batch.iter().position(|held| Arc::ptr_eq(held, seq)))
+            .collect();
+        *self
+            .selected_batch
+            .lock()
+            .expect("draft tap selected batch") = indices;
+    }
+
+    pub fn take_selected_batch(&self) -> Option<Vec<usize>> {
+        self.selected_batch
+            .lock()
+            .expect("draft tap selected batch")
+            .take()
     }
 
     /// `seq` is ending: no pass may read it again.
@@ -60,7 +141,51 @@ impl Tap {
         if current.as_ref().is_some_and(|held| Arc::ptr_eq(held, seq)) {
             *current = None;
         }
+        self.batch
+            .lock()
+            .expect("draft tap batch")
+            .retain(|held| !Arc::ptr_eq(held, seq));
+        *self.selected.lock().expect("draft tap selected") = None;
+        *self
+            .selected_batch
+            .lock()
+            .expect("draft tap selected batch") = None;
     }
+}
+
+/// Select `states`'s own `DraftSeq` on [`tap`] before running DSpark propose.
+pub(crate) fn select_from_states(states: &[Box<dyn crate::layer::LayerState>]) {
+    for st in states {
+        if let Some(s) = st.as_any().downcast_ref::<super::state::SeqState>()
+            && let Some(draft) = &s.draft
+        {
+            tap().select_seq(draft);
+            return;
+        }
+    }
+}
+
+/// Select a batch of sequences' `DraftSeq`s on [`tap`] before batched DSpark propose.
+pub(crate) fn select_batch_from_seqs(seqs: &[&mut crate::traits::SequenceState]) {
+    let mut found = Vec::with_capacity(seqs.len());
+    for seq in seqs {
+        let draft = seq.layer_states.iter().find_map(|st| {
+            st.as_any()
+                .downcast_ref::<super::state::SeqState>()
+                .and_then(|s| s.draft.clone())
+        });
+        match draft {
+            Some(d) => found.push(d),
+            None => {
+                *tap()
+                    .selected_batch
+                    .lock()
+                    .expect("draft tap selected batch") = None;
+                return;
+            }
+        }
+    }
+    tap().select_batch(&found);
 }
 
 /// What a pass after `len` tokens does first: the positions it makes window
@@ -126,9 +251,13 @@ pub fn plan(have: &Range<usize>, held: &Range<usize>, len: usize) -> Option<Plan
 
 /// One sequence's part of the draft head on one rank.
 pub struct DraftSeq {
+    /// Monotonic identifier unique to this allocation (CUDA graph key + eviction).
+    pub(super) seq_id: u64,
     /// `[128, targets * hidden]` BF16: slot `position % 128` holds the
     /// position's stream means at the target layers, side by side.
     pub means: DevicePtr,
+    /// `[16, targets * hidden]` BF16 scratch for speculative-tree row means.
+    pub tree_means: DevicePtr,
     /// A stage's window: `[128, 512]` BF16, slot `position % 128` the key of
     /// the main model's position.
     pub windows: Vec<DevicePtr>,
@@ -151,16 +280,65 @@ impl DraftSeq {
             Ok(keys)
         };
         Ok(Self {
+            seq_id: NEXT_DRAFT_SEQ_ID.fetch_add(1, Ordering::Relaxed),
             means: gpu.alloc(WINDOW * targets * hidden * 2)?,
+            tree_means: gpu.alloc(16 * targets * hidden * 2)?,
             windows: (0..stages).map(|_| window()).collect::<Result<_>>()?,
             written: vec![0..0; targets],
             held: 0..0,
         })
     }
 
+    pub fn reset_for_reuse(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        for &keys in &self.windows {
+            gpu.memset(keys, 0, WINDOW * HEAD_DIM * 2)?;
+        }
+        for w in &mut self.written {
+            *w = 0..0;
+        }
+        self.held = 0..0;
+        Ok(())
+    }
+
     pub fn free(&self, gpu: &dyn GpuBackend) -> Result<()> {
+        forgotten_queue()
+            .lock()
+            .expect("forgotten draft seqs")
+            .push(self.seq_id);
         gpu.free(self.means)?;
+        gpu.free(self.tree_means)?;
         self.windows.iter().try_for_each(|&keys| gpu.free(keys))
+    }
+
+    /// Graph-capturable [`Self::take`]: writes `rows` stream means using device
+    /// `pos_ptr` directly into `self.means` ring slots. Caller owns [`Self::wrote`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_dev(
+        &self,
+        gpu: &dyn GpuBackend,
+        kernel: KernelHandle,
+        target: usize,
+        streams: DevicePtr,
+        pos_ptr: DevicePtr,
+        rows: usize,
+        hidden: usize,
+        copies: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let wide = self.written.len() * hidden;
+        KernelLaunch::new(gpu, kernel)
+            .grid([div_ceil((rows * hidden) as u32, 256), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(streams)
+            .arg_ptr(self.means)
+            .arg_ptr(pos_ptr)
+            .arg_u32(hidden as u32)
+            .arg_u32(copies as u32)
+            .arg_u32(wide as u32)
+            .arg_u32((target * hidden) as u32)
+            .arg_u32(WINDOW as u32)
+            .arg_u32(rows as u32)
+            .launch(stream)
     }
 
     /// Target layer `target` is about to run `rows` tokens from `position`:
@@ -218,6 +396,17 @@ impl DraftSeq {
     /// The pass `plan` was for has run.
     pub fn ran(&mut self, plan: &Plan) {
         self.held = plan.seen.clone();
+    }
+
+    /// Number of target layers tracked in `means` / `tree_means`.
+    pub fn num_targets(&self) -> usize {
+        self.written.len()
+    }
+
+    /// Clear tracked ranges after restoring a sequence from a Marconi snapshot.
+    pub fn reset(&mut self) {
+        self.written.fill(0..0);
+        self.held = 0..0;
     }
 }
 

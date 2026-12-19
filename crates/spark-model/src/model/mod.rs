@@ -30,6 +30,7 @@ mod dflash_capture_batch;
 pub(crate) mod dflash_ctx_window;
 mod dflash_warm_ctx;
 mod draft_assist;
+pub(crate) mod dsv41_pieces;
 pub(crate) mod qsa_commit_table;
 pub use draft_assist::DraftAssist;
 pub use head_pick::{allowed as head_pick_allowed, check_requested as head_pick_check_requested};

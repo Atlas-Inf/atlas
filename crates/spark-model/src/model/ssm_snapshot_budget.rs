@@ -44,6 +44,17 @@ use super::types::TransformerModel;
 /// Default aux depth a slot is budgeted for (tokens).
 pub const DEFAULT_AUX_TOKENS: usize = 32 * 1024;
 
+/// Default host aux budget (bytes) for models with large per-token aux blobs
+/// (`per_token >= 2048`, e.g. DeepSeek-V4.1 at 3,208 B/tok where a full 1M
+/// checkpoint is ~3.21 GiB). Holds a full 1M frontier + concurrent subagent
+/// checkpoints without thrashing, while staying bounded on 128 GB GB10.
+pub const DEFAULT_LARGE_AUX_BUDGET_BYTES: usize = 4096 << 20;
+
+/// Tighter default host aux budget for 3-Spark deployments where unified RAM
+/// headroom after 1/3-sharded weights is tighter (~1.5 GiB holds ~420K warm
+/// Marconi tokens; overridable via `ATLAS_QWEN4EXP_SNAPSHOT_AUX_MB`).
+pub const DEFAULT_LARGE_AUX_BUDGET_BYTES_WORLD3: usize = 1536 << 20;
+
 /// The aux budget in force (bytes; 0 = unbounded, base).
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
@@ -85,21 +96,42 @@ pub fn aux_budget_bytes(mb: usize, slots_switch: bool, slots: usize, per_token: 
 /// Set the budget (factory, once the pool and the layers exist), and log
 /// what the pool takes. Returns the bytes to reserve out of the KV budget.
 pub(crate) fn install(pool: &SsmSnapshotPool, per_token: usize) -> usize {
+    install_for_world(pool, per_token, 0)
+}
+
+/// Like [`install`], scaling the default large-aux cap for tight 3-rank unified
+/// memory (`ep_world_size == 3`) unless `ATLAS_QWEN4EXP_SNAPSHOT_AUX_MB` is set.
+pub(crate) fn install_for_world(
+    pool: &SsmSnapshotPool,
+    per_token: usize,
+    ep_world_size: usize,
+) -> usize {
     let slots = pool.num_slots;
-    let budget = aux_budget_bytes(
+    let explicit_budget = aux_budget_bytes(
         snapshot_aux_mb(),
         snapshot_slots_requested().is_some(),
         slots,
         per_token,
     );
+    // Models with large per-token aux blobs (e.g. DeepSeek-V4.1 compressed KV
+    // at ~3,208 B/tok) can otherwise accumulate unbounded host Marconi snapshots
+    // on unified-memory GB10; cap at 4 GiB by default (1.5 GiB on 3-Spark).
+    let budget = if explicit_budget == 0 && slots > 0 && per_token >= 2048 {
+        if ep_world_size == 3 {
+            DEFAULT_LARGE_AUX_BUDGET_BYTES_WORLD3
+        } else {
+            DEFAULT_LARGE_AUX_BUDGET_BYTES
+        }
+    } else {
+        explicit_budget
+    };
     BUDGET.store(budget, Ordering::Relaxed);
     if slots > 0 && (budget > 0 || snapshot_slots_requested().is_some()) {
         let slot = pool.num_ssm_layers * (pool.h_bytes + pool.conv_bytes) + pool.hidden_bytes;
         let mib = |b: usize| b as f64 / (1u64 << 20) as f64;
         tracing::info!(
-            "SSM snapshot pool (ATLAS_QWEN4EXP_SNAPSHOT_SLOTS): {slots} slots x {:.1} MiB \
-             GPU state = {:.2} GiB, out of the KV budget; host aux budget {:.0} MiB \
-             ({per_token} B/token), reserved out of the KV budget too",
+            "SSM snapshot pool: {slots} slots x {:.1} MiB GPU state = {:.2} GiB; \
+             host aux budget {:.0} MiB ({per_token} B/token)",
             mib(slot),
             mib(slots * slot) / 1024.0,
             mib(budget),
@@ -160,6 +192,18 @@ impl TransformerModel {
             evicted += 1;
         }
         if evicted > 0 {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                // SAFETY: `malloc_trim(0)` is thread-safe in glibc and returns
+                // freed heap pages from evicted snapshot aux buffers back to
+                // the OS on unified-memory hosts.
+                unsafe {
+                    malloc_trim(0);
+                }
+            }
             tracing::info!(
                 "snapshot aux over its {} MiB budget: reclaimed {evicted} cached snapshots",
                 b >> 20
@@ -191,5 +235,15 @@ mod tests {
         // No budget: a freed slot keeps its buffers.
         trim_freed(&mut map, 2);
         assert!(map.contains_key(&2));
+    }
+
+    #[test]
+    fn large_per_token_aux_default_budget_covers_1m_dsv41_checkpoint() {
+        let dsv41_1m_bytes = 1_048_576 * 3_208;
+        assert!(DEFAULT_LARGE_AUX_BUDGET_BYTES > dsv41_1m_bytes);
+        assert_eq!(DEFAULT_LARGE_AUX_BUDGET_BYTES, 4096 << 20);
+        let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
+        let pool = SsmSnapshotPool::new(16, 0, 0, 0, 0, 0, 0, true, &gpu).unwrap();
+        assert_eq!(install(&pool, 3_208), DEFAULT_LARGE_AUX_BUDGET_BYTES);
     }
 }

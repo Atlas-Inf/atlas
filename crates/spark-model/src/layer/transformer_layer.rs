@@ -126,6 +126,12 @@ pub trait TransformerLayer: Send + Sync {
         false
     }
 
+    /// `&dyn Any` downcast hook for runtime-only fast paths (e.g. piecewise
+    /// CUDA graph capture on DeepSeek-V4.1). Default `None`.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// `&mut dyn Any` downcast hook for post-construction weight overlays (e.g.
     /// the LoRA install walk). Default `None`; overlay-capable layers override.
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

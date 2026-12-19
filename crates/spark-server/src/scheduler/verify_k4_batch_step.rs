@@ -333,9 +333,12 @@ pub(super) fn step_verify_k4_batched(
         .filter(|&i| !batch[i].finished && batch[i].pending_drafts.is_empty() && !suspended[i])
         .collect();
     // A copy (`ATLAS_QWEN_COPY_DRAFTS`) drafts a verified sequence instead of
-    // the head; a decode row bootstraps, so it always proposes.
+    // the head; a decode row bootstraps, so it always proposes. Never let
+    // `propose_dsv41` hijack multi-sequence batches (`n > 1`).
     pending.retain(|&i| {
-        ks[i] == 1 || !crate::scheduler::copy_drafts::mtp::propose(model, sched, batch[i], ceiling)
+        ks[i] == 1
+            || (n > 1 && !sched.levers.qwen_copy_drafts)
+            || !crate::scheduler::copy_drafts::mtp::propose(model, sched, batch[i], ceiling)
     });
     if pending.is_empty() {
         // `_step_timer` records StepTotal on drop — no explicit `step_done`

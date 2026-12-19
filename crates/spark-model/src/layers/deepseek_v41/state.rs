@@ -3,6 +3,7 @@
 //! One sequence's DeepSeek-V4.1 attention cache on one layer, and what
 //! source layers hand to the layers after them within a pass.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -11,22 +12,32 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::cache_recipe::WINDOW;
 use super::draft_seq::{DraftSeq, tap};
-use super::index::INDEX_DIM;
-use super::ops::HEAD_DIM;
+use super::ops::{FP4_KV_BYTES, HEAD_DIM, IK_DATA_BYTES, IK_SCALE_BYTES};
+use super::owned::Owned;
 use super::shape::MAX_RATIO;
 use crate::layer::LayerState;
 
 /// The most rows of a batch whose effect on a sequence can be taken back
 /// ([`SeqState::roll_back`]): a verify of that many tokens less one draft.
-pub const KEPT_ROWS: usize = 16;
+pub const KEPT_ROWS: usize = 128;
+
+static FREED_STATE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever a `SeqState` actually frees GPU buffers
+/// (rather than being recycled into `Layer::state_pool`).
+pub(crate) fn freed_state_generation() -> u64 {
+    FREED_STATE_GEN.load(Ordering::Acquire)
+}
 
 /// A source layer's compressed keys for one sequence, their index keys, and
 /// the group its compressor is filling.
 pub struct CompressedKeys {
-    /// `[capacity, 512]` BF16, one row a completed group.
-    pub keys: DevicePtr,
-    /// `[capacity, 128]` BF16: what the indexer scores each group by.
-    pub index_keys: DevicePtr,
+    /// `[capacity, 288]` packed NVFP4 E4M3-per-16 compressed keys (256B nibbles + 32B scales).
+    pub keys_fp4: DevicePtr,
+    /// `[capacity, 64]` packed MXFP4 index-key nibbles.
+    pub index_keys_data: DevicePtr,
+    /// `[capacity, 4]` UE8M0 index-key scales (1 per 32 dims).
+    pub index_keys_scales: DevicePtr,
     pub capacity: usize,
     /// Buffers these outgrew. A row of a pass that was handed one still
     /// reads it, and every group it may read is in it, so they are kept
@@ -43,6 +54,18 @@ pub struct CompressedKeys {
     pub(super) kept_score: DevicePtr,
 }
 
+/// Maximum geometric jump when growing compressed key buffers (groups per
+/// growth step). Doubles up to 32K groups, then grows in 32K-group chunks so
+/// 256K–1M contexts don't over-allocate 2× capacity.
+const MAX_GROW_STEP: usize = 32_768;
+
+/// Next capacity for `CompressedKeys` when `groups` exceeds `current`.
+pub(super) fn next_compressed_capacity(current: usize, groups: usize) -> usize {
+    let doubled = current.saturating_mul(2);
+    let stepped = current.saturating_add(MAX_GROW_STEP);
+    groups.max(doubled.min(stepped))
+}
+
 impl CompressedKeys {
     /// Room for `groups` groups, keeping the ones held.
     pub(super) fn reserve(
@@ -56,13 +79,14 @@ impl CompressedKeys {
         }
         // Kernels still running may be writing the buffers being copied.
         gpu.synchronize(stream)?;
-        let capacity = groups.max(2 * self.capacity);
-        for (buffer, width) in [
-            (&mut self.keys, HEAD_DIM),
-            (&mut self.index_keys, INDEX_DIM),
+        let capacity = next_compressed_capacity(self.capacity, groups);
+        for (buffer, stride) in [
+            (&mut self.keys_fp4, FP4_KV_BYTES),
+            (&mut self.index_keys_data, IK_DATA_BYTES),
+            (&mut self.index_keys_scales, IK_SCALE_BYTES),
         ] {
-            let grown = gpu.alloc(capacity * width * 2)?;
-            gpu.copy_d2d(*buffer, grown, self.capacity * width * 2)?;
+            let grown = gpu.alloc(capacity * stride)?;
+            gpu.copy_d2d(*buffer, grown, self.capacity * stride)?;
             self.retired.push(std::mem::replace(buffer, grown));
         }
         self.capacity = capacity;
@@ -84,6 +108,13 @@ pub struct SeqState {
     /// ([`SeqState::restore_window`]): its first position, the rows
     /// accepted, and its rows.
     pub(super) taken_back: Option<(usize, usize, usize)>,
+    /// Number of tokens processed into this layer's state so far (used by
+    /// Marconi prefix-cache snapshots to serialize only live compressed keys).
+    pub len: usize,
+    /// Earliest prompt position whose sliding-window key is valid in `window`
+    /// (non-zero during CED Decoder SWA Bounded Replay; 0 once full window is
+    /// populated or in exact prefill).
+    pub swa_floor: usize,
     /// On an Engram layer: the compressed id of the token at every position
     /// so far, which the n-grams ending at the next ones are hashed from.
     pub history: Vec<u32>,
@@ -104,8 +135,9 @@ impl SeqState {
             ratio => {
                 let capacity = (positions / ratio).max(1);
                 Some(CompressedKeys {
-                    keys: gpu.alloc(capacity * HEAD_DIM * 2)?,
-                    index_keys: gpu.alloc(capacity * INDEX_DIM * 2)?,
+                    keys_fp4: gpu.alloc(capacity * FP4_KV_BYTES)?,
+                    index_keys_data: gpu.alloc(capacity * IK_DATA_BYTES)?,
+                    index_keys_scales: gpu.alloc(capacity * IK_SCALE_BYTES)?,
                     capacity,
                     retired: Vec::new(),
                     kv_state: gpu.alloc(ratio * HEAD_DIM * 4)?,
@@ -121,6 +153,8 @@ impl SeqState {
             kept_window: gpu.alloc(KEPT_ROWS * HEAD_DIM * 2)?,
             kept: None,
             taken_back: None,
+            len: 0,
+            swa_floor: 0,
             history: Vec::new(),
             draft: None,
         })
@@ -156,7 +190,7 @@ impl SeqState {
         );
         self.taken_back = Some((first, accepted, rows));
         let end = first + accepted;
-        if let Some(c) = self.compressed.as_ref().filter(|_| ratio > 1) {
+        if let Some(c) = self.compressed.as_mut().filter(|_| ratio > 1) {
             // The pools start at the group that was open before the batch.
             let (start, open) = (first - first % ratio, end % ratio);
             let (at, bytes) = ((end - open - start) * HEAD_DIM * 4, open * HEAD_DIM * 4);
@@ -166,6 +200,7 @@ impl SeqState {
             }
         }
         self.history.truncate(end);
+        self.len = end;
         self.kept = None;
         Ok(())
     }
@@ -200,7 +235,73 @@ impl SeqState {
             .launch(stream)
     }
 
+    /// Empty placeholder left behind after recycling a `SeqState` into a pool.
+    pub(super) fn empty() -> Self {
+        Self {
+            window: DevicePtr::NULL,
+            compressed: None,
+            kept_window: DevicePtr::NULL,
+            kept: None,
+            taken_back: None,
+            len: 0,
+            swa_floor: 0,
+            history: Vec::new(),
+            draft: None,
+        }
+    }
+
+    /// Free retired compressed-key buffers from prior passes once no `RowHandoff`
+    /// in flight can still reference them. Fast-path O(1) when empty.
+    pub(super) fn drain_retired(&mut self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        let Some(c) = &mut self.compressed else {
+            return Ok(());
+        };
+        if c.retired.is_empty() {
+            return Ok(());
+        }
+        gpu.synchronize(stream)?;
+        FREED_STATE_GEN.fetch_add(1, Ordering::Release);
+        for p in c.retired.drain(..) {
+            gpu.free(p)?;
+        }
+        Ok(())
+    }
+
+    /// Clear per-sequence state while keeping GPU buffers and `seq_id` alive
+    /// so captured piecewise CUDA graphs and draft graphs replay without re-capture.
+    pub(super) fn reset_for_reuse(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        if self.window.is_null() {
+            return Ok(());
+        }
+        gpu.memset(self.window, 0, WINDOW * HEAD_DIM * 2)?;
+        self.kept = None;
+        self.taken_back = None;
+        self.len = 0;
+        self.swa_floor = 0;
+        self.history.clear();
+        if self.history.capacity() > 16_384 {
+            self.history.shrink_to(0);
+        }
+        if let Some(c) = &mut self.compressed {
+            if !c.retired.is_empty() {
+                FREED_STATE_GEN.fetch_add(1, Ordering::Release);
+                for p in c.retired.drain(..) {
+                    gpu.free(p)?;
+                }
+            }
+        }
+        if let Some(draft) = &self.draft {
+            tap().forget(draft);
+            draft.lock().expect("draft seq").reset_for_reuse(gpu)?;
+        }
+        Ok(())
+    }
+
     pub fn free(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        if self.window.is_null() {
+            return Ok(());
+        }
+        FREED_STATE_GEN.fetch_add(1, Ordering::Release);
         gpu.free(self.window)?;
         gpu.free(self.kept_window)?;
         if let Some(draft) = self.draft.take() {
@@ -209,9 +310,15 @@ impl SeqState {
         }
         if let Some(c) = self.compressed.take() {
             let kept = [c.kept_kv, c.kept_score];
-            for p in [c.keys, c.index_keys, c.kv_state, c.score_state]
-                .into_iter()
-                .chain(kept)
+            for p in [
+                c.keys_fp4,
+                c.index_keys_data,
+                c.index_keys_scales,
+                c.kv_state,
+                c.score_state,
+            ]
+            .into_iter()
+            .chain(kept)
             {
                 gpu.free(p)?;
             }
@@ -236,9 +343,10 @@ impl LayerState for SeqState {
 /// in order, so a source has written before its readers ask.
 #[derive(Clone)]
 pub(super) struct RowHandoff {
-    /// The latest key source's compressed keys and index keys.
+    /// The latest key source's 288B NVFP4 compressed keys and SoA MXFP4 index keys.
     pub(super) compressed: DevicePtr,
-    pub(super) index_keys: DevicePtr,
+    pub(super) index_keys_data: DevicePtr,
+    pub(super) index_keys_scales: DevicePtr,
     /// The compressed positions the latest index source chose for the row's
     /// query, in ascending order.
     pub(super) chosen: Vec<i32>,
@@ -251,11 +359,21 @@ impl Default for RowHandoff {
     fn default() -> Self {
         Self {
             compressed: DevicePtr::NULL,
-            index_keys: DevicePtr::NULL,
+            index_keys_data: DevicePtr::NULL,
+            index_keys_scales: DevicePtr::NULL,
             chosen: Vec::new(),
             candidates: Vec::new(),
         }
     }
+}
+
+/// Deferred `expand_parts` from a prefill layer's MoE output (`sc.moe_out`,
+/// `sc.post`, `sc.comb`), folded into the next layer's `hc_attn` `site_rows`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingExpand {
+    pub(super) rows: usize,
+    pub(super) streams: DevicePtr,
+    pub(super) own: Option<Owned>,
 }
 
 /// What source layers hand down the stack within one pass, per row.
@@ -269,9 +387,15 @@ pub struct Handoff {
     /// compressed positions the candidate source left to choose from.
     flags: DevicePtr,
     flag_rows: usize,
-    /// Whether the pass reads every row of the last layer, as rank 0 said at
-    /// its first layer (`tail.rs`).
+    /// First row index covered by `flags` in the current pass (`usize::MAX`
+    /// until `Candidates::Source` runs), so CED tail passes at high `row`
+    /// offsets index `flags` from 0 instead of allocating 4–8 GiB of dead rows.
+    pub(super) flag_base: usize,
+    /// Whether the pass reads every row of the last layer, and how many prompt
+    /// tokens follow this chunk, as rank 0 said at its first layer (`tail.rs`).
     pub(super) whole: bool,
+    pub(super) after: usize,
+    pub(super) pending_expand: Option<PendingExpand>,
 }
 
 impl Default for Handoff {
@@ -282,7 +406,10 @@ impl Default for Handoff {
             table_rows: 0,
             flags: DevicePtr::NULL,
             flag_rows: 0,
+            flag_base: usize::MAX,
             whole: true,
+            after: 0,
+            pending_expand: None,
         }
     }
 }
@@ -322,6 +449,16 @@ impl Handoff {
     ) -> Result<DevicePtr> {
         let (table, held) = (&mut self.table, &mut self.table_rows);
         grown(gpu, table, held, rows, topk * 4, stream)
+    }
+
+    /// Current chosen-positions table pointer (non-null once an index source ran).
+    pub(super) fn table_ptr(&self) -> DevicePtr {
+        self.table
+    }
+
+    /// Current candidate-block flags pointer (non-null once a candidate source ran).
+    pub(super) fn flags_ptr(&self) -> DevicePtr {
+        self.flags
     }
 
     /// The candidate blocks' flags, with room for `rows` rows of `cols`.

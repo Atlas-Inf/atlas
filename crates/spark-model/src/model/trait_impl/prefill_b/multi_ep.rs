@@ -112,6 +112,12 @@ impl TransformerModel {
     /// not run, a KV cache that may swap layers to storage (HSS), and a QSA
     /// selection that would act inside a prompt of [`MULTI_MAX_PROMPT`].
     pub(in crate::model) fn prefill_multi_supported(&self) -> bool {
+        if self.config.model_type == "deepseek_v41" {
+            return self.config.hc_mult > 0
+                && !self.use_fp32_logits
+                && self.lora.is_none()
+                && std::env::var_os("ATLAS_DSV41_NO_PREFILL_MULTI").is_none();
+        }
         multi_requested()
             && self.config.model_type == "qwen4_exp"
             && self.config.hc_mult > 0

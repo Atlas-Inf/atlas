@@ -66,7 +66,13 @@ struct Hold {
     /// The hold the next read costs, and the picks since the last read.
     next: u32,
     unread: u32,
+    /// True after one isolated read (e.g. a single `</think>` transition on a
+    /// greedy request); a second read before `ISOLATED_CLEAR` unread picks
+    /// triggers the exponential hold-off for sampled requests.
+    warned: bool,
 }
+
+const ISOLATED_CLEAR: u32 = 4;
 
 impl Default for Hold {
     fn default() -> Self {
@@ -75,6 +81,7 @@ impl Default for Hold {
             left: 0,
             next: HOLD_FIRST,
             unread: 0,
+            warned: false,
         }
     }
 }
@@ -89,14 +96,23 @@ impl Hold {
     /// A step that picked.
     fn picked_a_step(&mut self) {
         self.unread += 1;
+        if self.unread >= ISOLATED_CLEAR {
+            self.warned = false;
+        }
         if self.unread >= SETTLED {
             self.next = HOLD_FIRST;
         }
     }
 
-    /// A picked step's logits were read: no picks for a while, and for
-    /// twice as long the next time.
+    /// A picked step's logits were read: tolerate a single isolated read (such
+    /// as a one-shot `</think>` mask on a greedy request), and back off
+    /// exponentially when reads repeat (sampled requests).
     fn was_read(&mut self) {
+        if !self.warned {
+            self.warned = true;
+            self.unread = 0;
+            return;
+        }
         self.left = self.next;
         self.next = (self.next * 2).min(HOLD_MOST);
         self.unread = 0;
@@ -261,19 +277,28 @@ impl TransformerModel {
         logits_ptr: DevicePtr,
         n: usize,
     ) -> Result<Option<Vec<u32>>> {
-        let row_bytes = self.config.vocab_size * 2;
-        let mut picked = Vec::with_capacity(n);
-        for i in 0..n {
-            match self.head_marked_row(logits_ptr.offset(i * row_bytes))? {
-                Some((_, token)) => picked.push(token),
-                None if picked.is_empty() => return Ok(None),
-                None => {
-                    self.head_whole_for_read(logits_ptr)?;
-                    return Ok(None);
-                }
-            }
+        if n == 0 {
+            return Ok(Some(Vec::new()));
         }
-        Ok(Some(picked))
+        let Some((row0, tok0)) = self.head_marked_row(logits_ptr)? else {
+            return Ok(None);
+        };
+        if n == 1 {
+            return Ok(Some(vec![tok0]));
+        }
+        let picks = self.head_pick.as_ref().expect("a marked row");
+        if row0 + n <= picks.rows.load(Relaxed) {
+            let mut bytes = vec![0u8; n * 4];
+            self.gpu
+                .copy_d2h(picks.pick.picked().offset(row0 * 4), &mut bytes)?;
+            let picked = bytes
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            return Ok(Some(picked));
+        }
+        self.head_whole_for_read(logits_ptr)?;
+        Ok(None)
     }
 
     /// Before the bytes at `logits_ptr` are read: if they lie in a row the
@@ -350,7 +375,10 @@ mod tests {
     fn a_read_step_holds_the_picks_off_twice_as_long_each_time() {
         let mut hold = Hold::default();
         assert!(hold.want);
-        // Read: no picks for the first hold, then picks again.
+        // Single isolated read (e.g. one-shot `</think>` mask) keeps picking.
+        hold.was_read();
+        assert!(hold.want);
+        // A second read right away (sampled request) triggers the first hold.
         hold.was_read();
         assert!(!hold.want);
         steps(&mut hold, HOLD_FIRST - 1);
@@ -365,9 +393,11 @@ mod tests {
         assert!(hold.want);
         (0..20).for_each(|_| hold.was_read());
         assert_eq!(hold.left, HOLD_MOST);
-        // Picks that nobody reads: the next read costs the first hold.
+        // Picks that nobody reads: the next isolated read stays on, then a repeat costs HOLD_FIRST.
         steps(&mut hold, HOLD_MOST);
         (0..SETTLED).for_each(|_| hold.picked_a_step());
+        hold.was_read();
+        assert!(hold.want);
         hold.was_read();
         assert_eq!(hold.left, HOLD_FIRST);
     }

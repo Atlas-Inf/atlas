@@ -56,8 +56,9 @@ struct F4Shared {
     unsigned short code[256];
 };
 
+template <bool FP4>
 struct F4Staged {
-    alignas(16) unsigned char w[F4_DEPTH][16][F4_STAGE_BYTES];
+    alignas(16) unsigned char w[F4_DEPTH][16][FP4 ? F4_STAGE_BYTES / 2 : F4_STAGE_BYTES];
     alignas(16) unsigned char s[16 * F4_MAX_BLOCKS];
 };
 
@@ -227,6 +228,14 @@ __device__ __forceinline__ void f4_codes(unsigned short* s_code) {
     }
 }
 
+// Exact E2M1 nibble (0..15) -> BF16 bits in registers (zero shared-memory bank
+// conflicts; bit-identical to float -> bf16 table for all 16 codes).
+__device__ __forceinline__ unsigned short f4_e2m1_bf16(unsigned int nib) {
+    const unsigned int m = nib & 7u;
+    const unsigned int body = m ? ((252u + (m > 1u ? m : 0u)) << 6) : 0u;
+    return (unsigned short)(body | ((nib & 8u) << 12));
+}
+
 // One chunk's four MMA steps into `acc`.
 template <int NT, bool FP4>
 __device__ __forceinline__ void f4_chunk(
@@ -234,8 +243,9 @@ __device__ __forceinline__ void f4_chunk(
     const __nv_bfloat162 sc0 = f4_scale(cur.s0), sc1 = f4_scale(cur.s1);
     // Two weight codes -> a BF16 pair, times the block's scale.
     auto pair = [&](unsigned int lo, unsigned int hi, __nv_bfloat162 sc) {
-        __nv_bfloat162 v = __halves2bfloat162(__ushort_as_bfloat16(s_code[lo]),
-                                              __ushort_as_bfloat16(s_code[hi]));
+        const unsigned short b0 = FP4 ? f4_e2m1_bf16(lo) : s_code[lo];
+        const unsigned short b1 = FP4 ? f4_e2m1_bf16(hi) : s_code[hi];
+        __nv_bfloat162 v = __halves2bfloat162(__ushort_as_bfloat16(b0), __ushort_as_bfloat16(b1));
         v = __hmul2(v, sc);
         return *reinterpret_cast<unsigned int*>(&v);
     };
@@ -396,7 +406,7 @@ __device__ __forceinline__ void dsv41_gemv_tc_impl(
 template <int NT, bool FP4, bool F32OUT, int IN = F4_ROUNDED>
 __device__ __forceinline__ void dsv41_gemv_staged_impl(
     F4Shared<NT>& sh,
-    F4Staged& st_sh,
+    F4Staged<FP4>& st_sh,
     const __nv_bfloat16* __restrict__ A,
     const unsigned char* __restrict__ W,
     const unsigned char* __restrict__ S,
@@ -464,12 +474,18 @@ __device__ __forceinline__ void dsv41_gemv_staged_impl(
     for (int i = 0; i < NT; i++) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
     for (unsigned int st = 0; st < stages; st++) {
         // Everything but the newest stages has landed; the barrier lets
-        // every warp see it, and says the stage before is no longer read.
+        // every warp see it, and confirms slot `(st + F4_DEPTH - 1) % F4_DEPTH`
+        // (read on iteration `st - 1`) is free to refill immediately in
+        // parallel with this stage's MMA compute.
         asm volatile("cp.async.wait_group %0;\n" :: "n"(F4_DEPTH - 2));
         __syncthreads();
+        const unsigned int next = st + F4_DEPTH - 1u;
+        if (next < stages) stage_in(next);
+        asm volatile("cp.async.commit_group;\n" ::);
         const unsigned int ch = st * F4_WARPS + warp;
         if (ch < chunks) {
-            const unsigned char (*rows)[F4_STAGE_BYTES] = st_sh.w[st % F4_DEPTH];
+            const unsigned char (*rows)[FP4 ? F4_STAGE_BYTES / 2 : F4_STAGE_BYTES] =
+                st_sh.w[st % F4_DEPTH];
             const unsigned int at = warp * chunk_bytes + lane_bytes * c;
             const unsigned int block = ch * 2u + (c >> 1);
             F4Chunk<NT> cur;
@@ -480,9 +496,6 @@ __device__ __forceinline__ void dsv41_gemv_staged_impl(
             f4_prepare<NT, IN>(cur, g, M);
             f4_chunk<NT, FP4>(acc, cur, sh.code);
         }
-        const unsigned int next = st + F4_DEPTH - 1u;
-        if (next < stages) stage_in(next);
-        asm volatile("cp.async.commit_group;\n" ::);
     }
 
     #pragma unroll
@@ -502,5 +515,148 @@ __device__ __forceinline__ void dsv41_gemv_staged_impl(
             for (int w = 0; w < F4_WARPS; w++) v[q] += sh.red[w][lane][i * 4 + q];
         }
         f4_store<F32OUT>(C, v, i, c, r0, r1, M, N, out_stride, c_rows);
+    }
+}
+
+// Short-K (K <= 640) two-warp, 32-row/CTA form for column-split w2 (K = 576):
+// each warp owns 16 output rows and runs all K/64 chunks sequentially in
+// registers, eliminating idle warps on stage 1, cross-warp sh.red, and the
+// final reduction barrier. FP4 weights stage into 11.1 KB of shared memory
+// (~8 CTAs/SM) in two overlapped cp.async groups (chunks 0..3 then 4..end);
+// FP8 shared-expert weights (L2-resident via PDL touch) stream directly.
+#define F4_SHORT_WARPS 2
+#define F4_SHORT_MAX_K 640u
+#define F4_SHORT_MAX_ROW_BYTES (F4_SHORT_MAX_K / 2u)
+#define F4_SHORT_MAX_BLOCKS (F4_SHORT_MAX_K / F4_BLOCK)
+
+struct F4Short {
+    alignas(16) unsigned char w[32][F4_SHORT_MAX_ROW_BYTES];
+    alignas(16) unsigned char s[32 * F4_SHORT_MAX_BLOCKS];
+    unsigned short code[256];
+};
+
+template <int NT, bool FP4, bool F32OUT>
+__device__ __forceinline__ void dsv41_gemv_short_impl(
+    F4Short& sh,
+    const __nv_bfloat16* __restrict__ A,
+    const unsigned char* __restrict__ W,
+    const unsigned char* __restrict__ S,
+    void* __restrict__ C,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K,
+    unsigned int out_stride,
+    unsigned int cta,
+    unsigned int a_stride,
+    const int* a_rows = nullptr,
+    const int* c_rows = nullptr
+) {
+    const unsigned int warp = threadIdx.x / F4_WARP;
+    const unsigned int lane = threadIdx.x % F4_WARP;
+    const unsigned int g = lane >> 2, c = lane & 3u;
+    const unsigned int first = cta * 32u;
+    const unsigned int r0 = first + warp * 16u + g;
+    const unsigned int r1 = r0 + 8u;
+    const bool v0 = r0 < N, v1 = r1 < N;
+    const unsigned int chunks = (K + 63u) / 64u;
+
+    float acc[NT][4];
+    #pragma unroll
+    for (int i = 0; i < NT; i++) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+
+    if constexpr (FP4) {
+        const unsigned int blocks = K / F4_BLOCK;
+        const unsigned int row_bytes = K / 2u;
+        const unsigned int split_bytes = row_bytes < 128u ? row_bytes : 128u;
+        const unsigned int split_chunks = (split_bytes + 31u) / 32u;
+        const unsigned int pieces0 = split_bytes / 16u;
+        const unsigned int pieces1 = (row_bytes - split_bytes) / 16u;
+
+        // Group 0: all 32 rows' scales + first <=128 B of weights per row.
+        const unsigned long long scales_at = (unsigned long long)first * blocks;
+        const unsigned long long scales_end = (unsigned long long)N * blocks;
+        const bool s_aligned = (((unsigned long long)(S + scales_at)) & 15ull) == 0ull;
+        for (unsigned int p = threadIdx.x; p < 2u * blocks; p += F4_SHORT_WARPS * F4_WARP) {
+            const unsigned long long at = scales_at + 16ull * p;
+            if (s_aligned && at + 16ull <= scales_end) {
+                f4_cp16(&sh.s[16u * p], S + at);
+            } else {
+                for (unsigned int b = 0; b < 16u && at + b < scales_end; ++b)
+                    sh.s[16u * p + b] = S[at + b];
+            }
+        }
+        for (unsigned int p = threadIdx.x; p < 32u * pieces0; p += F4_SHORT_WARPS * F4_WARP) {
+            const unsigned int row = p / pieces0, off = (p % pieces0) * 16u;
+            if (first + row < N)
+                f4_cp16(&sh.w[row][off], W + (unsigned long long)(first + row) * row_bytes + off);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+
+        // Group 1: remaining weight bytes overlapped with chunks 0..split_chunks.
+        if (pieces1 > 0u) {
+            for (unsigned int p = threadIdx.x; p < 32u * pieces1; p += F4_SHORT_WARPS * F4_WARP) {
+                const unsigned int row = p / pieces1, off = split_bytes + (p % pieces1) * 16u;
+                if (first + row < N)
+                    f4_cp16(&sh.w[row][off],
+                            W + (unsigned long long)(first + row) * row_bytes + off);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+
+        f4_codes<true>(sh.code);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+
+        const unsigned int wrow0 = warp * 16u + g, wrow1 = wrow0 + 8u;
+        const unsigned int first_end = chunks < split_chunks ? chunks : split_chunks;
+        for (unsigned int ch = 0u; ch < first_end; ++ch) {
+            const unsigned int at = ch * 32u + 8u * c;
+            const unsigned int block = ch * 2u + (c >> 1);
+            const unsigned int kb = ch * 64u + 16u * c;
+            F4Chunk<NT> cur;
+            f4_take<NT, true>(cur, sh.w[wrow0] + at, sh.w[wrow1] + at,
+                              sh.s[wrow0 * blocks + block], sh.s[wrow1 * blocks + block],
+                              A + kb, a_stride, a_rows, g, M, K, kb, v0, v1);
+            f4_chunk<NT, true>(acc, cur, sh.code);
+        }
+        if (first_end < chunks) {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+            __syncthreads();
+            for (unsigned int ch = first_end; ch < chunks; ++ch) {
+                const unsigned int at = ch * 32u + 8u * c;
+                const unsigned int block = ch * 2u + (c >> 1);
+                const unsigned int kb = ch * 64u + 16u * c;
+                F4Chunk<NT> cur;
+                f4_take<NT, true>(cur, sh.w[wrow0] + at, sh.w[wrow1] + at,
+                                  sh.s[wrow0 * blocks + block], sh.s[wrow1 * blocks + block],
+                                  A + kb, a_stride, a_rows, g, M, K, kb, v0, v1);
+                f4_chunk<NT, true>(acc, cur, sh.code);
+            }
+        }
+    } else {
+        f4_codes<false>(sh.code);
+        __syncthreads();
+        const F4Rows r = f4_rows<false>(W, S, r0, r1, c, N, K);
+        F4Chunk<NT> cur, nxt;
+        if (0u < chunks) {
+            const unsigned int kb = 16u * c;
+            f4_load<NT, false>(cur, r.w0p, r.w1p, r.s0p, r.s1p, A + kb, a_stride, a_rows, g, M, K,
+                               0u, kb, r.v0, r.v1);
+        }
+        for (unsigned int ch = 0u; ch < chunks; ++ch) {
+            const unsigned int next = ch + 1u;
+            if (next < chunks) {
+                const unsigned int kb = next * 64u + 16u * c;
+                f4_load<NT, false>(nxt, r.w0p, r.w1p, r.s0p, r.s1p, A + kb, a_stride, a_rows, g, M,
+                                   K, next, kb, r.v0, r.v1);
+            }
+            f4_chunk<NT, false>(acc, cur, sh.code);
+            cur = nxt;
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < NT; i++) {
+        f4_store<F32OUT>(C, acc[i], i, c, r0, r1, M, N, out_stride, c_rows);
     }
 }

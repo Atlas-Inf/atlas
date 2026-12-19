@@ -333,23 +333,9 @@ impl TransformerModel {
         // leaves it at the prompt's complete-block count (see prefill_a).
         seq.last_decode_ckpt_block = seq.tokens.len() / bs;
 
-        // ── Legacy echo+logprobs: project prompt positions while this
-        // chunk's hidden rows are live, BEFORE finalize_last (which
-        // re-derives norm_output + logits for the first sampled token).
-        // No-op unless seq.collect_prompt_logprobs is set.
-        self.collect_prompt_logprobs_chunk(
-            tokens,
-            seq,
-            chunk_start,
-            proc_start,
-            proc_count,
-            stream,
-        )?;
-
         let _pass_aux = self.qwen4exp_ckpt_saves(tokens, seq, kv_cache, midcap_plan, stream)?;
         let out = if is_last_chunk {
-            // ── Phase 6+7+8: final norm, lm_head, prefix-cache + snapshot save ──
-            self.prefill_b_finalize_last(
+            let out = self.prefill_b_finalize_last(
                 tokens,
                 seq,
                 kv_cache,
@@ -357,9 +343,26 @@ impl TransformerModel {
                 chunk_len,
                 proc_count,
                 stream,
-            )?
+            )?;
+            self.collect_prompt_logprobs_after_finalize(
+                out,
+                tokens,
+                seq,
+                chunk_start,
+                proc_start,
+                proc_count,
+                stream,
+            )?;
+            out
         } else {
-            // ── Phase 9: intermediate Marconi checkpoint ──
+            self.collect_prompt_logprobs_chunk(
+                tokens,
+                seq,
+                chunk_start,
+                proc_start,
+                proc_count,
+                stream,
+            )?;
             self.prefill_b_save_checkpoint(tokens, seq, kv_cache, chunk_start, chunk_len, stream)?;
             DevicePtr::NULL
         };

@@ -293,6 +293,13 @@ impl TransformerModel {
         if self.qwen4exp_split_head(normed, padded_n, arith, stream)? {
             return Ok(self.buffers.logits());
         }
+        if self
+            .head_picks_in_shares(normed, padded_n, stream)?
+            .is_some()
+            || self.head_rows_in_shares(normed, padded_n, stream)?
+        {
+            return Ok(self.buffers.logits());
+        }
         if exact && self.plain_bf16_head() {
             let (logits, v) = (self.buffers.logits(), self.config.vocab_size);
             self.head_project(arith, normed, 0, v, padded_n, logits, v, stream)?;

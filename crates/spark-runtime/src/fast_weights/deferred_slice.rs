@@ -45,9 +45,13 @@ pub fn with_deferred_slice<T>(
     world: usize,
     f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
+    let splits = match axis {
+        SliceAxis::Rows => rows.is_multiple_of(world),
+        SliceAxis::Cols => row_bytes.is_multiple_of(world),
+    };
     ensure!(
-        world > 0 && rank < world && rows.is_multiple_of(world) && row_bytes.is_multiple_of(world),
-        "{name} [{rows}, {row_bytes} bytes] does not split {world} ways (rank {rank})"
+        world > 0 && rank < world && splits,
+        "{name} [{rows}, {row_bytes} bytes] does not split {world} ways along {axis:?} (rank {rank})"
     );
     let (start, len) = match axis {
         SliceAxis::Rows => {

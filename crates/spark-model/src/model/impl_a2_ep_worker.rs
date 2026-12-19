@@ -87,8 +87,8 @@ impl TransformerModel {
         self.verify_row_masks.reset();
         let (k, masked) = super::glm_verify_masks::split_verify_width(self.ep_broadcast_u32(0)?);
         anyhow::ensure!(
-            (2..=32).contains(&k),
-            "EP generic verify width must be 2..=32, got {k}"
+            (2..=128).contains(&k),
+            "EP generic verify width must be 2..=128, got {k}"
         );
         let tokens = self.ep_broadcast_tokens(&vec![0u32; k])?;
         if masked {
@@ -104,6 +104,32 @@ impl TransformerModel {
         );
         self.ep_worker_apply_verdict(seq, &tokens, num_accepted)?;
         Ok(())
+    }
+
+    /// Worker side of `0xFFFFFFF9`: exact speculative tree verify + path commit.
+    pub(super) fn ep_worker_tree_verify(&self, seq: &mut SequenceState) -> Result<()> {
+        let k = self.ep_broadcast_u32(0)? as usize;
+        anyhow::ensure!(
+            (2..=crate::speculative::draft_tree::MAX_ROWS).contains(&k),
+            "EP tree verify width must be 2..={}, got {k}",
+            crate::speculative::draft_tree::MAX_ROWS
+        );
+        let meta = self.ep_broadcast_tokens(&vec![0u32; k * 3])?;
+        let tree = crate::speculative::draft_tree::DraftTree {
+            tokens: meta[..k].to_vec(),
+            parent: meta[k..2 * k].iter().map(|&w| w as i32).collect(),
+            depth: meta[2 * k..3 * k].iter().map(|&w| w as u8).collect(),
+        };
+        self.sync_secondary()?;
+        self.decode_verify_dflash_tree_impl(&tree, seq)?;
+        let path_len = self.ep_broadcast_u32(0)? as usize;
+        anyhow::ensure!(
+            (1..=k).contains(&path_len),
+            "EP tree verify path_len {path_len} out of 1..={k}"
+        );
+        let path_u32 = self.ep_broadcast_tokens(&vec![0u32; path_len])?;
+        let path: Vec<usize> = path_u32.into_iter().map(|r| r as usize).collect();
+        self.commit_dflash_tree_impl(seq, &path)
     }
 
     /// A verify's verdict word: the head's accepted-draft count, after

@@ -8,42 +8,48 @@ use super::{
     ASSISTANT, BOS, DSML, Dialect, EOS, LATEST_REMINDER, SYSTEM, THINK_END, THINK_START, USER,
     dsml_tags, v41,
 };
+use crate::tokenizer::qwen4::EncodeSegment;
 
-const TOOL_INSTRUCTIONS: &str = r##"## Tools
+pub(super) fn push_special(segs: &mut Vec<EncodeSegment>, text: &str) {
+    if !text.is_empty() {
+        segs.push(EncodeSegment {
+            text: text.to_string(),
+            allow_special: true,
+        });
+    }
+}
 
-You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<{dsml}{calls}>" block like the following:
+pub(super) fn push_data(segs: &mut Vec<EncodeSegment>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = segs.last_mut()
+        && !last.allow_special
+    {
+        last.text.push_str(text);
+        return;
+    }
+    segs.push(EncodeSegment {
+        text: text.to_string(),
+        allow_special: false,
+    });
+}
 
-<{dsml}{calls}>
-<{dsml}{invoke} name="$TOOL_NAME">
-<{dsml}{parameter} name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</{dsml}{parameter}>
-...
-</{dsml}{invoke}>
-<{dsml}{invoke} name="$TOOL_NAME2">
-...
-</{dsml}{invoke}>
-</{dsml}{calls}>
-
-String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
-
-If thinking_mode is enabled (triggered by {think_start}), you MUST output your complete reasoning inside {think_start}...{think_end} BEFORE any tool calls or final response.
-
-Otherwise, output directly after {think_end} with tool calls or final response.
-
-### Available Tool Schemas
-
-{schemas}
-
-You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
-"##;
+fn push_assistant(segs: &mut Vec<EncodeSegment>, text: &str, dialect: Dialect) {
+    match dialect {
+        Dialect::V41 => v41::push_assistant_content(segs, text),
+        Dialect::V4 => push_data(segs, text),
+    }
+}
 
 /// `effort` is the reasoning-effort text that opens a thinking prompt, or "".
-pub(super) fn render_messages(
+pub(super) fn render_segments(
     messages: &[Value],
     thinking: bool,
     drop_thinking: bool,
     dialect: Dialect,
     effort: &str,
-) -> Result<String> {
+) -> Result<Vec<EncodeSegment>> {
     let turn = Turn {
         thinking,
         drop_thinking,
@@ -52,11 +58,12 @@ pub(super) fn render_messages(
         // as the reference's index of -1 makes it.
         after_last_user: last_user_index(messages, dialect).map_or(0, |index| index + 1),
     };
-    let mut prompt = String::from(BOS);
+    let mut segs = Vec::with_capacity(messages.len() * 6 + 4);
+    push_special(&mut segs, BOS);
     for index in 0..messages.len() {
-        prompt.push_str(&render_message(index, messages, turn, effort)?);
+        render_message(index, messages, turn, effort, &mut segs)?;
     }
-    Ok(prompt)
+    Ok(segs)
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +75,13 @@ struct Turn {
     after_last_user: usize,
 }
 
-fn render_message(index: usize, messages: &[Value], turn: Turn, effort: &str) -> Result<String> {
+fn render_message(
+    index: usize,
+    messages: &[Value],
+    turn: Turn,
+    effort: &str,
+    segs: &mut Vec<EncodeSegment>,
+) -> Result<()> {
     let Turn {
         thinking,
         drop_thinking,
@@ -78,76 +91,75 @@ fn render_message(index: usize, messages: &[Value], turn: Turn, effort: &str) ->
     let message = &messages[index];
     let message_role =
         role(message).with_context(|| format!("{} message is missing role", dialect.name()))?;
-    let mut out = String::new();
     if index == 0 {
         if dialect == Dialect::V41 && (!effort.is_empty() || message_role == "system") {
-            out.push_str(SYSTEM);
+            push_special(segs, SYSTEM);
         }
-        out.push_str(effort);
+        push_data(segs, effort);
     }
 
     let content = content_text(message.get("content"))?;
     match message_role {
         "system" => {
             if dialect == Dialect::V41 && index > 0 {
-                out.push_str(SYSTEM);
+                push_special(segs, SYSTEM);
             }
-            out.push_str(&content);
-            append_tools_and_format(&mut out, message, dialect)?;
+            push_data(segs, &content);
+            append_tools_and_format(segs, message, dialect)?;
         }
         "developer" => {
             if content.is_empty() {
                 bail!("DeepSeek-V4 developer message requires content");
             }
-            out.push_str(USER);
-            out.push_str(&content);
-            append_tools_and_format(&mut out, message, dialect)?;
+            push_special(segs, USER);
+            push_data(segs, &content);
+            append_tools_and_format(segs, message, dialect)?;
         }
         "user" => {
-            out.push_str(USER);
+            push_special(segs, USER);
             if let Some(blocks) = message
                 .get("content_blocks")
                 .and_then(Value::as_array)
                 .filter(|blocks| dialect == Dialect::V4 || !blocks.is_empty())
             {
-                let rendered = blocks
-                    .iter()
-                    .map(render_content_block)
-                    .collect::<Result<Vec<_>>>()?;
-                out.push_str(&rendered.join("\n\n"));
+                for (i, block) in blocks.iter().enumerate() {
+                    if i > 0 {
+                        push_data(segs, "\n\n");
+                    }
+                    render_content_block(block, segs)?;
+                }
             } else {
-                out.push_str(&content);
+                push_data(segs, &content);
             }
         }
         "latest_reminder" => {
-            out.push_str(LATEST_REMINDER);
-            out.push_str(&content);
+            push_special(segs, LATEST_REMINDER);
+            push_data(segs, &content);
         }
         "tool" => bail!("DeepSeek-V4 tool messages must be merged before rendering"),
         "assistant" => {
             let previous_has_task = index > 0 && messages[index - 1].get("task").is_some();
             if thinking && !previous_has_task && (!drop_thinking || index >= after_last_user) {
-                out.push_str(
-                    message
-                        .get("reasoning_content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
-                out.push_str(THINK_END);
+                let reasoning = message
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                push_assistant(segs, reasoning, dialect);
+                push_special(segs, THINK_END);
             }
-            out.push_str(&content);
+            push_assistant(segs, &content, dialect);
             if let Some(calls) = message.get("tool_calls").and_then(Value::as_array)
                 && !calls.is_empty()
             {
-                out.push_str("\n\n");
-                out.push_str(&render_tool_calls(calls, dialect)?);
+                push_data(segs, "\n\n");
+                render_tool_calls(calls, dialect, segs)?;
             }
             if !message
                 .get("wo_eos")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                out.push_str(EOS);
+                push_special(segs, EOS);
             }
         }
         other => bail!("unsupported {} message role '{other}'", dialect.name()),
@@ -155,7 +167,7 @@ fn render_message(index: usize, messages: &[Value], turn: Turn, effort: &str) ->
 
     let next_role = messages.get(index + 1).and_then(role);
     if index + 1 < messages.len() && !matches!(next_role, Some("assistant" | "latest_reminder")) {
-        return Ok(out);
+        return Ok(());
     }
 
     if let Some(task) = message.get("task").and_then(Value::as_str) {
@@ -169,13 +181,14 @@ fn render_message(index: usize, messages: &[Value], turn: Turn, effort: &str) ->
             other => bail!("invalid DeepSeek-V4 task '{other}'"),
         };
         if task == "action" {
-            out.push_str(ASSISTANT);
-            out.push_str(if thinking { THINK_START } else { THINK_END });
+            push_special(segs, ASSISTANT);
+            push_special(segs, if thinking { THINK_START } else { THINK_END });
         }
-        out.push_str(task_token);
+        push_special(segs, task_token);
     } else if opens_assistant_turn(index, message, dialect) {
-        out.push_str(ASSISTANT);
-        out.push_str(
+        push_special(segs, ASSISTANT);
+        push_special(
+            segs,
             if thinking && (!drop_thinking || index + 1 >= after_last_user) {
                 THINK_START
             } else {
@@ -183,24 +196,31 @@ fn render_message(index: usize, messages: &[Value], turn: Turn, effort: &str) ->
             },
         );
     }
-    Ok(out)
+    Ok(())
 }
 
-fn append_tools_and_format(out: &mut String, message: &Value, dialect: Dialect) -> Result<()> {
+fn append_tools_and_format(
+    segs: &mut Vec<EncodeSegment>,
+    message: &Value,
+    dialect: Dialect,
+) -> Result<()> {
     if let Some(tools) = message.get("tools").and_then(Value::as_array)
         && !tools.is_empty()
     {
-        out.push_str("\n\n");
-        out.push_str(&render_tools(tools, dialect)?);
+        push_data(segs, "\n\n");
+        render_tools(tools, dialect, segs)?;
     }
     if let Some(response_format) = message.get("response_format") {
-        out.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-        out.push_str(&python_json(response_format)?);
+        push_data(
+            segs,
+            "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n",
+        );
+        push_data(segs, &python_json(response_format)?);
     }
     Ok(())
 }
 
-fn render_tools(tools: &[Value], dialect: Dialect) -> Result<String> {
+fn render_tools(tools: &[Value], dialect: Dialect, segs: &mut Vec<EncodeSegment>) -> Result<()> {
     let schemas = tools
         .iter()
         .map(|tool| match dialect {
@@ -213,20 +233,74 @@ fn render_tools(tools: &[Value], dialect: Dialect) -> Result<String> {
         .collect::<Result<Vec<_>>>()?
         .join("\n");
     let (calls, invoke, parameter) = dsml_tags(dialect);
-    Ok(TOOL_INSTRUCTIONS
-        .replace("{calls}", calls)
-        .replace("{invoke}", invoke)
-        .replace("{parameter}", parameter)
-        .replace("{dsml}", DSML)
-        .replace("{think_start}", THINK_START)
-        .replace("{think_end}", THINK_END)
-        .replace("{schemas}", &schemas))
+    push_data(
+        segs,
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<",
+    );
+    push_special(segs, DSML);
+    push_data(segs, &format!("{calls}>\" block like the following:\n\n<"));
+    push_special(segs, DSML);
+    push_data(segs, &format!("{calls}>\n<"));
+    push_special(segs, DSML);
+    push_data(segs, &format!("{invoke} name=\"$TOOL_NAME\">\n<"));
+    push_special(segs, DSML);
+    push_data(
+        segs,
+        &format!("{parameter} name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</"),
+    );
+    push_special(segs, DSML);
+    push_data(segs, &format!("{parameter}>\n...\n</"));
+    push_special(segs, DSML);
+    push_data(segs, &format!("{invoke}>\n<"));
+    push_special(segs, DSML);
+    push_data(segs, &format!("{invoke} name=\"$TOOL_NAME2\">\n...\n</"));
+    push_special(segs, DSML);
+    push_data(segs, &format!("{invoke}>\n</"));
+    push_special(segs, DSML);
+    push_data(
+        segs,
+        &format!(
+            "{calls}>\n\n\
+             String parameters should be specified as is and set `string=\"true\"`. \
+             For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n\
+             If thinking_mode is enabled (triggered by "
+        ),
+    );
+    push_special(segs, THINK_START);
+    push_data(segs, "), you MUST output your complete reasoning inside ");
+    push_special(segs, THINK_START);
+    push_data(segs, "...");
+    push_special(segs, THINK_END);
+    push_data(
+        segs,
+        " BEFORE any tool calls or final response.\n\nOtherwise, output directly after ",
+    );
+    push_special(segs, THINK_END);
+    push_data(
+        segs,
+        &format!(
+            " with tool calls or final response.\n\n\
+             ### Available Tool Schemas\n\n\
+             {schemas}\n\n\
+             You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+        ),
+    );
+    Ok(())
 }
 
-fn render_tool_calls(calls: &[Value], dialect: Dialect) -> Result<String> {
+fn render_tool_calls(
+    calls: &[Value],
+    dialect: Dialect,
+    segs: &mut Vec<EncodeSegment>,
+) -> Result<()> {
     let (calls_tag, invoke, parameter) = dsml_tags(dialect);
-    let mut invokes = Vec::with_capacity(calls.len());
-    for call in calls {
+    push_data(segs, "<");
+    push_special(segs, DSML);
+    push_data(segs, &format!("{calls_tag}>\n"));
+    for (ci, call) in calls.iter().enumerate() {
+        if ci > 0 {
+            push_data(segs, "\n");
+        }
         let function = call.get("function").unwrap_or(call);
         let name = function
             .get("name")
@@ -265,51 +339,81 @@ fn render_tool_calls(calls: &[Value], dialect: Dialect) -> Result<String> {
         let object = arguments
             .as_object()
             .context("DeepSeek-V4 tool arguments must be a JSON object")?;
-        let mut params = Vec::with_capacity(object.len());
-        for (key, value) in object {
+        push_data(segs, "<");
+        push_special(segs, DSML);
+        push_data(segs, &format!("{invoke} name=\"{name}\">\n"));
+        for (pi, (key, value)) in object.iter().enumerate() {
+            if pi > 0 {
+                push_data(segs, "\n");
+            }
             let (is_string, rendered) = match value {
                 Value::String(s) => ("true", s.clone()),
                 other => ("false", python_json(other)?),
             };
-            params.push(format!(
-                "<{DSML}{parameter} name=\"{key}\" string=\"{is_string}\">{rendered}</{DSML}{parameter}>"
-            ));
+            push_data(segs, "<");
+            push_special(segs, DSML);
+            push_data(segs, &format!("{parameter} name=\""));
+            push_assistant(segs, key, dialect);
+            push_data(segs, &format!("\" string=\"{is_string}\">"));
+            push_assistant(segs, &rendered, dialect);
+            push_data(segs, "</");
+            push_special(segs, DSML);
+            push_data(segs, &format!("{parameter}>"));
         }
-        invokes.push(format!(
-            "<{DSML}{invoke} name=\"{name}\">\n{}\n</{DSML}{invoke}>",
-            params.join("\n")
-        ));
+        push_data(segs, "\n</");
+        push_special(segs, DSML);
+        push_data(segs, &format!("{invoke}>"));
     }
-    Ok(format!(
-        "<{DSML}{calls_tag}>\n{}\n</{DSML}{calls_tag}>",
-        invokes.join("\n")
-    ))
+    push_data(segs, "\n</");
+    push_special(segs, DSML);
+    push_data(segs, &format!("{calls_tag}>"));
+    Ok(())
 }
 
-fn render_content_block(block: &Value) -> Result<String> {
+fn push_text_block(block: &Value, segs: &mut Vec<EncodeSegment>) -> Result<()> {
+    if block
+        .get(v41::IMAGE_BLOCK_MARKER)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        push_special(segs, v41::IMAGE);
+    } else {
+        push_data(segs, &content_text(block.get("text"))?);
+    }
+    Ok(())
+}
+
+fn render_content_block(block: &Value, segs: &mut Vec<EncodeSegment>) -> Result<()> {
     match block.get("type").and_then(Value::as_str) {
-        Some("text") => content_text(block.get("text")),
+        Some("text") => push_text_block(block, segs),
         Some("tool_result") => {
-            let content = match block.get("content") {
-                Some(Value::Array(parts)) => parts
-                    .iter()
-                    .map(|part| match part.get("type").and_then(Value::as_str) {
-                        Some("text") => Ok(part
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string()),
-                        Some(kind) => Ok(format!("[Unsupported {kind}]")),
-                        None => Ok("[Unsupported unknown]".to_string()),
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .join("\n\n"),
-                other => content_text(other)?,
-            };
-            Ok(format!("<tool_result>{content}</tool_result>"))
+            push_data(segs, "<tool_result>");
+            match block.get("content") {
+                Some(Value::Array(parts)) => {
+                    for (i, part) in parts.iter().enumerate() {
+                        if i > 0 {
+                            push_data(segs, "\n\n");
+                        }
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("text") => push_text_block(part, segs)?,
+                            Some(kind) => push_data(segs, &format!("[Unsupported {kind}]")),
+                            None => push_data(segs, "[Unsupported unknown]"),
+                        }
+                    }
+                }
+                other => push_data(segs, &content_text(other)?),
+            }
+            push_data(segs, "</tool_result>");
+            Ok(())
         }
-        Some(kind) => Ok(format!("[Unsupported {kind}]")),
-        None => Ok("[Unsupported unknown]".to_string()),
+        Some(kind) => {
+            push_data(segs, &format!("[Unsupported {kind}]"));
+            Ok(())
+        }
+        None => {
+            push_data(segs, "[Unsupported unknown]");
+            Ok(())
+        }
     }
 }
 

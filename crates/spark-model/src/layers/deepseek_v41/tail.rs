@@ -74,6 +74,17 @@ impl Drop for Whole {
     }
 }
 
+/// Whether Causal Encoder-Decoder (CED) prefill is enabled (DeepSeek-V4.1
+/// §2.2 / §3.2.2): encoder layers 0..split run all prompt rows, layer `split`
+/// computes global compressed/index KV on `0..from`, and decoder layers
+/// `split..layers` replay only the final 128-token window. Set
+/// `ATLAS_DSV41_EXACT_PREFILL=1` or `ATLAS_DSV41_NO_TAIL=1` to run exact
+/// 40-layer prefill.
+pub fn ced_enabled() -> bool {
+    std::env::var_os("ATLAS_DSV41_EXACT_PREFILL").is_none()
+        && std::env::var_os("ATLAS_DSV41_NO_TAIL").is_none()
+}
+
 /// The rows of a chunk's end layer `layer` of `layers` may run alone, if it
 /// may: `per_row` are the layers something reads at every row.
 /// `ATLAS_DSV41_NO_TAIL` runs every row everywhere.
@@ -82,21 +93,47 @@ pub fn rows_of_layer(layer: usize, layers: usize, per_row: &[usize]) -> Option<u
     (free && std::env::var_os("ATLAS_DSV41_NO_TAIL").is_none()).then_some(WINDOW * (layers - layer))
 }
 
+/// Tail window for `layer` when CED is active (`Some(WINDOW)` for every
+/// decoder layer `>= ced_split`, `None` for encoder layers), falling back to
+/// exact [`rows_of_layer`] when CED is disabled or `ced_split` is absent.
+pub fn ced_rows_of_layer(
+    layer: usize,
+    layers: usize,
+    per_row: &[usize],
+    ced_split: Option<usize>,
+) -> Option<usize> {
+    if let Some(split) = ced_split.filter(|_| ced_enabled()) {
+        (layer >= split).then_some(WINDOW)
+    } else {
+        rows_of_layer(layer, layers, per_row)
+    }
+}
+
 /// Whether a pass on this thread is one that reads every row ([`whole`]).
 pub fn whole_here() -> bool {
     WHOLE.with(Cell::get)
+}
+
+/// How many tokens come after the chunk on this thread ([`before`]).
+pub fn after_here() -> usize {
+    AFTER.with(Cell::get)
+}
+
+/// Where in a chunk of `tokens` rows a layer that may run the last `tail`
+/// of a prompt alone starts, in a pass that reads every row (`whole`) or
+/// does not, with `after` tokens still to follow: `tokens` when it runs none.
+pub fn first_row_after(tail: Option<usize>, tokens: usize, whole: bool, after: usize) -> usize {
+    match tail {
+        Some(tail) if !whole => (tokens + after).saturating_sub(tail).min(tokens),
+        _ => 0,
+    }
 }
 
 /// Where in a chunk of `tokens` rows a layer that may run the last `tail`
 /// of a prompt alone starts, in a pass that reads every row (`whole`) or
 /// does not: `tokens` when it runs none of the chunk.
 pub fn first_row(tail: Option<usize>, tokens: usize, whole: bool) -> usize {
-    match tail {
-        Some(tail) if !whole => (tokens + AFTER.with(Cell::get))
-            .saturating_sub(tail)
-            .min(tokens),
-        _ => 0,
-    }
+    first_row_after(tail, tokens, whole, AFTER.with(Cell::get))
 }
 
 #[cfg(test)]

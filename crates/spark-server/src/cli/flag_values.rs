@@ -36,6 +36,8 @@ pub(crate) const TOOL_CALL_PARSERS: &[&str] = &[
     "gemma4",
     "mistral",
     "minimax_xml",
+    "deepseek_v4",
+    "deepseek_v41",
     "bare_json",
     "poolside_v1",
     "hy4",
