@@ -404,6 +404,37 @@ pub fn bf16_gemm_act_weight_t_f32out(
     .map(|_| ())
 }
 
+/// BF16 output from packed NVFP4 A and B, both with Lt tiled E4M3 scales.
+/// Each pair holds [data, scales]. Alpha restores the product of global scales.
+pub fn nvfp4_gemm_act_weight_t_pinned(
+    activation: [u64; 2],
+    weight: [u64; 2],
+    out: u64,
+    [m, n, k]: [u32; 3],
+    alpha: f32,
+    stream: u64,
+) -> Result<()> {
+    let ctx = ctx()?;
+    let ops = fixed_algo::Operands::Nvfp4 {
+        weight_sf: weight[1],
+        act_sf: activation[1],
+    };
+    let p = fixed_algo::Problem::with(m, n, k, ops)?;
+    let algo = mx_algo::pinned(ctx, n, k, ops)?;
+    anyhow::ensure!(
+        mx_algo::takes(ctx, &p, &algo),
+        "NVFP4 algo rejected {m} x {n} x {k}"
+    );
+    mx_algo::matmul_scaled(
+        ctx,
+        &p,
+        &algo,
+        [weight[0], activation[0], out],
+        stream,
+        alpha,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

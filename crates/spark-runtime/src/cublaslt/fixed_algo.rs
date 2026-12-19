@@ -61,6 +61,8 @@ pub(super) enum Operands {
     /// values (VEC128, as `per_token_group_quant_fp8` writes them): block FP8
     /// (DeepSeek / vLLM FP8_BLOCK_SCALES, ModelOpt FP8_PB_WO).
     Blk128 { weight_sf: u64, act_sf: u64 },
+    /// E2M1 with one unsigned E4M3 multiplier per 16 values.
+    Nvfp4 { weight_sf: u64, act_sf: u64 },
 }
 
 impl Operands {
@@ -70,6 +72,7 @@ impl Operands {
             Self::Bf16 => 0,
             Self::Mxfp8 { .. } => 1,
             Self::Blk128 { .. } => 2,
+            Self::Nvfp4 { .. } => 3,
         }
     }
 }
@@ -82,6 +85,7 @@ impl Problem {
     pub(super) fn with(m: u32, n: u32, k: u32, ops: Operands) -> Result<Self> {
         let ab = match ops {
             Operands::Bf16 => CUDA_R_16BF,
+            Operands::Nvfp4 { .. } => 33, // CUDA_R_4F_E2M1
             Operands::Mxfp8 { .. } | Operands::Blk128 { .. } => CUDA_R_8F_E4M3,
         };
         let mut p = Problem {
@@ -118,6 +122,8 @@ impl Problem {
             )?;
             let scaled = match ops {
                 Operands::Bf16 => None,
+                // CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 on both matrices.
+                Operands::Nvfp4 { weight_sf, act_sf } => Some((1, 1, weight_sf, act_sf)),
                 Operands::Mxfp8 { weight_sf, act_sf } => Some((
                     SCALE_MODE_VEC32_UE8M0,
                     SCALE_MODE_VEC32_UE8M0,

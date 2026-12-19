@@ -23,6 +23,12 @@ name = "bench_fast_weights"
 path = "benches/bench_fast_weights.rs"
 required-features = ["test-utils"]
 
+[[example]]
+name = "nemochonk"
+path = "examples/nemochonk/main.rs"
+required-features = ["cuda"]
+test = true
+
 # Standalone smoke binary for the metal backend. Loads layer 3 of
 # `mlx-community/Qwen3.5-4B-MLX-8bit` from `~/models/...` (override
 # via `$ATLAS_MLX_MODEL_DIR`) and runs a single full-attention
