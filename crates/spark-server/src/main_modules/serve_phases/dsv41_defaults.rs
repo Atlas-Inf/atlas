@@ -96,6 +96,8 @@ fn apply(
 const THREE_RANK: &[Lever] = &[
     ("ATLAS_DSV41_ROWS", "12288"),
     ("ATLAS_DSV41_ENGRAM_CACHE_ROWS", "262144"),
+    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "64"),
+    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "160"),
     ("ATLAS_OOM_WATCHDOG_MB", "1024"),
     ("NCCL_MAX_NCHANNELS", "1"),
     ("NCCL_MIN_NCHANNELS", "1"),
@@ -103,6 +105,40 @@ const THREE_RANK: &[Lever] = &[
     ("NCCL_P2P_DISABLE", "1"),
     ("NCCL_SHM_DISABLE", "1"),
 ];
+
+/// Bound glibc per-thread arena hoarding and disable its dynamic 32 MiB
+/// `mmap` threshold ratchet on 3-Spark unified-memory deployments so evicted
+/// Marconi aux snapshots and request buffers return promptly to Linux instead
+/// of pushing unified RAM into swap.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_glibc_allocator_for_tp3() {
+    const M_TRIM_THRESHOLD: i32 = -1;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
+    const THRESHOLD_BYTES: i32 = 128 * 1024;
+    const MAX_ARENAS: i32 = 4;
+
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+
+    // SAFETY: called from `main` strictly before the Tokio runtime or worker
+    // threads exist; `mallopt` is a standard glibc tuning entry point.
+    unsafe {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            mallopt(M_ARENA_MAX, MAX_ARENAS);
+        }
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            mallopt(M_MMAP_THRESHOLD, THRESHOLD_BYTES);
+        }
+        if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+            mallopt(M_TRIM_THRESHOLD, THRESHOLD_BYTES);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_glibc_allocator_for_tp3() {}
 
 fn is_three_rank(args: &ServeArgs) -> bool {
     args.ep_size == 3 || (args.ep_size <= 1 && args.world_size == 3)
@@ -144,6 +180,9 @@ pub(crate) fn maybe_apply(cli: &Cli) -> Option<String> {
     }
     let num_drafts = args.num_drafts.unwrap_or(7);
     let three_rank = is_three_rank(args);
+    if three_rank {
+        tune_glibc_allocator_for_tp3();
+    }
     let vars = build_vars(args.speculative, num_drafts, three_rank);
     let (set_n, kept_n) = apply(
         &vars,
@@ -188,6 +227,8 @@ mod tests {
         assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
         assert_eq!(map["ATLAS_DSV41_ROWS"], "12288");
         assert_eq!(map["ATLAS_DSV41_ENGRAM_CACHE_ROWS"], "262144");
+        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "64");
+        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "160");
         assert_eq!(map["ATLAS_OOM_WATCHDOG_MB"], "1024");
         assert_eq!(map["NCCL_MAX_NCHANNELS"], "1");
         assert_eq!(map["NCCL_BUFFSIZE"], "524288");

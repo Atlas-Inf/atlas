@@ -276,6 +276,7 @@ impl SeqState {
             return Ok(());
         }
         gpu.synchronize(stream)?;
+        FREED_STATE_GEN.fetch_add(1, Ordering::Release);
         for p in c.retired.drain(..) {
             gpu.free(p)?;
         }
@@ -294,10 +295,16 @@ impl SeqState {
         self.len = 0;
         self.swa_floor = 0;
         self.history.clear();
+        if self.history.capacity() > 16_384 {
+            self.history.shrink_to(0);
+        }
         if let Some(c) = &mut self.compressed {
             c.fp4_valid = 0;
-            for p in c.retired.drain(..) {
-                gpu.free(p)?;
+            if !c.retired.is_empty() {
+                FREED_STATE_GEN.fetch_add(1, Ordering::Release);
+                for p in c.retired.drain(..) {
+                    gpu.free(p)?;
+                }
             }
         }
         if let Some(draft) = &self.draft {

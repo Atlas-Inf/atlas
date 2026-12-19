@@ -192,6 +192,18 @@ impl TransformerModel {
             evicted += 1;
         }
         if evicted > 0 {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                // SAFETY: `malloc_trim(0)` is thread-safe in glibc and returns
+                // freed heap pages from evicted snapshot aux buffers back to
+                // the OS on unified-memory hosts.
+                unsafe {
+                    malloc_trim(0);
+                }
+            }
             tracing::info!(
                 "snapshot aux over its {} MiB budget: reclaimed {evicted} cached snapshots",
                 b >> 20

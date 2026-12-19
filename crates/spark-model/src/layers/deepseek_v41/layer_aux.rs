@@ -27,13 +27,10 @@ impl Layer {
         gpu: &dyn GpuBackend,
         state: &mut dyn LayerState,
     ) -> Result<()> {
-        const MAX_POOL: usize = 8;
-        let max_large_pool = if self.block.shared.held.is_three() {
-            1
-        } else {
-            4
-        };
-        const SMALL_REUSE_GROUPS: usize = 8192;
+        let is_three = self.block.shared.held.is_three();
+        let max_pool = if is_three { 4 } else { 8 };
+        let max_large_pool = if is_three { 0 } else { 4 };
+        let small_reuse_groups = if is_three { 2048 } else { 8192 };
         const MAX_REUSE_GROUPS: usize = 65_536;
         let Some(state) = state.as_any_mut().downcast_mut::<SeqState>() else {
             return Ok(());
@@ -46,10 +43,10 @@ impl Layer {
                 .filter(|s| {
                     s.compressed
                         .as_ref()
-                        .is_some_and(|c| c.capacity > SMALL_REUSE_GROUPS)
+                        .is_some_and(|c| c.capacity > small_reuse_groups)
                 })
                 .count();
-            if pool.len() < MAX_POOL && (cap <= SMALL_REUSE_GROUPS || large_count < max_large_pool)
+            if pool.len() < max_pool && (cap <= small_reuse_groups || large_count < max_large_pool)
             {
                 state.reset_for_reuse(gpu)?;
                 pool.push(std::mem::replace(state, SeqState::empty()));

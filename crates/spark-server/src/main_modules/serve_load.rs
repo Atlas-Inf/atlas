@@ -528,19 +528,21 @@ pub(crate) fn load_model(
     // and the OS handles memory pressure via Metal's working-set policy,
     // so the dedicated watchdog isn't needed.
     #[cfg(feature = "cuda")]
+    let oom_watchdog_mb = std::env::var("ATLAS_OOM_WATCHDOG_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2048);
+    #[cfg(feature = "cuda")]
     let _oom_watchdog = spark_runtime::cuda_backend::spawn_oom_watchdog(
         // ATLAS_OOM_WATCHDOG_MB overrides the 2 GB floor — on UMA boxes
         // (Strix Halo) that run the GPU near-full by design, the default trips
         // during peak construction even when the load fits, and exit(1) reads
         // as a GPU fault. 0 disables.
-        std::env::var("ATLAS_OOM_WATCHDOG_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2048),
+        oom_watchdog_mb,
         std::time::Duration::from_secs(2),
     );
     #[cfg(feature = "cuda")]
-    tracing::info!("OOM watchdog started (threshold: 2 GB, interval: 2s)");
+    tracing::info!("OOM watchdog started (threshold: {oom_watchdog_mb} MB, interval: 2s)");
 
     // 2b. Resolve TP / EP topology and set on model config.
     spark_runtime::progress::phase(4, "topology");
