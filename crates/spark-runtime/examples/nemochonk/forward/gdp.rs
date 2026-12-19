@@ -5,7 +5,8 @@ impl Engine<'_> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{a}.{k}"));
         let state = self.recurrent.offset(idx * (STATE + CONV));
-        let saved = if (m == 2 || self.parallel != 0) && !self.saved.is_null() {
+        let saved = if (m == 2 || self.parallel != 0 || self.seg_count > 0) && !self.saved.is_null()
+        {
             self.saved.offset(idx * (STATE + CONV))
         } else {
             P::NULL
@@ -13,7 +14,46 @@ impl Engine<'_> {
         let mut hist = state.offset(STATE);
         self.qkv(a, m, [3072, 9216, 4608])?;
         for (c, n, i) in [("q", 3072, 5), ("k", 9216, 6), ("v", 4608, 7)] {
-            if self.wide(m) {
+            if self.seg_count > 0 {
+                let tmp = t(13).offset(
+                    match i {
+                        5 => 0,
+                        6 => 3072,
+                        _ => 12288,
+                    } * m as usize
+                        * 2,
+                );
+                let hist_saved = if saved.is_null() {
+                    P::NULL
+                } else {
+                    saved.offset((hist.0 - state.0) as usize)
+                };
+                self.op(
+                    "nano_conv_varlen",
+                    n / 256,
+                    self.seg_max_len,
+                    self.seg_count,
+                    256,
+                    &[
+                        t(i),
+                        w(&format!("{c}_conv1d.weight")),
+                        hist,
+                        hist_saved,
+                        tmp,
+                        self.segs_dev,
+                    ],
+                    &[n],
+                )?;
+                self.op(
+                    "nano_conv_hist_varlen",
+                    n / 256,
+                    self.seg_count,
+                    1,
+                    256,
+                    &[t(i), hist, hist_saved, self.segs_dev],
+                    &[n],
+                )?;
+            } else if self.wide(m) {
                 let tmp = t(13).offset(
                     match i {
                         5 => 0,
@@ -84,7 +124,42 @@ impl Engine<'_> {
                 self.proj(&key, t(2), t(i), m, n, 3072)?;
             }
         }
-        if self.wide(m) {
+        if self.seg_count > 0 || (self.wide(m) && !self.w.nv4.is_empty()) {
+            let q = t(13);
+            let k = q.offset(m as usize * 3072 * 2);
+            let v = k.offset(m as usize * 9216 * 2);
+            let batch = if self.seg_count > 0 {
+                self.seg_count
+            } else {
+                1
+            };
+            let segs = if self.seg_count > 0 {
+                self.segs_dev
+            } else {
+                P::NULL
+            };
+            self.op(
+                "nano_gdp_chunk_tc",
+                4,
+                24,
+                batch,
+                256,
+                &[
+                    q,
+                    k,
+                    v,
+                    t(8),
+                    t(9),
+                    w("decay.A_log"),
+                    w("decay.dt_bias"),
+                    state,
+                    saved,
+                    t(11),
+                    segs,
+                ],
+                &[m],
+            )?;
+        } else if self.wide(m) {
             let q = t(13);
             let k = q.offset(m as usize * 3072 * 2);
             let v = k.offset(m as usize * 9216 * 2);

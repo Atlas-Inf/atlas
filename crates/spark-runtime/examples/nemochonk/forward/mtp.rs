@@ -156,12 +156,13 @@ impl Engine<'_> {
             rows,
             true,
             if self.w.nv4.is_empty() { VOCAB } else { 65536 },
+            false,
         )
     }
     pub fn verify_pair(&self, screen: bool, indexed: bool) -> Result<()> {
         let g = self.gpu;
         self.trunk(2, indexed)?;
-        self.score(0, 2, screen, VOCAB)?;
+        self.score(0, 2, screen, VOCAB, true)?;
         g.copy_d2d_async(
             self.slot(2).offset(6144),
             self.slot(25),

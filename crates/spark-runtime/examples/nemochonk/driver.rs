@@ -1,33 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 impl Scheduler {
-    // Capture against the stable virtual addresses before announcing readiness.
-    // Do not launch kernels or commit physical pages for inactive histories.
-    pub fn prepare(&mut self, s: &mut Session<'_>) -> Result<()> {
-        if s.engine.gpu.debug_sync_kernels() {
-            return Ok(());
-        }
-        s.capturing = true;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let original = Self::bind(s, i, &mut slot.graphs);
-            for pos in [0, 2048] {
-                if pos >= self.limit {
-                    continue;
-                }
-                s.step(pos, 1, Some(true), false)?;
-                for n in [1, 8, 32] {
-                    if n > s.engine.width || pos + n > self.limit {
-                        continue;
-                    }
-                    s.step(pos, n as u32, None, false)?;
-                    if pos == 0 {
-                        s.phase(0, Phase::Prime(n as u32))?;
-                    }
-                }
-            }
-            Self::unbind(s, original, &mut slot.graphs);
-        }
-        s.capturing = false;
+    pub fn prepare(&mut self, _s: &mut Session<'_>) -> Result<()> {
+        // Continuous mode packs prefills and captures decode lane graphs lazily per active width.
         Ok(())
     }
     fn legacy(&mut self, s: &mut Session<'_>, rs: &[Request]) -> Result<()> {
@@ -119,11 +94,11 @@ impl Scheduler {
             if self.slots[i].job.is_none() {
                 self.spill(s, i)
             }
-            for graph in self.slots[i].graphs.iter().flatten() {
-                g.destroy_graph(*graph)?;
-            }
         }
         for graph in s.graphs.iter().flatten() {
+            g.destroy_graph(*graph)?;
+        }
+        for graph in s.lane_graphs.values() {
             g.destroy_graph(*graph)?;
         }
         Ok(())

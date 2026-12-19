@@ -138,7 +138,7 @@ extern "C" __global__ void lm_head_q2_init(
     }
 }
 
-// FP16 tensor-core Q2 screening body for NT in {1, 2} (rows <= 8*NT).
+// FP16 tensor-core Q2 screening body for NT in {1, 2, 3, 4} (rows <= 8*NT).
 // Grid: (ceil(NTILES / 8), 1, 1), Block: (256, 1, 1) -> 128 vocab rows / CTA.
 template <unsigned NT>
 __device__ __forceinline__ void lm_head_q2_screen_tc(
@@ -277,7 +277,7 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 3) lm_head_q2_screen(
+extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_screen(
     const __nv_bfloat16* __restrict__ X,
     const uint32_t* __restrict__ codes,
     const __half2* __restrict__ scales,
@@ -290,8 +290,12 @@ extern "C" __global__ void __launch_bounds__(256, 3) lm_head_q2_screen(
 ) {
     if (rows <= 8u) {
         lm_head_q2_screen_tc<1>(X, codes, scales, out, row_max, rows, N, K, pitch);
-    } else {
+    } else if (rows <= 16u) {
         lm_head_q2_screen_tc<2>(X, codes, scales, out, row_max, rows, N, K, pitch);
+    } else if (rows <= 24u) {
+        lm_head_q2_screen_tc<3>(X, codes, scales, out, row_max, rows, N, K, pitch);
+    } else {
+        lm_head_q2_screen_tc<4>(X, codes, scales, out, row_max, rows, N, K, pitch);
     }
 }
 

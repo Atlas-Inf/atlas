@@ -27,6 +27,8 @@ mod tests;
 #[cfg(test)]
 mod tests_fp4;
 #[cfg(test)]
+mod tests_opt;
+#[cfg(test)]
 mod tests_prompt;
 mod vision;
 mod weights;
@@ -165,6 +167,8 @@ struct Session<'a> {
     prefix: Vec<u32>,
     salt: Option<String>,
     graphs: [Option<GraphHandle>; GRAPH_COUNT],
+    lane_graphs: std::collections::HashMap<(usize, bool, u8), GraphHandle>,
+    mtp_max_lanes: usize,
 }
 impl Session<'_> {
     fn execute(&self, rows: u32, head: Option<bool>, indexed: bool) -> Result<()> {
@@ -396,15 +400,14 @@ fn main() -> Result<()> {
     );
     let mut opts = Schedule::read(cap, fast)?;
     opts.nv4 = args[3] == "flash";
-    opts.tiled &= !opts.nv4;
-    ensure!(!opts.nv4 || !opts.fp8, "flash uses NVFP4");
+    ensure!(!opts.nv4 || !opts.fp8, "flash uses hybrid NVFP4+MXFP8");
     let dynamic = std::env::var_os("NANO_KV_POOL").is_some();
     let lanes = std::env::var("NANO_LANES")
         .unwrap_or_else(|_| "1".into())
         .parse::<usize>()?;
     ensure!(
-        lanes == 1 || ((2..=4).contains(&lanes) && opts.nv4 && draft && cap >= 8),
-        "parallel decode needs flash, draft and 2..4 lanes"
+        lanes == 1 || ((2..=32).contains(&lanes) && opts.nv4 && draft && cap >= 8),
+        "parallel decode needs flash, draft and 2..32 lanes"
     );
     let overhead = if opts.width > 8 {
         (8usize << 30) + forward::layout(opts.width, opts.nv4).1 + (128 << 20)
@@ -429,6 +432,11 @@ fn main() -> Result<()> {
         &opts,
     )?;
     let engine = Engine::new(&gpu, w, blocks, cap, screen, draft, [opts.width, lanes])?;
+    let mtp_max_lanes = std::env::var("NANO_MTP_MAX_LANES")
+        .ok()
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(32);
     let mut session = Session {
         capturing: false,
         engine,
@@ -438,6 +446,8 @@ fn main() -> Result<()> {
         prefix: vec![],
         salt: None,
         graphs: [None; GRAPH_COUNT],
+        lane_graphs: std::collections::HashMap::new(),
+        mtp_max_lanes,
     };
     let mut driver = scheduler::Scheduler::new(&session, cap as usize)?;
     if let Some(pool) = &mut session.engine.pool {

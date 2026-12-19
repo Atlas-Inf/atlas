@@ -3,6 +3,7 @@
 // block-scaled FP4 cp.async tile. Nano has one squared activation, no GLU.
 #include "../../qwen3.8-flash-next/nvfp4/moe_prefill_w4a4.cu"
 #include <cuda_fp8.h>
+#include "nano_w4a8.cuh"
 using NVB=__nv_bfloat16;
 extern "C" __global__ void nano_expert_scales(const unsigned char* s,unsigned short* out,int n) {
     int i=blockIdx.x*256+threadIdx.x;

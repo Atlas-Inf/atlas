@@ -5,7 +5,6 @@
 use super::*;
 use lanes::Lane;
 use sha2::{Digest, Sha256};
-use speculation::Phase;
 use std::collections::VecDeque;
 #[path = "spill.rs"]
 mod spill;
@@ -25,37 +24,7 @@ struct Arrival {
 struct Tick {
     tick: Vec<Arrival>,
 }
-
-struct Key {
-    scope: [u8; 32],
-    ids: Vec<u32>,
-}
-fn scope_id(scope: Option<&str>) -> [u8; 32] {
-    Sha256::digest(scope.unwrap_or("").as_bytes()).into()
-}
-impl Key {
-    fn new(scope: Option<&str>, ids: &[u32]) -> Self {
-        // MTP key at p also incorporates x[p+1]. Match that token but
-        // recompute its target row. A closed thinking block can disappear
-        // when the assistant reply is rendered back into the chat template.
-        let n = if ids.ends_with(&[34, 35]) && ids.len() > 3 {
-            ids.len() - 2
-        } else {
-            ids.len()
-        };
-        Self {
-            scope: scope_id(scope),
-            ids: ids[..n].to_vec(),
-        }
-    }
-    fn matches(&self, scope: Option<&str>, ids: &[u32]) -> usize {
-        if self.scope == scope_id(scope) && ids.starts_with(&self.ids) {
-            self.ids.len() - 1
-        } else {
-            0
-        }
-    }
-}
+use spill::Key;
 struct Work {
     tag: usize,
     start: Instant,
@@ -72,13 +41,13 @@ struct Slot {
     key: Option<Key>,
     snapshot: P,
     touched: u64,
-    graphs: [Option<GraphHandle>; GRAPH_COUNT],
 }
 pub(super) struct Scheduler {
     slots: Vec<Slot>,
     queue: VecDeque<Arrival>,
     epoch: u64,
     limit: usize,
+    quantum: usize,
     disk: Option<spill::Disk>,
 }
 impl Scheduler {
@@ -92,15 +61,21 @@ impl Scheduler {
                     key: None,
                     snapshot: e.gpu.alloc(REC)?,
                     touched: 0,
-                    graphs: [None; GRAPH_COUNT],
                 });
             }
         }
+        let quantum = std::env::var("NANO_PREFILL_QUANTUM")
+            .ok()
+            .map(|v| v.parse::<usize>())
+            .transpose()?
+            .unwrap_or(2048)
+            .clamp(128, e.width);
         Ok(Self {
             slots,
             queue: VecDeque::new(),
             epoch: 0,
             limit,
+            quantum,
             disk: spill::Disk::open()?,
         })
     }
@@ -213,6 +188,7 @@ impl Scheduler {
                     end: 0.,
                     drafted: 0,
                     accepted: 0,
+                    parity: 0,
                 },
                 cached: pos,
                 pos,
@@ -223,100 +199,220 @@ impl Scheduler {
         }
         Ok(())
     }
-    // No KV copy. Prompt graphs reference each bank directly, and the
-    // decode graphs work on the entire reservation using live lane indices.
-    fn bind(
+    fn run_packed(
         s: &mut Session<'_>,
-        i: usize,
-        graphs: &mut [Option<GraphHandle>; GRAPH_COUNT],
-    ) -> (P, P, P) {
-        let e = &mut s.engine;
-        let saved = (e.kv, e.recurrent, e.saved);
-        e.kv = e.kv.offset(i * 9 * e.cap as usize * 1280);
-        e.recurrent = e.recurrent.offset(i * REC);
-        e.saved = e.saved.offset(i * REC);
-        std::mem::swap(graphs, &mut s.graphs);
-        saved
-    }
-    fn unbind(
-        s: &mut Session<'_>,
-        original: (P, P, P),
-        graphs: &mut [Option<GraphHandle>; GRAPH_COUNT],
-    ) {
-        (s.engine.kv, s.engine.recurrent, s.engine.saved) = original;
-        std::mem::swap(graphs, &mut s.graphs);
-    }
-    fn prefill(&mut self, s: &mut Session<'_>, i: usize, quantum: usize) -> Result<()> {
-        let slot = &mut self.slots[i];
-        let Some(w) = slot.job.as_mut() else {
-            return Ok(());
-        };
-        if !w.lane.ids.is_empty() {
-            return Ok(());
+        toks: &[u32],
+        pos_cmd: &[u32],
+        segs: &[[usize; 4]],
+        prime_toks: Option<&[u32]>,
+        score: u8,
+    ) -> Result<()> {
+        let g = s.engine.gpu;
+        let m = toks.len() as u32;
+        s.upload(toks)?;
+        let pos_bytes: Vec<u8> = pos_cmd.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.copy_h2d(&pos_bytes, s.engine.pos())?;
+        let seg_bytes: Vec<u8> = segs
+            .iter()
+            .flat_map(|&[slot, _, tok0, len]| [slot as u32, tok0 as u32, len as u32, 0u32])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        g.copy_h2d(&seg_bytes, s.engine.segs_dev)?;
+        let spos_bytes: Vec<u8> = segs
+            .iter()
+            .flat_map(|&[_, pos_start, _, _]| (pos_start as u32).to_le_bytes())
+            .collect();
+        g.copy_h2d(&spos_bytes, s.engine.segs_dev.offset(64 * 16))?;
+        let indexed = segs.iter().any(|&[_, pos, _, len]| pos + len > 2048);
+        let max_len = segs.iter().map(|s| s[3]).max().unwrap_or(0) as u32;
+        s.engine.seg_count = segs.len() as u32;
+        s.engine.seg_max_len = max_len;
+        s.engine.seg_meta.clear();
+        s.engine.seg_meta.extend_from_slice(segs);
+        let res = profile::run(m, g.default_stream(), || s.engine.trunk(m, indexed));
+        s.engine.seg_count = 0;
+        s.engine.seg_max_len = 0;
+        s.engine.seg_meta.clear();
+        res?;
+        if let Some(pt) = prime_toks {
+            s.upload(pt)?;
+            s.engine.prime(m)?;
         }
-        let l = &mut w.lane;
-        let e = &mut s.engine;
-        let g = e.gpu;
-        let original = Self::bind(s, i, &mut slot.graphs);
-        let result = (|| -> Result<()> {
-            let ids = &l.req.ids;
-            let stop = slot.key.as_ref().unwrap().ids.len() - 1;
-            let end = ids.len() - 1;
-            let mut left = quantum;
-            while w.pos < end {
-                let next = if w.pos < stop { stop } else { end };
-                let m = s.engine.tile((next - w.pos).min(left));
-                s.upload(&ids[w.pos..w.pos + m])?;
-                s.step(w.pos, m as u32, None, false)?;
-                s.upload(&ids[w.pos + 1..w.pos + m + 1])?;
-                s.phase(w.pos, Phase::Prime(m as u32))?;
-                w.pos += m;
-                left -= m;
+        if score == 1 {
+            s.engine.score(0, m, true, VOCAB, false)?;
+        } else if score == 2 {
+            s.engine.score_sample(0, m)?;
+        }
+        Ok(())
+    }
+    fn prefill_packed(&mut self, s: &mut Session<'_>, budget: usize) -> Result<()> {
+        let bank = 9 * s.engine.cap as usize;
+        let mut left = budget;
+        while left > 0 {
+            let mut active = Vec::new();
+            for (i, slot) in self.slots.iter().enumerate() {
+                if let Some(w) = &slot.job
+                    && w.lane.ids.is_empty()
+                {
+                    let end = w.lane.req.ids.len() - 1;
+                    if w.pos < end {
+                        let stop = slot.key.as_ref().unwrap().ids.len() - 1;
+                        let target = if w.pos < stop { stop } else { end };
+                        active.push((i, w.pos, target, stop));
+                    }
+                }
+            }
+            if active.is_empty() {
+                break;
+            }
+            let cap = left.min(s.engine.width);
+            let mut take = vec![0usize; active.len()];
+            let mut rem = cap;
+            while rem > 0 {
+                let need: usize = active
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, (_, p, t, _))| take[*k] < t - p)
+                    .count();
+                if need == 0 {
+                    break;
+                }
+                let share = (rem / need).max(1);
+                let mut moved = 0;
+                for (k, &(_, p, t, _)) in active.iter().enumerate() {
+                    if rem == 0 {
+                        break;
+                    }
+                    let add = (t - p - take[k]).min(share).min(rem);
+                    take[k] += add;
+                    rem -= add;
+                    moved += add;
+                }
+                if moved == 0 {
+                    break;
+                }
+            }
+            let total_m: usize = take.iter().sum();
+            let mut toks = Vec::with_capacity(total_m);
+            let mut prime = Vec::with_capacity(total_m);
+            let mut pos_cmd = Vec::with_capacity(2 + 2 * total_m);
+            pos_cmd.extend([(-100i32) as u32, bank as u32]);
+            let mut segs = Vec::with_capacity(active.len());
+            for (&(i, p, _, _), &len) in active.iter().zip(&take) {
+                if len == 0 {
+                    continue;
+                }
+                let tok0 = toks.len();
+                let ids = &self.slots[i].job.as_ref().unwrap().lane.req.ids;
+                toks.extend_from_slice(&ids[p..p + len]);
+                prime.extend_from_slice(&ids[p + 1..p + len + 1]);
+                for r in 0..len {
+                    pos_cmd.extend([i as u32, (p + r) as u32]);
+                }
+                segs.push([i, p, tok0, len]);
+            }
+            Self::run_packed(s, &toks, &pos_cmd, &segs, Some(&prime), 0)?;
+            let g = s.engine.gpu;
+            let stream = g.default_stream();
+            for (&(i, _, _, stop), &len) in active.iter().zip(&take) {
+                if len == 0 {
+                    continue;
+                }
+                let slot = &mut self.slots[i];
+                let w = slot.job.as_mut().unwrap();
+                w.pos += len;
                 if w.pos == stop {
-                    g.copy_d2d_async(s.engine.recurrent, slot.snapshot, REC, g.default_stream())?;
-                }
-                if left == 0 && w.pos < end {
-                    return Ok(());
+                    g.copy_d2d_async(
+                        s.engine.recurrent.offset(i * REC),
+                        slot.snapshot,
+                        REC,
+                        stream,
+                    )?;
                 }
             }
-            s.upload(&ids[end..])?;
-            s.step(end, 1, Some(true), false)?;
-            let token = s.read_token(0)?;
-            g.copy_d2d_async(
-                s.engine.slot(2),
-                s.engine.slot(25).offset(i * 6144),
-                6144,
-                g.default_stream(),
+            left -= total_m;
+        }
+        // Batch all newly completed prompts' final tokens into one trunk + head pass.
+        let mut ready = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(w) = &slot.job
+                && w.lane.ids.is_empty()
+                && w.pos == w.lane.req.ids.len() - 1
+            {
+                ready.push((i, w.pos));
+            }
+        }
+        if !ready.is_empty() {
+            let mut toks = Vec::with_capacity(ready.len());
+            let mut pos_cmd = Vec::with_capacity(2 + 2 * ready.len());
+            pos_cmd.extend([(-100i32) as u32, bank as u32]);
+            let mut segs = Vec::with_capacity(ready.len());
+            for (k, &(i, end)) in ready.iter().enumerate() {
+                let ids = &self.slots[i].job.as_ref().unwrap().lane.req.ids;
+                toks.push(ids[end]);
+                pos_cmd.extend([i as u32, end as u32]);
+                segs.push([i, end, k, 1]);
+            }
+            let specs: Vec<_> = ready
+                .iter()
+                .map(|&(i, _)| self.slots[i].job.as_ref().unwrap().lane.req.sample)
+                .collect();
+            let any_sample = specs.iter().any(Option::is_some);
+            if any_sample {
+                let p = sampling::pack_params(&specs)?;
+                s.engine.gpu.copy_h2d(&p, s.engine.sample_params)?;
+            }
+            Self::run_packed(
+                s,
+                &toks,
+                &pos_cmd,
+                &segs,
+                None,
+                if any_sample { 2 } else { 1 },
             )?;
-            l.ids.push(token);
-            l.ttft = w.start.elapsed().as_secs_f64();
-            l.end = l.ttft;
-            if l.req.stream {
-                lanes::emit(w.tag, &[token]);
+            let g = s.engine.gpu;
+            let stream = g.default_stream();
+            for (k, &(i, _)) in ready.iter().enumerate() {
+                g.copy_d2d_async(
+                    s.engine.slot(2).offset(k * 6144),
+                    s.engine.slot(25).offset(i * 6144),
+                    6144,
+                    stream,
+                )?;
             }
-            Ok(())
-        })();
-        Self::unbind(s, original, &mut slot.graphs);
-        result
+            let mut raw = vec![0u8; ready.len() * 4];
+            g.copy_d2h(s.engine.token(), &mut raw)?;
+            for (&(i, _), chunk) in ready.iter().zip(raw.chunks_exact(4)) {
+                let token = u32::from_le_bytes(chunk.try_into()?);
+                ensure!(token < VOCAB, "invalid first token");
+                let w = self.slots[i].job.as_mut().unwrap();
+                let l = &mut w.lane;
+                l.ids.push(token);
+                l.ttft = w.start.elapsed().as_secs_f64();
+                l.end = l.ttft;
+                if l.req.stream {
+                    lanes::emit(w.tag, &[token]);
+                }
+            }
+        }
+        Ok(())
     }
     fn advance(&mut self, s: &mut Session<'_>, tick: Tick) -> Result<serde_json::Value> {
         ensure!(
             !self.slots.is_empty(),
             "continuous mode requires dynamic KV"
         );
-        ensure!(self.queue.len() + tick.tick.len() <= 64, "queue full");
+        ensure!(self.queue.len() + tick.tick.len() <= 128, "queue full");
         for a in &tick.tick {
             let r = &a.req;
             validate(&r.ids, r.max_tokens, self.limit)?;
             ensure!(
-                r.mtp
-                    && r.screen
-                    && r.images.is_empty()
+                r.images.is_empty()
                     && !r.logprobs
                     && !r.serial
                     && !r.cache
                     && r.eos <= VOCAB
-                    && r.sample.is_none(),
+                    && ((r.mtp && r.screen && r.sample.is_none()) || r.sample.is_some()),
                 "incompatible request"
             );
             ensure!(
@@ -335,10 +431,8 @@ impl Scheduler {
             .iter()
             .filter_map(|v| v.job.as_ref())
             .any(|w| !w.lane.ids.is_empty());
-        let quantum = if active { 512 } else { s.engine.width };
-        for i in 0..self.slots.len() {
-            self.prefill(s, i, quantum)?;
-        }
+        let budget = if active { self.quantum } else { s.engine.width };
+        self.prefill_packed(s, budget)?;
         let mut done = Vec::new();
         for _ in 0..4 {
             let mut rows = Vec::new();

@@ -39,13 +39,21 @@ pub struct Engine<'a> {
     pub scores: P,
     pub codes: P,
     pub scales: P,
+    pub nv_scratch: P,
+    pub segs_dev: P,
+    pub sample_params: P,
+    pub seg_count: u32,
+    pub seg_max_len: u32,
+    pub seg_meta: Vec<[usize; 4]>,
 }
 impl Engine<'_> {
     pub(super) fn wide(&self, m: u32) -> bool {
-        m > 8 && (self.w.nv4.is_empty() || m > 32)
+        m > 8 && (self.w.nv4.is_empty() || m > 64)
     }
     pub(super) fn tile(&self, left: usize) -> usize {
-        if !self.w.nv4.is_empty() && self.width >= 32 && (32..128).contains(&left) {
+        if !self.w.nv4.is_empty() && self.width >= 64 && (65..128).contains(&left) {
+            left
+        } else if !self.w.nv4.is_empty() && self.width >= 32 && (32..=64).contains(&left) {
             32
         } else {
             prompt::tile(left, self.width)
@@ -77,7 +85,7 @@ impl Engine<'_> {
                 .transpose()?
                 .unwrap_or(capacity);
             ensure!(
-                (capacity..=32).contains(&n),
+                (capacity..=64).contains(&n),
                 "invalid resident session count"
             );
             n
@@ -101,10 +109,20 @@ impl Engine<'_> {
             gpu.alloc(capacity * (8 + usize::from(draft)) * cap as usize * 640 * 2)?
         };
         let recurrent = gpu.alloc(banks * REC)?;
-        let score_count = (width * cap as usize).min(32 << 20);
+        let score_count = (width * cap as usize)
+            .min(32 << 20)
+            .max(capacity.min(32) * 2 * cap as usize);
         let scores = gpu.alloc(score_count * 4)?;
         let (offsets, bytes) = prompt::layout(width, !w.nv4.is_empty());
         let base = gpu.alloc(bytes)?;
+        let nv_scratch = if !w.nv4.is_empty() {
+            gpu.alloc(32 << 20)?
+        } else {
+            P::NULL
+        };
+        let segs_dev = gpu.alloc(64 * 20)?;
+        let sample_params = gpu.alloc(64 * 16)?;
+        spark_runtime::cublaslt::prewarm(gpu.default_stream());
         let (codes, scales) = if screen {
             let codes = gpu.alloc(VOCAB as usize * 3072 / 4)?;
             let scales = gpu.alloc(VOCAB as usize * 3072 / 8)?;
@@ -145,6 +163,12 @@ impl Engine<'_> {
             pool,
             codes,
             scales,
+            nv_scratch,
+            segs_dev,
+            sample_params,
+            seg_count: 0,
+            seg_max_len: 0,
+            seg_meta: Vec::new(),
         })
     }
     fn op(
@@ -160,111 +184,10 @@ impl Engine<'_> {
         profile::mark(name)?;
         launch(self.gpu, "nano", name, [x, y, z], n, ptrs, args)
     }
-    fn quantize_input(&self, x: P, m: u32, k: u32) -> Result<()> {
-        launch(
-            self.gpu,
-            "mxfp8_act_quant",
-            "mxfp8_quant_act_bf16",
-            [(m * k).div_ceil(2048), 1, 1],
-            256,
-            &[x, self.slot(14), self.slot(15)],
-            &[m, k, k, k / 32],
-        )
-    }
-    fn mx_product(&self, (weight, scale): (P, P), y: P, shape: [u32; 3]) -> Result<()> {
-        spark_runtime::cublaslt::fp8_gemm_act_weight_t_mx_pinned(
-            self.slot(14).0,
-            self.slot(15).0,
-            weight.0,
-            scale.0,
-            y.0,
-            shape,
-            self.gpu.default_stream(),
-        )
-    }
-    fn proj(&self, key: &str, x: P, y: P, m: u32, n: u32, k: u32) -> Result<()> {
-        if let Some(&scale) = self.w.nv4.get(key) {
-            profile::mark("nvfp4_proj")?;
-            return self.nv_projection([x, self.w.at(key), scale, y], [m, n, k]);
-        }
-        profile::mark(if self.w.mx.contains_key(key) {
-            "mx_proj"
-        } else {
-            "bf16_proj"
-        })?;
-        let w = self.w.at(key);
-        if m > 8 && !self.wide(m) {
-            // The common BF16 kernel has eight accumulators per output.
-            for i in (0..m as usize).step_by(8) {
-                self.proj(
-                    key,
-                    x.offset(i * k as usize * 2),
-                    y.offset(i * n as usize * 2),
-                    (m - i as u32).min(8),
-                    n,
-                    k,
-                )?;
-            }
-            return Ok(());
-        }
-        if m > 8 {
-            if let Some(&(wt, sf)) = self.w.fp8.get(key) {
-                self.quantize_input(x, m, k)?;
-                return self.mx_product((wt, sf), y, [m, n, k]);
-            }
-            let w = self.w.dense.get(key).copied().unwrap_or(w);
-            return spark_runtime::cublaslt::bf16_gemm_act_weight_t(
-                x.0,
-                w.0,
-                y.0,
-                m,
-                n,
-                k,
-                self.gpu.default_stream(),
-            );
-        }
-        if let Some(&e) = self.w.mx.get(key) {
-            launch(
-                self.gpu,
-                "mxfp8_gemv",
-                if self.w.tiled {
-                    "mxfp8_gemv_tc8_tiled"
-                } else {
-                    "mxfp8_gemv_tc8"
-                },
-                [n / 16, 1, 1],
-                256,
-                &[x, w, e, y],
-                &[m, n, k, n],
-            )
-        } else if m == 1 {
-            launch(
-                self.gpu,
-                "gemv",
-                "dense_gemv_bf16",
-                [n / 4, 1, 1],
-                256,
-                &[x, w, y],
-                &[n, k],
-            )
-        } else {
-            launch(
-                self.gpu,
-                "dense_gemv_bf16_batchm",
-                "dense_gemv_bf16_batchm",
-                [n / 4, 1, 1],
-                256,
-                &[x, w, y],
-                &[m, n, k, n],
-            )
-        }
-    }
     fn routed(&self, f: &str, m: u32) -> Result<()> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
         profile::mark("router_proj")?;
-        // The batched Inkling FP32 router failed on N1X at width eight.
-        // The full-precision Atlas GEMV also keeps router ordering identical to decode.
         if self.wide(m) {
             spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
                 t(3).0,
@@ -274,6 +197,16 @@ impl Engine<'_> {
                 512,
                 3072,
                 self.gpu.default_stream(),
+            )?;
+        } else if !self.w.nv4.is_empty() {
+            self.op(
+                "nano_router_tc",
+                32,
+                1,
+                1,
+                256,
+                &[t(3), w("gate.weight"), t(5)],
+                &[m, 512, 3072],
             )?;
         } else {
             for r in 0..m as usize {
@@ -425,7 +358,7 @@ impl Engine<'_> {
                 let p = format!("{base}.{kind}_connection.writer");
                 let wr = w(&format!("{p}.write_logit"));
                 let keep = w(&format!("{p}.discount.retention_logit"));
-                if self.wide(m) {
+                if self.wide(m) || !self.w.nv4.is_empty() {
                     Ok(Some([extra, wr, keep]))
                 } else {
                     self.op(
@@ -473,8 +406,22 @@ impl Engine<'_> {
                     ("ffn.ffn", 12288)
                 };
                 self.proj(&format!("{f}.{path}.w1.weight"), t(2), t(5), m, n, 3072)?;
-                self.op("nano_relu", m * n / 256, 1, 1, 256, &[t(5)], &[])?;
-                self.proj(&format!("{f}.{path}.w2.weight"), t(5), t(4), m, 3072, n)?;
+                let w2_key = format!("{f}.{path}.w2.weight");
+                if self.wide(m)
+                    && (self.w.fp8.contains_key(&w2_key) || self.w.nv4.contains_key(&w2_key))
+                {
+                    profile::mark("mx_proj")?;
+                    self.relu_quant_lt(t(5), m, n)?;
+                    let wt = if let Some(&sf) = self.w.nv4.get(&w2_key) {
+                        self.nv_to_mxfp8(self.w.at(&w2_key), sf, 3072, n)?
+                    } else {
+                        self.w.fp8[&w2_key]
+                    };
+                    self.mx_product(wt, t(4), [m, 3072, n])?;
+                } else {
+                    self.op("nano_relu", m * n / 256, 1, 1, 256, &[t(5)], &[])?;
+                    self.proj(&w2_key, t(5), t(4), m, 3072, n)?;
+                }
                 self.probe(&format!("{f}.ffn"), t(4), m as usize * 3072)?;
                 pending = write(&f, "ffn", if moe { t(18) } else { P::NULL })?;
             }
