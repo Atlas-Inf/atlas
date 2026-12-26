@@ -33,6 +33,25 @@ impl Layer {
             })
             .collect::<Result<_>>()?;
         let positions = &seq_lens[..active];
+        // Past `L3_DECODE_MAX_M` (16), route single-token multi-seq decode through the
+        // unified ragged-row wide path (`forward_multi_seq_rows`, which uses `site_prep_mx`,
+        // `front_multi_rows`, `attn_splitk_multi_h24`, and overlapped `moe_l3_wide`) instead
+        // of the legacy <=16 `forward_multi_seq` path.
+        if active > super::super::l3::L3_DECODE_MAX_M {
+            if self.first {
+                self.set_live_mask(gpu, u64::MAX, stream)?;
+            }
+            let ks = vec![1usize; active];
+            return self.run_multi_seq_rows_inner(
+                hidden,
+                active,
+                &mut seq_states,
+                &ks,
+                positions,
+                ctx,
+                stream,
+            );
+        }
         let streams = ctx.buffers.hc_streams();
         let pre = ctx.buffers.hc_post();
 
