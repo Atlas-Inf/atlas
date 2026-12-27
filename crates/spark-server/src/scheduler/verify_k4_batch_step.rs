@@ -154,18 +154,24 @@ pub(super) fn step_verify_k4_batched(
     // and seq_len+=rows (verdict rewind below is caller arithmetic, same as
     // the per-seq path); on Err NO host seq state advanced.
     let t_verify = Instant::now();
-    let results: Vec<u32> = {
-        let mut seq_refs: Vec<&mut SequenceState> = batch.iter_mut().map(|a| &mut a.seq).collect();
-        match model.decode_verify_batched_masked(&tokens, ks, live_mask, &mut seq_refs, 0) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("decode_verify_batched (n={n} ks={ks:?}): {e:#}");
-                for a in batch.iter_mut() {
-                    a.engine_error = Some(format!("{e:#}"));
-                    a.finished = true;
-                }
-                return;
+    let (verify_res, pre_masks) =
+        crate::scheduler::verify_pipeline_helper::gpu_sample::verify_batched_with_grammar_overlap(
+            model,
+            &tokens,
+            ks,
+            live_mask,
+            &drafts_per_seq,
+            batch,
+        );
+    let results: Vec<u32> = match verify_res {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("decode_verify_batched (n={n} ks={ks:?}): {e:#}");
+            for a in batch.iter_mut() {
+                a.engine_error = Some(format!("{e:#}"));
+                a.finished = true;
             }
+            return;
         }
     };
     let verify_us = t_verify.elapsed().as_micros();
@@ -183,8 +189,14 @@ pub(super) fn step_verify_k4_batched(
     let mut batch_picks = (batch.iter().all(|a| a.top_logprobs.is_none())
         && crate::scheduler::verify_pipeline_helper::pick_batch_applies(verify_ctx, n))
     .then(|| {
-        crate::scheduler::verify_pipeline_helper::verify_pick_batch(
-            model, &results, &off, batch, verify_ctx,
+        crate::scheduler::verify_pipeline_helper::verify_pick_batch_prefix(
+            model,
+            &results,
+            &off,
+            &drafts_per_seq,
+            pre_masks.as_deref(),
+            batch,
+            verify_ctx,
         )
     });
     for (i, a) in batch.iter_mut().enumerate() {
@@ -213,6 +225,16 @@ pub(super) fn step_verify_k4_batched(
         } else {
             match batch_picks.as_mut() {
                 Some(p) => std::mem::take(&mut p[i]),
+                None if k_drafts > 0 => {
+                    crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
+                        model,
+                        r,
+                        &drafts_per_seq[i],
+                        a,
+                        verify_ctx,
+                        off[i],
+                    )
+                }
                 None => crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
                     model, r, a, verify_ctx, off[i],
                 ),
@@ -222,8 +244,7 @@ pub(super) fn step_verify_k4_batched(
             .map(|j| processed.get(j).copied().unwrap_or(r[j]))
             .collect();
         let drafts = &drafts_per_seq[i];
-        let live_limit = live_drafts
-            .map_or(k_drafts, |lv| lv[i].min(k_drafts));
+        let live_limit = live_drafts.map_or(k_drafts, |lv| lv[i].min(k_drafts));
         let mut num_accepted = 0usize;
         while num_accepted < live_limit && drafts[num_accepted] == v[num_accepted] {
             num_accepted += 1;

@@ -30,6 +30,12 @@ pub(super) fn select_span(
         return Ok(picks);
     }
     let k = argmax_ids.len();
+    if policy == CopyFailurePolicy::LegacyFallback
+        && let Some(picks) =
+            super::gpu_sample::try_gpu_sample_single(model, k, row_base, drafts, None, a, ctx)
+    {
+        return Ok(picks);
+    }
     let vocab = model.vocab_size();
     let mut buf = super::HostRows::take(&ctx.scratch.host_bytes, k * vocab * 2);
     if let Err(error) = copy_rows(model, row_base, ctx, &mut buf) {
