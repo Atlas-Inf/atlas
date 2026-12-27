@@ -48,6 +48,7 @@ mod glm_prefill_sp;
 mod glm_verify_masks;
 mod glm_verify_sample;
 mod glm_vocab_split;
+mod gpu_sample;
 mod head_pick;
 mod head_shares;
 mod local_verify_sample;

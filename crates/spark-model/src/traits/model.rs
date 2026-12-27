@@ -237,6 +237,21 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Whether on-GPU batched BF16 sampling (`sample_bf16_batch`) is available
+    /// for verify/decode rows directly out of `logits_buffer_ptr()`.
+    fn supports_gpu_sample_batch(&self) -> bool {
+        false
+    }
+
+    /// Sample `reqs.len()` rows directly from the model's BF16 logits buffer on
+    /// GPU in one launch (zero `[R, V]` D2H copy).
+    fn sample_logits_batch(
+        &self,
+        _reqs: &[crate::layers::ops::GpuSampleRow<'_>],
+    ) -> Result<Vec<u32>> {
+        bail!("this model does not support GPU batched sampling")
+    }
+
     /// Head only, between a verify's forward and its verdict word: every
     /// rank's best logits of verify rows `[0, rows)` at `temperature`, with
     /// the logits of `specials` (the tokens the host pipeline may mask) and

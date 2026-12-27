@@ -43,5 +43,6 @@ impl Drop for TransformerModel {
         if let Err(e) = self.verify_bt_stage.lock().release(self.gpu.as_ref()) {
             tracing::warn!("verify block-table staging release: {e:#}");
         }
+        self.gpu_sample.lock().free(self.gpu.as_ref());
     }
 }

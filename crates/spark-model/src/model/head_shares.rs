@@ -80,29 +80,82 @@ impl TransformerModel {
             self.config.vocab_size,
         );
         let logits = self.buffers.logits();
-        self.head_project(
-            HeadArith::Gemv,
-            normed,
-            rank * share,
-            share,
-            rows,
-            logits.offset(rank * share * BF16),
-            vocab,
-            stream,
-        )?;
         let bytes = share * BF16;
-        for row in 0..rows {
-            let row_ptr = logits.offset(row * vocab * BF16);
-            let ok = if world == 2 {
-                let send = row_ptr.offset(rank * bytes);
-                let recv = row_ptr.offset((1 - rank) * bytes);
-                comm.exchange_async(send.0, recv.0, bytes, false, stream)?
+        let rank_bytes = rows * bytes;
+        let half_cap = super::trait_impl::verify_e2::VERIFY_ROW_CAP / 2;
+        let unpack_kernel = self.head_unpack_kernel();
+        let can_batch_gather = rows >= 2
+            && rows <= half_cap
+            && unpack_kernel.0 != 0
+            && self.buffers.sizes().logits
+                >= super::trait_impl::verify_e2::VERIFY_ROW_CAP * vocab * BF16
+            && if world == 2 {
+                comm.supports_exchange_async(rank_bytes)
             } else {
-                comm.gather_async(row_ptr.0, bytes as i64, bytes, stream)?
+                comm.supports_gather_async(rank_bytes)
+            };
+
+        if can_batch_gather {
+            // Use the disjoint upper half of `self.buffers.logits()` as
+            // rank-major staging `[world, rows, share]`, run ONE batched RDMA
+            // gather/exchange across all `rows` instead of `rows` serial ones,
+            // then unpack `[world, rows, share] -> [rows, vocab]` in one launch.
+            let staging = logits.offset(half_cap * vocab * BF16);
+            self.head_project(
+                HeadArith::Gemv,
+                normed,
+                rank * share,
+                share,
+                rows,
+                staging.offset(rank * rank_bytes),
+                share,
+                stream,
+            )?;
+            let ok = if world == 2 {
+                let send = staging.offset(rank * rank_bytes);
+                let recv = staging.offset((1 - rank) * rank_bytes);
+                comm.exchange_async(send.0, recv.0, rank_bytes, false, stream)?
+            } else {
+                comm.gather_async(staging.0, rank_bytes as i64, rank_bytes, stream)?
             };
             if !ok {
-                // The transport would not take it after all.
                 return Ok(false);
+            }
+            crate::layers::ops::head_shares_unpack_bf16(
+                self.gpu.as_ref(),
+                unpack_kernel,
+                staging,
+                logits,
+                rows as u32,
+                share as u32,
+                vocab as u32,
+                world as u32,
+                stream,
+            )?;
+        } else {
+            self.head_project(
+                HeadArith::Gemv,
+                normed,
+                rank * share,
+                share,
+                rows,
+                logits.offset(rank * share * BF16),
+                vocab,
+                stream,
+            )?;
+            for row in 0..rows {
+                let row_ptr = logits.offset(row * vocab * BF16);
+                let ok = if world == 2 {
+                    let send = row_ptr.offset(rank * bytes);
+                    let recv = row_ptr.offset((1 - rank) * bytes);
+                    comm.exchange_async(send.0, recv.0, bytes, false, stream)?
+                } else {
+                    comm.gather_async(row_ptr.0, bytes as i64, bytes, stream)?
+                };
+                if !ok {
+                    // The transport would not take it after all.
+                    return Ok(false);
+                }
             }
         }
         let covered = world * share;

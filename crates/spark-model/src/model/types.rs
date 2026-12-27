@@ -205,6 +205,8 @@ pub struct TransformerModel {
     /// Batched argmax (one block per row). 0 when the kernel set lacks it.
     pub(super) argmax_batch_kernel: KernelHandle,
     pub(super) argmax_logits_kernel: KernelHandle, // FP32 argmax for logits
+    /// GPU batched BF16 sampling and head-share unpack kernels + device staging.
+    pub(super) gpu_sample: Mutex<super::gpu_sample::GpuSampleState>,
     /// The sliced argmax pair, `Some` under `ATLAS_FAST_ARGMAX=1` when the
     /// target ships it.
     pub(super) fast_argmax: Option<FastArgmax>,

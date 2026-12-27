@@ -82,6 +82,17 @@ impl Model for TransformerModel {
         !self.glm_verify_sample_supported() && self.local_verify_candidates_on()
     }
 
+    fn supports_gpu_sample_batch(&self) -> bool {
+        self.supports_gpu_sample_batch_impl()
+    }
+
+    fn sample_logits_batch(
+        &self,
+        reqs: &[crate::layers::ops::GpuSampleRow<'_>],
+    ) -> Result<Vec<u32>> {
+        self.sample_logits_batch_impl(reqs)
+    }
+
     fn verify_split_candidates(
         &self,
         rows: usize,
