@@ -124,14 +124,18 @@ pub fn step_verify_k4(
         // basis so verifier/drafter judge identically. No rep_pen/DRY here.
         (v0_argmax, v1_argmax, v2_argmax, v3_argmax)
     } else {
-        // MTP path: full pre-sample pipeline (rep_pen + DRY) unchanged.
-        let processed = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
-            model,
-            &[v0_argmax, v1_argmax, v2_argmax, v3_argmax],
-            a,
-            verify_ctx,
-            0,
-        );
+        // MTP path: full pre-sample pipeline (rep_pen + DRY); stop after first
+        // rejected draft when shadow_topk telemetry is not requested.
+        let ids = [v0_argmax, v1_argmax, v2_argmax, v3_argmax];
+        let processed = if sched.levers.shadow_topk > 0 {
+            crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+                model, &ids, a, verify_ctx, 0,
+            )
+        } else {
+            crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
+                model, &ids, drafts, a, verify_ctx, 0,
+            )
+        };
         (
             processed.first().copied().unwrap_or(v0_argmax),
             processed.get(1).copied().unwrap_or(v1_argmax),

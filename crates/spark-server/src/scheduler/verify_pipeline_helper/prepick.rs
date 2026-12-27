@@ -26,10 +26,10 @@ use rayon::prelude::*;
 use super::{ActiveSeq, LogitsContext, dequant_into};
 use crate::scheduler::logit_processors::f2_confidence::{top1_confident, with_hint};
 
-/// `ATLAS_VERIFY_PICK_PAR=1` (read once).
+/// `ATLAS_VERIFY_PICK_PAR` (default ON; set `=0` to disable, read once).
 pub(in crate::scheduler) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATLAS_VERIFY_PICK_PAR").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("ATLAS_VERIFY_PICK_PAR").ok().as_deref() != Some("0"))
 }
 
 thread_local! {

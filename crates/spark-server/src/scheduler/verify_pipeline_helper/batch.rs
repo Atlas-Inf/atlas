@@ -39,6 +39,7 @@ pub(in crate::scheduler) fn applies(ctx: &LogitsContext, n: usize) -> bool {
 /// `verify_pick_all_with_pipeline` for every member of a batched verify:
 /// member `i`'s GPU argmax row ids are `results[off[i]..off[i + 1]]`, which
 /// is also its row range in the logits buffer. Returns each member's picks.
+#[cfg(test)]
 pub(in crate::scheduler) fn verify_pick_batch(
     model: &dyn Model,
     results: &[u32],
@@ -46,15 +47,46 @@ pub(in crate::scheduler) fn verify_pick_batch(
     batch: &mut [&mut ActiveSeq],
     ctx: &LogitsContext,
 ) -> Vec<Vec<u32>> {
+    verify_pick_batch_inner(model, results, off, None, None, batch, ctx)
+}
+
+/// [`verify_pick_batch`] with per-member drafts (prefix-stop) and optional
+/// overlapped precomputed grammar bitmasks for on-GPU batched sampling.
+pub(in crate::scheduler) fn verify_pick_batch_prefix(
+    model: &dyn Model,
+    results: &[u32],
+    off: &[usize],
+    drafts_per_seq: &[Vec<u32>],
+    pre_masks: Option<&[super::gpu_sample::SeqGrammarMasks]>,
+    batch: &mut [&mut ActiveSeq],
+    ctx: &LogitsContext,
+) -> Vec<Vec<u32>> {
+    verify_pick_batch_inner(
+        model,
+        results,
+        off,
+        Some(drafts_per_seq),
+        pre_masks,
+        batch,
+        ctx,
+    )
+}
+
+fn verify_pick_batch_inner(
+    model: &dyn Model,
+    results: &[u32],
+    off: &[usize],
+    drafts_per_seq: Option<&[Vec<u32>]>,
+    pre_masks: Option<&[super::gpu_sample::SeqGrammarMasks]>,
+    batch: &mut [&mut ActiveSeq],
+    ctx: &LogitsContext,
+) -> Vec<Vec<u32>> {
     let n = batch.len();
     let vocab = model.vocab_size();
-    let mut picks: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut pool = ROW_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    let mut jobs: Vec<(usize, Vec<u8>, &mut ActiveSeq)> = Vec::new();
+    let mut done_picks: Vec<Option<Vec<u32>>> = vec![None; n];
+    // 1. Greedy GPU-argmax fast paths (zero D2H, zero kernel launch).
     for (i, a) in batch.iter_mut().enumerate() {
         let ids = &results[off[i]..off[i + 1]];
-        // `verify_pick_all_with_pipeline`'s legacy policy: any failure picks
-        // the raw argmax.
         match fast(
             model,
             ids,
@@ -63,23 +95,48 @@ pub(in crate::scheduler) fn verify_pick_batch(
             off[i],
             CopyFailurePolicy::LegacyFallback,
         ) {
-            Ok(Some(p)) => picks[i] = p,
-            Err(_) => picks[i] = ids.to_vec(),
-            Ok(None) => {
-                let mut buf = pool.pop().unwrap_or_default();
-                buf.resize(ids.len() * vocab * 2, 0);
-                if copy_rows(model, off[i], ctx, &mut buf).is_ok() {
-                    jobs.push((i, buf, &mut **a));
-                } else {
-                    picks[i] = ids.to_vec();
-                    pool.push(buf);
-                }
-            }
+            Ok(Some(p)) => done_picks[i] = Some(p),
+            Err(_) => done_picks[i] = Some(ids.to_vec()),
+            Ok(None) => {}
+        }
+    }
+    // 2. GPU batched BF16 sampling for all eligible `temp > 0` members (both
+    //    unconstrained and grammar-constrained with precomputed masks) in ONE
+    //    kernel launch — zero `[R, vocab]` D2H copy.
+    super::gpu_sample::try_gpu_sample_batch(
+        model,
+        off,
+        drafts_per_seq,
+        pre_masks,
+        batch,
+        ctx,
+        &mut done_picks,
+    );
+    // 3. Remaining members (non-neutral penalties, F2, boundary transitions)
+    //    take the parallel zero-alloc CPU pipeline.
+    let mut pool = ROW_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    let mut jobs: Vec<(usize, Vec<u8>, &mut ActiveSeq)> = Vec::new();
+    for (i, a) in batch.iter_mut().enumerate() {
+        if done_picks[i].is_some() {
+            continue;
+        }
+        let ids = &results[off[i]..off[i + 1]];
+        let mut buf = pool.pop().unwrap_or_default();
+        buf.resize(ids.len() * vocab * 2, 0);
+        if copy_rows(model, off[i], ctx, &mut buf).is_ok() {
+            jobs.push((i, buf, &mut **a));
+        } else {
+            done_picks[i] = Some(ids.to_vec());
+            pool.push(buf);
         }
     }
     let run = |(i, buf, a): &mut (usize, Vec<u8>, &mut ActiveSeq), ctx: &LogitsContext| {
         let k = off[*i + 1] - off[*i];
-        (*i, slow(buf, k, vocab, a, ctx, None))
+        let drafts = drafts_per_seq
+            .and_then(|all| all.get(*i))
+            .map(Vec::as_slice)
+            .filter(|d| !d.is_empty());
+        (*i, slow(buf, k, vocab, a, ctx, drafts))
     };
     let done: Vec<(usize, Vec<u32>)> = if jobs.len() > 1 {
         let parts = ctx.parts();
@@ -90,11 +147,14 @@ pub(in crate::scheduler) fn verify_pick_batch(
         jobs.iter_mut().map(|job| run(job, ctx)).collect()
     };
     for (i, p) in done {
-        picks[i] = p;
+        done_picks[i] = Some(p);
     }
     pool.extend(jobs.into_iter().map(|(_, buf, _)| buf));
     ROW_BUFS.with(|b| *b.borrow_mut() = pool);
-    picks
+    done_picks
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
 }
 
 #[cfg(test)]

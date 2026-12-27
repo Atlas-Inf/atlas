@@ -4,8 +4,19 @@
 // implementation). Split out of `sampler.rs` to keep the parent file
 // under the 500-line cap. The parent re-exports these via `pub use`.
 
+use std::cell::RefCell;
+
 use super::absent::Absent;
+use super::fast_nucleus::{apply_top_n_sigma_in_place, sample_unconstrained_or_nucleus};
 use super::{SamplingParams, apply_penalties_and_bias, argmax_first_wins_f32, record_entropy};
+
+thread_local! {
+    /// Reused host f32 buffer for byte-slice callers (`sample_with_params_seeded`),
+    /// preventing repeated >128 KB `mmap`/`munmap` churn per token.
+    static RAW_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// Reused `(id, logit)` buffer for the rare full-sort fallback path.
+    static LOGITS_SCRATCH: RefCell<Vec<(u32, f32)>> = const { RefCell::new(Vec::new()) };
+}
 
 pub fn sample_with_params_history(
     data: &[u8],
@@ -23,109 +34,86 @@ pub fn sample_with_params_seeded(
     token_history: &[u32],
     seed: Option<u64>,
 ) -> u32 {
-    // A whole row always decides the pick.
-    sample_core(data, params, token_history, seed).unwrap_or(0)
+    let n = data.len() / 4;
+    let mut raw = RAW_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    raw.clear();
+    raw.reserve(n);
+    raw.extend(
+        data.chunks_exact(4)
+            .take(n)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+    );
+    let picked = sample_with_params_in_place(&mut raw, params, token_history, seed);
+    RAW_SCRATCH.with(|s| *s.borrow_mut() = raw);
+    picked
 }
 
-fn sample_core(
-    data: &[u8],
+/// Core sampling pipeline operating directly on caller-owned mutable `f32`
+/// logits (zero copy, zero heap allocation in the common paths).
+pub fn sample_with_params_in_place(
+    raw_logits: &mut [f32],
+    params: &SamplingParams,
+    token_history: &[u32],
+    seed: Option<u64>,
+) -> u32 {
+    sample_core_in_place(raw_logits, params, token_history, seed).unwrap_or(0)
+}
+
+fn sample_core_in_place(
+    raw_logits: &mut [f32],
     params: &SamplingParams,
     token_history: &[u32],
     seed: Option<u64>,
 ) -> Option<u32> {
-    let n = data.len() / 4;
+    let n = raw_logits.len();
     let top_n_sigma = params.top_n_sigma;
-
-    // Read raw logits into a mutable vec for in-place modifications.
-    // Penalties (repetition / presence / frequency / LZ / DRY) and
-    // logit_bias are applied to `raw_logits` BEFORE the greedy bypass
-    // below, so they take effect even at `temperature == 0.0`. Atlas
-    // previously short-circuited to `argmax(raw_logits)` for greedy,
-    // silently dropping caller-configured penalties — the 2026-05-01
-    // sweep showed this caused Gemma-4-31B's haiku to enter a
-    // repetition loop ("la... la... laaaL!") even with the model's
-    // configured `repetition_penalty=1.1` because the harness uses
-    // `temperature=0`. HF Transformers, vLLM, and llama.cpp all run
-    // LogitsProcessor (penalties + bias) before greedy argmax — Atlas
-    // is the outlier here.
-    // Chunked conversion instead of per-element indexed `read_f32`: the
-    // indexed form does four bounds-checked byte reads per element through a
-    // shared counter, which the compiler lowers poorly; `chunks_exact` is the
-    // canonical vectorisable shape. Same bytes, same values.
-    let mut raw_logits: Vec<f32> = data
-        .chunks_exact(4)
-        .take(n)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
 
     // ── 0. Penalties (repetition / presence / frequency / LZ / DRY) +
     //       logit bias, applied in place via the shared SSOT helper.
-    // Identical behavior to the previous inline block; the same helper is
-    // now also invoked on the MTP verify + bootstrap paths so all three
-    // emit/verify sites apply the same penalties+bias+history.
-    apply_penalties_and_bias(&mut raw_logits, params, token_history);
+    apply_penalties_and_bias(raw_logits, params, token_history);
 
     // ── Greedy bypass (post-penalty argmax) ──
-    // At `temperature == 0.0` we return argmax of the penalty/bias-modified
-    // logits. We bypass top_n_sigma, temperature scaling, top_k, top_p,
-    // min_p — all of those either filter (set values to -inf) or apply
-    // monotonic transforms, neither of which can re-order the maximum. Only
-    // penalties + logit_bias actually re-order logits, so as long as those
-    // ran first, this argmax is correct AND respects caller config.
-    //
-    // Exact ties resolve to the LOWEST index, as on every other greedy pick
-    // in the engine (the GPU `argmax_bf16` kernels and the verify path):
-    // quantized logits tie often, so one rule is what lets a speculative
-    // verify commit exactly the tokens this pick would.
     if params.temperature <= 0.0 {
-        return Some(argmax_first_wins_f32(&raw_logits));
+        return Some(argmax_first_wins_f32(raw_logits));
     }
     // ── Fast top-k (exact, unscaled) ──
-    // With no top-n-sigma filter and a small top_k, `draw` only sees the k
-    // best finite logits, sorted value-descending then id-ascending.
     if top_n_sigma <= 0.0 && super::fast_top_k::fast_top_k_enabled() {
         let k = params.top_k as usize;
         if k > 0
             && k <= super::fast_top_k::FAST_TOP_K_MAX
             && k < n
-            && let Some(logits) = super::fast_top_k::top_k_unscaled(&raw_logits, k)
+            && let Some(logits) = super::fast_top_k::top_k_unscaled(raw_logits, k)
         {
             return draw(logits, params, seed, None);
         }
     }
     // ── 1. Top-n-sigma: filter noise in logit space (temperature-invariant) ──
-    // Keep tokens with logit >= mean - n*sigma. Filters NVFP4 quantization noise.
-    if top_n_sigma > 0.0 {
-        let finite = || raw_logits.iter().copied().filter(|v| v.is_finite());
-        let (count, sum) =
-            finite().fold((0, 0.0), |(count, sum), v| (count + 1, sum + f64::from(v)));
-        if count > 1 {
-            let mean = sum / count as f64;
-            let var = finite().map(|v| (f64::from(v) - mean).powi(2)).sum::<f64>() / count as f64;
-            let sigma = var.sqrt();
-            if sigma > 0.0 {
-                let threshold = mean - f64::from(top_n_sigma) * sigma;
-                for logit in &mut raw_logits {
-                    if f64::from(*logit) < threshold {
-                        *logit = f32::NEG_INFINITY;
-                    }
-                }
-            }
-        }
+    apply_top_n_sigma_in_place(raw_logits, top_n_sigma);
+
+    // ── Fast zero-alloc path for top_k == 0 (pure temp, min_p, or top_p) ──
+    if (params.top_k == 0 || params.top_k as usize >= n)
+        && let Some(picked) = sample_unconstrained_or_nucleus(raw_logits, params, seed)
+    {
+        return Some(picked);
     }
 
-    let logits: Vec<(u32, f32)> = raw_logits
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.is_finite()) // Skip -inf tokens from top-n-sigma
-        .map(|(i, &v)| (i as u32, v))
-        .collect();
+    let mut logits = LOGITS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    logits.clear();
+    logits.extend(
+        raw_logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, &v)| (i as u32, v)),
+    );
 
     if logits.is_empty() {
-        // Fallback: if top-n-sigma filtered everything, use argmax of original
-        return Some(argmax_first_wins_f32(&raw_logits));
+        LOGITS_SCRATCH.with(|s| *s.borrow_mut() = logits);
+        return Some(argmax_first_wins_f32(raw_logits));
     }
-    draw(logits, params, seed, None)
+    let res = draw_with_scratch(&mut logits, params, seed, None);
+    LOGITS_SCRATCH.with(|s| *s.borrow_mut() = logits);
+    res
 }
 
 #[inline]
@@ -144,6 +132,15 @@ pub(super) fn softmax_weight(logit: f32, max: f32, temperature: f32) -> f32 {
 /// full row), `None` when the present tokens do not decide the pick.
 pub(super) fn draw(
     mut logits: Vec<(u32, f32)>,
+    params: &SamplingParams,
+    seed: Option<u64>,
+    absent: Option<(Absent, Option<usize>)>,
+) -> Option<u32> {
+    draw_with_scratch(&mut logits, params, seed, absent)
+}
+
+fn draw_with_scratch(
+    logits: &mut Vec<(u32, f32)>,
     params: &SamplingParams,
     seed: Option<u64>,
     absent: Option<(Absent, Option<usize>)>,
