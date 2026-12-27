@@ -128,6 +128,38 @@ pub fn check_requested() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_DSV41_HEAD_PICK_CHECK").as_deref() == Ok("1"))
 }
 
+/// Per-step materialized-row accumulator for `HeadPicks`: decides when a
+/// picked step's logits were read substantially enough (`total_rows <= 4` or at
+/// least half of `total_rows` across all sequences in the step) to trigger
+/// `Hold::was_read`, at most once per step.
+pub(crate) struct StepReadTracker {
+    step_read_rows: AtomicUsize,
+    last_read_step: AtomicU32,
+}
+
+impl StepReadTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            step_read_rows: AtomicUsize::new(0),
+            last_read_step: AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.step_read_rows.store(0, Relaxed);
+    }
+
+    pub(crate) fn read_rows(&self) -> usize {
+        self.step_read_rows.load(Relaxed)
+    }
+
+    pub(crate) fn record(&self, step: u32, run_rows: usize, total_rows: usize) -> bool {
+        let acc = self.step_read_rows.fetch_add(run_rows, Relaxed) + run_rows;
+        let substantial = total_rows <= 4 || acc.saturating_mul(2) >= total_rows;
+        substantial && self.last_read_step.swap(step, Relaxed) != step
+    }
+}
+
 pub struct HeadPicks {
     pick: HeadPick,
     /// Whether the ranks pick: the same on every rank at every step.
@@ -135,14 +167,14 @@ pub struct HeadPicks {
     hold: Mutex<Hold>,
     /// The last pick: its step, its rows, the hidden rows it read, and
     /// per-row bitmask of rows still marked (`0..64` in `marked_mask`, `>=64`
-    /// in `marked_hi`). `last_read_step` deduplicates `Hold::was_read` calls
-    /// within the same step when rows are materialized individually.
+    /// in `marked_hi`). `reads` tracks materialized rows per step so C >= 3
+    /// sampled batches trigger hold-off cleanly.
     step: AtomicU32,
     rows: AtomicUsize,
     normed: AtomicU64,
     marked_mask: AtomicU64,
     marked_hi: AtomicBool,
-    last_read_step: AtomicU32,
+    reads: StepReadTracker,
 }
 
 impl HeadPicks {
@@ -156,7 +188,7 @@ impl HeadPicks {
             normed: AtomicU64::new(0),
             marked_mask: AtomicU64::new(0),
             marked_hi: AtomicBool::new(false),
-            last_read_step: AtomicU32::new(0),
+            reads: StepReadTracker::new(),
         }
     }
 
@@ -225,6 +257,7 @@ impl TransformerModel {
         picks.step.store(step, Relaxed);
         picks.rows.store(rows, Relaxed);
         picks.normed.store(normed.0, Relaxed);
+        picks.reads.reset();
         let mask = if rows >= 64 {
             u64::MAX
         } else {
@@ -377,12 +410,26 @@ impl TransformerModel {
         };
         // Verify on-device mark of the first candidate row in case another path overwrote logits.
         let mut bytes = [0u8; Mark::BYTES];
-        self.gpu
-            .copy_d2h(self.buffers.logits().offset(first_m * row_bytes), &mut bytes)?;
+        self.gpu.copy_d2h(
+            self.buffers.logits().offset(first_m * row_bytes),
+            &mut bytes,
+        )?;
         let step = picks.step.load(Relaxed);
         if Mark::read(&bytes, step).is_none() {
             picks.clear_rows(0, total_rows);
             return Ok(());
+        }
+        // If an earlier sequence in this same step already forced a full-head
+        // materialization, this is a multi-sequence sampled batch: materialize
+        // every remaining marked row in ONE batched GEMV sweep instead of
+        // re-reading the 1.32 GB BF16 head C separate times on rank 0.
+        if picks.reads.read_rows() > 0 {
+            let scan_start = last_m;
+            for r in scan_start..total_rows {
+                if picks.row_marked(r) {
+                    last_m = r + 1;
+                }
+            }
         }
         let run_rows = last_m - first_m;
         let hidden = self.config.hidden_size;
@@ -397,11 +444,11 @@ impl TransformerModel {
             self.gpu.default_stream(),
         )?;
         picks.clear_rows(first_m, last_m);
-        // Only trigger HeadPick hold-off when a substantial share of the batch
-        // reads logits (e.g. sampled requests), and at most once per step so a
-        // single isolated row read in a C=4/C=8 batch never disables HeadPick.
-        let substantial = total_rows <= 4 || run_rows * 2 >= total_rows;
-        if substantial && picks.last_read_step.swap(step, Relaxed) != step {
+        // Accumulate materialized rows across sequences in this step so C >= 3
+        // sampled batches (reading 4 rows per sequence) properly trigger
+        // HeadPick hold-off, while a single isolated read in a greedy batch
+        // keeps HeadPick active.
+        if picks.reads.record(step, run_rows, total_rows) {
             let mut hold = picks.hold.lock();
             hold.was_read();
             tracing::debug!(
@@ -447,41 +494,5 @@ impl TransformerModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{HOLD_FIRST, HOLD_MOST, Hold, SETTLED};
-
-    fn steps(hold: &mut Hold, held: u32) {
-        (0..held).for_each(|_| hold.held_a_step());
-    }
-
-    #[test]
-    fn a_read_step_holds_the_picks_off_twice_as_long_each_time() {
-        let mut hold = Hold::default();
-        assert!(hold.want);
-        // Single isolated read (e.g. one-shot `</think>` mask) keeps picking.
-        hold.was_read();
-        assert!(hold.want);
-        // A second read right away (sampled request) triggers the first hold.
-        hold.was_read();
-        assert!(!hold.want);
-        steps(&mut hold, HOLD_FIRST - 1);
-        assert!(!hold.want);
-        steps(&mut hold, 1);
-        assert!(hold.want);
-        // Read on the first try again: twice as long, up to the most.
-        hold.was_read();
-        steps(&mut hold, 2 * HOLD_FIRST - 1);
-        assert!(!hold.want);
-        steps(&mut hold, 1);
-        assert!(hold.want);
-        (0..20).for_each(|_| hold.was_read());
-        assert_eq!(hold.left, HOLD_MOST);
-        // Picks that nobody reads: the next isolated read stays on, then a repeat costs HOLD_FIRST.
-        steps(&mut hold, HOLD_MOST);
-        (0..SETTLED).for_each(|_| hold.picked_a_step());
-        hold.was_read();
-        assert!(hold.want);
-        hold.was_read();
-        assert_eq!(hold.left, HOLD_FIRST);
-    }
-}
+#[path = "head_pick_tests.rs"]
+mod tests;
