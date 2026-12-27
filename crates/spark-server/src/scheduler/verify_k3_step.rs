@@ -165,9 +165,10 @@ pub fn step_verify_k3(
         )
     } else {
         // MTP path: full pre-sample pipeline (rep_pen + DRY) unchanged.
-        let processed = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+        let processed = crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
             model,
             &[v0_argmax, v1_argmax, v2_argmax],
+            drafts,
             a,
             verify_ctx,
             0,

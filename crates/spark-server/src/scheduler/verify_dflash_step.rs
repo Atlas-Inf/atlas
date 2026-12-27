@@ -306,9 +306,10 @@ pub(super) fn verify_dflash_tail(
     ) {
         verified_argmax
     } else {
-        crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+        crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
             model,
             &verified_argmax,
+            drafts,
             a,
             verify_ctx,
             0,
@@ -611,12 +612,7 @@ pub(super) fn propose_after_verify(
             Ok(_) if copied => {}
             Ok(mut d) if !d.is_empty() => {
                 if !dflash_verify_raw_argmax && !native_mtp && _mtp_grammar_mask.is_none() {
-                    copy_drafts::skip::graft_tail_dsv41(
-                        model,
-                        a,
-                        &mut d,
-                        next_num_drafts.min(15),
-                    );
+                    copy_drafts::skip::graft_tail_dsv41(model, a, &mut d, next_num_drafts.min(15));
                 }
                 a.set_proposed_drafts(d);
             }

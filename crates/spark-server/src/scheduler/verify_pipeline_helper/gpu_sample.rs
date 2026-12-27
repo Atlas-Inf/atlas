@@ -426,6 +426,12 @@ pub(in crate::scheduler) fn try_gpu_sample_single(
     if ctx.dumps.logits.is_some() || ctx.dumps.adadec.is_some() {
         return None;
     }
+    // Grammar-constrained multi-row GPU sampling requires `drafts` to advance
+    // the matcher speculatively across rows 1..k; without them, fall back to
+    // CPU span_picks so we never truncate to row 0.
+    if !a.inside_thinking && a.grammar_state.is_some() && drafts.is_none() && k > 1 {
+        return None;
+    }
     let drafts_slice = drafts.unwrap_or(&[]);
     let computed_mask;
     let pm_ref = match pre_mask {
