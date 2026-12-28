@@ -381,6 +381,8 @@ gdn_verify_fused_conv_kn_f32 = "UNPORTED: f32 accumulation variant; same."
 [expected_absent.ssm_h_dtype]
 ssm_h_state_f16_to_f32 = "FP16 h-state converter; only under ATLAS_SSM_H_FP16 (off; preflight refuses the flag without the wy_f16 twins anyway)."
 ssm_h_state_f32_to_f16 = "Same, reverse direction."
+ssm_h_state_f32_to_bf16 = "BF16 h-state converter (PR #526); qwen4exp_h_bf16 is !cfg!(atlas_hip) and off on this target."
+ssm_h_state_bf16_to_f32 = "Same, reverse direction."
 
 [expected_absent.dense_gemv_fp8w]
 dense_gemv_fp8w = "M=1 FP8-weight GEMV alternate; GDN FP8 projections resolve through gemv_fp8w (compiled) — this dense_ variant is a redundant probe, handle!=0 gated."

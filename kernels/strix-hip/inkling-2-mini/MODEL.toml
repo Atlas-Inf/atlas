@@ -138,6 +138,8 @@ fp8_gemm_t_row_scaled_m16 = "Small-M FP8 drafter head GEMM (DflashQuantization::
 [expected_absent.ssm_h_dtype]
 ssm_h_state_f16_to_f32 = "FP16 SSM h-state converter (model/impl_a1.rs:573), only under ATLAS_SSM_H_FP16; Inkling has no SSM state."
 ssm_h_state_f32_to_f16 = "Same, reverse direction (impl_a1.rs:571)."
+ssm_h_state_f32_to_bf16 = "BF16 h-state converter (PR #526); qwen4exp_h_bf16 is !cfg!(atlas_hip) and off on this target."
+ssm_h_state_bf16_to_f32 = "Same, reverse direction."
 
 [expected_absent.token_overlay]
 embed_rowdiff_bf16 = "Routed-token overlay feature (ops/token_overlay.rs:47); every hook guards kernel.0 == 0, feature unused here."
