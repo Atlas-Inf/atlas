@@ -895,6 +895,8 @@ pub(crate) fn load_model(
         nllb_lang,
         nllb_lora_dir,
     )?;
+    #[cfg(unix)]
+    spark_runtime::fast_weights::one_copy::hang_up();
 
     // Kernel load audit + the fail-closed boot gate. Every lookup is eager, so
     // by here the audit holds this model's COMPLETE lookup set — see

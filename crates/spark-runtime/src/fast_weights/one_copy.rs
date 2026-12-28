@@ -26,7 +26,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 const OP_SIZE: u8 = 0;
@@ -67,6 +67,14 @@ pub fn fetch_missing(root: &Path, addr: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// The model is loaded: close the connections kept between reads. A later read
+/// opens its own.
+pub fn hang_up() {
+    if let Some(remote) = REMOTE.get() {
+        remote.hang_up();
+    }
+}
+
 /// Where to read `path` from, when that is not here.
 pub(super) fn remote_for(path: &Path) -> Option<(&'static Remote, String)> {
     let remote = REMOTE.get()?;
@@ -92,12 +100,16 @@ impl Remote {
         (!path.exists()).then(|| name.to_string())
     }
 
+    fn idle(&self) -> MutexGuard<'_, Vec<TcpStream>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hang_up(&self) {
+        self.idle().clear();
+    }
+
     fn connect(&self) -> Result<TcpStream> {
-        let idle = self
-            .idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
+        let idle = self.idle().pop();
         if let Some(stream) = idle {
             return Ok(stream);
         }
@@ -151,10 +163,7 @@ impl Remote {
             )
         })?;
         // A connection that failed is dropped: what it carries next is unknown.
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(stream);
+        self.idle().push(stream);
         Ok(())
     }
 

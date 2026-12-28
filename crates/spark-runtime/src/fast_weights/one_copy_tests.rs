@@ -70,8 +70,11 @@ fn every_range_arrives_as_it_is_on_disk() {
         read(&remote, "tensors/b.safetensors", 0, 5).unwrap(),
         b"inner"
     );
-    // Connections are kept, not opened for every read.
-    assert!(remote.idle.lock().unwrap().len() <= 5);
+    // Connections are kept, not opened for every read, until it hangs up.
+    assert!((1..=5).contains(&remote.idle().len()));
+    remote.hang_up();
+    assert!(remote.idle().is_empty());
+    assert_eq!(read(&remote, "a.safetensors", 5, 9).unwrap(), data[5..14]);
 }
 
 #[test]
@@ -149,10 +152,7 @@ fn a_reply_cut_short_is_an_error() {
         s.write_all(&[1; 40]).unwrap();
     });
     assert!(read(&remote, "a.safetensors", 0, 100).is_err());
-    assert!(
-        remote.idle.lock().unwrap().is_empty(),
-        "it is not used again"
-    );
+    assert!(remote.idle().is_empty(), "it is not used again");
 }
 
 /// Ranks start in any order: one waits for the home, but not forever.
