@@ -594,6 +594,7 @@ pub(crate) fn load_model(
     spark_runtime::progress::phase(5, "weight load");
     let oom_reserve_bytes = args.oom_guard_mb * 1024 * 1024;
     tracing::info!("OOM guard reserve: {} MB", args.oom_guard_mb);
+    serve_phases::one_copy(&args, &model_dir)?;
     let store = serve_phases::load_weight_store(
         &args,
         &config,

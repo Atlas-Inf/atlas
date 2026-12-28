@@ -1013,6 +1013,19 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = false)]
     pub fast_load_prefetch_shards: bool,
 
+    /// OneCopy: serve this rank's checkpoint shards at ADDR:PORT to the ranks
+    /// started with `--fetch-weights ADDR:PORT`, so that one machine keeps the
+    /// weights. ADDR is this machine's address on the ranks' private link: who
+    /// reaches it can read the shards.
+    #[arg(long, value_name = "ADDR:PORT", conflicts_with_all = ["fetch_weights", "no_fast_load"])]
+    pub serve_weights: Option<std::net::SocketAddr>,
+
+    /// OneCopy: read the shards that this machine's checkpoint directory lacks
+    /// from the rank started with `--serve-weights ADDR:PORT`. The rest of the
+    /// directory, and tables read while serving (Engram), must be here.
+    #[arg(long, value_name = "ADDR:PORT", conflicts_with = "no_fast_load")]
+    pub fetch_weights: Option<std::net::SocketAddr>,
+
     /// Vision input pixel budget, applied before patching. Overrides the
     /// checkpoint in BOTH directions — it may raise the bound as well as lower
     /// it. Qwen paths interpret this as spatial H×W; GLM-5.3 interprets it as

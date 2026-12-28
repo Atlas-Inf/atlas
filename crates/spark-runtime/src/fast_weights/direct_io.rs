@@ -39,7 +39,7 @@ pub(super) struct AlignedBuffer {
 unsafe impl Send for AlignedBuffer {}
 
 impl AlignedBuffer {
-    fn new(cap_bytes: usize) -> Self {
+    pub(super) fn new(cap_bytes: usize) -> Self {
         let cap = cap_bytes.max(1).div_ceil(O_DIRECT_ALIGN) * O_DIRECT_ALIGN;
         let layout = Layout::from_size_align(cap, O_DIRECT_ALIGN).expect("valid layout");
         // SAFETY: `layout` has non-zero size (`cap_bytes.max(1)` rounded up to
@@ -72,19 +72,19 @@ impl AlignedBuffer {
     /// Returns a raw pointer rather than a `&mut [u8]` precisely because the
     /// bytes are uninitialised — handing out a slice would be the same UB this
     /// type exists to avoid.
-    fn spare_ptr(&mut self) -> *mut u8 {
+    pub(super) fn spare_ptr(&mut self) -> *mut u8 {
         // SAFETY: `init <= cap` (invariant), so the offset is in-bounds of the
         // allocation, or one-past-the-end when the buffer is full.
         unsafe { self.ptr.add(self.init) }
     }
 
-    fn spare_len(&self) -> usize {
+    pub(super) fn spare_len(&self) -> usize {
         self.cap - self.init
     }
 
     /// Record that `n` more bytes at the front of the spare region are now
     /// initialised. Callers must have actually written them.
-    fn mark_initialised(&mut self, n: usize) {
+    pub(super) fn mark_initialised(&mut self, n: usize) {
         self.init += n;
         assert!(
             self.init <= self.cap,
@@ -131,43 +131,6 @@ pub(super) fn open_direct(_path: &Path) -> std::io::Result<File> {
     ))
 }
 
-/// Read a tensor's bytes into an aligned buffer. Returns the buffer and the
-/// offset within it where the tensor's `len` bytes start.
-///
-/// With `using_direct=true`, the read window is widened to the nearest 4 KiB
-/// boundaries so the offset/size/buffer alignment constraints are met. If the
-/// aligned window extends past end-of-file, we let the kernel return a short
-/// read for the trailing fragment (Linux ≥ 2.6 accepts this for O_DIRECT on
-/// mainstream filesystems — we only require that the tensor's exact bytes
-/// have been populated, which the post-loop check enforces).
-pub(super) fn read_tensor_aligned(
-    fd: std::os::unix::io::RawFd,
-    abs_offset: u64,
-    len: usize,
-    using_direct: bool,
-) -> Result<(AlignedBuffer, usize)> {
-    let (window_start, window_len, slice_off) = aligned_window(abs_offset, len, using_direct);
-    // `AlignedBuffer::new` rounds up, so its capacity is >= window_len.
-    let mut buf = AlignedBuffer::new(window_len);
-    debug_assert!(buf.spare_len() >= window_len);
-    // SAFETY: `spare_ptr()` is `buf`'s first uninitialised byte with at least
-    // `window_len` bytes of capacity behind it, and `fd` is the caller's open
-    // descriptor.
-    let filled = unsafe {
-        pread_window(
-            fd,
-            buf.spare_ptr(),
-            window_start,
-            window_len,
-            slice_off + len,
-        )
-    }?;
-    // Only now are those bytes initialised — before this the buffer must not
-    // be viewed as a `&[u8]` at all.
-    buf.mark_initialised(filled);
-    Ok((buf, slice_off))
-}
-
 /// The read window for `len` bytes at `abs_offset`: `(window_start,
 /// window_len, slice_off)`. With `using_direct` it is widened to the
 /// [`O_DIRECT_ALIGN`] boundaries O_DIRECT requires; the bytes asked for start
@@ -191,6 +154,8 @@ pub(super) fn aligned_window(
 /// `pread` up to `window_len` bytes at `window_start` into `dst`, and return
 /// how many arrived. Fewer than `window_len` is accepted at end-of-file (an
 /// aligned window rounded past it) as long as the first `need` bytes did.
+/// (Linux >= 2.6 delivers that trailing fragment under O_DIRECT on mainstream
+/// filesystems.)
 ///
 /// # Safety
 /// `dst` must be valid for `window_len` bytes of writes, and `fd` open.
@@ -240,80 +205,4 @@ pub(super) unsafe fn pread_window(
         );
     }
     Ok(filled)
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::os::unix::io::AsRawFd;
-
-    /// Write `bytes` to a scratch file and return it (kept open by the caller).
-    fn scratch(tag: &str, bytes: &[u8]) -> (std::path::PathBuf, File) {
-        let p = std::env::temp_dir().join(format!(
-            "atlas-dio-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let mut f = std::fs::File::create(&p).unwrap();
-        f.write_all(bytes).unwrap();
-        f.sync_all().unwrap();
-        (p.clone(), std::fs::File::open(&p).unwrap())
-    }
-
-    /// The exact-fit case: buffered read of a tensor wholly inside the file.
-    #[test]
-    fn buffered_read_returns_exactly_the_tensor() {
-        let data: Vec<u8> = (0..255u8).cycle().take(8192).collect();
-        let (path, f) = scratch("exact", &data);
-        let (buf, off) = read_tensor_aligned(f.as_raw_fd(), 100, 512, false).unwrap();
-        assert_eq!(off, 0);
-        assert_eq!(&buf.as_slice()[off..off + 512], &data[100..612]);
-        std::fs::remove_file(path).ok();
-    }
-
-    /// THE UB CASE. The aligned window is rounded up past end-of-file, so the
-    /// trailing fragment is never written by `pread`. `as_slice()` must expose
-    /// only the bytes the kernel actually delivered — never the whole 4 KiB-
-    /// rounded allocation, which would be a `&[u8]` over uninitialised heap.
-    ///
-    /// File is 5000 bytes; the tensor is the last 100. The aligned window is
-    /// 4096..8192 (4096 bytes) but only 904 bytes exist.
-    #[test]
-    fn short_read_at_eof_exposes_only_written_bytes() {
-        let data: Vec<u8> = (0..251u8).cycle().take(5000).collect();
-        let (path, f) = scratch("shorteof", &data);
-        let (buf, off) = read_tensor_aligned(f.as_raw_fd(), 4900, 100, true).unwrap();
-        assert_eq!(off, 4900 - 4096, "slice offset into the aligned window");
-        assert_eq!(
-            buf.as_slice().len(),
-            5000 - 4096,
-            "slice must stop at the last byte pread wrote, not at the \
-             4 KiB-rounded capacity"
-        );
-        assert_eq!(&buf.as_slice()[off..off + 100], &data[4900..5000]);
-        std::fs::remove_file(path).ok();
-    }
-
-    /// A tensor that the file cannot actually satisfy must be an error, not a
-    /// slice of whatever the allocator handed back.
-    #[test]
-    fn read_past_end_of_file_errors() {
-        let (path, f) = scratch("past", &[7u8; 1024]);
-        let err = match read_tensor_aligned(f.as_raw_fd(), 512, 4096, false) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("a 4096-byte tensor cannot come out of a 1024-byte file"),
-        };
-        assert!(err.contains("short read"), "{err}");
-        std::fs::remove_file(path).ok();
-    }
-
-    /// A zero-length tensor still yields a usable (empty) view.
-    #[test]
-    fn zero_length_tensor_is_empty_not_uninitialised() {
-        let (path, f) = scratch("zero", &[1u8; 4096]);
-        let (buf, off) = read_tensor_aligned(f.as_raw_fd(), 0, 0, false).unwrap();
-        assert!(buf.as_slice()[off..off].is_empty());
-        std::fs::remove_file(path).ok();
-    }
 }

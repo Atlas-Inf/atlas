@@ -87,20 +87,8 @@ impl DeferredTensor {
         Ok(self.shape.iter().product::<usize>() * elem)
     }
 
-    /// Read the tensor's raw bytes from its shard with one positioned read.
+    /// Read the tensor's raw bytes from its shard.
     pub fn read_bytes(&self) -> Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
-        let len = self.byte_len()?;
-        let mut file = std::fs::File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf).map_err(|e| {
-            anyhow::anyhow!(
-                "reading {len} bytes at {} from {}: {e}",
-                self.offset,
-                self.path.display()
-            )
-        })?;
-        Ok(buf)
+        crate::fast_weights::with_deferred_bytes(self, 0, self.byte_len()?, |b| Ok(b.to_vec()))
     }
 }
