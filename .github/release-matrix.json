@@ -58,29 +58,6 @@
     "target_quant": "nvfp4"
   },
   {
-    "id": "macos-aarch64-metal",
-    "os": "macos",
-    "runner": "macos-14",
-    "target": "aarch64-apple-darwin",
-    "platform": "metal",
-    "cargo_features": "--no-default-features --features metal",
-    "toolchain": "none",
-    "experimental": true,
-    "pr_validate": true
-  },
-  {
-    "id": "macos-x86_64-metal",
-    "os": "macos",
-    "runner": "macos-14",
-    "target": "x86_64-apple-darwin",
-    "platform": "metal",
-    "cargo_features": "--no-default-features --features metal",
-    "toolchain": "none",
-    "experimental": true,
-    "pr_validate": true,
-    "cross": true
-  },
-  {
     "id": "windows-x86_64-nvidia-cuda",
     "os": "windows",
     "runner": "windows-2022",
