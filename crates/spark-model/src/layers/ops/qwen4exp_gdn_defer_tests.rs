@@ -62,7 +62,7 @@ fn commit_table_is_the_kernels_struct() {
 fn commit_is_one_launch_per_48_layers_over_the_value_heads() {
     let gpu = MockGpuBackend::new();
     let layers: Vec<_> = (0..50).map(layer).collect();
-    gdn_commit_layers(&gpu, &layers, 3, 8, 24, 128, 128, 4, 1e-6, 0).unwrap();
+    gdn_commit_layers(&gpu, &layers, 3, 8, 24, 128, 128, 4, 1e-6, false, 0).unwrap();
     let l = gpu.launches_snapshot();
     assert_eq!(l.len(), 2);
     assert_eq!((l[0].grid, l[0].block), ([24, 48, 1], [128, 1, 1]));
@@ -74,12 +74,12 @@ fn commit_refuses_what_the_staging_cannot_hold() {
     let gpu = MockGpuBackend::new();
     let layers = [layer(0)];
     for n in [0, GDN_VERIFY_KMAX as u32 + 1] {
-        assert!(gdn_commit_layers(&gpu, &layers, n, 8, 24, 128, 128, 4, 1e-6, 0).is_err());
+        assert!(gdn_commit_layers(&gpu, &layers, n, 8, 24, 128, 128, 4, 1e-6, false, 0).is_err());
     }
     // A geometry the kernel does not serve (nv == nk, head_repeat 1) is an
     // error, never a skipped commit.
-    assert!(gdn_commit_layers(&gpu, &layers, 2, 8, 8, 128, 128, 4, 1e-6, 0).is_err());
-    assert!(gdn_commit_layers(&gpu, &layers, 2, 8, 32, 128, 128, 4, 1e-6, 0).is_err());
+    assert!(gdn_commit_layers(&gpu, &layers, 2, 8, 8, 128, 128, 4, 1e-6, false, 0).is_err());
+    assert!(gdn_commit_layers(&gpu, &layers, 2, 8, 32, 128, 128, 4, 1e-6, false, 0).is_err());
     assert_eq!(gpu.launch_count(), 0);
 }
 
@@ -114,10 +114,12 @@ fn qwen4_ratio_dispatches_the_r2_kernels() {
     for (nk, nv) in [(8, 16), (16, 32)] {
         let gpu = MockGpuBackend::new();
         let layers = [layer(0)];
-        gdn_commit_layers(&gpu, &layers, 2, nk, nv, 128, 128, 4, 1e-6, 0).unwrap();
+        gdn_commit_layers(&gpu, &layers, 2, nk, nv, 128, 128, 4, 1e-6, false, 0).unwrap();
         let seqs = [defer_seq()];
         let rows = defer_rows(&seqs);
-        assert!(gdn_verify_defer_rows(&gpu, &rows, nk, nv, 128, 128, 4, 1e-6, 1e-6, 0).unwrap());
+        assert!(
+            gdn_verify_defer_rows(&gpu, &rows, nk, nv, 128, 128, 4, 1e-6, 1e-6, false, 0).unwrap()
+        );
         let l = gpu.launches_snapshot();
         let h = |name| spark_runtime::gpu::mock::kernel_handle_for("qwen4exp_decode_fuse", name).0;
         assert_eq!(l[0].func, h("qwen4exp_gdn_commit_layers_r2"), "{l:?}");
@@ -132,10 +134,10 @@ fn qwen4_ratio_dispatches_the_r2_kernels() {
 fn flash_next_ratio_dispatches_the_r3_kernels() {
     let gpu = MockGpuBackend::new();
     let layers = [layer(0)];
-    gdn_commit_layers(&gpu, &layers, 2, 16, 48, 128, 128, 4, 1e-6, 0).unwrap();
+    gdn_commit_layers(&gpu, &layers, 2, 16, 48, 128, 128, 4, 1e-6, false, 0).unwrap();
     let seqs = [defer_seq()];
     let rows = defer_rows(&seqs);
-    assert!(gdn_verify_defer_rows(&gpu, &rows, 16, 48, 128, 128, 4, 1e-6, 1e-6, 0).unwrap());
+    assert!(gdn_verify_defer_rows(&gpu, &rows, 16, 48, 128, 128, 4, 1e-6, 1e-6, false, 0).unwrap());
     let l = gpu.launches_snapshot();
     let h = |name| spark_runtime::gpu::mock::kernel_handle_for("qwen4exp_decode_fuse", name).0;
     assert_eq!(l[0].func, h("qwen4exp_gdn_commit_layers"), "{l:?}");
@@ -163,7 +165,8 @@ fn defer_verify_declines_without_staging() {
         norm_w: DevicePtr(0x40000),
         out: DevicePtr(0x50000),
     };
-    let launched = gdn_verify_defer_rows(&gpu, &rows, 8, 24, 128, 128, 4, 1e-6, 1e-6, 0).unwrap();
+    let launched =
+        gdn_verify_defer_rows(&gpu, &rows, 8, 24, 128, 128, 4, 1e-6, 1e-6, false, 0).unwrap();
     assert!(!launched);
     assert_eq!(gpu.launch_count(), 0);
     let ok = GdnDeferRows {
@@ -173,6 +176,6 @@ fn defer_verify_declines_without_staging() {
         }],
         ..rows
     };
-    assert!(gdn_verify_defer_rows(&gpu, &ok, 8, 24, 128, 128, 4, 1e-6, 1e-6, 0).unwrap());
+    assert!(gdn_verify_defer_rows(&gpu, &ok, 8, 24, 128, 128, 4, 1e-6, 1e-6, false, 0).unwrap());
     assert_eq!(gpu.launches_snapshot()[0].grid, [24, 1, 1]);
 }

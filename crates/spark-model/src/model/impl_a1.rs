@@ -612,7 +612,42 @@ impl TransformerModel {
             crate::layers::try_kernel(gpu.as_ref(), "ssm_h_dtype", "ssm_h_state_f32_to_f16");
         let ssm_h_f16_to_f32_k =
             crate::layers::try_kernel(gpu.as_ref(), "ssm_h_dtype", "ssm_h_state_f16_to_f32");
-
+        let ssm_h_f32_to_bf16_k =
+            crate::layers::try_kernel(gpu.as_ref(), "ssm_h_dtype", "ssm_h_state_f32_to_bf16");
+        let ssm_h_bf16_to_f32_k =
+            crate::layers::try_kernel(gpu.as_ref(), "ssm_h_dtype", "ssm_h_state_bf16_to_f32");
+        // BF16 GDN h-state (qwen4_exp): decode/verify/commit hold h as BF16
+        // in the FP32-sized slot, halving the step's state traffic while the
+        // register recurrence stays FP32. Prefill stays FP32. On only where
+        // every `_bf16` kernel resolves and the deferred-exact verify is the
+        // active arm; the conversion edges are in `meta.rs` /
+        // `ssm_snapshot.rs` / the prefill entry.
+        let qwen4exp_h_bf16 = {
+            let fuse =
+                |name| crate::layers::try_kernel(gpu.as_ref(), "qwen4exp_decode_fuse", name).0 != 0;
+            let rows48 = |name| {
+                crate::layers::try_shipped_kernel(gpu.as_ref(), "qwen4_gdn_rows48", name).0 != 0
+            };
+            config.model_type == "qwen4_exp"
+                && !cfg!(atlas_hip)
+                && !crate::layers::qwen3_ssm::ssm_h_fp16_enabled()
+                && crate::layers::ops::qwen4exp_gdn_defer::exact_defer_requested()
+                && !super::qwen4exp_exact_verify::check_requested()
+                && !super::qwen4exp_batch_fast::check_requested()
+                && ssm_h_f32_to_bf16_k.0 != 0
+                && ssm_h_bf16_to_f32_k.0 != 0
+                && fuse("qwen4exp_gdn_decode_fused_r2_bf16")
+                && fuse("qwen4exp_gdn_decode_fused_rows_r2_bf16")
+                && fuse("qwen4exp_gdn_verify_defer_rows_r2_bf16")
+                && fuse("qwen4exp_gdn_commit_layers_r2_bf16")
+                && rows48("qwen4exp_gdn_decode_fused_rows48_bf16")
+                && rows48("qwen4exp_gdn_verify_defer_rows48_bf16")
+        };
+        if qwen4exp_h_bf16 {
+            tracing::info!(
+                "qwen4_exp BF16 GDN h-state: decode/verify/commit hold h as BF16 (prefill stays FP32)"
+            );
+        }
         // Logit softcapping (Gemma-4: cap=30.0). Only load if model uses it.
         let logit_softcap_kernel = if config.final_logit_softcapping > 0.0 {
             gpu.kernel("logit_softcap", "logit_softcap_bf16")
@@ -885,6 +920,10 @@ impl TransformerModel {
             ssm_h_f32_to_f16_kernel: ssm_h_f32_to_f16_k,
             ssm_h_f16_to_f32_kernel: ssm_h_f16_to_f32_k,
             ssm_h_f16_scratch: std::sync::OnceLock::new(),
+            ssm_h_f32_to_bf16_kernel: ssm_h_f32_to_bf16_k,
+            ssm_h_bf16_to_f32_kernel: ssm_h_bf16_to_f32_k,
+            ssm_h_bf16_scratch: std::sync::OnceLock::new(),
+            qwen4exp_h_bf16,
             ssm_norm_ptrs_buf: ssm_norm_ptrs,
             moe_row_adapter_buf,
             gdn_buf_qkv: gdn_qkv,

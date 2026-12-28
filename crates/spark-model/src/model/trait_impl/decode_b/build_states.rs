@@ -79,6 +79,7 @@ impl TransformerModel {
                         // them with the active mode so the decode mixer does
                         // not re-convert scratch on every single step.
                         h_is_f16: crate::layers::qwen3_ssm::ssm_h_fp16_enabled(),
+                        h_is_bf16: self.qwen4exp_h_bf16,
                         // Decode-only rows: never prefilled. Carried anyway so
                         // the dummy slot's geometry matches a real one and a
                         // stray prefill over it stages rather than overruns.

@@ -479,6 +479,7 @@ impl TransformerLayer for NemotronMamba2Layer {
             gdn_commit_pending: false,
             gdn_fuse_n: DevicePtr::NULL,
             h_is_f16: false,
+            h_is_bf16: false,
             // Stage-3 narrowing is GDN-only (`ssm_h_fp16_preconditions`
             // refuses a non-GDN SSM stack), so this state is always FP32-wide.
             h_prefill_stage: None,

@@ -139,9 +139,10 @@ impl MoeLayer {
         if !prefer_t_rows && self.rows_pair_eligible(rows, ctx) {
             self.forward_rows_pair(input, rows, output, shared_out, ctx, stream)?;
         } else if self.t_rows_chunks_eligible(rows, ctx) {
+            let max_chunk = self.t_rows_max_chunk();
             let mut first = 0usize;
             while first < rows {
-                let chunk = Self::t_rows_chunk_size(rows - first);
+                let chunk = Self::t_rows_chunk_size_for(rows - first, max_chunk);
                 let off = first * h * bf16;
                 let sh_off = if shared_out.is_null() {
                     DevicePtr::NULL

@@ -198,6 +198,7 @@ pub(super) const QWEN4EXP_PDL_KERNELS: &[&str] = &[
     // launched on the qwen4-35b-a3b overlay (which also lists it), but it
     // shares this source file, so it is listed here too.
     "qwen4exp_gdn_decode_fused_r2",
+    "qwen4exp_gdn_decode_fused_r2_bf16",
     // Attention mixer.
     "w4a16_gemv_qg",
     "w4a16_gemv_dual",

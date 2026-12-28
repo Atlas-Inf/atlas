@@ -64,6 +64,8 @@ pub(in crate::scheduler) use scratch::HostRows;
 mod eager_tests;
 mod selection;
 mod selection_io;
+#[cfg(test)]
+mod selection_think_tests;
 mod split_rows;
 pub(in crate::scheduler) use split_rows::split_verify_picks;
 

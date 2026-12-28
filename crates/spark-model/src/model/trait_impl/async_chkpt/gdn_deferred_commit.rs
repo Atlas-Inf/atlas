@@ -29,6 +29,10 @@ impl TransformerModel {
         let vd = self.config.linear_value_head_dim;
         let key_dim = nk * kd;
         let conv_dim = key_dim * 2 + nv * vd;
+        anyhow::ensure!(
+            !ssm.h_is_bf16,
+            "BF16 h-state reached the FP32-only wyN deferred commit"
+        );
         let commit_k = self.layers[layer_idx].gdn_commit_kernel();
         anyhow::ensure!(
             commit_k.0 != 0,

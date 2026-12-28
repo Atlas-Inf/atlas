@@ -294,6 +294,7 @@ mod prefill_narrowing_tests {
             gdn_commit_pending: false,
             gdn_fuse_n: DevicePtr::NULL,
             h_is_f16,
+            h_is_bf16: false,
             h_prefill_stage: stage,
             ple: None,
         }

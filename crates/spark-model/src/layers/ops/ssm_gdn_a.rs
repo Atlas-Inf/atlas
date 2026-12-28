@@ -122,6 +122,9 @@ pub fn ssm_h_state_f16_to_f32(
         .launch(stream)
 }
 
+// The BF16 h-state twins (`ssm_h_state_f32_to_bf16`,
+// `ssm_h_state_bf16_to_f32`) live in `ssm_h_bf16.rs`.
+
 /// Gated delta rule decode (recurrent SSM update, supports batched sequences).
 ///
 /// Kernel: `gated_delta_rule_decode(h_state, query, key, value,

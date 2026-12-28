@@ -517,6 +517,14 @@ pub struct TransformerModel {
     /// lands inside thread `i`'s read with nothing ordering them. Allocated
     /// lazily on first use, so a serve without the flag pays nothing.
     pub(super) ssm_h_f16_scratch: std::sync::OnceLock<DevicePtr>,
+    /// One-shot FP32 <-> BF16 h-state converters (qwen4_exp `h_is_bf16`).
+    pub(super) ssm_h_f32_to_bf16_kernel: KernelHandle,
+    pub(super) ssm_h_bf16_to_f32_kernel: KernelHandle,
+    /// Staging buffer for the widening edge, one layer wide (`h_bytes`).
+    pub(super) ssm_h_bf16_scratch: std::sync::OnceLock<DevicePtr>,
+    /// The BF16-h decode/verify/commit arm's global switch: on only where the
+    /// geometry, the levers and every `_bf16` kernel resolved (`impl_a1.rs`).
+    pub(super) qwen4exp_h_bf16: bool,
 
     /// SOLID Incr-4: dedicated persistent GPU buffer for the batched-decode MoE
     /// per-row fold map `[max_batch_size]` i32 (`< 0` = base skip, `>= 0` = fold

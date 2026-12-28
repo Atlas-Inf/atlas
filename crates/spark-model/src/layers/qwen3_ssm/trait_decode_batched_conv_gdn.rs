@@ -751,6 +751,10 @@ impl Qwen3SsmLayer {
                 let gate_t = gates_buf.offset(t as usize * gate_beta_stride);
                 let beta_t = gates_buf.offset(t as usize * gate_beta_stride + nv * fp32);
                 let gdn_out_t = gdn_out_buf.offset(t as usize * args.value_dim * bf16);
+                anyhow::ensure!(
+                    !ssm_state.h_is_bf16,
+                    "BF16 h-state reached an FP32-only GDN kernel"
+                );
                 ops::gdn_decode(
                     ctx.gpu,
                     self.gdn_k,

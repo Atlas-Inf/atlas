@@ -39,7 +39,37 @@ qwen4exp_gdn_decode_fused_rows48(
     const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
     const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
     float* g = gates + 2ull * r * num_v_heads;
-    qdf_gdn_block(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
+    qdf_gdn_block<false>(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
+                  ba_w, a_log, dt_bias, g, g + num_v_heads, qkv + conv_dim, norm_w,
+                  out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads, num_v_heads,
+                  ba_k, head_dim, l2_eps, eps);
+}
+
+extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_decode_fused_rows48_bf16(
+    const __grid_constant__ QdfRowStates48 states,
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ ba_in,
+    const __nv_bfloat16* __restrict__ ba_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gates,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int ba_k,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    const unsigned int r = blockIdx.y;
+    const unsigned long long conv_dim = (2ull * num_k_heads + num_v_heads) * QDF_D;
+    const __nv_bfloat16* qkv = qkvz + (unsigned long long)r * qkvz_stride;
+    float* g = gates + 2ull * r * num_v_heads;
+    qdf_gdn_block<true>(states.h[r], states.conv[r], qkv, conv_w, ba_in + (unsigned long long)r * ba_k,
                   ba_w, a_log, dt_bias, g, g + num_v_heads, qkv + conv_dim, norm_w,
                   out + (unsigned long long)r * num_v_heads * QDF_D, num_k_heads, num_v_heads,
                   ba_k, head_dim, l2_eps, eps);
@@ -132,4 +162,23 @@ qwen4exp_gdn_verify_defer_rows48(
         qdf_gated_norm(x, qkv + conv_dim + vh * QDF_D, norm_w,
                        out + row * num_v_heads * QDF_D + vh * QDF_D, head_dim, eps);
     }
+}
+
+extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
+qwen4exp_gdn_verify_defer_rows48_bf16(
+    const __grid_constant__ QdfDeferRows48 rows,
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ gates,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int num_k_heads,
+    const unsigned int num_v_heads,
+    const unsigned int head_dim,
+    const unsigned int qkvz_stride,
+    const float l2_eps,
+    const float eps
+) {
+    qdf_defer_seq_body<true>(rows.seq[blockIdx.y], qkvz, conv_w, gates, norm_w, out,
+                             num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, eps);
 }

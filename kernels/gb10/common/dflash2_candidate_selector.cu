@@ -417,6 +417,7 @@ __device__ __forceinline__ bool df2_sel_row_topk(
     const __nv_bfloat16* __restrict__ row_logits, unsigned int columns, unsigned int id_base,
 #ifdef DF2_SEL_HOT_VOCAB
     unsigned int hot_split, unsigned int tail_offset,
+    const unsigned int* __restrict__ hot_ids,
 #endif
     const Df2SelScratch& sc, float* row_v, unsigned int* row_i, Df2SelShared& sh
 ) {
@@ -442,6 +443,18 @@ __device__ __forceinline__ bool df2_sel_row_topk(
     }
     __syncthreads();
     df2_sel_rank_merge(sh.v, sh.i, n, row_v, row_i);
+#ifdef DF2_SEL_HOT_VOCAB
+    if (hot_ids != nullptr) {
+        __syncthreads();
+        if (threadIdx.x < DF2_SEL_MAX_TOP_K) {
+            const unsigned int local_id = row_i[threadIdx.x];
+            if (local_id < columns) {
+                row_i[threadIdx.x] = hot_ids[local_id];
+            }
+        }
+        __syncthreads();
+    }
+#endif
     return true;
 }
 
@@ -718,6 +731,7 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
     unsigned int hot_cols,
     unsigned int hot_split,
     unsigned int tail_offset,
+    const unsigned int* __restrict__ hot_ids,
 #endif
     unsigned int rank,
     unsigned int top_k,
@@ -736,7 +750,8 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
     const Df2SelScratch sc = df2_sel_scratch(scratch, gamma);
 #ifdef DF2_SEL_HOT_VOCAB
     if (!df2_sel_row_topk(
-            logits + (unsigned long long)row * hot_cols, hot_cols, 0, hot_split, tail_offset, sc,
+            logits + (unsigned long long)row * hot_cols, hot_cols, 0, hot_split, tail_offset,
+            hot_ids, sc,
             sc.merged_v + row * DF2_SEL_MAX_TOP_K, sc.merged_i + row * DF2_SEL_MAX_TOP_K, sh)) {
         return;
     }
@@ -785,7 +800,7 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_selector_topk(
     df2_sel_row_topk(
         logits + (unsigned long long)row * row_stride, columns, id_base,
 #ifdef DF2_SEL_HOT_VOCAB
-        0u, 0u,
+        0u, 0u, nullptr,
 #endif
         sc,
         out_lists + row * DF2_SEL_MAX_TOP_K, out_ids + row * DF2_SEL_MAX_TOP_K, sh);
@@ -1201,6 +1216,7 @@ extern "C" __global__ void dflash2_candidate_selector_batched_conf(
     unsigned int hot_cols,
     unsigned int hot_split,
     unsigned int tail_offset,
+    const unsigned int* __restrict__ hot_ids,
 #endif
     unsigned int rank,
     unsigned int top_k
@@ -1247,6 +1263,18 @@ extern "C" __global__ void dflash2_candidate_selector_batched_conf(
 #endif
             s_final_v, s_final_i, sh);
         __syncthreads();
+
+#ifdef DF2_SEL_HOT_VOCAB
+        if (hot_ids != nullptr) {
+            if (tid < DF2_SEL_MAX_TOP_K) {
+                const unsigned int local_id = s_final_i[tid];
+                if (local_id < hot_cols) {
+                    s_final_i[tid] = hot_ids[local_id];
+                }
+            }
+            __syncthreads();
+        }
+#endif
 
         if (row == 0) {
             if (tid == 0) {

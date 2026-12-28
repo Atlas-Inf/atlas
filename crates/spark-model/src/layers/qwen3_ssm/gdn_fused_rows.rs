@@ -55,10 +55,19 @@ impl Qwen3SsmLayer {
             return Ok(false);
         }
         let mut seqs = Vec::with_capacity(n);
+        let mut h_bf16 = None;
         for (i, state) in states.iter_mut().enumerate().take(n) {
             let s = ssm_state(&mut **state, i)?;
+            match h_bf16 {
+                None => h_bf16 = Some(s.h_is_bf16),
+                Some(f) => anyhow::ensure!(
+                    f == s.h_is_bf16,
+                    "gdn_decode_fused_rows: mixed FP32/BF16 h-state dtypes in one batch"
+                ),
+            }
             seqs.push((s.h_state, s.conv_state));
         }
+        let h_bf16 = h_bf16.unwrap_or(false);
         let c = ctx.config;
         gdn_decode_rows(
             ctx.gpu,
@@ -83,6 +92,7 @@ impl Qwen3SsmLayer {
             c.hidden_size as u32,
             1e-6,
             c.rms_norm_eps as f32,
+            h_bf16,
             stream,
         )
     }
@@ -126,6 +136,23 @@ impl Qwen3SsmLayer {
             || !self.four_kernel_f32_arm(ctx)
         {
             return Ok(false);
+        }
+        // FP32-only arm: a BF16-flagged sequence must have taken the deferred
+        // kernel above; never launch the FP32 fused rows over a BF16 slot.
+        let bf16_check = |st: &mut dyn LayerState, i: usize| -> Result<()> {
+            anyhow::ensure!(
+                !ssm_state(st, i)?.h_is_bf16,
+                "BF16 h-state reached the FP32-only fused verify rows"
+            );
+            Ok(())
+        };
+        match gdn {
+            GdnStates::Single(state) => bf16_check(&mut **state, 0)?,
+            GdnStates::Multi { states, .. } => {
+                for (i, st) in states.iter_mut().enumerate() {
+                    bf16_check(&mut **st, i)?;
+                }
+            }
         }
         let mut seqs = Vec::new();
         let mut push = |s: &SsmLayerState, row0: usize, k: usize| {

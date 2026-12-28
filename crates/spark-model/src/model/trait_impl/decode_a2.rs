@@ -45,6 +45,7 @@ impl TransformerModel {
         // once, HERE — outside the CUDA-graph region. No-op without the flag.
         for s in seqs.iter_mut() {
             self.ssm_h_to_f16_dispatch(s)?;
+            self.ssm_h_to_bf16_dispatch(s)?;
         }
 
         // Single-sequence: delegate to decode() which uses its own slot-keyed
@@ -229,6 +230,7 @@ impl TransformerModel {
         // once, HERE — outside the CUDA-graph region. No-op without the flag.
         for s in seqs.iter_mut() {
             self.ssm_h_to_f16_dispatch(s)?;
+            self.ssm_h_to_bf16_dispatch(s)?;
         }
         // ATLAS_QWEN4EXP_BATCH_FAST_CHECK: serial reference rows first, before
         // the KV lock below (`batch_fast_check.rs`).
@@ -500,6 +502,7 @@ impl TransformerModel {
                             // tag them with the active mode so the decode mixer
                             // does not re-convert scratch on every single step.
                             h_is_f16: crate::layers::qwen3_ssm::ssm_h_fp16_enabled(),
+                            h_is_bf16: self.qwen4exp_h_bf16,
                             // Decode-only rows: never prefilled. Carried
                             // anyway so the dummy slot's geometry matches a
                             // real one and a stray prefill over it stages

@@ -74,6 +74,26 @@ pub fn defer_kernels_for(
     }))
 }
 
+/// The BF16-h twins of [`defer_kernels_for`]: only the repeat-2 geometry has
+/// them. `None` for repeat-3.
+pub fn defer_kernels_bf16_for(
+    gpu: &dyn GpuBackend,
+    nk: u32,
+    nv: u32,
+) -> Option<(KernelHandle, KernelHandle)> {
+    if qwen4exp_gdn_repeat(nk, nv)? != 2 {
+        return None;
+    }
+    static K2B: OnceLock<(KernelHandle, KernelHandle)> = OnceLock::new();
+    Some(*K2B.get_or_init(|| {
+        let k = |name| crate::layers::try_kernel(gpu, "qwen4exp_decode_fuse", name);
+        (
+            k("qwen4exp_gdn_verify_defer_rows_r2_bf16"),
+            k("qwen4exp_gdn_commit_layers_r2_bf16"),
+        )
+    }))
+}
+
 /// `(verify_defer, commit)` kernel handles for the repeat-3 geometry, 0
 /// where the target lacks them.
 pub fn defer_kernels(gpu: &dyn GpuBackend) -> (KernelHandle, KernelHandle) {
@@ -141,12 +161,26 @@ pub fn gdn_verify_defer_rows(
     d_conv: u32,
     l2_eps: f32,
     eps: f32,
+    h_bf16: bool,
     stream: u64,
 ) -> Result<bool> {
     let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
         return Ok(false);
     };
-    let (k, _) = defer_kernels_for(gpu, nk, nv).expect("repeat implies handles");
+    let (k, _) = if h_bf16 {
+        // Fail-closed: a deferred verify has no FP32 fallback the caller can
+        // run over a BF16 state.
+        let Some(pair) = defer_kernels_bf16_for(gpu, nk, nv) else {
+            anyhow::bail!("BF16 h-state reached an FP32-only GDN geometry (repeat=3)");
+        };
+        anyhow::ensure!(
+            pair.0.0 != 0,
+            "BF16 h-state: qwen4exp_gdn_verify_defer_rows_r2_bf16 did not resolve"
+        );
+        pair
+    } else {
+        defer_kernels_for(gpu, nk, nv).expect("repeat implies handles")
+    };
     let conv_dim = 2 * nk * kd + nv * vd;
     let fits = k.0 != 0
         && !b.seqs.is_empty()
@@ -166,13 +200,21 @@ pub fn gdn_verify_defer_rows(
     if b.seqs.len() > GDN_ROWS_MAX {
         const GDN_ROWS_WIDE: usize = 48;
         static K48: OnceLock<KernelHandle> = OnceLock::new();
-        let k48 = *K48.get_or_init(|| {
+        static K48B: OnceLock<KernelHandle> = OnceLock::new();
+        let k48 = *(if h_bf16 { &K48B } else { &K48 }).get_or_init(|| {
             crate::layers::try_shipped_kernel(
                 gpu,
                 "qwen4_gdn_rows48",
-                "qwen4exp_gdn_verify_defer_rows48",
+                if h_bf16 {
+                    "qwen4exp_gdn_verify_defer_rows48_bf16"
+                } else {
+                    "qwen4exp_gdn_verify_defer_rows48"
+                },
             )
         });
+        if h_bf16 && k48.0 == 0 {
+            anyhow::bail!("BF16 h-state: qwen4exp_gdn_verify_defer_rows48_bf16 did not resolve");
+        }
         if k48.0 != 0 {
             for seqs in b.seqs.chunks(GDN_ROWS_WIDE) {
                 let mut t = [0u64; 6 * GDN_ROWS_WIDE];
@@ -265,12 +307,24 @@ pub fn gdn_commit_layers(
     vd: u32,
     d_conv: u32,
     l2_eps: f32,
+    h_bf16: bool,
     stream: u64,
 ) -> Result<()> {
     let Some(repeat) = qwen4exp_gdn_repeat(nk, nv) else {
         anyhow::bail!("deferred GDN commit: unsupported GDN ratio nk={nk} nv={nv}");
     };
-    let (_, k) = defer_kernels_for(gpu, nk, nv).expect("repeat implies handles");
+    let (_, k) = if h_bf16 {
+        let Some(pair) = defer_kernels_bf16_for(gpu, nk, nv) else {
+            anyhow::bail!("deferred GDN commit: BF16 h-state on an FP32-only geometry");
+        };
+        anyhow::ensure!(
+            pair.1.0 != 0,
+            "BF16 h-state: qwen4exp_gdn_commit_layers_r2_bf16 did not resolve"
+        );
+        pair
+    } else {
+        defer_kernels_for(gpu, nk, nv).expect("repeat implies handles")
+    };
     anyhow::ensure!(
         k.0 != 0 && gdn_geometry_fits_repeat(nk, nv, kd, vd, d_conv, 8, repeat),
         "deferred GDN commit: qwen4exp_gdn_commit_layers unavailable for nk={nk} nv={nv}"

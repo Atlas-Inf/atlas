@@ -32,39 +32,62 @@ impl Qwen3SsmLayer {
         if !self.four_kernel_f32_chain() {
             return Ok(false);
         }
-        // `gated_rms_norm_f32_k` was resolved for this gate
         // (`kernel_select::gated_norm_kernel`): sigmoid or SiLU, nothing else.
-        let fused = if c.output_gate_type == "sigmoid" {
-            ops::qwen4exp_decode_fuse::gdn_decode
-        } else {
-            ops::qwen38_decode_fuse::gdn_decode
+        let b = ops::qwen4exp_decode_fuse::GdnDecode {
+            h_state: state.h_state,
+            conv_state: state.conv_state,
+            qkvz,
+            conv_w: self.ssm.conv1d.weight,
+            ba_in: normed,
+            ba_w: self.ssm.in_proj_ba.weight,
+            a_log: self.ssm.a_log.weight,
+            dt_bias: self.ssm.dt_bias.weight,
+            gate_out: gates,
+            beta_out: beta,
+            norm_w: self.ssm.norm.weight,
+            out: ctx.buffers.ssm_qkvz(),
         };
-        fused(
-            ctx.gpu,
-            &ops::qwen4exp_decode_fuse::GdnDecode {
-                h_state: state.h_state,
-                conv_state: state.conv_state,
-                qkvz,
-                conv_w: self.ssm.conv1d.weight,
-                ba_in: normed,
-                ba_w: self.ssm.in_proj_ba.weight,
-                a_log: self.ssm.a_log.weight,
-                dt_bias: self.ssm.dt_bias.weight,
-                gate_out: gates,
-                beta_out: beta,
-                norm_w: self.ssm.norm.weight,
-                out: ctx.buffers.ssm_qkvz(),
-            },
-            c.linear_num_key_heads as u32,
-            c.linear_num_value_heads as u32,
-            c.linear_key_head_dim as u32,
-            c.linear_value_head_dim as u32,
-            c.linear_conv_kernel_dim as u32,
-            c.hidden_size as u32,
-            1e-6,
-            c.rms_norm_eps as f32,
-            stream,
-        )
+        let ran = if c.output_gate_type == "sigmoid" {
+            ops::qwen4exp_decode_fuse::gdn_decode(
+                ctx.gpu,
+                &b,
+                c.linear_num_key_heads as u32,
+                c.linear_num_value_heads as u32,
+                c.linear_key_head_dim as u32,
+                c.linear_value_head_dim as u32,
+                c.linear_conv_kernel_dim as u32,
+                c.hidden_size as u32,
+                1e-6,
+                c.rms_norm_eps as f32,
+                state.h_is_bf16,
+                stream,
+            )?
+        } else {
+            anyhow::ensure!(
+                !state.h_is_bf16,
+                "BF16 h-state reached a non-qwen4_exp GDN gate"
+            );
+            ops::qwen38_decode_fuse::gdn_decode(
+                ctx.gpu,
+                &b,
+                c.linear_num_key_heads as u32,
+                c.linear_num_value_heads as u32,
+                c.linear_key_head_dim as u32,
+                c.linear_value_head_dim as u32,
+                c.linear_conv_kernel_dim as u32,
+                c.hidden_size as u32,
+                1e-6,
+                c.rms_norm_eps as f32,
+                stream,
+            )?
+        };
+        // Fail-closed: the fallback chain below is FP32-only and would read
+        // a BF16 state as FP32.
+        anyhow::ensure!(
+            ran || !state.h_is_bf16,
+            "BF16 h-state: qwen4exp_gdn_decode_fused_r2_bf16 did not launch              and there is no FP32 fallback for a BF16 slot"
+        );
+        Ok(ran)
     }
 
     /// Whether a decode token's steps 3-7 are the four kernels the fused step

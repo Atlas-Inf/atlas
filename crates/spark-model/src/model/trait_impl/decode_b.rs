@@ -55,6 +55,7 @@ impl TransformerModel {
         // stays FP32 until it is promoted to decode.
         for s in decode_seqs.iter_mut() {
             self.ssm_h_to_f16_dispatch(s)?;
+            self.ssm_h_to_bf16_dispatch(s)?;
         }
 
         // Padded decode count for batched decode kernel compatibility

@@ -61,6 +61,7 @@ fn qwen4exp_layer(gpu: &Gpu) -> (atlas_core::config::ModelConfig, MoeLayer) {
 fn t_rows_eligible_truth_table() {
     let gpu = Gpu::new();
     let (config, mut layer) = qwen4exp_layer(&gpu);
+    layer.t_rows_r16 = None;
     layer.transpose_for_prefill_unified(&gpu, &config).unwrap();
     assert!(layer.use_t_layout_for_decode());
     let arena = BufferArena::new(&config, 4, 2048, 16, 4, &gpu).unwrap();
@@ -105,6 +106,7 @@ fn t_rows_layout_ready_allows_hip_non_exact_hybrid() {
 fn t_rows_chunking_avoids_one_row_tail_and_checks_handles() {
     let gpu = Gpu::new();
     let (config, mut layer) = qwen4exp_layer(&gpu);
+    layer.t_rows_r16 = None;
     layer.transpose_for_prefill_unified(&gpu, &config).unwrap();
     let arena = BufferArena::new(&config, 4, 2048, 16, 4, &gpu).unwrap();
     let resources = ContextResources::new();
@@ -128,4 +130,25 @@ fn t_rows_chunking_avoids_one_row_tail_and_checks_handles() {
     layer.moe_expert_gate_up_shared_t_rows_k[5] = KernelHandle(0);
     assert!(!layer.t_rows_chunks_eligible(9, &ctx));
     assert!(layer.t_rows_chunks_eligible(16, &ctx));
+}
+
+#[test]
+fn t_rows_r16_single_pass_covers_9_to_16_and_avoids_one_row_tail() {
+    let gpu = Gpu::new();
+    let (config, mut layer) = qwen4exp_layer(&gpu);
+    layer.transpose_for_prefill_unified(&gpu, &config).unwrap();
+    layer.t_rows_r16 = Some((KernelHandle(901), KernelHandle(902), KernelHandle(903)));
+    let arena = BufferArena::new(&config, 4, 2048, 16, 4, &gpu).unwrap();
+    let resources = ContextResources::new();
+    let ctx = resources.view(&arena, &config, &gpu);
+
+    assert_eq!(layer.t_rows_max_chunk(), 16);
+    for rows in 9..=16 {
+        assert_eq!(MoeLayer::t_rows_chunk_size_for(rows, 16), rows);
+        assert!(layer.t_rows_eligible(rows, &ctx), "rows={rows}");
+    }
+    assert_eq!(MoeLayer::t_rows_chunk_size_for(17, 16), 9);
+    assert!(layer.t_rows_chunks_eligible(17, &ctx));
+    assert!(layer.t_rows_chunks_eligible(32, &ctx));
+    assert!(!layer.t_rows_eligible(17, &ctx));
 }

@@ -69,6 +69,9 @@ pub(crate) fn requested() -> bool {
 /// A slot's commit left for its next verify.
 struct Pending {
     n: usize,
+    /// The sequence's h-state storage dtype when it deferred (the commit
+    /// lands after the sequence's flag may have moved on; latch it here).
+    h_bf16: bool,
     /// The model layer indices it commits, ascending.
     idx: Vec<usize>,
     layers: Vec<GdnCommitLayer>,
@@ -122,6 +125,11 @@ impl TransformerModel {
         seq: &mut SequenceState,
         num_tokens: usize,
     ) -> Result<()> {
+        // qwen4_exp BF16 h-state: a verify-dispatched step never passes a
+        // decode entry, so the FP32 -> BF16 narrowing edge rides this mark —
+        // still outside any CUDA-graph capture (every caller invokes it
+        // before the dispatch that may capture).
+        self.ssm_h_to_bf16_dispatch(seq)?;
         if !self.levers.gdn_deferred_commit {
             return Ok(());
         }
@@ -166,8 +174,9 @@ impl TransformerModel {
                 .downcast_ref::<SsmLayerState>()
                 .is_some_and(|s| !s.gdn_fuse_n.is_null())
         });
+        let h_bf16 = self.seq_ssm_h_is_bf16(seq);
         if !(requested() && worded && prefix) || layers.is_empty() {
-            return self.commit_gdn_exact_rows(&layers, rows, stream);
+            return self.commit_gdn_exact_rows(&layers, rows, h_bf16, stream);
         }
         let mut map = self.gdn_fuse.pending.lock();
         // A verify consumes its pending commit before its verdict; a stale
@@ -175,7 +184,15 @@ impl TransformerModel {
         if let Some(old) = map.remove(&seq.slot_idx) {
             self.gdn_fuse_land(&old)?;
         }
-        map.insert(seq.slot_idx, Pending { n, idx, layers });
+        map.insert(
+            seq.slot_idx,
+            Pending {
+                n,
+                h_bf16,
+                idx,
+                layers,
+            },
+        );
         Ok(())
     }
 
@@ -225,7 +242,7 @@ impl TransformerModel {
 
     fn gdn_fuse_land(&self, p: &Pending) -> Result<()> {
         self.gdn_fuse.count(false);
-        self.commit_gdn_exact(&p.layers, p.n, self.gpu.default_stream())
+        self.commit_gdn_exact(&p.layers, p.n, p.h_bf16, self.gpu.default_stream())
     }
 
     /// Land every pending commit (module docs), then sync the default

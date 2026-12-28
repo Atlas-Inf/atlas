@@ -19,10 +19,31 @@ pub(super) struct TRowsKernels {
     pub(super) moe_expert_union_t_k: KernelHandle,
     pub(super) moe_expert_gate_up_shared_t_rows_k: [KernelHandle; 9],
     pub(super) moe_expert_silu_down_shared_t_rows_k: [KernelHandle; 9],
+    pub(super) t_rows_r16: Option<(KernelHandle, KernelHandle, KernelHandle)>,
 }
 
 impl TRowsKernels {
     pub(super) fn resolve(gpu: &dyn GpuBackend) -> Self {
+        let union_t16 = super::super::try_kernel_gated(
+            cfg!(atlas_hip),
+            gpu,
+            "moe_shared_expert_fused_t",
+            "moe_expert_union_t16",
+        );
+        let gu_r16 = super::super::try_kernel_gated(
+            cfg!(atlas_hip),
+            gpu,
+            "moe_shared_expert_fused_t",
+            "moe_expert_gate_up_shared_t_rows_v3_r16_b256",
+        );
+        let sd_r16 = super::super::try_kernel_gated(
+            cfg!(atlas_hip),
+            gpu,
+            "moe_shared_expert_fused_t",
+            "moe_expert_silu_down_shared_t_rows_v3_r16_b256",
+        );
+        let t_rows_r16 = (union_t16.0 != 0 && gu_r16.0 != 0 && sd_r16.0 != 0)
+            .then_some((union_t16, gu_r16, sd_r16));
         Self {
             moe_expert_union_t_k: super::super::try_kernel_gated(
                 true,
@@ -46,6 +67,7 @@ impl TRowsKernels {
                     &format!("moe_expert_silu_down_shared_t_rows_v3_r{r}_b256"),
                 )
             }),
+            t_rows_r16,
         }
     }
 }

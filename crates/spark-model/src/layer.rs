@@ -131,6 +131,13 @@ pub struct SsmLayerState {
     /// It rides through swap-out/swap-in because `state_io` mutates these
     /// states in place rather than rebuilding them.
     pub h_is_f16: bool,
+    /// Storage dtype of `h_state` for the qwen4_exp BF16-h decode (mutually
+    /// exclusive with `h_is_f16`): `false` = FP32, `true` = BF16 in the
+    /// first half of the FP32-sized slot. Set once per sequence by
+    /// `TransformerModel::ssm_h_to_bf16_dispatch` at a decode entry point
+    /// (outside CUDA-graph capture), widened back to FP32 at prefill entry
+    /// and when a decode-produced Marconi snapshot is written.
+    pub h_is_bf16: bool,
     /// Stage-3 f16-SIZED pool ONLY (`--ssm-h-dtype f16-pool`): the FP32
     /// staging blob for THIS sequence's slot, which the GDN prefill widens
     /// `h_state` into before its FP32 kernels run and narrows back after.

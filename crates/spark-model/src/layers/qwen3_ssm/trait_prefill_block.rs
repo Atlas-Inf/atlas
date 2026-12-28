@@ -275,7 +275,7 @@ impl Qwen3SsmLayer {
 
         let use_chunk_tc = segs.len() == 1
             && self.gdn_chunk_tc_serves(ctx)
-            && !self.midchunk_ckpt_needed(ctx, midcap_idx, num_tokens);
+            && self.chunk_tc_caps(ctx, midcap_idx, num_tokens).is_some();
         let reg_bufs = [conv_out_buf, deinterleaved, gates_buf, gdn_out_buf];
         if !use_chunk_tc
             && !det.active()
@@ -352,6 +352,7 @@ impl Qwen3SsmLayer {
                 gates_buf,
                 gdn_out_buf,
                 num_tokens,
+                midcap_idx,
                 ctx,
                 stream,
             )?;

@@ -264,8 +264,25 @@ __device__ __forceinline__ void stage_state(const float (&S)[8][4], bf16* Sh, bf
 }
 }  // namespace gdn_chunk_tc
 
-extern "C" __global__ void __launch_bounds__(256, 1)
-gdn_chunk_tc_prefill(
+namespace gdn_chunk_tc {
+// `_capn` twin (qwen4_exp mid-chunk prefix-cache checkpoint, as the FLA
+// spine's `gated_delta_rule_chunk_delta_h_*_capn`): also store chunk
+// `chunk[j]`'s FP32 entry state -- the state after the pass's first
+// `chunk[j] * CH` tokens -- to `dst[j]`, laid out as `h_state`. Every other
+// store and every value is the plain kernel's. The list rides by value
+// (`KernelLaunch::arg_words`: 16 pointers, 16 chunk indices two to a word,
+// then `n`), the FLA twins' `CdhCaps` layout.
+constexpr int CAP_MAX = 16;
+struct Caps {
+    unsigned long long dst[CAP_MAX];
+    unsigned int chunk[CAP_MAX];
+    unsigned int n;
+    unsigned int pad;
+};
+}  // namespace gdn_chunk_tc
+
+template <bool CAPN>
+__device__ __forceinline__ void gdn_chunk_tc_prefill_body(
     float* __restrict__ h_state,               // [nv][KD][VD] fp32, or a table of per-stream bases
     const __nv_bfloat16* __restrict__ query,   // row stride qk_stride (elements)
     const __nv_bfloat16* __restrict__ key,
@@ -278,6 +295,8 @@ gdn_chunk_tc_prefill(
     unsigned int gb_stride, unsigned int h_state_is_table,
     const int* __restrict__ cu_seqlens, unsigned int is_varlen,
     const float* const* __restrict__ h_init   // optional per-stream entry-state table
+,
+    const gdn_chunk_tc::Caps* __restrict__ caps
 ) {
     using namespace gdn_chunk_tc;
     const int vb = blockIdx.x, vh = blockIdx.y, b = blockIdx.z;
@@ -341,6 +360,18 @@ gdn_chunk_tc_prefill(
 
     for (unsigned int cs = 0; cs < len; cs += CH) {
         const int ce = (len - cs) < (unsigned)CH ? (int)(len - cs) : CH;
+        if constexpr (CAPN) {
+#pragma unroll 1
+            for (unsigned int j = 0; j < caps->n; j++) {
+                if (cs != caps->chunk[j] * (unsigned)CH) continue;
+                float* Hc = (float*)caps->dst[j] + ((size_t)b * num_v_heads + vh) * KD * VD + vb * DV;
+#pragma unroll
+                for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+                    for (int e = 0; e < 4; e++)
+                        Hc[(16 * warp + erow(e, grp)) * VD + nt * 8 + ecol(e, q)] = S[nt][e];
+            }
+        }
         const unsigned int cn = cs + CH;   // next chunk
         const int cen = cn < len ? ((len - cn) < (unsigned)CH ? (int)(len - cn) : CH) : 0;
         // ── gate, beta (K, V are in flight) ──
@@ -671,6 +702,50 @@ gdn_chunk_tc_prefill(
 #pragma unroll
         for (int e = 0; e < 4; e++)
             H[(16 * warp + erow(e, grp)) * VD + nt * 8 + ecol(e, q)] = S[nt][e];
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1)
+gdn_chunk_tc_prefill(
+    float* __restrict__ h_state,               // [nv][KD][VD] fp32, or a table of per-stream bases
+    const __nv_bfloat16* __restrict__ query,   // row stride qk_stride (elements)
+    const __nv_bfloat16* __restrict__ key,
+    const __nv_bfloat16* __restrict__ value,   // row stride v_stride
+    const float* __restrict__ gate,            // LINEAR decay, row stride gb_stride
+    const float* __restrict__ beta,
+    __nv_bfloat16* __restrict__ output,        // [tokens][nv * VD]
+    unsigned int batch_size, unsigned int seq_len, unsigned int num_k_heads,
+    unsigned int num_v_heads, unsigned int qk_stride, unsigned int v_stride,
+    unsigned int gb_stride, unsigned int h_state_is_table,
+    const int* __restrict__ cu_seqlens, unsigned int is_varlen,
+    const float* const* __restrict__ h_init   // optional per-stream entry-state table
+) {
+    gdn_chunk_tc_prefill_body<false>(
+        h_state, query, key, value, gate, beta, output, batch_size, seq_len, num_k_heads,
+        num_v_heads, qk_stride, v_stride, gb_stride, h_state_is_table, cu_seqlens, is_varlen,
+        h_init, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1)
+gdn_chunk_tc_prefill_capn(
+    float* __restrict__ h_state,               // [nv][KD][VD] fp32, or a table of per-stream bases
+    const __nv_bfloat16* __restrict__ query,   // row stride qk_stride (elements)
+    const __nv_bfloat16* __restrict__ key,
+    const __nv_bfloat16* __restrict__ value,   // row stride v_stride
+    const float* __restrict__ gate,            // LINEAR decay, row stride gb_stride
+    const float* __restrict__ beta,
+    __nv_bfloat16* __restrict__ output,        // [tokens][nv * VD]
+    unsigned int batch_size, unsigned int seq_len, unsigned int num_k_heads,
+    unsigned int num_v_heads, unsigned int qk_stride, unsigned int v_stride,
+    unsigned int gb_stride, unsigned int h_state_is_table,
+    const int* __restrict__ cu_seqlens, unsigned int is_varlen,
+    const float* const* __restrict__ h_init   // optional per-stream entry-state table
+,
+    const __grid_constant__ gdn_chunk_tc::Caps caps
+) {
+    gdn_chunk_tc_prefill_body<true>(
+        h_state, query, key, value, gate, beta, output, batch_size, seq_len, num_k_heads,
+        num_v_heads, qk_stride, v_stride, gb_stride, h_state_is_table, cu_seqlens, is_varlen,
+        h_init, &caps);
 }
 
 // causal_conv1d_update_prefill_tp (common/causal_conv1d.cu) over several

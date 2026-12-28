@@ -20,6 +20,7 @@
 // __half2float), and FP16's range is never approached: the in-tree per-head
 // Frobenius clamps bound every element at <= 1000 against FP16's 65504.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 extern "C" __global__ void ssm_h_state_f32_to_f16(
@@ -43,5 +44,29 @@ extern "C" __global__ void ssm_h_state_f16_to_f32(
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += stride) {
         dst[i] = __half2float(src[i]);
+    }
+}
+
+extern "C" __global__ void ssm_h_state_f32_to_bf16(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    unsigned long long n
+) {
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
+
+extern "C" __global__ void ssm_h_state_bf16_to_f32(
+    const __nv_bfloat16* __restrict__ src,
+    float* __restrict__ dst,
+    unsigned long long n
+) {
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        dst[i] = __bfloat162float(src[i]);
     }
 }

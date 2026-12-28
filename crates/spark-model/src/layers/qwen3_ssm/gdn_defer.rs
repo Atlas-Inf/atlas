@@ -116,7 +116,13 @@ impl Qwen3SsmLayer {
             self.exact_defer_capable(ctx.gpu, ctx.levers, ctx.config, 1),
             "deferred GDN verify: sequences pending but the exact deferred arm is off"
         );
-        let seqs: Vec<GdnDeferSeq> = step_seqs(gdn, num_tokens)?
+        let step = step_seqs(gdn, num_tokens)?;
+        let h_bf16 = step.first().is_some_and(|(s, _, _)| s.h_is_bf16);
+        anyhow::ensure!(
+            step.iter().all(|(s, _, _)| s.h_is_bf16 == h_bf16),
+            "deferred GDN verify: mixed FP32/BF16 h-state dtypes in one batch"
+        );
+        let seqs: Vec<GdnDeferSeq> = step
             .into_iter()
             .map(|(s, row0, k)| GdnDeferSeq {
                 h: s.h_state,
@@ -147,6 +153,7 @@ impl Qwen3SsmLayer {
             c.linear_conv_kernel_dim as u32,
             1e-6,
             c.rms_norm_eps as f32,
+            h_bf16,
             stream,
         )?;
         anyhow::ensure!(

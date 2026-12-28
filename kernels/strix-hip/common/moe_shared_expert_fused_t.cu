@@ -816,11 +816,12 @@ __device__ __forceinline__ void silu_down_shared_t_impl_smem(
 // ── Multi-row dedup (S7): verify K rows share unique expert reads ────────
 // Union of K rows' top-k ids: unique experts + per-row slot map. One warp.
 #define MOE_MAX_K 8u
-extern "C" __global__ void moe_expert_union_t(
+template<unsigned int ROW_STRIDE>
+__device__ __forceinline__ void moe_expert_union_t_impl(
     const unsigned int* __restrict__ expert_indices, // [K * top_k]
     unsigned int* __restrict__ u_experts,            // [K * top_k]
     unsigned int* __restrict__ u_rowmask,            // [K * top_k] bitmask of rows
-    unsigned char* __restrict__ u_rowslot,           // [K * top_k][MOE_MAX_K] slot per row, 0xFF absent
+    unsigned char* __restrict__ u_rowslot,           // [K * top_k][ROW_STRIDE] slot per row, 0xFF absent
     unsigned int* __restrict__ u_count,
     unsigned int K, unsigned int top_k
 ) {
@@ -854,20 +855,20 @@ extern "C" __global__ void moe_expert_union_t(
         for (unsigned int t = lane; t < n; t += nt) if (s_fi[t] == t) {
             const unsigned int u = s_pref[t];
             u_experts[u] = s_id[t]; s_mask[u] = 0;
-            for (unsigned int rr = 0; rr < MOE_MAX_K; rr++) u_rowslot[u * MOE_MAX_K + rr] = 0xFF;
+            for (unsigned int rr = 0; rr < ROW_STRIDE; rr++) u_rowslot[u * ROW_STRIDE + rr] = 0xFF;
         }
         __syncthreads();
         for (unsigned int t = lane; t < n; t += nt) {
             const unsigned int u = s_pref[s_fi[t]], r = t / top_k;
             atomicOr(&s_mask[u], 1u << r);
-            u_rowslot[u * MOE_MAX_K + r] = (unsigned char)(t % top_k);
+            u_rowslot[u * ROW_STRIDE + r] = (unsigned char)(t % top_k);
         }
         __syncthreads();
         for (unsigned int u = lane; u < s_U; u += nt) u_rowmask[u] = s_mask[u];
         return;
     }
 #endif
-    // Serial fill by lane 0: K*top_k <= 80 slots, trivially cheap on GPU.
+    // Serial fill by lane 0: K*top_k <= 256 slots, trivially cheap on GPU.
     if (threadIdx.x == 0) {
         unsigned int U = 0;
         for (unsigned int t = 0; t < K * top_k; t++) {
@@ -879,15 +880,37 @@ extern "C" __global__ void moe_expert_union_t(
             if (u == U) {
                 u_experts[u] = id;
                 u_rowmask[u] = 0;
-                for (unsigned int rr = 0; rr < MOE_MAX_K; rr++)
-                    u_rowslot[u * MOE_MAX_K + rr] = 0xFF;
+                for (unsigned int rr = 0; rr < ROW_STRIDE; rr++)
+                    u_rowslot[u * ROW_STRIDE + rr] = 0xFF;
                 U++;
             }
             u_rowmask[u] |= (1u << r);
-            u_rowslot[u * MOE_MAX_K + r] = (unsigned char)slot;
+            u_rowslot[u * ROW_STRIDE + r] = (unsigned char)slot;
         }
         *u_count = U;
     }
+}
+
+extern "C" __global__ void moe_expert_union_t(
+    const unsigned int* __restrict__ expert_indices,
+    unsigned int* __restrict__ u_experts,
+    unsigned int* __restrict__ u_rowmask,
+    unsigned char* __restrict__ u_rowslot,
+    unsigned int* __restrict__ u_count,
+    unsigned int K, unsigned int top_k
+) {
+    moe_expert_union_t_impl<MOE_MAX_K>(expert_indices, u_experts, u_rowmask, u_rowslot, u_count, K, top_k);
+}
+
+extern "C" __global__ void moe_expert_union_t16(
+    const unsigned int* __restrict__ expert_indices,
+    unsigned int* __restrict__ u_experts,
+    unsigned int* __restrict__ u_rowmask,
+    unsigned char* __restrict__ u_rowslot,
+    unsigned int* __restrict__ u_count,
+    unsigned int K, unsigned int top_k
+) {
+    moe_expert_union_t_impl<16u>(expert_indices, u_experts, u_rowmask, u_rowslot, u_count, K, top_k);
 }
 
 // gate_up over the UNIQUE routed experts of ROWS rows: each expert's packed
@@ -925,7 +948,7 @@ extern "C" __global__ void moe_expert_union_t(
 #define ROWS_TKH TILE_KH
 #endif
 
-template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false>
+template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false, unsigned int ROW_STRIDE = MOE_MAX_K>
 __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     const __nv_bfloat16* __restrict__ A,               // [ROWS, h]
     const unsigned long long* __restrict__ gate_packed_t_ptrs,
@@ -948,7 +971,8 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     const unsigned char* __restrict__ sh_up_t_scale,
     float sh_up_s2,
     __nv_bfloat16* __restrict__ sh_up_out,
-    unsigned int N, unsigned int K, unsigned int top_k, unsigned int h
+    unsigned int N, unsigned int K, unsigned int top_k, unsigned int h,
+    unsigned int num_rows = (unsigned int)ROWS
 ) {
     constexpr unsigned int COLW = BS * COLS;           // columns per CTA
     constexpr unsigned int STRIDE = COLW + (COLW >= 256 ? 16 : COLW / 2);
@@ -1004,7 +1028,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
 #endif
     __syncthreads();
 
-    unsigned int mask = is_shared ? ((1u << ROWS) - 1u) : u_rowmask[u];
+    unsigned int mask = is_shared ? ((1u << num_rows) - 1u) : u_rowmask[u];
 #if defined(__HIP_PLATFORM_AMD__)
     // Compact active rows from the CTA-uniform mask: stage and accumulate
     // only those rows (C4/C8 decode has far fewer than ROWS selected).
@@ -1026,7 +1050,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                 if (is_shared) { if (proj == 0) sh_gate_out[r * N + col[c]] = __float2bfloat16(0.0f);
                                  else           sh_up_out[r * N + col[c]] = __float2bfloat16(0.0f); }
                 else {
-                    unsigned int slot = u_rowslot[u * MOE_MAX_K + r];
+                    unsigned int slot = u_rowslot[u * ROW_STRIDE + r];
                     __nv_bfloat16* C = (proj == 0) ? gate_out : up_out;
                     C[(unsigned long long)(r * top_k + slot) * N + col[c]] = __float2bfloat16(0.0f);
                 }
@@ -1277,7 +1301,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
             if (is_shared) { if (proj == 0) sh_gate_out[r * N + col[c]] = __float2bfloat16(acc[c][ri]);
                              else           sh_up_out[r * N + col[c]] = __float2bfloat16(acc[c][ri]); }
             else {
-                unsigned int slot = u_rowslot[u * MOE_MAX_K + r];
+                unsigned int slot = u_rowslot[u * ROW_STRIDE + r];
                 __nv_bfloat16* C = (proj == 0) ? gate_out : up_out;
                 C[(unsigned long long)(r * top_k + slot) * N + col[c]] = __float2bfloat16(acc[c][ri]);
             }
@@ -1290,7 +1314,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
 // weight tile; the activation is the single-row s_act expression evaluated
 // on the staged values. An unselected row computes on its slot-0 row and is
 // never stored. Grid: (N/(BS*COLS), u_count + 1).
-template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false>
+template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false, unsigned int ROW_STRIDE = MOE_MAX_K>
 __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     const __nv_bfloat16* __restrict__ gate_out,        // [ROWS * top_k, K]
     const __nv_bfloat16* __restrict__ up_out,
@@ -1308,7 +1332,8 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     const unsigned char* __restrict__ sh_down_t_scale,
     float sh_down_s2,
     __nv_bfloat16* __restrict__ sh_down_out,           // [ROWS, N]
-    unsigned int N, unsigned int K, unsigned int top_k
+    unsigned int N, unsigned int K, unsigned int top_k,
+    unsigned int num_rows = (unsigned int)ROWS
 ) {
     constexpr unsigned int COLW = BS * COLS;
     constexpr unsigned int STRIDE = COLW + (COLW >= 256 ? 16 : COLW / 2);
@@ -1365,7 +1390,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
 #endif
     __syncthreads();
 
-    unsigned int mask = is_shared ? ((1u << ROWS) - 1u) : u_rowmask[u];
+    unsigned int mask = is_shared ? ((1u << num_rows) - 1u) : u_rowmask[u];
 #if defined(__HIP_PLATFORM_AMD__)
     // Compact active rows (same contract as gate_up): staging computes SiLU
     // on n_active rows only, not ROWS.
@@ -1386,7 +1411,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                 if (!(mask & (1u << r))) continue;
                 if (is_shared) sh_down_out[r * N + col[c]] = __float2bfloat16(0.0f);
                 else {
-                    unsigned int slot = u_rowslot[u * MOE_MAX_K + r];
+                    unsigned int slot = u_rowslot[u * ROW_STRIDE + r];
                     C[(unsigned long long)(r * top_k + slot) * N + col[c]] = __float2bfloat16(0.0f);
                 }
             }
@@ -1402,7 +1427,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
             g_base[r] = sh_gate_in + (unsigned long long)r * K;
             u_base[r] = sh_up_in + (unsigned long long)r * K;
         } else {
-            unsigned int slot = u_rowslot[u * MOE_MAX_K + r];
+            unsigned int slot = u_rowslot[u * ROW_STRIDE + r];
             if (slot == 0xFF) slot = 0;
             const unsigned long long base = (unsigned long long)(r * top_k + slot) * K;
             g_base[r] = gate_out + base;
@@ -1677,7 +1702,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
 #endif
             if (is_shared) sh_down_out[r * N + col[c]] = __float2bfloat16(acc[c][ri]);
             else {
-                unsigned int slot = u_rowslot[u * MOE_MAX_K + r];
+                unsigned int slot = u_rowslot[u * ROW_STRIDE + r];
                 C[(unsigned long long)(r * top_k + slot) * N + col[c]] = __float2bfloat16(acc[c][ri]);
             }
         }
@@ -1708,22 +1733,21 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     unsigned int N, unsigned int K, unsigned int top_k, unsigned int num_rows
 
 // Production shape: the measured winner — BS 256, one column per thread,
-// 16 B smem activations loads (VEC), ROWS 2..8 (verify batch depths).
-#define T_ROWS_SHIP(R) \
+// 16 B smem activations loads (VEC), ROWS 2..8 + Wave 32 single-pass r16 (9..16 rows).
+#define T_ROWS_SHIP_STRIDE(R, RS) \
 extern "C" __global__ void __launch_bounds__(256) \
     moe_expert_gate_up_shared_t_rows_v3_r##R##_b256(T_ROWS_GU_ARGS) { \
-    (void)num_rows; \
-    gate_up_shared_t_rows_impl<R,256,1,true>(A, gpk, gsc, gs2, gate_out, upk, usc, us2, \
+    gate_up_shared_t_rows_impl<R,256,1,true,RS>(A, gpk, gsc, gs2, gate_out, upk, usc, us2, \
         up_out, u_experts, u_rowmask, u_rowslot, u_count, sgp, sgs, sg2, \
-        sh_gate_out, sup, sus, su2, sh_up_out, N, K, top_k, h); \
+        sh_gate_out, sup, sus, su2, sh_up_out, N, K, top_k, h, num_rows); \
 } \
 extern "C" __global__ void __launch_bounds__(256) \
     moe_expert_silu_down_shared_t_rows_v3_r##R##_b256(T_ROWS_SD_ARGS) { \
-    (void)num_rows; \
-    silu_down_shared_t_rows_impl<R,256,1,true>(gate_out, up_out, pk, sc, s2, C, \
+    silu_down_shared_t_rows_impl<R,256,1,true,RS>(gate_out, up_out, pk, sc, s2, C, \
         u_experts, u_rowmask, u_rowslot, u_count, sh_gate_in, sh_up_in, \
-        sdp, sds, sd2, sh_down_out, N, K, top_k); \
+        sdp, sds, sd2, sh_down_out, N, K, top_k, num_rows); \
 }
+#define T_ROWS_SHIP(R) T_ROWS_SHIP_STRIDE(R, MOE_MAX_K)
 
 T_ROWS_SHIP(2)
 T_ROWS_SHIP(3)
@@ -1732,3 +1756,4 @@ T_ROWS_SHIP(5)
 T_ROWS_SHIP(6)
 T_ROWS_SHIP(7)
 T_ROWS_SHIP(8)
+T_ROWS_SHIP_STRIDE(16, 16u)

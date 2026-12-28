@@ -59,6 +59,7 @@ pub(super) const QWEN4_35B_PDL_KERNELS: &[&str] = &[
     // resolves `_r2` for head_repeat 2; the unsuffixed name above is the same
     // body at this overlay's `-DQDF_REPEAT=2` and stays listed for parity).
     "qwen4exp_gdn_decode_fused_r2",
+    "qwen4exp_gdn_decode_fused_r2_bf16",
     "w4a16_gemv_qg",
     "w4a16_gemv_dual",
     "rms_norm",
