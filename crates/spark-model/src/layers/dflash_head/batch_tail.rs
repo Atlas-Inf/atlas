@@ -224,8 +224,9 @@ impl BlockDiffusionDraftHead {
         )
     }
 
-    /// Apply DSpark Markov bias depth-serial and batch-wide. Row 0 remains the
-    /// unbiased anchor; rows 1..gamma are overwritten in `batch_tokens`.
+    /// Apply DSpark Markov bias depth-serial and batch-wide. The draft rows
+    /// (`draft_rows`) are overwritten in `batch_tokens`; an anchor row that is
+    /// not a draft stays unbiased.
     pub(super) fn run_batched_markov(
         &self,
         batch_size: u32,
@@ -253,7 +254,7 @@ impl BlockDiffusionDraftHead {
         let row_stride = gamma
             .checked_mul(vocab)
             .ok_or_else(|| anyhow::anyhow!("DFlash Markov row stride overflow"))?;
-        for depth in 1..self.gamma {
+        for depth in self.first_draft_row()..self.gamma {
             crate::layers::ops::batched_embed(
                 ctx.gpu,
                 self.kernels.batched_embed,

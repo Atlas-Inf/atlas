@@ -344,6 +344,18 @@ impl Qwen3AttentionLayer {
                     (n * h) as u32,
                     stream,
                 )?;
+            } else if !force_seq_ffn
+                && self.moe_ffn.is_none()
+                && self.ffn.try_verify_rows(normed_base, n, fwd, stream)?
+            {
+                ops::residual_add(
+                    fwd.gpu,
+                    self.residual_add_k,
+                    hidden,
+                    fwd.buffers.moe_output(),
+                    (n * h) as u32,
+                    stream,
+                )?;
             } else {
                 for i in 0..n {
                     let hidden_i = hidden.offset(i * h * residual_elem);

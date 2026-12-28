@@ -594,6 +594,8 @@ pub struct BlockDiffusionDraftHead {
     /// Causal γ-block attention. `true` for Lightning DSpark
     /// (`dflash_config.causal`); `false` for Qwen-DFlash bidirectional.
     pub query_causal: bool,
+    /// The anchor row is the first draft (`draft_rows`).
+    pub sample_from_anchor: bool,
     /// `target_layer_ids`. Same data as `TransformerModel::dflash_capture_layers`,
     /// repeated here so the loader is the single source of truth; the model
     /// reads these to size its capture buffer.
@@ -959,6 +961,7 @@ mod small_m_gemm;
 mod tree_lattice;
 
 mod context_window;
+mod draft_rows;
 pub(crate) mod layer_attention;
 mod markov_slots;
 use markov_slots::{MARKOV_BAN_DEPTH_OFFSET, MARKOV_PREV_BYTES};

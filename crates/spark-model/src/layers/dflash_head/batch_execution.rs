@@ -119,11 +119,13 @@ impl DsparkBatchInput {
             .collect()
     }
 
-    /// Convert row-major `[anchor, mask1, mask2, mask3]` into Lightning return
-    /// order `[mask1, mask2, mask3, anchor]` for every sequence.
+    /// Each sequence's rows with its drafts first (`draft_rows::verify_order`):
+    /// Lightning's `[anchor, mask1, mask2, mask3]` returns as
+    /// `[mask1, mask2, mask3, anchor]`.
     pub fn reorder_sampled_rows(
         &self,
         sampled_rows: &[u32],
+        first_draft_row: usize,
     ) -> Result<Vec<Vec<u32>>, DsparkBatchInputError> {
         if sampled_rows.len() != self.total_rows() {
             return Err(DsparkBatchInputError::LengthMismatch {
@@ -135,9 +137,9 @@ impl DsparkBatchInput {
         let mut output = Vec::with_capacity(self.batch_len());
         for sequence in 0..self.batch_len() {
             let rows = self.sequence_row_range(sequence)?;
-            let mut reordered = sampled_rows[rows.start + 1..rows.end].to_vec();
-            reordered.push(sampled_rows[rows.start]);
-            output.push(reordered);
+            let rows = &sampled_rows[rows];
+            let order = super::draft_rows::verify_order(rows.len(), first_draft_row);
+            output.push(order.map(|row| rows[row]).collect());
         }
         Ok(output)
     }

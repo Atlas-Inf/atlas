@@ -65,6 +65,7 @@ impl BlockDiffusionDraftHead {
         // HF `is_causal` / sliding-window keys as well as `dflash_config`
         // (GLM-5.3's DFlash2 declares its 2048 window only through them).
         let query_causal = weights.config.query_causal();
+        let sample_from_anchor = weights.config.drafts_from_anchor();
         // Resolved early: the drafter paged-KV pool must cover every ctx
         // slot the accumulator can retain. The accumulator cap follows
         // ctx_window — NOT the SWA window_size — because the paged-attention
@@ -875,6 +876,7 @@ impl BlockDiffusionDraftHead {
             mask_token_id,
             window_size,
             query_causal,
+            sample_from_anchor,
             target_layer_ids,
             target_hidden_size,
 
