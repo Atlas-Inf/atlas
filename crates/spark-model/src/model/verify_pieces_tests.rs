@@ -347,3 +347,63 @@ fn without_a_communicator_a_run_is_one_graph() {
         "the budget holds one graph: rows=2 stays eager"
     );
 }
+
+#[test]
+fn lru_evicts_coldest_entry_after_warm_threshold() {
+    let gpu = MockGpuBackend::new();
+    // Budget 2: holds two 1-graph entries.
+    let pieces: Pieces<PieceKey> = Pieces::new("dsv41", "(k)", 2, false).with_lru_eviction();
+    let bodies = std::cell::Cell::new(0);
+    let step = |rows| {
+        pieces
+            .run_with((0, rows, 0), &gpu, None, S, |_| {
+                bodies.set(bodies.get() + 1);
+                Ok(())
+            })
+            .unwrap()
+    };
+    // Warm + capture rows=1 and rows=2 (fills budget = 2).
+    step(1);
+    step(1);
+    step(2);
+    step(2);
+    assert_eq!(bodies.get(), 4);
+    assert_eq!(cached(&pieces.cache.lock().entries), 2);
+    // Touch rows=1 so rows=2 becomes the LRU victim.
+    step(1);
+    assert_eq!(bodies.get(), 4, "rows=1 replays without running body");
+    // Transient rows=3: 1st and 2nd visits run eager without evicting hot entries.
+    let syncs_before = gpu.sync_count();
+    step(3);
+    step(3);
+    assert_eq!(bodies.get(), 6);
+    assert_eq!(gpu.sync_count(), syncs_before);
+    // 3rd visit proves rows=3 is recurring: captures rows=3 and evicts rows=2 after stream sync.
+    step(3);
+    assert_eq!(bodies.get(), 7, "rows=3 captured on 3rd visit");
+    assert_eq!(gpu.sync_count(), syncs_before + 1);
+    assert_eq!(cached(&pieces.cache.lock().entries), 2);
+    // Both rows=1 (hot) and rows=3 (newly captured) now replay; rows=2 was evicted.
+    step(1);
+    step(3);
+    assert_eq!(bodies.get(), 7);
+    step(2);
+    assert_eq!(bodies.get(), 8, "evicted rows=2 restarts from warm");
+}
+
+#[test]
+fn lru_zero_budget_stays_eager() {
+    let gpu = MockGpuBackend::new();
+    let pieces: Pieces<PieceKey> = Pieces::new("dsv41", "(k)", 0, false).with_lru_eviction();
+    let bodies = std::cell::Cell::new(0);
+    for _ in 0..5 {
+        pieces
+            .run_with((0, 1, 0), &gpu, None, S, |_| {
+                bodies.set(bodies.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(bodies.get(), 5);
+    assert_eq!(cached(&pieces.cache.lock().entries), 0);
+}

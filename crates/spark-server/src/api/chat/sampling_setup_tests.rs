@@ -320,4 +320,86 @@ mod tests {
         let b = crate::api::test_app_state::build_behavior::parse_behavior(&dir);
         assert!(b.ban_tool_call_without_tools);
     }
+
+    /// A call the server cannot force is a client error, never an ordinary
+    /// answer; one it can force decodes under the parser's grammar.
+    #[tokio::test]
+    async fn a_required_call_without_a_tool_grammar_is_refused() {
+        use crate::api::inference_types::GrammarSpec;
+        use crate::tool_parser::ToolCallFormat;
+
+        let dir = tempfile::tempdir().unwrap();
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".to_string(), 0)].into_iter().collect())
+            .unk_token("[UNK]".into())
+            .build()
+            .unwrap();
+        tokenizers::Tokenizer::new(model)
+            .save(dir.path().join("tokenizer.json"), false)
+            .unwrap();
+        let setup = |parser: Option<ToolCallFormat>, tool_choice: serde_json::Value| {
+            let tokenizer = crate::tokenizer::ChatTokenizer::from_model_dir(
+                dir.path(),
+                0,
+                false,
+                "qwen4_exp",
+                "",
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+            let mut state = crate::api::test_app_state::app_state(tokenizer);
+            state.tool_call_parser = parser.map(|p| std::sync::Arc::from(p.into_parser()));
+            let tool = |name: &str| {
+                serde_json::json!({"type": "function", "function": {
+                "name": name, "parameters": {"type": "object", "properties": {}}}})
+            };
+            let wire: crate::openai::ChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "fixture", "messages": [{"role": "user", "content": "weather"}],
+                    "tools": [tool("get_weather"), tool("get_time")], "tool_choice": tool_choice
+                }))
+                .unwrap();
+            let tools_active = parser.is_some();
+            super::super::build_sampling(
+                &std::sync::Arc::new(state),
+                &wire.into(),
+                false,
+                tools_active,
+                false,
+                0,
+            )
+        };
+        let named = serde_json::json!({"type": "function", "function": {"name": "get_time"}});
+        for tool_choice in [serde_json::json!("required"), named.clone()] {
+            for parser in [Some(ToolCallFormat::Mistral), None] {
+                let resp = setup(parser, tool_choice.clone()).err().expect("refused");
+                assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["param"], "tool_choice", "{body}");
+            }
+            for parser in [ToolCallFormat::DeepseekV4, ToolCallFormat::DeepseekV41] {
+                let Ok(ok) = setup(Some(parser), tool_choice.clone()) else {
+                    panic!("DSML can force a call");
+                };
+                let Some(GrammarSpec::ToolCall {
+                    tools,
+                    use_triggers,
+                    ..
+                }) = ok.grammar_spec
+                else {
+                    panic!("a tool grammar");
+                };
+                assert!(!use_triggers);
+                assert_eq!(tools.len(), if tool_choice == named { 1 } else { 2 });
+            }
+        }
+        for parser in [Some(ToolCallFormat::Mistral), None] {
+            assert!(setup(parser, serde_json::json!("auto")).is_ok());
+        }
+    }
 }

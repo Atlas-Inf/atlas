@@ -161,7 +161,7 @@ pub use high_speed_swap::{HighSpeedSwap, install_local, local_installed, with_lo
 #[cfg(all(feature = "cuda", atlas_rdma_verbs))]
 pub use kv_paging::KvPagingBackend;
 #[cfg(feature = "cuda")]
-pub use ngram_cache::NgramRowCache;
+pub use ngram_cache::{NgramRowCache, pin_prefetch_core};
 #[cfg(all(feature = "cuda", atlas_rdma_verbs))]
 pub use rdma_kv_backend::RdmaKvBackend;
 pub use rdma_snapshot::RdmaSnapshotArena;

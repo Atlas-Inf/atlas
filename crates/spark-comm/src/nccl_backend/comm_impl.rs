@@ -206,6 +206,10 @@ impl CommBackend for NcclBackend {
         self.oneshot_channels()
     }
 
+    fn collective_progress_ptrs(&self) -> Option<(u64, u64)> {
+        self.chain_progress_ptrs()
+    }
+
     fn supports_gather_async(&self, bytes: usize) -> bool {
         bytes.is_multiple_of(2) && self.chain_oneshot_max_bytes() > 0
     }
@@ -253,7 +257,10 @@ impl CommBackend for NcclBackend {
     }
 
     fn supports_reduce_scatter_async(&self, bytes: usize) -> bool {
-        self.world_size == 4 && bytes > 0 && bytes.is_multiple_of(128) && self.chain_rs_ready()
+        (self.world_size == 4 || self.world_size == 3)
+            && bytes > 0
+            && bytes.is_multiple_of(128)
+            && self.chain_rs_ready()
     }
 
     fn all_reduce_capturable(&self, ptr: u64, bytes: usize, stream: u64) -> Result<bool> {

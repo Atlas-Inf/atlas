@@ -9,8 +9,8 @@ use super::*;
 
 /// Row counts a [`pinned`] kernel must take: a packed GLM prefill's passes
 /// (`spark-model` `glm_packed_scope`), one prompt of 2 rows up to a full
-/// arena.
-const PINNED_ROWS: [u32; 5] = [1, 30, 64, 4096, 8192];
+/// 32K TP=4/TP=3 arena (`32784`).
+const PINNED_ROWS: [u32; 6] = [1, 30, 64, 4096, 8192, 32_784];
 /// The block FP8 heights: cuBLASLt's VEC128 activation scales need a row
 /// count on the 16 grid, which the caller pads to.
 const PINNED_ROWS_BLK128: [u32; 5] = [16, 32, 64, 4096, 8192];
@@ -46,6 +46,12 @@ fn pin(
     }
     let ref_m = timed.map_or(4096, |t| t.1);
     let reference = Problem::with(ref_m, n, k, ops)?;
+    let mid_m: Option<u32> = if timed.is_some() && ref_m > 4096 {
+        Some(2560)
+    } else {
+        None
+    };
+    let mid_prob = mid_m.map(|m| Problem::with(m, n, k, ops)).transpose()?;
     let rows: &[u32] = match ops {
         Operands::Blk128 { .. } => &PINNED_ROWS_BLK128,
         _ => &PINNED_ROWS,
@@ -54,10 +60,22 @@ fn pin(
         .iter()
         .map(|&m| Problem::with(m, n, k, ops))
         .collect::<Result<Vec<_>>>()?;
-    let fit: Vec<Algo> = candidates(ctx, &reference, true)?
+    let mut raw = candidates(ctx, &reference, true)?;
+    if ref_m > 4096 {
+        let p4k = Problem::with(4096, n, k, ops)?;
+        for a in candidates(ctx, &p4k, true)? {
+            if !raw.contains(&a) {
+                raw.push(a);
+            }
+        }
+    }
+    let fit: Vec<Algo> = raw
         .into_iter()
         .filter(|a| {
-            in_order(a) && takes(ctx, &reference, a) && heights.iter().all(|p| takes(ctx, p, a))
+            in_order(a)
+                && takes(ctx, &reference, a)
+                && mid_prob.as_ref().is_none_or(|p| takes(ctx, p, a))
+                && heights.iter().all(|p| takes(ctx, p, a))
         })
         .collect();
     anyhow::ensure!(
@@ -69,19 +87,32 @@ fn pin(
         Some((ptrs, _, stream)) if fit.len() > 1 => {
             let mut times = Vec::with_capacity(fit.len());
             for a in &fit {
-                times.push(time(ctx, &reference, a, ptrs, stream)?);
+                let t_ref = time(ctx, &reference, a, ptrs, stream)?;
+                let t_total = match &mid_prob {
+                    Some(mp) => t_ref + time(ctx, mp, a, ptrs, stream)?,
+                    None => t_ref,
+                };
+                times.push(t_total);
             }
             let best = (0..fit.len())
                 .min_by(|&i, &j| times[i].total_cmp(&times[j]))
                 .expect("non-empty");
             (
                 best,
-                format!(
-                    "fastest at {ref_m} rows, {:.3} ms ({} eligible; the first ran {:.3} ms)",
-                    times[best],
-                    fit.len(),
-                    times[0]
-                ),
+                match mid_m {
+                    Some(mm) => format!(
+                        "fastest at {mm}+{ref_m} rows, {:.3} ms ({} eligible; the first ran {:.3} ms)",
+                        times[best],
+                        fit.len(),
+                        times[0]
+                    ),
+                    None => format!(
+                        "fastest at {ref_m} rows, {:.3} ms ({} eligible; the first ran {:.3} ms)",
+                        times[best],
+                        fit.len(),
+                        times[0]
+                    ),
+                },
             )
         }
         Some(_) => (0, "the only eligible kernel".to_string()),

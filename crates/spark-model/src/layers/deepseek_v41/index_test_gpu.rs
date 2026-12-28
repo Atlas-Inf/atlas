@@ -15,7 +15,10 @@ use super::*;
 use crate::layers::deepseek_v41::cache_recipe::bf16_to_f32;
 use crate::layers::deepseek_v41::index_recipe::top_positions;
 use crate::layers::deepseek_v41::moe;
-use crate::layers::deepseek_v41::test_support::{Recording, backend, bf16s, download, upload};
+use crate::layers::deepseek_v41::ops;
+use crate::layers::deepseek_v41::test_support::{
+    Recording, backend, bf16s, download, upload, upload_ik_mxfp4,
+};
 
 const HEADS: usize = 32;
 const RATIO: usize = 2;
@@ -50,10 +53,11 @@ fn index_scores_and_choices_replay_the_reference() -> Result<()> {
     let gpu = backend()?;
     let stream = gpu.default_stream();
     let kernels = IndexKernels::load(gpu)?;
+    let ck = ops::Kernels::load(gpu)?;
     let round = moe::MoeKernels::load(gpu)?.round_bf16;
     let (_, keys) = rec.caches("after_decode.L2.indexer_k_cache")?;
     let groups = keys.len() / (INDEX_DIM * 2);
-    let keys = upload(gpu, &keys)?;
+    let (keys_data, keys_scales) = upload_ik_mxfp4(gpu, ck.pack_ik_mxfp4, &keys)?;
     let (partial, rounded) = (gpu.alloc(groups * 4)?, gpu.alloc(groups * 2)?);
     let (q_dev, w_dev) = (gpu.alloc(HEADS * INDEX_DIM * 2)?, gpu.alloc(HEADS * 2)?);
     // The recorded head weights are already scaled.
@@ -65,7 +69,8 @@ fn index_scores_and_choices_replay_the_reference() -> Result<()> {
             gpu,
             kernels.score,
             q_dev,
-            keys,
+            keys_data,
+            keys_scales,
             w_dev,
             partial,
             HEADS,

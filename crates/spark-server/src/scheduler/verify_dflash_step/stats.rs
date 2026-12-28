@@ -23,7 +23,7 @@ pub(super) fn record(
     crate::metrics::SPEC_DECODE_NUM_DRAFTS.inc();
     crate::metrics::SPEC_DECODE_NUM_DRAFT_TOKENS.inc_by(drafts.len() as u64);
     crate::metrics::SPEC_DECODE_NUM_ACCEPTED_TOKENS.inc_by(num_accepted.min(drafts.len()) as u64);
-    if !dflash_verify_raw_argmax {
+    if !dflash_verify_raw_argmax && !crate::scheduler::dflash_conf_width::is_copy(draft_conf) {
         // Ceiling 0: DFlash widths are not the MTP dynamic depth's.
         a.mtp_acct
             .record_depth_verify(drafts.len(), num_accepted, 0, sched.levers.depth());

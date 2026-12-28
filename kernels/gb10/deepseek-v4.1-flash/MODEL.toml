@@ -47,29 +47,64 @@ hc_eps = 1e-6
 model_type = "deepseek_v41"
 hidden_size = 5120
 
-# Sampling: deepseek-v4-flash's presets. The 1017 repository ships no
-# generation_config.json to take them from.
-[sampling.thinking]
+# Sampling: DeepSeek-V4.1-Flash native defaults. The 1214 checkpoint ships no
+# generation_config.json, so `[sampling.non_thinking]` supplies the server
+# defaults (and explicit `min_p = 0.0` / `top_n_sigma = 0.0` disable the
+# server's 0.08 / 1.0 CLI filters that sharpen long-context reasoning).
+[sampling.thinking_text]
 temperature = 1.0
 top_p = 1.0
 top_k = 0
+min_p = 0.0
+top_n_sigma = 0.0
 presence_penalty = 0.0
 
-[sampling.coding]
+[sampling.thinking_coding]
 temperature = 1.0
 top_p = 1.0
 top_k = 0
+min_p = 0.0
+top_n_sigma = 0.0
 presence_penalty = 0.0
 
-[sampling.general]
+[sampling.non_thinking]
 temperature = 1.0
 top_p = 0.95
-top_k = 20
+top_k = 0
+min_p = 0.0
+top_n_sigma = 0.0
+presence_penalty = 0.0
+
+[sampling.tools]
+temperature = 1.0
+top_p = 1.0
+top_k = 0
+min_p = 0.0
+top_n_sigma = 0.0
 presence_penalty = 0.0
 
 [behavior]
-enable_loop_watchdog = true
+use_sampling_presets_for_core = true
+spec_think = true
 thinking_default = false
+thinking_in_tools = true
+# DeepSeek-V4.1-Flash encodes reasoning_effort natively as a 1-100 budget in its
+# prompt. Keep the server effort ceiling high (131072, so every effort rung stays
+# effectively unbounded) while enabling the 90%-of-max_tokens safety cap so finite
+# max_tokens turns always reserve room for the final answer or tool call, plus a
+# conservative 5-repeat <think>-only loop watchdog to break periodic loops early
+# without touching structured JSON or code output.
+max_thinking_budget = 131072
+cap_thinking_at_max_tokens = true
+confidence_early_stop = false
+enable_think_loop_watchdog = true
+think_loop_min_repeats = 5
+think_loop_scan_window = 240
+enable_loop_watchdog = false
+enable_stream_loop_guards = false
+min_reasoning_floor_tokens = 0
+disable_cwd_hint_injection = true
+tool_call_parser = "deepseek_v41"
 # The window KV is FP8 in the reference, as V4's is.
 default_kv_dtype = "fp8"
 fp8_kv_calibration_tokens = 256

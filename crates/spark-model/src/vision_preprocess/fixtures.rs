@@ -112,6 +112,7 @@ pub fn qwen_config() -> VisionConfig {
         is_qwen3vl_video: false,
         is_inkling2: false,
         omni: None,
+        deepseek_v41: None,
     }
 }
 

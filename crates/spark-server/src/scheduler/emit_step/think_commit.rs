@@ -299,6 +299,64 @@ pub(in crate::scheduler) fn advance_thinking(
     }
 }
 
+/// Whether the thinking-loop watchdog could fire on any non-final row `0..k-1`
+/// of a greedy span `argmax_ids`, changing the pick of a later row in the span.
+/// Mirrors [`advance_thinking`]'s exact guard and token slice so
+/// `thinking_rows_raw` can keep GPU argmax active on `<think>` steps that
+/// cannot trip the watchdog while staying bit-exact whenever one would.
+pub(in crate::scheduler) fn think_loop_may_fire(
+    a: &ActiveSeq,
+    ctx: &crate::scheduler::logit_processors::LogitsContext,
+    argmax_ids: &[u32],
+) -> bool {
+    if ctx.sampling.disable_watchdogs || !ctx.watchdog.enable_think_loop_watchdog {
+        return false;
+    }
+    let prefix = &argmax_ids[..argmax_ids.len().saturating_sub(1)];
+    if prefix.is_empty() {
+        return false;
+    }
+    // An EOS inside `<think>` can pop `output_tokens` or skip `advance_thinking`
+    // (`native_glm_eos`), shifting `prior`/`thinking_tokens` for later rows.
+    if prefix.iter().any(|t| a.eos_tokens.contains(t)) {
+        return true;
+    }
+    let max_tail = match a.repetition_detection {
+        Some(p) => (p.max_pattern_size as usize).saturating_mul(p.min_count as usize),
+        None => THINK_LOOP_PERIOD_MAX.saturating_mul(ctx.watchdog.think_loop_min_repeats),
+    }
+    .max(THINK_LOOP_MIN_TOKENS as usize);
+    let base_out = a.output_tokens.len();
+    for (i, &tok) in prefix.iter().enumerate() {
+        if a.think_end_token == Some(tok) {
+            break;
+        }
+        let prior = base_out + i;
+        let next_think = a.thinking_tokens.saturating_add(i as u32 + 1);
+        if !watchdog_floor_reached(prior.saturating_add(1), a.min_tokens)
+            || next_think < THINK_LOOP_MIN_TOKENS
+            || !next_think.is_multiple_of(THINK_LOOP_CHECK_STRIDE)
+        {
+            continue;
+        }
+        let fired = if i == 0 {
+            detect_thinking_token_loop_with(&a.output_tokens, a.repetition_detection, ctx.watchdog)
+        } else {
+            let keep = prior.min(max_tail);
+            let hist_take = keep.saturating_sub(i);
+            let hist_start = base_out.saturating_sub(hist_take);
+            let mut tail = Vec::with_capacity(keep);
+            tail.extend_from_slice(&a.output_tokens[hist_start..]);
+            tail.extend_from_slice(&prefix[..i]);
+            detect_thinking_token_loop_with(&tail, a.repetition_detection, ctx.watchdog)
+        };
+        if fired {
+            return true;
+        }
+    }
+    false
+}
+
 /// What a picked end token does, decided after the token's think/content step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::scheduler) enum EndToken {

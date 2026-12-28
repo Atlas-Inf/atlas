@@ -65,7 +65,7 @@ extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_expert_in
     atlas_pdl_enter_touch({shared_w1, K, K}, {shared_w3, K, K}, rows,
                           blockIdx.y * gridDim.x + blockIdx.x, dsv41_touchers(gridDim.x));
     __shared__ F4Shared<1> sh;
-    __shared__ F4Staged staged;
+    __shared__ F4Staged<true> staged;
     // The shared expert's rows of the grid are its first: its weights are
     // in the cache from the touch, until the routed experts' pass through.
     // They are read as they are used, which is the faster form on weights
@@ -109,8 +109,8 @@ extern "C" __global__ void dsv41_expert_act(
     inner[(size_t)slot * rows + at] = dsv41_fp8_block_lane(v);
 }
 
-// out[slot] = BF16(w2 . inner[slot]) for the part's N rows of w2: [slots, N].
-// Slot s of piece p of `inner` is at inner[p * piece_stride + s * rows].
+// out[slot] = FP32(w2_col . inner[slot]) for all N rows of w2 from this part's
+// `rows` columns alone (`K = rows`, contiguous, no inter-rank inner gather).
 // Grid (ceil(N / 16), routed + 1), block 256.
 extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_expert_out(
     const __nv_bfloat16* __restrict__ inner,
@@ -118,31 +118,63 @@ extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_expert_ou
     const unsigned int* __restrict__ chosen,
     const unsigned char* __restrict__ shared_w2,
     const unsigned char* __restrict__ shared_s2,
-    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ out,
     unsigned int routed,
     unsigned int N,
     unsigned int rows,
     unsigned long long stride,
     unsigned int data,
-    unsigned int scales,
-    unsigned long long piece_stride) {
+    unsigned int scales) {
     atlas_pdl_enter_touch(
-        {shared_w2, rows * DSV41_PARTS, rows * DSV41_PARTS},
-        {shared_s2, rows * DSV41_PARTS / F4_BLOCK, rows * DSV41_PARTS / F4_BLOCK}, N,
+        {shared_w2, rows, rows},
+        {shared_s2, rows / F4_BLOCK, rows / F4_BLOCK}, N,
         blockIdx.y * gridDim.x + blockIdx.x, dsv41_touchers(gridDim.x));
     __shared__ F4Shared<1> sh;
-    __shared__ F4Staged staged;
+    __shared__ F4Staged<true> staged;
     // The shared expert first, as in `dsv41_expert_in`.
-    const unsigned int slot = (blockIdx.y + routed) % gridDim.y, K = rows * DSV41_PARTS;
+    const unsigned int slot = (blockIdx.y + routed) % gridDim.y;
     const __nv_bfloat16* a = inner + (size_t)slot * rows;
-    __nv_bfloat16* c = out + (size_t)slot * N;
+    float* c = out + (size_t)slot * N;
     if (slot < routed) {
         const unsigned char* w = dsv41_expert_weights(slab, chosen, slot, stride, data, scales, 2);
-        dsv41_gemv_staged_impl<1, true, false>(sh, staged, a, w, w + data, c, 1, N, K, N, blockIdx.x,
-                                               rows, nullptr, nullptr, rows, piece_stride);
+        dsv41_gemv_staged_impl<1, true, true>(sh, staged, a, w, w + data, c, 1, N, rows, N,
+                                              blockIdx.x, rows);
     } else {
-        dsv41_gemv_tc_impl<1, false, false>(sh, a, shared_w2, shared_s2, c, 1, N, K, N, blockIdx.x,
-                                            rows, nullptr, nullptr, rows, piece_stride);
+        dsv41_gemv_tc_impl<1, false, true>(sh, a, shared_w2, shared_s2, c, 1, N, rows, N,
+                                           blockIdx.x, rows);
+    }
+}
+
+// Short-K (rows <= 640) two-warp, 32-row/CTA column-split w2 for one token.
+// Grid (ceil(N / 32), routed + 1), block 64.
+extern "C" __global__ void __launch_bounds__(F4_SHORT_WARPS * F4_WARP) dsv41_expert_out_short(
+    const __nv_bfloat16* __restrict__ inner,
+    const unsigned char* __restrict__ slab,
+    const unsigned int* __restrict__ chosen,
+    const unsigned char* __restrict__ shared_w2,
+    const unsigned char* __restrict__ shared_s2,
+    float* __restrict__ out,
+    unsigned int routed,
+    unsigned int N,
+    unsigned int rows,
+    unsigned long long stride,
+    unsigned int data,
+    unsigned int scales) {
+    atlas_pdl_enter_touch(
+        {shared_w2, rows, rows},
+        {shared_s2, rows / F4_BLOCK, rows / F4_BLOCK}, N,
+        blockIdx.y * gridDim.x + blockIdx.x, dsv41_touchers(gridDim.x));
+    __shared__ F4Short sh;
+    const unsigned int slot = (blockIdx.y + routed) % gridDim.y;
+    const __nv_bfloat16* a = inner + (size_t)slot * rows;
+    float* c = out + (size_t)slot * N;
+    if (slot < routed) {
+        const unsigned char* w = dsv41_expert_weights(slab, chosen, slot, stride, data, scales, 2);
+        dsv41_gemv_short_impl<1, true, true>(sh, a, w, w + data, c, 1, N, rows, N,
+                                             blockIdx.x, rows);
+    } else {
+        dsv41_gemv_short_impl<1, false, true>(sh, a, shared_w2, shared_s2, c, 1, N, rows, N,
+                                              blockIdx.x, rows);
     }
 }
 
@@ -243,7 +275,7 @@ extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_experts_i
     atlas_pdl_enter_touch({shared_w1, K, K}, {shared_w3, K, K}, shared_rows != 0u ? rows : 0u,
                           blockIdx.y * gridDim.x + blockIdx.x, dsv41_touchers(gridDim.x));
     __shared__ F4Shared<4> sh;
-    __shared__ F4Staged staged;
+    __shared__ F4Staged<true> staged;
     const unsigned int own = shared_rows != 0u ? 2u : 0u;
     if (blockIdx.y < own) {
         const unsigned int up = blockIdx.y;
@@ -260,6 +292,50 @@ extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_experts_i
     const unsigned char* w = slab + (unsigned long long)tile.expert * stride +
                              (unsigned long long)which * (data + scales);
     dsv41_gemv_staged_impl<4, true, false>(
+        sh, staged, x, w, w + data, gate_up + ((size_t)tile.first * 2 + which) * rows, tile.count,
+        rows, K, 2 * rows, blockIdx.x, K, row_of + tile.first);
+}
+
+// `dsv41_experts_in` specialized for small batches (every tile has count <= 8,
+// e.g. DSpark verify M=6 or multi-seq decode C<=8): NT=1 cuts MMA work 4x and
+// shared memory by 12 KB/CTA for +50% SM occupancy.
+extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_experts_in_m8(
+    const __nv_bfloat16* __restrict__ x,
+    const unsigned char* __restrict__ slab,
+    const Dsv41Tile* __restrict__ tiles,
+    const int* __restrict__ row_of,
+    __nv_bfloat16* __restrict__ gate_up,
+    unsigned int rows,
+    unsigned int K,
+    unsigned long long stride,
+    unsigned int data,
+    unsigned int scales,
+    const unsigned char* __restrict__ shared_w1,
+    const unsigned char* __restrict__ shared_s1,
+    const unsigned char* __restrict__ shared_w3,
+    const unsigned char* __restrict__ shared_s3,
+    unsigned int pairs,
+    unsigned int shared_rows) {
+    atlas_pdl_enter_touch({shared_w1, K, K}, {shared_w3, K, K}, shared_rows != 0u ? rows : 0u,
+                          blockIdx.y * gridDim.x + blockIdx.x, dsv41_touchers(gridDim.x));
+    __shared__ F4Shared<1> sh;
+    __shared__ F4Staged<true> staged;
+    const unsigned int own = shared_rows != 0u ? 2u : 0u;
+    if (blockIdx.y < own) {
+        const unsigned int up = blockIdx.y;
+        dsv41_gemv_tc_impl<1, false, false>(
+            sh, x, up ? shared_w3 : shared_w1, up ? shared_s3 : shared_s1,
+            gate_up + ((size_t)pairs * 2 + up) * rows, shared_rows, rows, K, 2 * rows, blockIdx.x,
+            K);
+        return;
+    }
+    const unsigned int y = blockIdx.y - own;
+    const Dsv41Tile tile = tiles[y / 2];
+    if (tile.count == 0u) return;
+    const unsigned int which = y & 1u;
+    const unsigned char* w = slab + (unsigned long long)tile.expert * stride +
+                             (unsigned long long)which * (data + scales);
+    dsv41_gemv_staged_impl<1, true, false>(
         sh, staged, x, w, w + data, gate_up + ((size_t)tile.first * 2 + which) * rows, tile.count,
         rows, K, 2 * rows, blockIdx.x, K, row_of + tile.first);
 }
@@ -315,27 +391,171 @@ extern "C" __global__ void dsv41_experts_act_codes(
     const __nv_bfloat16* up = gate + up_offset;
     float v[32];
     float amax = 0.0f;
-    for (int i = 0; i < 32; ++i) {
-        v[i] = dsv41_swiglu_one(__bfloat162float(gate[i]), __bfloat162float(up[i]), weight, limit);
-        amax = fmaxf(amax, fabsf(v[i]));
+    if (((((unsigned long long)gate) | ((unsigned long long)up)) & 15ull) == 0ull) {
+        const uint4* g4 = reinterpret_cast<const uint4*>(gate);
+        const uint4* u4 = reinterpret_cast<const uint4*>(up);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint4 gw = g4[j], uw = u4[j];
+            float ga[8], ua[8];
+            dsv41_unpack2(gw.x, ga[0], ga[1]); dsv41_unpack2(uw.x, ua[0], ua[1]);
+            dsv41_unpack2(gw.y, ga[2], ga[3]); dsv41_unpack2(uw.y, ua[2], ua[3]);
+            dsv41_unpack2(gw.z, ga[4], ga[5]); dsv41_unpack2(uw.z, ua[4], ua[5]);
+            dsv41_unpack2(gw.w, ga[6], ga[7]); dsv41_unpack2(uw.w, ua[6], ua[7]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float val = dsv41_swiglu_one(ga[k], ua[k], weight, limit);
+                v[8 * j + k] = val;
+                amax = fmaxf(amax, fabsf(val));
+            }
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) {
+            v[i] = dsv41_swiglu_one(__bfloat162float(gate[i]), __bfloat162float(up[i]), weight, limit);
+            amax = fmaxf(amax, fabsf(v[i]));
+        }
     }
     const float scale = dsv41_fp8_scale(amax);
-    unsigned char* dst = codes + r * rows + at;
+    unsigned int cpack[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    #pragma unroll
     for (int i = 0; i < 32; ++i) {
         const float scaled = fminf(fmaxf(v[i] / scale, -448.0f), 448.0f);
-        dst[i] = (unsigned char)__nv_cvt_float_to_fp8(dsv41_round_e4m3(scaled), __NV_SATFINITE,
-                                                      __NV_E4M3);
+        const unsigned int code = (unsigned char)__nv_cvt_float_to_fp8(
+            dsv41_round_e4m3(scaled), __NV_SATFINITE, __NV_E4M3);
+        cpack[i >> 2] |= code << (8 * (i & 3));
     }
+    uint4* dst4 = reinterpret_cast<uint4*>(codes + r * rows + at);
+    dst4[0] = make_uint4(cpack[0], cpack[1], cpack[2], cpack[3]);
+    dst4[1] = make_uint4(cpack[4], cpack[5], cpack[6], cpack[7]);
     sf[b] = (unsigned char)(dsv41_exponent(scale) + 127);
 }
 
-// out[out_row[pair]] = BF16(w2 . inner[pair]) for the part's N rows of w2.
-// Pair q of piece p of `inner` is at inner[p * piece_stride + q * rows].
+// out[out_row[pair]] = FP32(w2_col . inner[pair]) for all N rows of w2 from
+// this part's `rows` columns alone (`K = rows`, contiguous). Used for decode /
+// verify / multi-seq batches up to DEVICE_ROWS.
+// Grid (ceil(N / 16), tiles + (shared_rows > 0)), block 256.
+extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_experts_out_f32(
+    const __nv_bfloat16* __restrict__ inner,
+    const unsigned char* __restrict__ slab,
+    const Dsv41Tile* __restrict__ tiles,
+    const int* __restrict__ out_row,
+    float* __restrict__ out,
+    unsigned int N,
+    unsigned int rows,
+    unsigned long long stride,
+    unsigned int data,
+    unsigned int scales,
+    const unsigned char* __restrict__ shared_w2,
+    const unsigned char* __restrict__ shared_s2,
+    unsigned int pairs,
+    unsigned int shared_rows) {
+    atlas_pdl_enter_touch(
+        {shared_w2, rows, rows},
+        {shared_s2, rows / F4_BLOCK, rows / F4_BLOCK},
+        shared_rows != 0u ? N : 0u, blockIdx.y * gridDim.x + blockIdx.x,
+        dsv41_touchers(gridDim.x));
+    __shared__ F4Shared<4> sh;
+    __shared__ F4Staged<true> staged;
+    const unsigned int own = shared_rows != 0u ? 1u : 0u;
+    if (blockIdx.y < own) {
+        dsv41_gemv_tc_impl<4, false, true>(
+            sh, inner + (size_t)pairs * rows, shared_w2, shared_s2, out, shared_rows, N, rows, N,
+            blockIdx.x, rows, nullptr, out_row + pairs);
+        return;
+    }
+    const Dsv41Tile tile = tiles[blockIdx.y - own];
+    if (tile.count == 0u) return;
+    const unsigned char* w =
+        slab + (unsigned long long)tile.expert * stride + 2ull * (data + scales);
+    dsv41_gemv_staged_impl<4, true, true>(
+        sh, staged, inner + (size_t)tile.first * rows, w, w + data, out, tile.count, N, rows, N,
+        blockIdx.x, rows, nullptr, out_row + tile.first);
+}
+
+// Short-K (rows <= 640), small-batch (count <= 8) column-split w2: NT=1,
+// 2 warps, 32 rows/CTA, 11.1 KB shared memory (~8 CTAs/SM).
+// Grid (ceil(N / 32), tiles + (shared_rows > 0)), block 64.
+extern "C" __global__ void __launch_bounds__(F4_SHORT_WARPS * F4_WARP) dsv41_experts_out_f32_short(
+    const __nv_bfloat16* __restrict__ inner,
+    const unsigned char* __restrict__ slab,
+    const Dsv41Tile* __restrict__ tiles,
+    const int* __restrict__ out_row,
+    float* __restrict__ out,
+    unsigned int N,
+    unsigned int rows,
+    unsigned long long stride,
+    unsigned int data,
+    unsigned int scales,
+    const unsigned char* __restrict__ shared_w2,
+    const unsigned char* __restrict__ shared_s2,
+    unsigned int pairs,
+    unsigned int shared_rows) {
+    atlas_pdl_enter_touch(
+        {shared_w2, rows, rows},
+        {shared_s2, rows / F4_BLOCK, rows / F4_BLOCK},
+        shared_rows != 0u ? N : 0u, blockIdx.y * gridDim.x + blockIdx.x,
+        dsv41_touchers(gridDim.x));
+    __shared__ F4Short sh;
+    const unsigned int own = shared_rows != 0u ? 1u : 0u;
+    if (blockIdx.y < own) {
+        dsv41_gemv_short_impl<1, false, true>(
+            sh, inner + (size_t)pairs * rows, shared_w2, shared_s2, out, shared_rows, N, rows, N,
+            blockIdx.x, rows, nullptr, out_row + pairs);
+        return;
+    }
+    const Dsv41Tile tile = tiles[blockIdx.y - own];
+    if (tile.count == 0u) return;
+    const unsigned char* w =
+        slab + (unsigned long long)tile.expert * stride + 2ull * (data + scales);
+    dsv41_gemv_short_impl<1, true, true>(
+        sh, inner + (size_t)tile.first * rows, w, w + data, out, tile.count, N, rows, N,
+        blockIdx.x, rows, nullptr, out_row + tile.first);
+}
+
+// Short-K (rows <= 640), medium-small batch (8 < count <= 32, e.g. 16-32 token
+// prefills and Marconi tail splits): NT=4, 2 warps, 32 rows/CTA, 11.1 KB smem.
+extern "C" __global__ void __launch_bounds__(F4_SHORT_WARPS * F4_WARP)
+dsv41_experts_out_f32_short_m32(
+    const __nv_bfloat16* __restrict__ inner,
+    const unsigned char* __restrict__ slab,
+    const Dsv41Tile* __restrict__ tiles,
+    const int* __restrict__ out_row,
+    float* __restrict__ out,
+    unsigned int N,
+    unsigned int rows,
+    unsigned long long stride,
+    unsigned int data,
+    unsigned int scales,
+    const unsigned char* __restrict__ shared_w2,
+    const unsigned char* __restrict__ shared_s2,
+    unsigned int pairs,
+    unsigned int shared_rows) {
+    atlas_pdl_enter_touch(
+        {shared_w2, rows, rows},
+        {shared_s2, rows / F4_BLOCK, rows / F4_BLOCK},
+        shared_rows != 0u ? N : 0u, blockIdx.y * gridDim.x + blockIdx.x,
+        dsv41_touchers(gridDim.x));
+    __shared__ F4Short sh;
+    const unsigned int own = shared_rows != 0u ? 1u : 0u;
+    if (blockIdx.y < own) {
+        dsv41_gemv_short_impl<4, false, true>(
+            sh, inner + (size_t)pairs * rows, shared_w2, shared_s2, out, shared_rows, N, rows, N,
+            blockIdx.x, rows, nullptr, out_row + pairs);
+        return;
+    }
+    const Dsv41Tile tile = tiles[blockIdx.y - own];
+    if (tile.count == 0u) return;
+    const unsigned char* w =
+        slab + (unsigned long long)tile.expert * stride + 2ull * (data + scales);
+    dsv41_gemv_short_impl<4, true, true>(
+        sh, inner + (size_t)tile.first * rows, w, w + data, out, tile.count, N, rows, N,
+        blockIdx.x, rows, nullptr, out_row + tile.first);
+}
+
+// out[out_row[pair]] = BF16(w2_col[row_start..row_start+N] . inner[pair])
+// from this part's `rows` columns alone (`K = rows`, contiguous). Used for
+// striped medium batches (`rows > DEVICE_ROWS`).
 // Grid (ceil(N / 16), tiles), block 256.
-//
-// With `shared_rows`, the grid's first row is the shared expert's w2 (FP8, N
-// rows) for the rows after the pairs, into the rows out_row[pairs + r]: the
-// bytes of `dsv41_fp8_gemv_pieces` on them.
 extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_experts_out(
     const __nv_bfloat16* __restrict__ inner,
     const unsigned char* __restrict__ slab,
@@ -347,31 +567,17 @@ extern "C" __global__ void __launch_bounds__(F4_WARPS * F4_WARP) dsv41_experts_o
     unsigned long long stride,
     unsigned int data,
     unsigned int scales,
-    unsigned long long piece_stride,
-    const unsigned char* __restrict__ shared_w2,
-    const unsigned char* __restrict__ shared_s2,
-    unsigned int pairs,
-    unsigned int shared_rows) {
-    atlas_pdl_enter_touch(
-        {shared_w2, rows * DSV41_PARTS, rows * DSV41_PARTS},
-        {shared_s2, rows * DSV41_PARTS / F4_BLOCK, rows * DSV41_PARTS / F4_BLOCK},
-        shared_rows != 0u ? N : 0u, blockIdx.y * gridDim.x + blockIdx.x,
-        dsv41_touchers(gridDim.x));
+    unsigned int row_start) {
+    atlas_pdl_enter();
     __shared__ F4Shared<4> sh;
-    __shared__ F4Staged staged;
-    const unsigned int own = shared_rows != 0u ? 1u : 0u;
-    if (blockIdx.y < own) {
-        dsv41_gemv_tc_impl<4, false, false>(
-            sh, inner + (size_t)pairs * rows, shared_w2, shared_s2, out, shared_rows, N,
-            rows * DSV41_PARTS, N, blockIdx.x, rows, nullptr, out_row + pairs, rows, piece_stride);
-        return;
-    }
-    const Dsv41Tile tile = tiles[blockIdx.y - own];
+    __shared__ F4Staged<true> staged;
+    const Dsv41Tile tile = tiles[blockIdx.y];
     if (tile.count == 0u) return;
     const unsigned char* w =
         slab + (unsigned long long)tile.expert * stride + 2ull * (data + scales);
+    const unsigned char* wd = w + (size_t)row_start * (rows / 2u);
+    const unsigned char* ws = w + data + (size_t)row_start * (rows / F4_BLOCK);
     dsv41_gemv_staged_impl<4, true, false>(
-        sh, staged, inner + (size_t)tile.first * rows, w, w + data, out, tile.count, N,
-        rows * DSV41_PARTS, N, blockIdx.x, rows, nullptr, out_row + tile.first, rows,
-        piece_stride);
+        sh, staged, inner + (size_t)tile.first * rows, wd, ws, out, tile.count, N, rows, N,
+        blockIdx.x, rows, nullptr, out_row + tile.first);
 }

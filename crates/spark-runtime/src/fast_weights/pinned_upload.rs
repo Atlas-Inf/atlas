@@ -7,12 +7,13 @@
 //! (Two buffers per worker, overlapping a worker's own read and copy, measured
 //! slower on GB10: 2.7-2.9 s against 2.5 s for the same 18.8 GB.)
 //!
-//! The per-tensor path ([`super::shard_readers`]) hands every tensor to one
+//! The per-tensor path ([`super::read_ahead`]) hands every tensor to one
 //! copier thread that copies it from pageable memory and drains the stream
 //! before the next: on GB10 that loaded Qwen3.8-27B's 18.8 GB in 3.05 s
 //! (6.2 GB/s), against ~10.5 GB/s the NVMe gives these files' O_DIRECT reads.
 
-use super::direct_io::{O_DIRECT_ALIGN, aligned_window, open_direct, pread_window};
+use super::direct_io::{O_DIRECT_ALIGN, aligned_window, open_direct};
+use super::shard_file::ShardFile;
 use crate::gpu::{DevicePtr, GpuBackend};
 use anyhow::{Result, anyhow};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -97,11 +98,11 @@ impl<'g> PinnedUploader<'g> {
     /// buffers. Some GPU runtimes (e.g. SCALE 1.8's `shoulder` HSA pinned host
     /// memory) back `cuMemHostAlloc` with non-page-cache mappings that Linux's
     /// `O_DIRECT` `get_user_pages` rejects with `EFAULT`, whereas `posix_memalign`
-    /// (`ShardReaders`) succeeds with `O_DIRECT` on the same file.
+    /// (`AlignedBuffer`) succeeds with `O_DIRECT` on the same file.
     ///
     /// Returns `false` only when `O_DIRECT` opens `sample_path` and a single
     /// 4 KiB `pread` into slot 0 fails with `EFAULT`; callers then drop the
-    /// uploader and stay on `O_DIRECT` via `ShardReaders`.
+    /// uploader and stay on `O_DIRECT` via `read_ahead`.
     pub(super) fn supports_direct_io(&self, sample_path: &Path) -> bool {
         let Ok(file) = open_direct(sample_path) else {
             return true;
@@ -121,7 +122,7 @@ impl<'g> PinnedUploader<'g> {
         ok
     }
 
-    /// Read every tensor `(file_off, len)` from `fd` into the device memory
+    /// Read every tensor `(file_off, len)` of `file` into the device memory
     /// `alloc(i)` gives tensor `i`. `alloc` runs in tensor order on this
     /// thread while the workers read what it has already placed, so the
     /// allocations (the driver maps and zeroes pages: ~25 GB/s on GB10, from
@@ -130,8 +131,7 @@ impl<'g> PinnedUploader<'g> {
     /// the first error.
     pub(super) fn upload(
         &self,
-        fd: RawFd,
-        using_direct: bool,
+        file: &ShardFile,
         tensors: &[(u64, usize)],
         mut alloc: impl FnMut(usize) -> Option<DevicePtr>,
     ) -> Result<Vec<Option<DevicePtr>>> {
@@ -145,7 +145,7 @@ impl<'g> PinnedUploader<'g> {
                 .map(|slot| {
                     let (rx, failed) = (&rx, &failed);
                     s.spawn(move || {
-                        let r = self.work(slot, fd, using_direct, rx, failed);
+                        let r = self.work(slot, file, rx, failed);
                         if r.is_err() {
                             failed.store(true, Ordering::Release);
                         }
@@ -185,8 +185,7 @@ impl<'g> PinnedUploader<'g> {
     fn work(
         &self,
         slot: &Slot,
-        fd: RawFd,
-        using_direct: bool,
+        file: &ShardFile,
         rx: &Mutex<Receiver<Piece>>,
         failed: &AtomicBool,
     ) -> Result<()> {
@@ -200,12 +199,12 @@ impl<'g> PinnedUploader<'g> {
             let Ok(p) = next else {
                 break; // every piece handed out
             };
-            let (start, window, off) = aligned_window(p.file_off, p.len, using_direct);
+            let (start, window, off) = aligned_window(p.file_off, p.len, file.is_direct());
             debug_assert!(window <= self.buf_len);
             // SAFETY: `buf` is this worker's own page-locked buffer of
             // `buf_len >= window` bytes (a piece is at most `PIECE_BYTES`, its
             // window at most two blocks more), and its last copy has finished.
-            unsafe { pread_window(fd, buf, start, window, off + p.len) }?;
+            unsafe { file.read_window(buf, start, window, off + p.len) }?;
             // SAFETY: the buffer was zeroed at allocation and the read above
             // filled `off..off + p.len`; the slice lives until the
             // `synchronize` below, which is the retained copy's contract.

@@ -66,6 +66,7 @@ pub(super) fn step_verify_k4_batched(
     batch: &mut [&mut ActiveSeq],
     sched: &crate::scheduler::sched_ctx::SchedCtx,
     ks: &[usize],
+    live_drafts: Option<&[usize]>,
     propose_nd: usize,
     ceiling: usize,
     verify_ctx: &crate::scheduler::logit_processors::LogitsContext,
@@ -83,7 +84,7 @@ pub(super) fn step_verify_k4_batched(
     let r_total = acc;
     off.push(r_total);
     debug_assert!(
-        (1..=32).contains(&n)
+        (1..=model.verify_batch_max_seqs()).contains(&n)
             && ks.iter().all(|k| (1..=8).contains(k))
             && r_total <= crate::scheduler::mtp_dcut::VERIFY_ROW_BUDGET
     );
@@ -108,14 +109,17 @@ pub(super) fn step_verify_k4_batched(
     // Per-seq verify rows [last_verified, d0, .., d_{k-1}], flat seq-major.
     // Drafts are taken here (not by the driver) so a batch-level bail
     // leaves no half-taken state behind.
+    let is_dsv41_model = model.verify_max_drafts().is_some_and(|m| m >= 32);
     let mut drafts_per_seq: Vec<Vec<u32>> = Vec::with_capacity(n);
+    let mut confs_per_seq: Vec<Vec<f32>> = Vec::with_capacity(n);
     let mut tokens: Vec<u32> = Vec::with_capacity(r_total);
     for (i, a) in batch.iter_mut().enumerate() {
         crate::scheduler::copy_drafts::mtp::begin_verify(model, sched, a);
         let d = std::mem::take(&mut a.pending_drafts);
-        // Confidences describe the taken drafts — cleared in lock-step so a
-        // later step can never rank on a stale vector (SSOT, `mtp_dcut`).
-        a.pending_draft_conf.clear();
+        // Confidences describe the taken drafts — taken in lock-step so a
+        // later step can never rank on a stale vector (SSOT, `mtp_dcut`), while
+        // feeding the online Newton-IRLS acceptance calibrator after verify.
+        let c = std::mem::take(&mut a.pending_draft_conf);
         debug_assert!(
             d.len() + 1 == ks[i],
             "batchable classification requires exactly {} drafts",
@@ -124,25 +128,50 @@ pub(super) fn step_verify_k4_batched(
         tokens.push(a.last_token);
         tokens.extend_from_slice(&d);
         drafts_per_seq.push(d);
+        confs_per_seq.push(c);
     }
+
+    // Build GPU DeadRows 64-bit live mask when Bucket-Up DeadRows planned this
+    // step (`live_drafts.is_some()` and `r_total <= 64`): base row + `live_i`
+    // draft rows are live (`bit = 1`), padded tail rows are dead (`bit = 0` ->
+    // 0 routed MoE experts loaded) and clamped out of greedy acceptance below.
+    let live_mask: u64 = match live_drafts {
+        Some(live) if r_total <= 64 => {
+            let mut m = 0u64;
+            for i in 0..n {
+                let lim = live[i].min(ks[i].saturating_sub(1));
+                for r in 0..=lim {
+                    m |= 1u64 << (off[i] + r);
+                }
+            }
+            m
+        }
+        _ => u64::MAX,
+    };
 
     // ── ONE batched verify forward: R = n*rows rows, weights read once ──
     // Contract (`decode_verify_batched`): on Ok every seq has tokens+=rows
     // and seq_len+=rows (verdict rewind below is caller arithmetic, same as
     // the per-seq path); on Err NO host seq state advanced.
     let t_verify = Instant::now();
-    let results: Vec<u32> = {
-        let mut seq_refs: Vec<&mut SequenceState> = batch.iter_mut().map(|a| &mut a.seq).collect();
-        match model.decode_verify_batched(&tokens, ks, &mut seq_refs, 0) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("decode_verify_batched (n={n} ks={ks:?}): {e:#}");
-                for a in batch.iter_mut() {
-                    a.engine_error = Some(format!("{e:#}"));
-                    a.finished = true;
-                }
-                return;
+    let (verify_res, pre_masks) =
+        crate::scheduler::verify_pipeline_helper::gpu_sample::verify_batched_with_grammar_overlap(
+            model,
+            &tokens,
+            ks,
+            live_mask,
+            &drafts_per_seq,
+            batch,
+        );
+    let results: Vec<u32> = match verify_res {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("decode_verify_batched (n={n} ks={ks:?}): {e:#}");
+            for a in batch.iter_mut() {
+                a.engine_error = Some(format!("{e:#}"));
+                a.finished = true;
             }
+            return;
         }
     };
     let verify_us = t_verify.elapsed().as_micros();
@@ -160,8 +189,14 @@ pub(super) fn step_verify_k4_batched(
     let mut batch_picks = (batch.iter().all(|a| a.top_logprobs.is_none())
         && crate::scheduler::verify_pipeline_helper::pick_batch_applies(verify_ctx, n))
     .then(|| {
-        crate::scheduler::verify_pipeline_helper::verify_pick_batch(
-            model, &results, &off, batch, verify_ctx,
+        crate::scheduler::verify_pipeline_helper::verify_pick_batch_prefix(
+            model,
+            &results,
+            &off,
+            &drafts_per_seq,
+            pre_masks.as_deref(),
+            batch,
+            verify_ctx,
         )
     });
     for (i, a) in batch.iter_mut().enumerate() {
@@ -190,6 +225,16 @@ pub(super) fn step_verify_k4_batched(
         } else {
             match batch_picks.as_mut() {
                 Some(p) => std::mem::take(&mut p[i]),
+                None if k_drafts > 0 => {
+                    crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
+                        model,
+                        r,
+                        &drafts_per_seq[i],
+                        a,
+                        verify_ctx,
+                        off[i],
+                    )
+                }
                 None => crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
                     model, r, a, verify_ctx, off[i],
                 ),
@@ -199,9 +244,17 @@ pub(super) fn step_verify_k4_batched(
             .map(|j| processed.get(j).copied().unwrap_or(r[j]))
             .collect();
         let drafts = &drafts_per_seq[i];
+        let live_limit = live_drafts.map_or(k_drafts, |lv| lv[i].min(k_drafts));
         let mut num_accepted = 0usize;
-        while num_accepted < k_drafts && drafts[num_accepted] == v[num_accepted] {
+        while num_accepted < live_limit && drafts[num_accepted] == v[num_accepted] {
             num_accepted += 1;
+        }
+        if is_dsv41_model && !confs_per_seq[i].is_empty() {
+            spark_model::layers::deepseek_v41::draft_head::record_batch_verify_lps(
+                &confs_per_seq[i],
+                live_limit,
+                num_accepted,
+            );
         }
         // Unconditional per-position draft match (same counters as the
         // single-seq step) — scored before the accept chain short-circuits.
@@ -332,10 +385,25 @@ pub(super) fn step_verify_k4_batched(
     let mut pending: Vec<usize> = (0..n)
         .filter(|&i| !batch[i].finished && batch[i].pending_drafts.is_empty() && !suspended[i])
         .collect();
-    // A copy (`ATLAS_QWEN_COPY_DRAFTS`) drafts a verified sequence instead of
-    // the head; a decode row bootstraps, so it always proposes.
+    // On DeepSeek-V4.1 (`n > 1`), replacing DSpark for a subset of sequences
+    // fragments `draft_batch` and forces low-precision match=6 prompt copies
+    // into `COPY_CONF`; keep full-replacement opt-in (`ATLAS_DSV41_BATCH_COPY=1`)
+    // while ALWAYS running zero-downside `graft_tail_dsv41` after DSpark below.
+    static DSV41_BATCH_COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dsv41_batch_copy = is_dsv41_model
+        && *DSV41_BATCH_COPY
+            .get_or_init(|| std::env::var("ATLAS_DSV41_BATCH_COPY").as_deref() == Ok("1"));
     pending.retain(|&i| {
-        ks[i] == 1 || !crate::scheduler::copy_drafts::mtp::propose(model, sched, batch[i], ceiling)
+        if ks[i] == 1 {
+            return true;
+        }
+        if n > 1 && dsv41_batch_copy {
+            return !crate::scheduler::copy_drafts::skip::propose_dsv41_capped(
+                model, batch[i], propose_nd,
+            );
+        }
+        (n > 1 && !sched.levers.qwen_copy_drafts)
+            || !crate::scheduler::copy_drafts::mtp::propose(model, sched, batch[i], ceiling)
     });
     if pending.is_empty() {
         // `_step_timer` records StepTotal on drop — no explicit `step_done`
@@ -386,8 +454,21 @@ pub(super) fn step_verify_k4_batched(
                 Ok(Some(all)) => {
                     for (j, &i) in group.iter().enumerate() {
                         if !all[j].is_empty() {
-                            batch[i].pending_drafts = all[j].clone();
-                            batch[i].pending_draft_conf = conf.get(j).cloned().unwrap_or_default();
+                            let mut d = all[j].clone();
+                            let mut c = conf.get(j).cloned().unwrap_or_default();
+                            if is_dsv41_model && d.len() < propose_nd {
+                                let added = crate::scheduler::copy_drafts::skip::graft_tail_dsv41(
+                                    model, batch[i], &mut d, propose_nd,
+                                );
+                                if added > 0 && c.len() + added == d.len() {
+                                    c.extend(std::iter::repeat_n(
+                                        crate::scheduler::dflash_conf_width::COPY_CONF,
+                                        added,
+                                    ));
+                                }
+                            }
+                            batch[i].pending_drafts = d;
+                            batch[i].pending_draft_conf = c;
                         }
                     }
                     groups_batched += 1;

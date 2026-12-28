@@ -120,6 +120,11 @@ impl SsmSnapshotPool {
         Ok(true)
     }
 
+    /// Whether `key` has spilled aux chunks recorded in the tier.
+    pub(super) fn has_spilled_aux(&self, key: u64) -> bool {
+        self.spilled_aux.lock().contains_key(&key)
+    }
+
     /// Remove `key`'s state blob and aux chunks from the tier.
     pub(super) fn remove_spilled(&self, store: &dyn SnapshotBlobStore, key: u64) {
         store.remove(key);

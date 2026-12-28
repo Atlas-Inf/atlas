@@ -17,6 +17,7 @@
 // HF safetensors index tuples are wide on purpose.
 #![allow(clippy::type_complexity)]
 
+pub mod deepseek_v41_vision;
 pub mod det_trace;
 pub mod engine;
 pub mod factory;

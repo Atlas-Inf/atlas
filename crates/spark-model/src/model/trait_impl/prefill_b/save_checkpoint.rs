@@ -24,7 +24,8 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<()> {
         if !self.ssm_snapshots.is_enabled()
-            || (self.prefill_grid() > 0 && !self.prefix_cache.is_active())
+            || ((self.prefill_grid() > 0 || self.config.model_type == "deepseek_v41")
+                && !self.prefix_cache.is_active())
         {
             return Ok(());
         }
@@ -50,12 +51,16 @@ impl TransformerModel {
         // an idle server's first chunk is the whole arena (budget + decode
         // rows), which put every later end off the interval and left cold
         // prefills with no interval checkpoint (`ckpt_interval`).
-        let on_interval = super::ckpt_interval::crosses_interval(
-            chunk_start,
-            end_token,
-            bs,
-            self.ssm_checkpoint_interval,
-        );
+        // DeepSeek-V4.1 skips late layers on intermediate chunks (`tail.rs`),
+        // so intermediate interval checkpoints are suppressed (tail, leaf, and
+        // branch checkpoints cover warm multi-turn and shared-prefix hits).
+        let on_interval = self.config.model_type != "deepseek_v41"
+            && super::ckpt_interval::crosses_interval(
+                chunk_start,
+                end_token,
+                bs,
+                self.ssm_checkpoint_interval,
+            );
         // R11 fix 1: under the pass grid, checkpoint ONLY at the last two grid
         // points below the prompt end (the passes there are full grid passes
         // in every run, so the anchor state is layout-independent). A planned

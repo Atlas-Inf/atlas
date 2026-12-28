@@ -97,6 +97,26 @@ fn json_schema_preserves_property_order() {
 }
 
 #[test]
+fn json_schema_caps_whitespace_when_asked() {
+    let capped = |cap: &str| {
+        let format = format!(
+            r#"{{"type":"json_schema","json_schema":{{"type":"object","properties":
+                {{"a":{{"type":"integer"}}}},"required":["a"]}}{cap}}}"#
+        );
+        optimized(grammar_from_format(&format).unwrap())
+    };
+    let (two, three) = (r#"{"a":  1}"#, r#"{"a":   1}"#);
+    assert!(accepts(capped(""), three));
+    assert!(accepts(capped(r#","max_whitespace_cnt":2"#), two));
+    assert!(!accepts(capped(r#","max_whitespace_cnt":2"#), three));
+    for bad in ["0", "-1", "\"2\"", "1.5"] {
+        let format =
+            format!(r#"{{"type":"json_schema","json_schema":{{}},"max_whitespace_cnt":{bad}}}"#);
+        assert!(grammar_from_format(&format).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn json_schema_qwen_xml_style() {
     let g = grammar_from_format(
         r#"{"type":"json_schema","style":"qwen_xml","json_schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#,
@@ -209,6 +229,30 @@ fn triggered_tags_grammar_has_tag_dispatch() {
 }
 
 /* -------------------- tags with separator ----------------------- */
+
+#[test]
+fn non_ascii_markers_dispatch_stop_and_exclude() {
+    // DeepSeek's markers hold a fullwidth bar, three bytes in UTF-8.
+    let dispatched = optimized(
+        grammar_from_format(
+            r#"{"type":"triggered_tags","triggers":["<｜a"],"tags":[{"type":"tag",
+                "begin":"<｜a>","content":{"type":"const_string","value":"x"},"end":"</｜a>"}]}"#,
+        )
+        .unwrap(),
+    );
+    assert!(accepts(dispatched.clone(), "text <｜a>x</｜a>"));
+    assert!(!accepts(dispatched, "text <｜a>y"));
+    let text = optimized(
+        grammar_from_format(
+            r#"{"type":"tag","begin":"<p>",
+                "content":{"type":"any_text","excludes":["</｜i>"]},"end":"</｜p>"}"#,
+        )
+        .unwrap(),
+    );
+    assert!(accepts(text.clone(), "<p>a ｜ 日</｜p>"));
+    assert!(!accepts(text.clone(), "<p>a"));
+    assert!(!accepts(text, "<p>a</｜i></｜p>"));
+}
 
 #[test]
 fn tags_with_separator_repeats() {

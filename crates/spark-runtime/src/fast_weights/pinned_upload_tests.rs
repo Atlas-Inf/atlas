@@ -42,7 +42,7 @@ fn pieces_cover_each_tensor_exactly_once() {
 #[test]
 fn every_tensor_lands_byte_for_byte() {
     let len = PIECE_BYTES + 3 * 4096 + 123;
-    let (path, file, data) = scratch("land", len);
+    let (path, _, data) = scratch("land", len);
     let gpu = MockGpuBackend::new();
     let up = PinnedUploader::new(&gpu).unwrap();
     let spans = [(5usize, 1000usize), (4096, 4096), (9000, PIECE_BYTES + 77)];
@@ -54,7 +54,7 @@ fn every_tensor_lands_byte_for_byte() {
             .map(|&(off, n)| (off as u64, n))
             .collect();
         let ptrs = up
-            .upload(file.as_raw_fd(), direct, &spans, |i| {
+            .upload(&ShardFile::open(&path, direct).unwrap(), &spans, |i| {
                 Some(gpu.alloc(spans[i].1).unwrap())
             })
             .unwrap();
@@ -74,13 +74,15 @@ fn every_tensor_lands_byte_for_byte() {
 /// pass it.
 #[test]
 fn a_tensor_past_end_of_file_is_an_error() {
-    let (path, file, _) = scratch("short", 8192);
+    let (path, _, _) = scratch("short", 8192);
     let gpu = MockGpuBackend::new();
     let up = PinnedUploader::new(&gpu).unwrap();
     let err = up
-        .upload(file.as_raw_fd(), false, &[(0, 100), (4096, 8192)], |i| {
-            Some(gpu.alloc([100, 8192][i]).unwrap())
-        })
+        .upload(
+            &ShardFile::open(&path, false).unwrap(),
+            &[(0, 100), (4096, 8192)],
+            |i| Some(gpu.alloc([100, 8192][i]).unwrap()),
+        )
         .expect_err("8 KiB from offset 4096 of an 8 KiB file");
     assert!(err.to_string().contains("short read"), "{err}");
     std::fs::remove_file(path).ok();
@@ -89,11 +91,11 @@ fn a_tensor_past_end_of_file_is_an_error() {
 /// Nothing to upload is not an error and starts no worker.
 #[test]
 fn no_tensors_is_a_no_op() {
-    let (path, file, _) = scratch("empty", 4096);
+    let (path, _, _) = scratch("empty", 4096);
     let gpu = MockGpuBackend::new();
     let up = PinnedUploader::new(&gpu).unwrap();
     assert!(
-        up.upload(file.as_raw_fd(), true, &[], |_| None)
+        up.upload(&ShardFile::open(&path, true).unwrap(), &[], |_| None)
             .unwrap()
             .is_empty()
     );
@@ -104,12 +106,12 @@ fn no_tensors_is_a_no_op() {
 /// others still land.
 #[test]
 fn an_unallocated_tensor_is_left_to_the_caller() {
-    let (path, file, data) = scratch("skip", 3 * 4096);
+    let (path, _, data) = scratch("skip", 3 * 4096);
     let gpu = MockGpuBackend::new();
     let up = PinnedUploader::new(&gpu).unwrap();
     let spans = [(0, 4096), (4096, 4096), (8192, 4096)];
     let ptrs = up
-        .upload(file.as_raw_fd(), true, &spans, |i| {
+        .upload(&ShardFile::open(&path, true).unwrap(), &spans, |i| {
             (i != 1).then(|| gpu.alloc(4096).unwrap())
         })
         .unwrap();

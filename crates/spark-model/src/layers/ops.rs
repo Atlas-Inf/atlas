@@ -92,6 +92,8 @@ mod gemm_dense_int8;
 mod gemm_dense_router;
 #[path = "ops/gemm_fp4.rs"]
 mod gemm_fp4;
+#[path = "ops/gpu_sample.rs"]
+pub mod gpu_sample;
 #[path = "ops/model_stats.rs"]
 pub mod model_stats;
 #[path = "ops/moe_gate_up_repack.rs"]
@@ -398,6 +400,7 @@ pub use glm_mla_fuse::*;
 pub use glm_sparse_canonical::*;
 pub use glm_sparse_native::*;
 pub use glm_sparse_prefill_tc::*;
+pub use gpu_sample::*;
 pub use hyper_connection::*;
 pub use hyper_connection_dispatch::*;
 pub use hyper_connection_lowrank::*;

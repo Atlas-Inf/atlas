@@ -77,11 +77,12 @@
 //! `experimental/arx/arx_vllm.cu`, PR #4; unlicensed, so idea only).
 
 pub(super) use super::bootstrap::{MAX_RAILS, MAX_RANKS};
+use super::topology::Topology;
 use super::{SPLIT_MIN, cu, cuMemcpyAsync};
 use crate::nccl_backend::{cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2};
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `CUlaunchAttribute` / `CUlaunchConfig` (driver API), as in atlas-core's
 /// `registry/launch.rs`.
@@ -140,17 +141,21 @@ const _: () = assert!(
 );
 const MAX_BLOCKS: usize = 16;
 
-/// The reduce-scatter's and the all-to-all's grid (the four-rank chain's
-/// only; local, as the split of an op's pieces over blocks changes no
-/// value). Their kernels stage and land every piece through the pinned
-/// buffers: at 16 blocks the SP seam's 64 MB reduce-scatter took 4009 us
-/// (FP8 3953), at 48 3857 us (FP8 3495; four nodes, 2026-10-18). The
-/// four-rank profile (`4x1m-tp4`) serves at 24, which leaves SMs to the
-/// unpermute producing the next seam block beside it. The NIC loopback
-/// tests run 16: their four ranks (and two channels) share one GPU, and
-/// every block of an op waits on blocks of the others, so all must be
-/// resident at once (three blocks an SM, `rdma_chain_bf16`).
-const RS_BLOCKS: usize = if cfg!(test) { 16 } else { 24 };
+/// Reduce-scatter and all-to-all CTA grid (overrideable via
+/// `ATLAS_RDMA_RS_BLOCKS`, default 12 so concurrent prefill GEMMs retain 36/48 SMs).
+pub(super) fn rs_blocks() -> usize {
+    if cfg!(test) {
+        return 16;
+    }
+    static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BLOCKS.get_or_init(|| {
+        std::env::var("ATLAS_RDMA_RS_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(4, 48))
+            .unwrap_or(12)
+    })
+}
 
 /// Pieces a chain op may cut its payload into, one flag line each per
 /// origin (`ONESHOT_ORIGIN_LINES` in the kernel); a pair's rails take the
@@ -340,6 +345,7 @@ fn fail_at(ctrl: usize, served: u64) {
 pub(in crate::nccl_backend) struct OneShot {
     cfg: Config,
     shape: Shape,
+    topology: Topology,
     /// Host and device addresses of the channel's part of the pinned region.
     host: usize,
     dev: u64,
@@ -351,11 +357,8 @@ pub(in crate::nccl_backend) struct OneShot {
     /// Channel 0 of a four-rank chain (`config::RS_FUSED_SEG`): the fused
     /// region and its completion words.
     fused: Option<FusedRegion>,
-    /// Fused ops begun (each op's `epoch`), and whether the channel has
-    /// run no op since the last that every rank hears from its neighbours
-    /// (`fused` module doc).
+    /// Fused ops begun (each op's `epoch`; parity bank = `epoch & 1`).
     epoch: AtomicU32,
-    fused_last: AtomicBool,
 }
 
 /// This rank's fused region (`fused` module): host and device addresses,
@@ -383,14 +386,19 @@ impl OneShot {
         Ok(Self {
             cfg,
             shape,
+            topology: Topology::Chain,
             host,
             dev,
             state,
             kernel: AtomicU64::new(0),
             fused: None,
             epoch: AtomicU32::new(0),
-            fused_last: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn with_topology(mut self, topology: Topology) -> Self {
+        self.topology = topology;
+        self
     }
 
     /// Give channel 0 of a four-rank chain the fused region at device
@@ -429,6 +437,12 @@ impl OneShot {
         } else {
             self.cfg.max
         }
+    }
+
+    /// Device `(finished_seq, arrived_seq)` pointers (`state[0]`, `state[2]`)
+    /// updated by `rdma_chain_bf16` for stop-on-arrival L2 prefetch.
+    pub(in crate::nccl_backend) fn progress_ptrs(&self) -> (u64, u64) {
+        (self.state, self.state + 16)
     }
 
     /// Why the channel stopped (the kernel trapped or will), if it did.

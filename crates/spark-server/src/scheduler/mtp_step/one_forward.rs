@@ -58,6 +58,8 @@ pub(super) struct VerifyPlan {
     pub batch: Vec<usize>,
     /// Rows per member: drafts + 1, or 1 for a decode row.
     pub ks: Vec<usize>,
+    /// Optional per-member live draft limit (`<= ks[i] - 1`) for GPU DeadRows.
+    pub live_drafts: Option<Vec<usize>>,
     /// Whether depths were paired canonically (`mtp_dcut::assign`); the
     /// per-chunk re-ordering must use the same arm.
     pub canonical: bool,
@@ -91,6 +93,7 @@ pub(super) fn plan_verify(
     let mut plan = VerifyPlan {
         batch: Vec::new(),
         ks: Vec::new(),
+        live_drafts: None,
         canonical: false,
         serial: Vec::new(),
         decode_rows: Vec::new(),
@@ -175,10 +178,15 @@ pub(super) fn plan_verify(
     // Surplus drafts past the ladder depth are not verified. Keep the
     // copy-draft metadata aligned for DFlash; MTP leaves confidences as
     // before so D-Cut reads a truncated sequence as unmeasured.
+    let dead_rows_supported = model.verify_max_drafts().is_some_and(|m| m >= 32);
     for &idx in &plan.batch {
-        active[idx].pending_drafts.truncate(ladder_nd);
+        let a = &mut active[idx];
+        let conf_aligned = a.pending_draft_conf.len() == a.pending_drafts.len();
+        a.pending_drafts.truncate(ladder_nd);
         if dflash_verify_raw_argmax {
-            crate::scheduler::copy_drafts::cut_conf(&mut active[idx]);
+            crate::scheduler::copy_drafts::cut_conf(a);
+        } else if conf_aligned && dead_rows_supported {
+            a.pending_draft_conf.truncate(ladder_nd);
         }
     }
     let rows = ladder_nd + 1;
@@ -187,8 +195,14 @@ pub(super) fn plan_verify(
         plan.canonical =
             spark_model::speculative::verify_key::canonical_assignment(plan.batch.len());
     } else {
-        let planned = crate::scheduler::mtp_dcut::plan(active, &mut plan.batch, ladder_nd);
+        let planned = crate::scheduler::mtp_dcut::plan(
+            active,
+            &mut plan.batch,
+            ladder_nd,
+            dead_rows_supported,
+        );
         plan.ks = planned.ks;
+        plan.live_drafts = planned.live_drafts;
         plan.canonical = planned.canonical;
     }
     // Decode rows ride only a shape the model verifies in ONE forward;
@@ -196,7 +210,8 @@ pub(super) fn plan_verify(
     // members' order valid (a subsequence of a slot- or depth-ordered batch
     // is still ordered) and their truncated drafts are still prefixes.
     if !plan.decode_rows.is_empty()
-        && (crate::scheduler::mtp_dcut::chunk_ranges(&plan.ks).len() != 1
+        && (crate::scheduler::mtp_dcut::chunk_ranges(&plan.ks, model.verify_batch_max_seqs()).len()
+            != 1
             || !model.can_batch_verify(&plan.ks))
     {
         let (batch, ks): (Vec<usize>, Vec<usize>) = plan
@@ -206,6 +221,15 @@ pub(super) fn plan_verify(
             .filter(|&(_, &k)| k > 1)
             .map(|(&i, &k)| (i, k))
             .unzip();
+        if let Some(live) = plan.live_drafts.take() {
+            plan.live_drafts = Some(
+                live.into_iter()
+                    .zip(&plan.ks)
+                    .filter(|&(_, &k)| k > 1)
+                    .map(|(l, _)| l)
+                    .collect(),
+            );
+        }
         plan.batch = batch;
         plan.ks = ks;
         plan.decode_rows.clear();

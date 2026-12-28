@@ -16,6 +16,7 @@ mod adaptive_rung;
 mod adaptive_spec;
 mod admission;
 mod beam_prefill;
+mod cached_usage;
 #[cfg(test)]
 mod cancel_test_model;
 mod confidence;
@@ -752,7 +753,8 @@ pub fn run(
         // ── Start new requests ──
         let t_loop = std::time::Instant::now();
         let prefill_queue_was_empty = prefilling.is_empty();
-        let in_flight_before = active.len() + prefilling.len();
+        let active_before = active.len();
+        let in_flight_before = active_before + prefilling.len();
         let decoding_before = !active.is_empty();
         ttft_trace::begin_tick();
         start_new_requests(
@@ -817,11 +819,16 @@ pub fn run(
         // the continue phase, which then ran nothing yet.)
         let head_just_started =
             (model.is_ep() || decoding_before || phase_continue_prefills::decode_share::enabled())
-                && prefill_queue_was_empty
-                && prefilling.first().is_some_and(|p| {
-                    !phase_continue_prefills::follows_first_chunk(p)
-                        && !phase_continue_prefills::layer_yield::queued(&sched.levers, &*model, p)
-                });
+                && ((decoding_before && active.len() > active_before)
+                    || (prefill_queue_was_empty
+                        && prefilling.first().is_some_and(|p| {
+                            !phase_continue_prefills::follows_first_chunk(p)
+                                && !phase_continue_prefills::layer_yield::queued(
+                                    &sched.levers,
+                                    &*model,
+                                    p,
+                                )
+                        })));
         let did_mixed_step = !head_just_started
             && continue_in_progress_prefills(
                 &*model,

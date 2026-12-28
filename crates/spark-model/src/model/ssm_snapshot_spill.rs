@@ -17,6 +17,10 @@ use super::ssm_snapshot::SsmSnapshotPool;
 use super::ssm_snapshot_faultin::log_spill_gate_skip;
 use super::ssm_spill_gate::spill_min_tokens;
 
+/// Fixed 4 KiB-aligned O_DIRECT chunk size for aux-only snapshot pools
+/// (`num_ssm_layers == 0`, e.g. DeepSeek-V4.1-Flash compressed/window aux).
+pub(super) const AUX_ONLY_TIER_CHUNK_BYTES: usize = 1 << 20;
+
 /// One-shot latch for the "this is the new spill shape" info line. Steady state
 /// must not flood, but the first spill has to say on the record which path is
 /// live, because the whole change is invisible in the byte counts.
@@ -226,6 +230,19 @@ impl SsmSnapshotPool {
         self.num_ssm_layers * (self.h_bytes + self.conv_bytes)
     }
 
+    /// Fixed chunk stride used by the spill tier (`spill_blob_bytes()` for
+    /// recurrent pools, `AUX_ONLY_TIER_CHUNK_BYTES` for enabled aux-only pools).
+    pub(super) fn tier_chunk_bytes(&self) -> usize {
+        let state = self.spill_blob_bytes();
+        if state > 0 {
+            state
+        } else if self.is_enabled() {
+            AUX_ONLY_TIER_CHUNK_BYTES
+        } else {
+            0
+        }
+    }
+
     /// Release the shared spill/fault-in staging buffer. Called from
     /// `TransformerModel::drop` beside `drop_pinned_staging` — the pool holds no
     /// `gpu` handle of its own.
@@ -273,6 +290,24 @@ impl SsmSnapshotPool {
         }
         let timing = std::env::var_os("ATLAS_SSM_TIER_TIMING").is_some();
         let t0 = std::time::Instant::now();
+        if self.num_ssm_layers == 0 {
+            if !self.has_aux(snap_slot) {
+                return Ok(false);
+            }
+            let bytes = self.tier_chunk_bytes();
+            let mut guard = self.spill_staging.acquire(gpu, bytes)?;
+            let kind = guard.kind();
+            let blob = guard.as_mut_slice();
+            let r = self.spill_aux(snap_slot, key, store, blob)?;
+            if timing {
+                tracing::info!(
+                    "SSM aux-only spill: chunk={} B  total={}us  ok={r}  staging={kind}",
+                    bytes,
+                    t0.elapsed().as_micros(),
+                );
+            }
+            return Ok(r);
+        }
         gpu.synchronize(stream)?; // drain the pending save into this slot
         let bytes = self.spill_blob_bytes();
         let mut guard = self.spill_staging.acquire(gpu, bytes)?;

@@ -69,16 +69,58 @@ fn watchdogs_gate_unless_disabled() {
     let s = SchedCtx::for_test();
     let a = thinking_seq();
     let mut c = ctx(&s);
-    // Either auto-watchdog alone can act on a think row.
+    // Confidence early-stop reads logits and always blocks GPU argmax.
     c.watchdog.confidence_early_stop = true;
     c.watchdog.enable_think_loop_watchdog = false;
     assert!(!thinking_rows_raw(&a, &c, &[100]));
+    // Think-loop watchdog only inspects token IDs on non-final stride rows:
+    // a 1-row span or non-looping multi-row span stays on the GPU fast path.
     c.watchdog.confidence_early_stop = false;
     c.watchdog.enable_think_loop_watchdog = true;
-    assert!(!thinking_rows_raw(&a, &c, &[100]));
-    // disable_watchdogs overrides both.
+    assert!(thinking_rows_raw(&a, &c, &[100]));
+    assert!(thinking_rows_raw(&a, &c, &[100, 200, 300, 400]));
+    // disable_watchdogs overrides both, including F2.
+    c.watchdog.confidence_early_stop = true;
     c.sampling.disable_watchdogs = true;
     assert!(thinking_rows_raw(&a, &c, &[100]));
+}
+
+#[test]
+fn think_loop_watchdog_blocks_only_when_non_final_row_triggers() {
+    let s = SchedCtx::for_test();
+    let mut c = ctx(&s);
+    c.watchdog.confidence_early_stop = false;
+    c.watchdog.enable_think_loop_watchdog = true;
+    c.watchdog.think_loop_min_repeats = 3;
+
+    // Build a 48-token history ending with 3x repeat of [10, 11, 12, 13].
+    let mut a = thinking_seq();
+    a.output_tokens = (1000u32..1036).collect();
+    for _ in 0..3 {
+        a.output_tokens.extend_from_slice(&[10, 11, 12, 13]);
+    }
+    // Row 0 advances thinking_tokens from 47 -> 48 (stride hit) and inspects
+    // prior = 48 tokens (exact loop). Non-final row 0 would arm force_end_thinking
+    // before row 1, so thinking_rows_raw must stand down.
+    a.thinking_tokens = 47;
+    assert!(!thinking_rows_raw(&a, &c, &[99, 100]));
+    // Same history with k=1 (final row only): row 0 is already picked before commit,
+    // so GPU argmax is still exact and emit_token arms force_end_thinking afterward.
+    assert!(thinking_rows_raw(&a, &c, &[99]));
+
+    // Loop completes mid-span: 2 repeats + 3 tokens in output_tokens, 4th token
+    // arrives at argmax_ids[0], and row 1 lands on thinking_tokens=56 (stride hit).
+    let mut b = thinking_seq();
+    b.output_tokens = (1000u32..1040).collect();
+    b.output_tokens
+        .extend_from_slice(&[10, 11, 12, 13, 10, 11, 12, 13, 10, 11, 12]);
+    b.thinking_tokens = 54;
+    // row 0 -> 55 (not stride), row 1 -> 56 (stride, prior includes argmax_ids[0]=13 -> 3x loop!)
+    assert!(!thinking_rows_raw(&b, &c, &[13, 99, 100]));
+    // Non-looping argmax_ids[0]=777 breaks the repeat -> stays on GPU fast path.
+    assert!(thinking_rows_raw(&b, &c, &[777, 99, 100]));
+    // Loop hits only on final row (k=2 -> row 1 is final): safe for GPU fast path.
+    assert!(thinking_rows_raw(&b, &c, &[13, 99]));
 }
 
 #[test]
@@ -194,22 +236,63 @@ fn fast_stands_down_when_a_stage_can_act() {
         .unwrap()
         .is_none()
     );
-    // Forced `</think>` armed.
+    // Forced `</think>` armed on a neutral greedy grammarless sequence:
+    // the GPU fast path replays `ForcedThinkEndInjector` without reading logits,
+    // deferring when not at a sentence boundary and recording `PickEffects`.
     let mut a = thinking_seq();
     a.force_end_thinking = true;
     let c = quiet_ctx(&s);
-    assert!(
-        fast(
-            &model,
-            &ids,
-            &mut a,
-            &c,
-            0,
-            CopyFailurePolicy::LegacyFallback
-        )
-        .unwrap()
-        .is_none()
-    );
+    let got = fast(
+        &model,
+        &ids,
+        &mut a,
+        &c,
+        0,
+        CopyFailurePolicy::LegacyFallback,
+    )
+    .unwrap();
+    assert_eq!(got.as_deref(), Some(&ids[..]));
+    // Applying the recorded PickEffects advances `sentence_defer_count` just like slow().
+    assert_eq!(a.sentence_defer_count, 0);
+    crate::scheduler::emit_step::PickEffects::apply(&mut a, ids[0]);
+    assert_eq!(a.sentence_defer_count, 1);
+    crate::scheduler::emit_step::PickEffects::apply(&mut a, ids[1]);
+    assert_eq!(a.sentence_defer_count, 2);
+
+    // Forced `</think>` armed with sentence boundary on token `ids[0]`:
+    // row 0 defers (ticks defer count), row 1 injects `THINK_END`, row 2 continues post-think.
+    let mut a2 = thinking_seq();
+    a2.force_end_thinking = true;
+    let mut c2 = quiet_ctx(&s);
+    let mut bmask = vec![false; 512];
+    bmask[100] = true;
+    c2.boundary_mask = Some(std::sync::Arc::from(bmask));
+    let ids3 = [100u32, 200, 300];
+    let got2 = fast(
+        &model,
+        &ids3,
+        &mut a2,
+        &c2,
+        0,
+        CopyFailurePolicy::LegacyFallback,
+    )
+    .unwrap();
+    assert_eq!(got2.as_deref(), Some(&[100u32, THINK_END, 300][..]));
+
+    // Thinking budget hit mid-span (`thinking_tokens=40`, `budget=41`):
+    // row 0 hits budget and arms `force_end_thinking`; row 1 sees boundary on 100 and injects `THINK_END`.
+    let mut a3 = thinking_seq();
+    a3.thinking_budget = Some(41);
+    let got3 = fast(
+        &model,
+        &ids3,
+        &mut a3,
+        &c2,
+        0,
+        CopyFailurePolicy::LegacyFallback,
+    )
+    .unwrap();
+    assert_eq!(got3.as_deref(), Some(&[100u32, THINK_END, 300][..]));
 }
 
 /// Outside `<think>` the arm's reach is unchanged: an ordinary greedy

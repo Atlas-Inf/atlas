@@ -34,6 +34,7 @@ struct rs_conn {
     int n_mr;
     uint8_t port;
     int gid_idx;
+    uint32_t max_inline;
 };
 
 void rs_destroy(struct rs_conn *c);
@@ -88,11 +89,19 @@ struct rs_conn *rs_create(const char *dev_name, int gid_idx) {
     qa.cap.max_recv_wr = 16;
     qa.cap.max_send_sge = 1;
     qa.cap.max_recv_sge = 1;
-    qa.cap.max_inline_data = 16; // the flag WRITE of rs_post_write_flag
+    // Inline both small decode payloads (markov 8 B, head/engram <= 256 B) and
+    // the 8-byte completion flag via BlueFlame, falling back to 16 B if a NIC
+    // advertises a smaller inline ceiling.
+    qa.cap.max_inline_data = 256;
     c->qp = ibv_create_qp(c->pd, &qa);
+    if (!c->qp) {
+        qa.cap.max_inline_data = 16;
+        c->qp = ibv_create_qp(c->pd, &qa);
+    }
     if (!c->qp) {
         goto err;
     }
+    c->max_inline = qa.cap.max_inline_data;
     struct ibv_qp_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.qp_state = IBV_QPS_INIT;
@@ -282,6 +291,9 @@ int rs_post_write_flag(struct rs_conn *c, void *local_addr, uint32_t lkey,
         wr[i].wr.rdma.rkey = rkey;
     }
     wr[0].wr.rdma.remote_addr = remote_addr;
+    if (len <= c->max_inline) {
+        wr[0].send_flags = IBV_SEND_INLINE;
+    }
     wr[1].wr.rdma.remote_addr = flag_remote;
     wr[1].send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
     struct ibv_send_wr *bad = NULL;

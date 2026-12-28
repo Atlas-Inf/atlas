@@ -284,6 +284,7 @@ pub(super) fn start_new_requests(
     let multi_burst = new_reqs.iter().filter(|r| multi_eligible(r)).count() >= 2
         || super::prefill_multi::pending(model, prefilling);
 
+    let mut ran_inline_while_active = false;
     for (req_idx, (req, pc_plant)) in new_reqs.into_iter().zip(pc_plants).enumerate() {
         let precomputed_beam_hyp = beam_hyps[req_idx].take();
         if chunked {
@@ -304,20 +305,26 @@ pub(super) fn start_new_requests(
             // `ATLAS_DECODE_SHARE_MAX_CHUNK`.
             let glm_c4_sparse = model.supports_chunked_mla()
                 && spark_model::model::glm_c4::sparse_enabled("glm5_next");
-            let budget = initial_budget::capped_initial_chunk_budget(
+            let budget = initial_budget::capped_initial_chunk_budget_for(
                 max_prefill_tokens,
                 max_batch_tokens,
                 active.is_empty() && prefilling.is_empty(),
                 glm_c4_sparse,
                 !active.is_empty() && !req.has_image_pixels(),
+                req.prompt_len(),
             );
             // ATLAS_PREFILL_QUEUE_FIRST_CHUNK: behind a prefill in flight, a
             // prompt longer than one chunk waits for its turn (`queue_first`);
             // `start_chunked_prefill`'s first chunk is the whole prompt
             // exactly when it fits `budget` (the granule rounding only cuts a
             // chunk short of the prompt's end).
+            // While decoders are active, run at most ONE new request's inline
+            // first chunk per scheduler tick so arriving bursts cannot stack
+            // back-to-back prefills and blow active inter-token gaps (`max_gap`).
             let first_chunk = if pack {
                 FirstChunk::Packed
+            } else if !active.is_empty() && ran_inline_while_active && !req.has_image_pixels() && req.num_beams() <= 1 {
+                FirstChunk::Queue
             } else {
                 queue_first::first_chunk(
                     defer,
@@ -330,6 +337,7 @@ pub(super) fn start_new_requests(
                         && super::phase_continue_prefills::layer_yield::on(&sched.levers, model),
                 )
             };
+            let will_run_inline = !active.is_empty() && matches!(first_chunk, FirstChunk::Inline);
             match start_chunked_prefill(
                 sched,
                 think_end_token,
@@ -350,6 +358,9 @@ pub(super) fn start_new_requests(
                 pc_plant,
             ) {
                 Ok(StartPrefillResult::Active(a)) => {
+                    if will_run_inline {
+                        ran_inline_while_active = true;
+                    }
                     tracing::info!(
                         "Prefilled (single chunk): seq_len={}, remaining={}",
                         a.seq.seq_len,
@@ -359,6 +370,9 @@ pub(super) fn start_new_requests(
                 }
                 Ok(StartPrefillResult::InProgress(p)) if pack => packed_ps.push(p),
                 Ok(StartPrefillResult::InProgress(p)) => {
+                    if will_run_inline {
+                        ran_inline_while_active = true;
+                    }
                     tracing::info!(
                         "Prefill chunk 0/{}: {}/{} tokens",
                         p.prompt_tokens.len(),

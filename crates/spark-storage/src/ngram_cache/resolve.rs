@@ -112,7 +112,26 @@ impl NgramRowCache {
             }
         }
 
-        if faults.len() > 1 && self.fault_pool.is_none() && fault_pool::pool_enabled() {
+        let aio_eligible = self.row_stride <= 4096
+            && self.scales.as_ref().is_none_or(|sc| match &sc.src {
+                super::ScaleSrc::Constant => true,
+                super::ScaleSrc::Segmented(_) => sc.resident.is_some(),
+                super::ScaleSrc::PerRowFile(_) => false,
+            });
+        if !faults.is_empty() && aio_eligible && !self.aio_tried {
+            self.aio_tried = true;
+            self.aio = super::aio::AioReader::try_new();
+            if self.aio.is_some() {
+                tracing::info!(
+                    "NgramRowCache: Linux native AIO enabled (QD=128, 512B O_DIRECT, 0 worker threads)"
+                );
+            }
+        }
+        if !faults.is_empty()
+            && self.aio.is_none()
+            && self.fault_pool.is_none()
+            && fault_pool::pool_enabled()
+        {
             // The caller's thread works the batch too, so `fault_threads()`
             // stays the total depth. A failed build warns once and leaves
             // this batch and every later one on the scoped path below.
@@ -158,12 +177,42 @@ impl NgramRowCache {
         }
     }
 
-    /// Issue `faults` concurrently. `&self`: the residency bookkeeping is
-    /// already done (pass 1) and every write below goes through a raw pointer
-    /// into a slot this batch owns exclusively.
-    fn fetch_many(&self, faults: &[Fault]) -> Result<()> {
+    /// Issue `faults` concurrently. The residency bookkeeping is already done
+    /// (pass 1) and every write below goes through a raw pointer into a slot
+    /// this batch owns exclusively.
+    fn fetch_many(&mut self, faults: &[Fault]) -> Result<()> {
         if faults.is_empty() {
             return Ok(());
+        }
+        let ptrs = ArenaPtrs {
+            rows: self.arena.slot_host_ptr(0, 0)?,
+            scales: match self.scales.as_ref() {
+                Some(sc) if !matches!(sc.src, super::ScaleSrc::Constant) => {
+                    Some(sc.arena.slot_host_ptr(0, 0)?)
+                }
+                _ => None,
+            },
+        };
+        if let Some(mut aio) = self.aio.take() {
+            let src = RowSource {
+                file: &self.file,
+                base_offset: self.base_offset,
+                segments: self.segments.as_ref(),
+                row_stride: self.row_stride,
+                scale_stride: self.scales.as_ref().map_or(0, |sc| sc.stride),
+                scale_src: self.scales.as_ref().and_then(|sc| match &sc.src {
+                    super::ScaleSrc::Constant => None,
+                    super::ScaleSrc::PerRowFile(f) => Some(ScaleSource::Flat { file: f }),
+                    super::ScaleSrc::Segmented(seg) => Some(ScaleSource::Segmented {
+                        seg,
+                        resident: sc.resident.as_ref().map(|v| v.as_slice()),
+                    }),
+                }),
+            };
+            let pad = fault_pool::read_batch_pad();
+            let res = aio.fetch_batch(&src, &ptrs, faults, self.rows_total, pad);
+            self.aio = Some(aio);
+            return res;
         }
         let src = RowSource {
             file: &self.file,
@@ -180,18 +229,9 @@ impl NgramRowCache {
                 }),
             }),
         };
-        let ptrs = ArenaPtrs {
-            rows: self.arena.slot_host_ptr(0, 0)?,
-            scales: match self.scales.as_ref() {
-                Some(sc) if !matches!(sc.src, super::ScaleSrc::Constant) => {
-                    Some(sc.arena.slot_host_ptr(0, 0)?)
-                }
-                _ => None,
-            },
-        };
 
         if let Some(pool) = &self.fault_pool
-            && faults.len() > 1
+            && !faults.is_empty()
         {
             return pool.run(faults, &ptrs);
         }

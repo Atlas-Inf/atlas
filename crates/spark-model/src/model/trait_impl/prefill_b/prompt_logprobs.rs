@@ -85,11 +85,43 @@ impl TransformerModel {
             if let Some(det) = det.as_mut() {
                 det.update(bytes);
             }
-            for j in 0..count {
-                let target = tokens[chunk_start + start + j + 1];
-                let row = &bytes[j * v * 2..(j + 1) * v * 2];
-                seq.prompt_logprobs
-                    .push(extract_bf16(row, target, k as usize, v));
+            if count >= 4 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get())
+                    .min(8)
+                    .min(count);
+                let chunk_sz = count.div_ceil(workers);
+                let mut parts: Vec<Vec<crate::traits::PromptTokenLogprob>> =
+                    (0..workers).map(|_| Vec::new()).collect();
+                std::thread::scope(|scope| {
+                    for (wi, out) in parts.iter_mut().enumerate() {
+                        let lo = wi * chunk_sz;
+                        let hi = ((wi + 1) * chunk_sz).min(count);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let slice = &bytes[lo * v * 2..hi * v * 2];
+                        let toks =
+                            &tokens[chunk_start + start + lo + 1..chunk_start + start + hi + 1];
+                        scope.spawn(move || {
+                            out.reserve(hi - lo);
+                            for (j, &target) in toks.iter().enumerate() {
+                                let row = &slice[j * v * 2..(j + 1) * v * 2];
+                                out.push(extract_bf16(row, target, k as usize, v));
+                            }
+                        });
+                    }
+                });
+                for part in parts {
+                    seq.prompt_logprobs.extend(part);
+                }
+            } else {
+                for j in 0..count {
+                    let target = tokens[chunk_start + start + j + 1];
+                    let row = &bytes[j * v * 2..(j + 1) * v * 2];
+                    seq.prompt_logprobs
+                        .push(extract_bf16(row, target, k as usize, v));
+                }
             }
             start += count;
         }
@@ -98,5 +130,42 @@ impl TransformerModel {
             crate::det_trace::tap_hashed("plogits", scored, rows_to_score * v * 2, det.finish());
         }
         Ok(())
+    }
+
+    /// Run `collect_prompt_logprobs_chunk` AFTER `prefill_b_finalize_last`,
+    /// preserving the last-token logits row and post-norm hidden row so TP/EP
+    /// collectives in `lm_head_tp` finish across ranks with zero skew.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::model) fn collect_prompt_logprobs_after_finalize(
+        &self,
+        out: spark_runtime::gpu::DevicePtr,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        chunk_start: usize,
+        proc_start: usize,
+        proc_count: usize,
+        stream: u64,
+    ) -> Result<()> {
+        if seq.collect_prompt_logprobs.is_none() {
+            return Ok(());
+        }
+        let mut saved_logits = vec![0u8; self.config.vocab_size * 2];
+        let mut saved_normed = vec![0u8; self.config.hidden_size * 2];
+        self.gpu.synchronize(stream)?;
+        self.gpu.copy_d2h(out, &mut saved_logits)?;
+        self.gpu
+            .copy_d2h(self.buffers.norm_output(), &mut saved_normed)?;
+        self.collect_prompt_logprobs_chunk(
+            tokens,
+            seq,
+            chunk_start,
+            proc_start,
+            proc_count,
+            stream,
+        )?;
+        self.gpu.copy_h2d_async(&saved_logits, out, stream)?;
+        self.gpu
+            .copy_h2d_async(&saved_normed, self.buffers.norm_output(), stream)?;
+        self.gpu.synchronize(stream)
     }
 }

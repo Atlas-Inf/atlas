@@ -250,8 +250,8 @@ impl GrammarData {
 
     /// Decode a `ByteString` expression to its `String`.
     pub fn byte_string(&self, expr_id: i32) -> String {
-        let e = self.expr(expr_id);
-        e.data.iter().map(|&b| (b as u8) as char).collect()
+        let bytes: Vec<u8> = self.expr(expr_id).data.iter().map(|&b| b as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Decode a `TagDispatch` expression. Panics if `expr_id` is not a

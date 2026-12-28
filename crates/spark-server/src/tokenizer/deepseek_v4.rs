@@ -118,13 +118,13 @@ impl ReasoningEffort {
     }
 }
 
-pub(super) fn encode_messages(
+pub(super) fn encode_segments(
     dialect: Dialect,
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
     enable_thinking: bool,
     reasoning_effort: Option<&str>,
-) -> Result<String> {
+) -> Result<Vec<super::qwen4::EncodeSegment>> {
     if messages.is_empty() {
         bail!("{} requires at least one message", dialect.name());
     }
@@ -150,7 +150,22 @@ pub(super) fn encode_messages(
         messages = preprocess::drop_thinking_messages(&messages, dialect);
     }
 
-    render::render_messages(&messages, enable_thinking, drop_thinking, dialect, &effort)
+    render::render_segments(&messages, enable_thinking, drop_thinking, dialect, &effort)
+}
+
+pub(super) fn encode_messages(
+    dialect: Dialect,
+    messages: &[serde_json::Value],
+    tools: Option<&[serde_json::Value]>,
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<String> {
+    let segs = encode_segments(dialect, messages, tools, enable_thinking, reasoning_effort)?;
+    let mut out = String::new();
+    for seg in segs {
+        out.push_str(&seg.text);
+    }
+    Ok(out)
 }
 
 pub(super) fn python_json(value: &serde_json::Value) -> Result<String> {

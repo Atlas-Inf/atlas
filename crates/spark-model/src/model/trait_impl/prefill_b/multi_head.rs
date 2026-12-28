@@ -39,16 +39,41 @@ impl TransformerModel {
     }
 
     /// Project the last rows `last[i]` of `hidden` into logits rows `0..`,
-    /// when the head is the plain BF16 one the batched kernels serve.
-    /// `Ok(false)`: the caller's per-sequence finish projects them.
+    /// returning the base pointer of the projected rows when batched (`Some(ptr)`).
+    /// When `all_multi` is true on DeepSeek-V4.1, prefers `head_pick_rows`
+    /// directly in `self.buffers.logits()` (FP6 screened argmax, zero D2D copy,
+    /// automatic single-row fallback on sampled/grammar reads).
     pub(super) fn prefill_multi_lm_head(
         &self,
         base: DevicePtr,
         cap: usize,
         last: &[usize],
+        all_multi: bool,
         stream: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<DevicePtr>> {
         let n = last.len();
+        let (h, v) = (self.config.hidden_size, self.config.vocab_size);
+        let gathered = base.offset(cap * v * 2);
+        let hidden = self.buffers.hidden_states();
+        if self.config.model_type == "deepseek_v41" {
+            for (i, &row) in last.iter().enumerate() {
+                self.final_norm_rows(
+                    hidden.offset(row * h * 2),
+                    gathered.offset(i * h * 2),
+                    1,
+                    stream,
+                )?;
+            }
+            if all_multi && self.head_pick_rows(gathered, n, stream)?.is_some() {
+                return Ok(Some(self.buffers.logits()));
+            }
+            if !self.head_rows_in_shares(gathered, n, stream)? {
+                return Ok(None);
+            }
+            self.gpu
+                .copy_d2d_async(self.buffers.logits(), base, n * v * 2, stream)?;
+            return Ok(Some(base));
+        }
         if n < 2
             || self.lm_head_fp8.is_some()
             || self.lm_head_nvfp4.is_some()
@@ -56,11 +81,8 @@ impl TransformerModel {
             || self.logit_softcap_kernel.0 != 0
             || self.dense_gemv_batchm_kernel.0 == 0
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let (h, v) = (self.config.hidden_size, self.config.vocab_size);
-        let gathered = base.offset(cap * v * 2);
-        let hidden = self.buffers.hidden_states();
         for (i, &row) in last.iter().enumerate() {
             self.final_norm_rows(
                 hidden.offset(row * h * 2),
@@ -78,6 +100,6 @@ impl TransformerModel {
             (n as u32, v as u32, h as u32, v as u32),
             stream,
         )?;
-        Ok(true)
+        Ok(Some(base))
     }
 }

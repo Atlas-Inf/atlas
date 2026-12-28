@@ -48,6 +48,9 @@ pub enum Format {
         json_schema: String,
         /// Conversion style.
         style: SchemaStyle,
+        /// Cap on a whitespace run between JSON tokens (`json` style only).
+        /// An Atlas addition; absent, runs are unbounded as upstream.
+        max_whitespace_cnt: Option<i32>,
     },
     /// Arbitrary text, optionally excluding some substrings. Port of
     /// `AnyTextFormat`.

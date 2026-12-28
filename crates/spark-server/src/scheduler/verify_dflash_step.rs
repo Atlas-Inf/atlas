@@ -306,9 +306,10 @@ pub(super) fn verify_dflash_tail(
     ) {
         verified_argmax
     } else {
-        crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+        crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
             model,
             &verified_argmax,
+            drafts,
             a,
             verify_ctx,
             0,
@@ -560,11 +561,15 @@ pub(super) fn propose_after_verify(
         // carries COPY_CONF confidences so `settle` books it as a copy
         // round). Unified ctx is required: commit_ctx above keeps the ctx
         // tail fed while proposes are skipped.
-        let copied = dflash_verify_raw_argmax
+        let copied = (dflash_verify_raw_argmax
             && !native_mtp
             && sched.levers.dflash_unified_ctx
             && _mtp_grammar_mask.is_none()
-            && copy_drafts::skip::propose_dflash(a, 15);
+            && copy_drafts::skip::propose_dflash(a, 15))
+            || (!dflash_verify_raw_argmax
+                && !native_mtp
+                && _mtp_grammar_mask.is_none()
+                && copy_drafts::skip::propose_dsv41(model, a));
         let proposal: anyhow::Result<Vec<u32>> = if copied {
             Ok(Vec::new())
         } else if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {
@@ -605,7 +610,12 @@ pub(super) fn propose_after_verify(
             // A copy already installed this round's drafts (skip-propose);
             // its COPY_CONF confidences must survive to `settle`.
             Ok(_) if copied => {}
-            Ok(d) if !d.is_empty() => a.set_proposed_drafts(d),
+            Ok(mut d) if !d.is_empty() => {
+                if !dflash_verify_raw_argmax && !native_mtp && _mtp_grammar_mask.is_none() {
+                    copy_drafts::skip::graft_tail_dsv41(model, a, &mut d, next_num_drafts.min(15));
+                }
+                a.set_proposed_drafts(d);
+            }
             Ok(_) => {
                 if native_mtp {
                     a.abort_on_engine_error("native GLM MTP re-propose returned no drafts");

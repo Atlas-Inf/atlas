@@ -267,14 +267,13 @@ fn chain_loopback_reduce_scatter_fused() {
                 std::ptr::null_mut()
             ));
             assert!(chain.reduce_scatter_fused(&fused[r], sides[r]).unwrap());
-            // A second fused op before an all-reduce is refused.
+            // Double-buffered fused region admits a consecutive fused op on the opposite bank.
             let top = step.buf[r] + (3 * seg) as u64;
-            assert!(
-                chain
-                    .rs_fused_begin(top, -(seg as i64), seg, 16)
-                    .unwrap()
-                    .is_none()
-            );
+            let next_f = chain
+                .rs_fused_begin(top, -(seg as i64), seg, 16)
+                .unwrap()
+                .expect("double-buffered fused op should be admitted");
+            assert_ne!(next_f.epoch & 1, fused[r].epoch & 1);
         }
         sync(&sides, &chains);
         sync(&streams, &chains);

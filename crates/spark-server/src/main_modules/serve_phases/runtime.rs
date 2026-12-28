@@ -402,7 +402,7 @@ pub(crate) fn resolve_tool_call_parser(
     if let Some(format) = tool_call_format {
         if format.has_grammar() {
             tracing::info!(
-                "Tool call parser: '{}' has registered XGrammar grammar — constrained decoding ENABLED for tool requests",
+                "Tool call parser: '{}' has registered XGrammar grammar — constrained decoding ENABLED for required tool calls (and for auto, where the parser supplies one)",
                 format.name()
             );
         } else {

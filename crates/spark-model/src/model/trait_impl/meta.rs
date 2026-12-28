@@ -426,7 +426,7 @@ impl TransformerModel {
         dst: &mut [u8],
     ) -> Result<()> {
         // A row a step picked from without computing is computed first.
-        self.head_whole_for_read(logits_ptr)?;
+        self.head_whole_for_read(logits_ptr, dst.len())?;
         self.gpu.copy_d2h(logits_ptr, dst)
     }
 

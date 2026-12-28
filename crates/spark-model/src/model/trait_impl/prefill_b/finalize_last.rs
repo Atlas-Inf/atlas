@@ -166,14 +166,24 @@ impl TransformerModel {
         // The redundant 1-token forward is otherwise harmless (its KV write
         // duplicates already-cached values).
         if let Some(snap_id) = seq.marconi_exact_snap {
-            self.ssm_snapshots.restore(
-                snap_id,
-                seq.slot_idx,
-                &self.ssm_pool,
-                self.gpu.as_ref(),
-                stream,
-            )?;
-            self.exact_hit_reapply_aux(seq, snap_id, stream)?;
+            // When `prefill_b_exact_direct` skipped the 1-token forward pass
+            // (`proc_count == 1 && exact_direct() && has_hidden(snap_id)`),
+            // neither SSM nor aux state was double-advanced — skip the
+            // redundant second 33 MB H2D aux restore and just restore `normed`.
+            let skipped_forward = proc_count == 1
+                && seq.collect_prompt_logprobs.is_none()
+                && crate::model::mtp_carry::exact_direct()
+                && self.ssm_snapshots.has_hidden(snap_id);
+            if !skipped_forward {
+                self.ssm_snapshots.restore(
+                    snap_id,
+                    seq.slot_idx,
+                    &self.ssm_pool,
+                    self.gpu.as_ref(),
+                    stream,
+                )?;
+                self.exact_hit_reapply_aux(seq, snap_id, stream)?;
+            }
             if self.ssm_snapshots.has_hidden(snap_id) {
                 self.ssm_snapshots
                     .restore_hidden(snap_id, normed, self.gpu.as_ref(), stream)?;
@@ -196,7 +206,11 @@ impl TransformerModel {
         let logits_ptr = if let Some(ptr) = logits_in {
             ptr
         } else if logits_row == 0 {
-            self.lm_head(normed, stream)?;
+            if self.config.model_type == "deepseek_v41" {
+                self.lm_head_tp(normed, stream)?;
+            } else {
+                self.lm_head(normed, stream)?;
+            }
             self.decode_logits_ptr()
         } else {
             let v = self.config.vocab_size;
@@ -331,6 +345,181 @@ impl TransformerModel {
 
         if seq.marconi_exact_snap.is_some() {
             // nothing to save (handled in the exact-hit fixup above)
+        } else if self.config.model_type == "deepseek_v41"
+            && self.ssm_snapshots.is_enabled()
+            && crate::model::mtp_carry::marconi_exact()
+            && crate::model::mtp_carry::exact_direct()
+            && tokens.len() >= 1024
+            && let Some(key) = self.pc_key(seq, tokens).filter(|_| !self.hss_window_slid(seq))
+        {
+            // Save exact full-prompt leaf snapshot (aux + post-final-norm hidden)
+            // into `ssm_snapshots.exact_leaves` so exact replays of ANY length
+            // resume in ~10 ms with 0 forward layers. Also insert complete blocks
+            // into the radix cache if needed.
+            if cache_blocks > 0 {
+                let acquired = self.prefix_cache.insert(
+                    &key[..cache_tokens_len],
+                    cache_block_table,
+                    cache_disk_block_ids,
+                    bs,
+                    seq.cached_prefix_tokens.min(cache_tokens_len),
+                    seq.adapter_id,
+                );
+                super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
+            }
+            let snap_result = match self.ssm_snapshots.save(
+                seq.slot_idx,
+                seq.session_hash,
+                self.seq_ssm_h_is_f16(seq),
+                self.seq_ssm_h_is_bf16(seq),
+                &self.ssm_pool,
+                self.gpu.as_ref(),
+                stream,
+            ) {
+                Ok(Some(id)) => Some(id),
+                Ok(None) => {
+                    if self.ssm_snapshots.reclaim_from_cache(
+                        self.prefix_cache.as_ref(),
+                        kv_cache,
+                        self.ssm_tier_store.as_deref(),
+                        self.gpu.as_ref(),
+                    ) {
+                        self.ssm_snapshots
+                            .save(
+                                seq.slot_idx,
+                                seq.session_hash,
+                                self.seq_ssm_h_is_f16(seq),
+                                self.seq_ssm_h_is_bf16(seq),
+                                &self.ssm_pool,
+                                self.gpu.as_ref(),
+                                stream,
+                            )
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("DeepSeek-V4.1 exact leaf save error: {e}");
+                    None
+                }
+            };
+            if let Some(snap_id) = snap_result {
+                let mut aux = self.ssm_snapshots.take_aux(snap_id);
+                self.collect_aux_states_into(seq, stream, &mut aux)?;
+                // DeepSeek-V4.1 single-pass in-pass `tail_cut`: synthesize the
+                // intermediate checkpoint at `cut` from `aux` already on CPU +
+                // one batched 5 MB D2H of the 40 captured `tail_window` rings
+                // (eliminates the ~106 ms 2nd pass + 2nd compressed-KV D2H).
+                let proc_start = chunk_start + chunk_len - proc_count;
+                if let Some(cut) = crate::layers::deepseek_v41::tail::inpass_cut_here()
+                    .filter(|&c| !aux.is_empty() && c > proc_start && c < tokens.len())
+                    && seq.kv_valid_tokens / bs >= cut / bs
+                {
+                    let mut win_blobs: Vec<Vec<u8>> = (0..self.layers.len()).map(|_| Vec::new()).collect();
+                    crate::layers::aux_d2h::begin_d2h_batch(self.gpu.as_ref(), stream)?;
+                    let mut win_ok = true;
+                    for (i, layer) in self.layers.iter().enumerate() {
+                        if !layer.snapshot_inpass_tail_window_into(
+                            &mut win_blobs[i],
+                            self.gpu.as_ref(),
+                            stream,
+                        )? {
+                            win_ok = false;
+                            break;
+                        }
+                    }
+                    crate::layers::aux_d2h::finish_d2h_batch(self.gpu.as_ref(), stream)?;
+                    if win_ok {
+                        let cut_snap = match self.ssm_snapshots.save(
+                            seq.slot_idx,
+                            seq.session_hash,
+                            self.seq_ssm_h_is_f16(seq),
+                            self.seq_ssm_h_is_bf16(seq),
+                            &self.ssm_pool,
+                            self.gpu.as_ref(),
+                            stream,
+                        ) {
+                            Ok(Some(id)) => Some(id),
+                            Ok(None) => {
+                                if self.ssm_snapshots.reclaim_from_cache(
+                                    self.prefix_cache.as_ref(),
+                                    kv_cache,
+                                    self.ssm_tier_store.as_deref(),
+                                    self.gpu.as_ref(),
+                                ) {
+                                    self.ssm_snapshots
+                                        .save(
+                                            seq.slot_idx,
+                                            seq.session_hash,
+                                            self.seq_ssm_h_is_f16(seq),
+                                            self.seq_ssm_h_is_bf16(seq),
+                                            &self.ssm_pool,
+                                            self.gpu.as_ref(),
+                                            stream,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    None
+                                }
+                            }
+                            Err(_) => None,
+                        };
+                        if let Some(cut_snap_id) = cut_snap {
+                            let mut cut_aux = self.ssm_snapshots.take_aux(cut_snap_id);
+                            cut_aux.resize_with(aux.len(), || (0, Vec::new()));
+                            let mut synth_ok = true;
+                            for (idx, (layer_idx, exact_blob)) in aux.iter().enumerate() {
+                                cut_aux[idx].0 = *layer_idx;
+                                if let Err(e) = crate::layers::deepseek_v41::layer::slice_aux_to_cut(
+                                    exact_blob,
+                                    cut,
+                                    &win_blobs[*layer_idx as usize],
+                                    &mut cut_aux[idx].1,
+                                ) {
+                                    tracing::warn!("in-pass tail_cut synth layer {layer_idx}: {e:#}");
+                                    synth_ok = false;
+                                    break;
+                                }
+                            }
+                            if synth_ok {
+                                self.ssm_snapshots.set_aux(cut_snap_id, cut_aux);
+                                if self.register_intermediate_checkpoint(
+                                    tokens,
+                                    seq,
+                                    kv_cache,
+                                    cut,
+                                    cut_snap_id,
+                                    false,
+                                ) {
+                                    tracing::info!(
+                                        "In-pass DeepSeek-V4.1 tail_cut checkpoint saved at token {} (snapshot_id {}, block {})",
+                                        cut,
+                                        cut_snap_id,
+                                        cut / bs,
+                                    );
+                                }
+                            } else {
+                                self.ssm_snapshots.free(cut_snap_id);
+                            }
+                        }
+                    }
+                }
+                if !aux.is_empty() {
+                    self.ssm_snapshots.set_aux(snap_id, aux);
+                }
+                self.ssm_snapshots
+                    .save_hidden(snap_id, normed, self.gpu.as_ref(), stream)?;
+                self.ssm_snapshots
+                    .register_exact_leaf(key.into_owned(), seq.adapter_id, snap_id);
+                tracing::info!(
+                    "Saved DeepSeek-V4.1 exact-direct leaf snapshot {} for {} tokens",
+                    snap_id,
+                    tokens.len(),
+                );
+            }
         } else if cache_blocks == 0 {
             // Nothing safe to cache (no complete block has fully-written KV).
         } else if cap_applied {

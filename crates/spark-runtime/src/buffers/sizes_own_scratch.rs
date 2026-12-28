@@ -26,6 +26,7 @@ impl BufferSizes {
             return self;
         }
         for member in [
+            &mut self.residual,
             &mut self.qkv_output,
             &mut self.attn_output,
             &mut self.ssm_deinterleaved,
@@ -72,7 +73,6 @@ mod tests {
         let (own, other) = (of("deepseek_v41"), of("deepseek_v4"));
         // What its layers and the driver read is as any model's.
         assert_eq!(own.hidden_states, other.hidden_states);
-        assert_eq!(own.residual, other.residual);
         assert_eq!(own.norm_output, other.norm_output);
         assert_eq!(own.hc_streams, other.hc_streams);
         assert_eq!(own.hc_post, other.hc_post);
@@ -80,9 +80,10 @@ mod tests {
         assert_eq!(own.logits, other.logits);
         assert_eq!(own.scratch, other.scratch);
         assert!(own.hidden_states >= rows * 5120 * 2 && own.hc_post >= rows * 4 * 4);
-        // The other families' working buffers are not sized for a batch,
-        // and none is empty.
+        // The other families' working buffers (and unused residual) are not
+        // sized for a batch, and none is empty.
         for (name, mine, theirs) in [
+            ("residual", own.residual, other.residual),
             ("qkv_output", own.qkv_output, other.qkv_output),
             ("attn_output", own.attn_output, other.attn_output),
             (

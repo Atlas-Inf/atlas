@@ -2,81 +2,22 @@
 
 //! Prompt-lookup ("copy") drafts beside DFlash2 (`ATLAS_DFLASH_COPY_DRAFTS=1`).
 //!
-//! A reply that quotes or edits its prompt, or repeats itself, is cheap to
-//! draft: when the context's last `match` tokens (the pending token
-//! included) occurred earlier in the prompt or the reply, the tokens that
-//! followed that occurrence are verified in place of DFlash2's block.
-//! Copies only propose: every row still verifies against the target's own
-//! pick, so an accepted copy is the token the target chose there.
+//! When the context's last `match` tokens occurred earlier in the prompt or
+//! reply, the tokens that followed that occurrence are verified in place of the
+//! drafter's block. Every row still verifies against the target's own pick.
 //!
-//! **Exact verification, window-dependent numerics; an experiment.** The
-//! accept rule is unchanged, so every emitted token is the target's pick at
-//! its own verify row whatever proposed it. But a copy changes how many
-//! tokens a step accepts, so later positions are verified in a different
-//! window (width and start), and this engine's verify numerics depend on the
-//! window: greedy text can differ from flag-off at near-ties, as it does
-//! under `ATLAS_DFLASH_CONF_WIDTH` (2026-09-30 decode campaign). On the
-//! GLM profile the known width-dependent kernels are the sparse-MLA verify
-//! split count, which follows the owner's rows unless
-//! `ATLAS_GLM_SPARSE_VERIFY_SPLIT_PIN=1` (`glm_sparse_prefill_split`), and
-//! the per-row-count tiers of the cuBLAS / MXFP8 projections. The kernels
-//! documented as per-row (causal attention, the indexer's top-k, MoE
-//! routing, per-row activation scales) keep a rejected row's content out of
-//! the kept rows, so a copy should differ from a drafter's block only
-//! through the window it leaves. Keep it out of serving profiles until a
-//! hardware A/B has measured it.
+//! - **Index.** Incremental host n-gram index (at most [`MAX_INDEXED`]
+//!   positions, [`INDEX_BUDGET`] per step); rolled back on rewrite.
+//! - **Proposal.** Dual-SAM longest-suffix ranking over up to [`MAX_HOPS`]
+//!   earlier occurrences, preferring full continuations and latest ties.
+//! - **Merge.** Copies carry [`COPY_CONF`] (prompt) or [`COPY_REPLY_CONF`]
+//!   (reply). Knobs: `ATLAS_DFLASH_COPY_MATCH` (default 8),
+//!   `ATLAS_DFLASH_COPY_MAX`, `ATLAS_DFLASH_COPY_REPLY_MATCH`,
+//!   `ATLAS_DFLASH_COPY_MISS_MAX`.
 //!
-//! - **Index.** Each request keeps an incremental n-gram index of its
-//!   context on the host: the newest end of every `match`-gram, and per
-//!   position a link to the previous end of the same gram. A step indexes
-//!   only what it committed (well under a microsecond), and a long prompt
-//!   [`INDEX_BUDGET`] positions a step; a rewritten context (rollback) is
-//!   re-indexed. At most
-//!   [`MAX_INDEXED`] positions: the links take 4 bytes a position (2 MiB at
-//!   most), the gram table 10–21 bytes a distinct gram (9 MiB at most, 14 MiB
-//!   while it grows), freed with the request.
-//! - **Proposal.** The latest earlier occurrence with `k` tokens after it,
-//!   else the latest one continued over its own copy (a repeat whose period
-//!   is shorter than `k`). Candidates are checked token by token, so a hash
-//!   collision only costs a candidate, and the walk is capped at
-//!   [`MAX_HOPS`].
-//! - **Merge.** A copy that differs from DFlash2's block replaces it; one
-//!   DFlash2 already agrees with leaves it alone. `k` never exceeds the
-//!   drafts DFlash2 proposed, so a verify stays within the widths DFlash2
-//!   uses (and the M16/M32 verify kernels it runs on). Copies carry
-//!   [`COPY_CONF`] (of the prompt) or [`COPY_REPLY_CONF`] (of the reply) for
-//!   confidences, so `ATLAS_DFLASH_CONF_WIDTH` prices them by the copies'
-//!   own measured acceptance and never by DFlash2's.
-//!
-//! Knobs (read once): `ATLAS_DFLASH_COPY_MATCH` (default 8, 2..=64) tokens
-//! that must match; `ATLAS_DFLASH_COPY_MAX` (default and at most
-//! [`MAX_DRAFTS`]) drafts a copy; `ATLAS_DFLASH_COPY_REPLY_MATCH` (0 = off,
-//! else more than the match, up to 64) tokens an occurrence inside the
-//! reply must match (code replies repeat short boilerplate whose
-//! continuations differ); `ATLAS_DFLASH_COPY_MISS_MAX` (0 = off) drafts a
-//! copy after a copy that was not kept whole, until one is.
-//!
-//! Each request's `Done:` line is followed by a `COPY DRAFTS` line with its
-//! copy rounds, drafts and accepted drafts, of the prompt and of the reply.
-//! They count the verifies that settle through `verify_dflash_tail` (the
-//! per-sequence and GLM owner-batched paths) and, on the MTP lane, every
-//! MTP verify ([`mtp::settle`]); the single-GPU batched eager DFlash verify
-//! drops confidences, the drafter's as well, and books neither.
-//!
-//! The MTP lane (`ATLAS_QWEN_COPY_DRAFTS=1`, qwen4_exp's exact lane only)
-//! uses the same index, proposal and knobs in place of the MTP head's
-//! propose rather than over its drafts: see [`mtp`].
-//!
-//! Prior art: the policy (match length, latest occurrence with a full
-//! continuation, copy over the drafter's block, the reply-match and
-//! narrow-after-miss refinements) follows MiaAI-Lab's TensorFold recipe
-//! (<https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks>,
-//! `patches/0007-glm-copy-drafts.patch` and
-//! `patches/0032-glm-code-copy-drafts.patch`, Apache-2.0; patches of
-//! TensorFold by ashhart), as do the copy bins' priors. Ideas, no code; see
-//! docs/glm-prior-art.md. Ours: the incremental index, the overlap
-//! continuation, the calibrated copy bins in the confidence width and the
-//! merge with DFlash2's block.
+//! Prior art: MiaAI-Lab TensorFold patches 0007/0032 (Apache-2.0, ashhart;
+//! `docs/glm-prior-art.md`), extended with incremental indexing, overlap
+//! continuation, calibrated copy bins, and Dual-SAM longest-suffix ranking.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -98,8 +39,10 @@ const MAX_INDEXED: usize = 1 << 19;
 /// on a GB10 host core 8.5 ms over the 32 steps of a 512K prompt, the first
 /// 2.5 ms, and 0.1 µs a decode step (`copy_drafts_timing`, 2026-10-08).
 const INDEX_BUDGET: usize = 1 << 14;
-/// Earlier occurrences a proposal checks at most.
-const MAX_HOPS: usize = 32;
+/// Earlier occurrences a proposal checks at most (Dual-SAM longest-suffix walk).
+const MAX_HOPS: usize = 256;
+/// Maximum backwards suffix extension checked when ranking candidate matches.
+const MAX_SUFFIX_EXTEND: usize = 64;
 const NONE: u32 = u32::MAX;
 
 /// The copy-draft knobs; `None` from [`settings`] with copy drafts off.
@@ -291,34 +234,133 @@ impl Index {
     }
 
     /// The end of the earlier occurrence of the context's last `n` tokens to
-    /// copy `k` drafts after (module doc); none when it never occurred.
+    /// copy `k` drafts after (Dual-SAM longest-suffix ranking over up to
+    /// [`MAX_HOPS`] occurrences, preferring full continuations and latest ties).
     fn find(&mut self, ctx: Context, k: usize, reply_match: usize) -> Option<usize> {
         let len = ctx.len();
         if k == 0 || len <= self.n {
             return None;
         }
         self.sync(ctx);
+        let tail = len - 1;
         let mut e = self
             .head
-            .get(&ctx.key(len - 1, self.n))
+            .get(&ctx.key(tail, self.n))
             .copied()
             .unwrap_or(NONE);
-        let mut latest = None;
+        let mut best_full: Option<(usize, usize)> = None;
+        let mut best_short: Option<(usize, usize)> = None;
         for _ in 0..MAX_HOPS {
             if e == NONE {
                 break;
             }
             let at = e as usize;
             if self.matches(ctx, at, reply_match) {
-                if at + k < len {
-                    return Some(at);
+                let mut mlen = self.n;
+                let max_ext = at.min(tail).min(MAX_SUFFIX_EXTEND);
+                while mlen < max_ext && ctx.at(at - mlen) == ctx.at(tail - mlen) {
+                    mlen += 1;
                 }
-                latest.get_or_insert(at);
+                if at + k < len {
+                    if best_full.is_none_or(|(best_len, _)| mlen > best_len) {
+                        best_full = Some((mlen, at));
+                        if mlen >= MAX_SUFFIX_EXTEND {
+                            break;
+                        }
+                    }
+                } else if best_short.is_none_or(|(best_len, _)| mlen > best_len) {
+                    best_short = Some((mlen, at));
+                }
             }
             e = self.prev[at];
         }
-        latest
+        best_full.or(best_short).map(|(_, at)| at)
     }
+
+    /// Like [`Self::find`], matching the suffix of `[ctx..., extra...]` against
+    /// ONLY the committed prefix `ctx` (never indexing speculative `extra`),
+    /// requiring `prompt_match` tokens in the prompt or `reply_match` in the reply.
+    fn find_ext(
+        &mut self,
+        ctx: Context,
+        extra: &[u32],
+        k: usize,
+        prompt_match: usize,
+        reply_match: usize,
+    ) -> Option<usize> {
+        let ctx_len = ctx.len();
+        let ext_len = ctx_len + extra.len();
+        if k == 0 || ctx_len <= self.n || ext_len < self.n {
+            return None;
+        }
+        self.sync(ctx);
+        let ext_at = |i: usize| -> u32 {
+            if i < ctx_len {
+                ctx.at(i)
+            } else {
+                extra[i - ctx_len]
+            }
+        };
+        let tail = ext_len - 1;
+        let h = crate::ngram::hash_tokens((tail + 1 - self.n..=tail).map(ext_at));
+        let key = (h ^ (h >> 32)) as u32;
+        let mut e = self.head.get(&key).copied().unwrap_or(NONE);
+        let mut best_full: Option<(usize, usize)> = None;
+        let mut best_short: Option<(usize, usize)> = None;
+        for _ in 0..MAX_HOPS {
+            if e == NONE {
+                break;
+            }
+            let at = e as usize;
+            let req = if reply_match > prompt_match && self.in_reply(at) {
+                reply_match
+            } else {
+                prompt_match
+            }
+            .max(self.n);
+            if at + 1 >= req
+                && ext_len >= req
+                && (0..req).all(|i| ctx.at(at - i) == ext_at(tail - i))
+            {
+                let mut mlen = req;
+                let max_ext = at.min(tail).min(MAX_SUFFIX_EXTEND);
+                while mlen < max_ext && ctx.at(at - mlen) == ext_at(tail - mlen) {
+                    mlen += 1;
+                }
+                if at + k < ctx_len {
+                    if best_full.is_none_or(|(best_len, _)| mlen > best_len) {
+                        best_full = Some((mlen, at));
+                        if mlen >= MAX_SUFFIX_EXTEND {
+                            break;
+                        }
+                    }
+                } else if best_short.is_none_or(|(best_len, _)| mlen > best_len) {
+                    best_short = Some((mlen, at));
+                }
+            }
+            e = self.prev[at];
+        }
+        best_full.or(best_short).map(|(_, at)| at)
+    }
+}
+
+/// Like [`copy_after`], reading `k` continuation tokens after `e` over
+/// `[ctx..., extra...]` (and continuing over the copy itself if needed).
+fn copy_after_ext(ctx: Context, extra: &[u32], e: usize, k: usize) -> Vec<u32> {
+    let ctx_len = ctx.len();
+    let ext_len = ctx_len + extra.len();
+    let mut out = Vec::with_capacity(k);
+    for p in e + 1..e + 1 + k {
+        let token = if p < ctx_len {
+            ctx.at(p)
+        } else if p < ext_len {
+            extra[p - ctx_len]
+        } else {
+            out[p - ext_len]
+        };
+        out.push(token);
+    }
+    out
 }
 
 /// The `k` tokens after position `e`, continuing over the copy itself past
@@ -351,10 +393,17 @@ fn merge(copy: &[u32], copy_conf: f32, drafts: &mut Vec<u32>, conf: &mut Vec<f32
 #[derive(Debug, Default)]
 pub(crate) struct CopyState {
     index: Option<Index>,
+    /// Dedicated n=4 index for zero-downside DeepSeek-V4.1 tail & tree grafting.
+    graft_index: Option<Index>,
     /// Context length of the last offer (one offer a round).
     offered: usize,
     /// The last settled copy round kept fewer than all of its drafts.
     missed: bool,
+    /// Consecutive full-accept copy rounds (used to ramp wide DeepSeek-V4.1 copies).
+    pub(super) streak: u32,
+    /// Drafted/accepted counts of the last copy round (for DeepSeek-V4.1 partial-hit ramp).
+    pub(super) last_drafted: usize,
+    pub(super) last_accepted: usize,
     /// The copy confidence of the drafts the running MTP verify carries,
     /// `None` when the head drafted them ([`mtp::begin_verify`]).
     verifying: Option<f32>,
@@ -362,6 +411,11 @@ pub(crate) struct CopyState {
     rounds: [u64; 2],
     drafted: [u64; 2],
     accepted: [u64; 2],
+    /// DeepSeek-V4.1 hybrid copy-grafting counters (tail extensions & tree branches).
+    pub(super) graft_tail_rounds: u64,
+    pub(super) graft_tail_tokens: u64,
+    pub(super) graft_tree_rounds: u64,
+    pub(super) graft_tree_nodes: u64,
 }
 
 impl CopyState {
@@ -453,23 +507,37 @@ pub(super) fn settle(state: &mut CopyState, conf: &[f32], drafted: usize, accept
     }
     let source = usize::from(conf[0] >= COPY_REPLY_CONF);
     state.missed = accepted < drafted;
+    state.last_drafted = drafted;
+    state.last_accepted = accepted;
+    state.streak = if state.missed {
+        0
+    } else {
+        state.streak.saturating_add(1)
+    };
     state.rounds[source] += 1;
     state.drafted[source] += drafted as u64;
     state.accepted[source] += accepted as u64;
 }
 
-/// The request's copy line after its `Done:` line (copy rounds only).
+/// The request's copy line after its `Done:` line (copy rounds or grafts).
 pub(super) fn log_done(state: &CopyState) {
-    if state.rounds.iter().any(|&r| r > 0) {
+    if state.rounds.iter().any(|&r| r > 0)
+        || state.graft_tail_rounds > 0
+        || state.graft_tree_rounds > 0
+    {
         let [p, r] = [0, 1].map(|i| (state.rounds[i], state.drafted[i], state.accepted[i]));
         tracing::info!(
-            "COPY DRAFTS prompt rounds={} drafted={} accepted={} reply rounds={} drafted={} accepted={}",
+            "COPY DRAFTS prompt rounds={} drafted={} accepted={} reply rounds={} drafted={} accepted={} graft_tail={}/{} graft_tree={}/{}",
             p.0,
             p.1,
             p.2,
             r.0,
             r.1,
-            r.2
+            r.2,
+            state.graft_tail_rounds,
+            state.graft_tail_tokens,
+            state.graft_tree_rounds,
+            state.graft_tree_nodes,
         );
     }
 }

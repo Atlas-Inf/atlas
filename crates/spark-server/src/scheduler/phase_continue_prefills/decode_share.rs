@@ -63,6 +63,26 @@ fn parse_max_chunk(raw: Option<&str>) -> Option<usize> {
         .filter(|&n| n >= MIN_SHARE_CHUNK)
 }
 
+fn parse_grace_tokens(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= MIN_SHARE_CHUNK)
+}
+
+/// `ATLAS_DECODE_SHARE_GRACE_TOKENS=N` (default off): when a prompt's remaining
+/// tokens fit inside `N`, let it finish as a single chunk instead of slicing it
+/// into `ATLAS_DECODE_SHARE_MAX_CHUNK` slivers (e.g. a 15.5K C4 prompt finishing
+/// in ~1.2s in 1 pass instead of 3 passes + 350 ms overhead).
+pub(in crate::scheduler) fn grace_tokens() -> Option<usize> {
+    static GRACE: OnceLock<Option<usize>> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        parse_grace_tokens(
+            std::env::var("ATLAS_DECODE_SHARE_GRACE_TOKENS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// `ATLAS_DECODE_SHARE_MAX_CHUNK=N` (default off): while sequences are
 /// actively decoding, cap each prefill chunk (both chunk 1 of a text prompt
 /// and continued chunks) to `N` tokens so a deep long-context prefill (e.g.
@@ -81,6 +101,21 @@ pub(in crate::scheduler) fn max_chunk_while_decoding(decoding: bool) -> Option<u
                 .as_deref(),
         )
     })
+}
+
+/// Like [`max_chunk_while_decoding`], honoring `ATLAS_DECODE_SHARE_GRACE_TOKENS`:
+/// when `remaining <= grace_tokens`, allow the prompt to complete in one chunk.
+pub(in crate::scheduler) fn max_chunk_while_decoding_for(
+    decoding: bool,
+    remaining: usize,
+) -> Option<usize> {
+    if !decoding {
+        return None;
+    }
+    if grace_tokens().is_some_and(|g| remaining <= g) {
+        return None;
+    }
+    max_chunk_while_decoding(true)
 }
 
 /// Whether the knob is on. When it is, a new prompt's first chunk also

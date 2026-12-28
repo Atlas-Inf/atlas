@@ -177,9 +177,10 @@ pub fn step_verify_k2(
         // MTP path: full pre-sample pipeline (rep_pen + DRY) unchanged.
         // Phase C-2 (2026-05-24): apply the logits-processor pipeline to each
         // verify position so MTP-emitted tokens see the same masks as non-MTP.
-        let processed = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+        let processed = crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
             model,
             &[v0_argmax, v1_argmax],
+            drafts,
             a,
             verify_ctx,
             0,

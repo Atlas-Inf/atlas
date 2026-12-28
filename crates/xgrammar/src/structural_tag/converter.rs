@@ -60,9 +60,11 @@ impl StructuralTagConverter {
     pub(super) fn visit(&mut self, format: &Format) -> StructuralTagResult<i32> {
         match format {
             Format::ConstString(value) => self.visit_const_string(value),
-            Format::JsonSchema { json_schema, style } => {
-                self.visit_json_schema(json_schema, *style)
-            }
+            Format::JsonSchema {
+                json_schema,
+                style,
+                max_whitespace_cnt,
+            } => self.visit_json_schema(json_schema, *style, *max_whitespace_cnt),
             Format::AnyText {
                 excludes,
                 detected_end_strs,
@@ -135,11 +137,16 @@ impl StructuralTagConverter {
         &mut self,
         json_schema: &str,
         style: SchemaStyle,
+        max_whitespace_cnt: Option<i32>,
     ) -> StructuralTagResult<i32> {
         let ebnf = match style {
-            SchemaStyle::Json => {
-                json_schema_to_ebnf(json_schema, &SchemaConverterOptions::default())
-            }
+            SchemaStyle::Json => json_schema_to_ebnf(
+                json_schema,
+                &SchemaConverterOptions {
+                    max_whitespace_cnt,
+                    ..SchemaConverterOptions::default()
+                },
+            ),
             SchemaStyle::QwenXml => qwen_xml_tool_calling_to_ebnf(json_schema),
             SchemaStyle::MiniMaxXml => minimax_xml_tool_calling_to_ebnf(json_schema),
             SchemaStyle::DeepSeekXml => deepseek_xml_tool_calling_to_ebnf(json_schema),

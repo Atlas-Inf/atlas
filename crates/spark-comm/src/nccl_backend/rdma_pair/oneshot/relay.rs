@@ -20,21 +20,11 @@
 //! own op `seq`'s (every rank issues the same ops), which we have staged
 //! since (`o`'s kernel `seq` waited for it).
 //!
-//! A pipelined op (an all-gather, or a reduce-scatter under SM staging) has
-//! the PIPE bit in `stage`, which its kernel publishes before staging: the
-//! proxy then sends each of its pieces once the kernel shows it staged in its
-//! `READY` word, so the copy into `S` overlaps the sends.
-//!
-//! A four-rank reduce-scatter op (`OneShot::reduce_scatter`, its sizes
-//! carrying `RS_BIT`) is not flooded: each rank sends the pieces
-//! [`rs_role`] names, raw from `S` once staged and, at the middle ranks,
-//! computed into `S` by the kernel piece by piece (each published in its
-//! `READY` word), and the middle ranks forward one segment of the other
-//! middle rank's computed pieces. Every rank's kernel `seq` still waits,
-//! through those pieces, for every other rank's kernel `seq - 1` and stage
-//! `seq`, so the two-slot argument above holds across both kinds of op. An
-//! origin whose reduce-scatter op sends nothing here is passed when its next
-//! op's flags arrive, from this rank's own record of the op.
+//! A pipelined op (all-gather or SM-staged reduce-scatter) sets `PIPE` in `stage`
+//! before staging: the proxy sends each piece once `READY` marks it staged, overlapping
+//! copy into `S` with sends. A four-rank reduce-scatter (`RS_BIT`) sends only [`rs_role`]
+//! segments rather than flooding; every rank's kernel `seq` still waits on `seq - 1` and
+//! `stage` `seq`, preserving the two-slot invariant across both op kinds.
 
 #[path = "relay/forward.rs"]
 mod forward;
@@ -42,8 +32,9 @@ mod forward;
 use super::super::{chain::link::Links, topology::Topology};
 use super::{
     Config, FLAG_SRC, FWD_SRC, MAX_PIECES, MAX_RANKS, ORIGIN_LINES, OpKind, PIPE_BIT, READY, STAGE,
-    Shape, chain_flag_line, ctrl_off, decode_size, fail_at, flag_word, fused, is_fused,
-    origin_slot, pieces, recv_off, rs_per_segment, rs_wire_pieces,
+    Shape, chain_flag_line, ctrl_off, decode_size, fail_at, flag_word, fused, is_fp8, is_fused,
+    origin_slot, pieces, recv_off, rs_per_segment, rs_per_segment_for, rs_wire_pieces,
+    rs_wire_pieces_for,
 };
 use anyhow::{Result, ensure};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -122,19 +113,19 @@ pub(in crate::nccl_backend::rdma_pair) struct Relay {
     /// Our op's sends in flight: (link, rail, ticket).
     sending: Vec<(usize, usize, u64)>,
     /// Per origin slot: the last op forwarded, and its sends' tickets per
-    /// piece (their flag source words are rewritten only once those are
-    /// done).
+    /// piece (checked by `fused_forwards_done`).
     forwarded: [u64; MAX_RANKS - 1],
     fwd_tickets: [[u64; MAX_PIECES]; MAX_RANKS - 1],
-    /// The side each ticket belongs to: ring flood and linear specialized
-    /// ops can forward the same origin on different QPs.
-    fwd_sides: [[usize; MAX_PIECES]; MAX_RANKS - 1],
     /// Per origin slot: the pieces of the next op forwarded so far.
     fwd_sent: [u64; MAX_RANKS - 1],
     /// Our reduce-scatter op's computed pieces not yet sent: (side, piece).
     computed: Vec<(usize, usize)>,
     /// Channel 0's fused region, when the chain has one.
     fused: Option<RelayFused>,
+    /// True when the last op used >1 piece or non-Flood routing (guards fast 1-line poll).
+    multi_piece: bool,
+    /// Spin counter for periodic full-piece scans when peer arrives ahead of local stage.
+    scan_tick: u32,
 }
 
 /// This rank's fused region (`oneshot::fused`): its host address, its offset
@@ -147,15 +138,16 @@ pub(in crate::nccl_backend::rdma_pair) struct RelayFused {
 }
 
 impl RelayFused {
-    /// Host address of piece `j` (of `len` bytes) of slot `entry` here.
-    fn local(&self, entry: usize, j: usize, len: usize) -> usize {
-        self.host + entry * self.cap + j * len
+    /// Host address of piece `j` (of `len` bytes) of slot `entry` in `bank` here.
+    fn local(&self, rank: usize, bank: usize, entry: usize, j: usize, len: usize) -> usize {
+        self.host + fused::slot(rank, bank, entry) * self.cap + j * len
     }
 
     /// Offset in rank `to`'s chain region of piece `j` of origin `o`'s
-    /// segment `seg`.
-    fn remote(&self, to: usize, o: usize, seg: usize, j: usize, len: usize) -> u64 {
-        (self.at + (fused::nraw(to) + fused::recv_index(to, o, seg)) * self.cap + j * len) as u64
+    /// segment `seg` in `bank`.
+    fn remote(&self, to: usize, bank: usize, o: usize, seg: usize, j: usize, len: usize) -> u64 {
+        let entry = fused::nraw(to) + fused::recv_index(to, o, seg);
+        (self.at + fused::slot(to, bank, entry) * self.cap + j * len) as u64
     }
 }
 
@@ -182,10 +174,11 @@ impl Relay {
             sending: Vec::new(),
             forwarded: [0; MAX_RANKS - 1],
             fwd_tickets: [[0; MAX_PIECES]; MAX_RANKS - 1],
-            fwd_sides: [[0; MAX_PIECES]; MAX_RANKS - 1],
             fwd_sent: [0; MAX_RANKS - 1],
             computed: Vec::new(),
             fused: None,
+            multi_piece: false,
+            scan_tick: 0,
         }
     }
 
@@ -252,15 +245,11 @@ impl Relay {
         fail_at(self.ctrl(), self.served);
     }
 
-    /// One pass over the channel: clear `stage` once our op is sent, send a
-    /// newly staged op, forward what arrived. `links` were reaped just
-    /// before. `false` when there was nothing to do.
+    /// One pass over the channel: send a newly staged op (or finish an
+    /// in-flight one) first so GPU->NIC latency never waits behind idle flag
+    /// scans, then forward what arrived. `links` were reaped just before.
     pub(in crate::nccl_backend::rdma_pair) fn serve(&mut self, links: &mut Links) -> Result<bool> {
         let mut worked = false;
-        let Shape { ranks, rank, .. } = self.shape;
-        for o in (0..ranks).filter(|&o| o != rank) {
-            worked |= self.forward(links, o)?;
-        }
         if self.busy() {
             worked |= self.send_computed(links)?;
             if self.computed.is_empty()
@@ -274,9 +263,15 @@ impl Relay {
                 self.word::<AtomicU32>(STAGE).store(0, Ordering::Release);
                 worked = true;
             }
-            return Ok(worked);
+        } else {
+            worked |= self.send(links)?;
         }
-        Ok(self.send(links)? || worked)
+        let Shape { ranks, rank, .. } = self.shape;
+        self.scan_tick = self.scan_tick.wrapping_add(1);
+        for o in (0..ranks).filter(|&o| o != rank) {
+            worked |= self.forward(links, o)?;
+        }
+        Ok(worked)
     }
 
     /// Send piece `p` (`off`, `len`) of our op `seq` from `S` to the
@@ -308,6 +303,7 @@ impl Relay {
         // segment (`oneshot::fused`).
         let (from, to) = match self.fused.filter(|_| is_fused(code)) {
             Some(f) => {
+                let bank = fused::bank(code);
                 let k = rs_per_segment(decode_size(code).0);
                 let (seg, j) = (p / k, p % k);
                 let entry = if rs_role(rank).raw.1.contains(&seg) {
@@ -316,8 +312,8 @@ impl Relay {
                     fused::nraw(rank) + fused::recv_index(rank, near(rank), seg)
                 };
                 (
-                    f.local(entry, j, len),
-                    link.base + f.remote(neighbour, rank, seg, j, len),
+                    f.local(rank, bank, entry, j, len),
+                    link.base + f.remote(neighbour, bank, rank, seg, j, len),
                 )
             }
             None => (
@@ -351,7 +347,7 @@ impl Relay {
         let (bytes, kind) = decode_size(code);
         let parts = match kind {
             OpKind::Flood => pieces(bytes, self.cfg.stripe_min),
-            OpKind::ReduceScatter | OpKind::AllToAll => rs_wire_pieces(code),
+            OpKind::ReduceScatter | OpKind::AllToAll => rs_wire_pieces_for(code, self.shape.ranks),
         };
         let mut worked = false;
         let mut i = 0;
@@ -383,26 +379,66 @@ impl Relay {
         let code = staged & !PIPE_BIT;
         let (bytes, kind) = decode_size(code);
         let rs = kind == OpKind::ReduceScatter;
+        let rs_ok = self.shape.ranks == MAX_RANKS
+            || (self.shape.ranks == 3 && !is_fused(code) && !is_fp8(code));
         // Only our own stream writes `stage`, with an eligible size; refuse
         // anything else rather than WRITE past a neighbour's receive slot.
         ensure!(
             self.fits(code)
-                && (kind == OpKind::Flood || self.shape.ranks == MAX_RANKS)
+                && (kind == OpKind::Flood || rs_ok)
                 && (kind != OpKind::AllToAll || pipelined)
                 && (!is_fused(code) || pipelined),
             "RDMA one-shot: staged size {staged:#x} is not eligible"
         );
         let (seq, rank) = (self.served + 1, self.shape.rank);
         let parity = (seq & 1) as usize;
-        for r in 0..MAX_PIECES {
+        let flag_count = match kind {
+            OpKind::Flood => pieces(bytes, self.cfg.stripe_min).len(),
+            OpKind::ReduceScatter | OpKind::AllToAll => {
+                rs_wire_pieces_for(code, self.shape.ranks).len()
+            }
+        };
+        self.multi_piece = flag_count > 1 || kind != OpKind::Flood;
+        let fw = flag_word(seq, code);
+        for r in 0..flag_count {
             // SAFETY: our flag source words; the previous op's WRITEs of
             // them completed before its `stage` was cleared.
-            unsafe { ((self.ctrl() + FLAG_SRC + 64 * r) as *mut u64).write(flag_word(seq, code)) };
+            unsafe { ((self.ctrl() + FLAG_SRC + 64 * r) as *mut u64).write(fw) };
         }
         self.sizes[seq as usize % SIZES] = code;
         self.served = seq;
         if rs {
-            let role = rs_role(rank);
+            if self.shape.ranks == 3 && self.topology == Topology::Ring {
+                // K3 triangle 1-hop reduce-scatter: send left's segment on side 0
+                // and right's segment on side 1, zero forwarding, zero relay sum.
+                let k = rs_per_segment_for(bytes, 3);
+                let left = (rank + 2) % 3;
+                let right = (rank + 1) % 3;
+                self.computed = rs_segment_pieces(&[left], k)
+                    .map(|p| (0usize, p))
+                    .chain(rs_segment_pieces(&[right], k).map(|p| (1usize, p)))
+                    .collect();
+                self.send_computed(links)?;
+                return Ok(true);
+            }
+            if self.shape.ranks == 3 {
+                // 3-rank chain reduce-scatter (0 <-> 1 <-> 2): zero proxy forwarding.
+                let k = rs_per_segment_for(bytes, 3);
+                self.computed = match rank {
+                    0 => rs_segment_pieces(&[2, 1], k).map(|p| (1usize, p)).collect(),
+                    1 => (0..k)
+                        .flat_map(|j| [(0usize, j), (1usize, 2 * k + j)])
+                        .collect(),
+                    _ => rs_segment_pieces(&[0, 1], k).map(|p| (0usize, p)).collect(),
+                };
+                self.send_computed(links)?;
+                return Ok(true);
+            }
+            let role = if self.rs_uses_ring(code) {
+                Self::rs_role_ring(rank)
+            } else {
+                rs_role(rank)
+            };
             let parts = rs_wire_pieces(code);
             let k = rs_per_segment(bytes);
             let (side, raw) = role.raw;
@@ -422,9 +458,21 @@ impl Relay {
             return Ok(true);
         }
         if kind == OpKind::AllToAll {
-            // Segment `d` toward rank `d`, each piece as it is staged.
-            let k = rs_per_segment(bytes);
-            self.computed = (0..MAX_RANKS)
+            if self.shape.ranks == 3 && self.topology == Topology::Ring {
+                let k = rs_per_segment_for(bytes, 3);
+                let left = (rank + 2) % 3;
+                let right = (rank + 1) % 3;
+                self.computed = (left * k..(left + 1) * k)
+                    .map(|p| (0usize, p))
+                    .chain((right * k..(right + 1) * k).map(|p| (1usize, p)))
+                    .collect();
+                self.send_computed(links)?;
+                return Ok(true);
+            }
+            // Segment `d` toward rank `d`, each piece as it is staged (3- or 4-rank chain).
+            let ranks = self.shape.ranks;
+            let k = rs_per_segment_for(bytes, ranks);
+            self.computed = (0..ranks)
                 .filter(|&d| d != rank)
                 .flat_map(|d| (d * k..(d + 1) * k).map(move |p| (usize::from(d > rank), p)))
                 .collect();
@@ -440,30 +488,50 @@ impl Relay {
             self.send_computed(links)?;
             return Ok(true);
         }
-        for (side, link) in links.iter_mut().enumerate() {
-            let Some(link) = link else { continue };
+        let parts = pieces(bytes, self.cfg.stripe_min);
+        let ctrl = ctrl_off(self.cfg.max, self.shape.origins());
+        let is_ring = self.topology == Topology::Ring;
+        let n_links = links.len();
+        let mut post_side = |p: usize, off: usize, len: usize, side: usize| -> Result<()> {
+            let Some(link) = links[side].as_mut() else {
+                return Ok(());
+            };
             let neighbour = self
                 .topology
                 .neighbor(rank, self.shape.ranks, side)
                 .expect("a connected link has a neighbor");
             let slot = origin_slot(rank, neighbour);
             let remote = link.base + self.chan_off as u64;
-            let ctrl = ctrl_off(self.cfg.max, self.shape.origins());
             let rails = link.qps.len();
-            for (p, &(off, len)) in pieces(bytes, self.cfg.stripe_min).iter().enumerate() {
-                // SAFETY: `S` and the flag source word lie in the registered
-                // region and stay unmodified until the ticket is done (the
-                // GPU restages only after `stage` is cleared).
-                let ticket = unsafe {
-                    link.qps[p % rails].write_flag(
-                        self.host + off,
-                        remote + (recv_off(self.cfg.max, slot, parity) + off) as u64,
-                        len,
-                        self.ctrl() + FLAG_SRC + 64 * p,
-                        remote + (ctrl + chain_flag_line(slot, p, seq)) as u64,
-                    )
-                }?;
-                self.sending.push((side, p % rails, ticket));
+            // SAFETY: `S` and the flag source word lie in the registered
+            // region and stay unmodified until the ticket is done (the
+            // GPU restages only after `stage` is cleared).
+            let ticket = unsafe {
+                link.qps[p % rails].write_flag(
+                    self.host + off,
+                    remote + (recv_off(self.cfg.max, slot, parity) + off) as u64,
+                    len,
+                    self.ctrl() + FLAG_SRC + 64 * p,
+                    remote + (ctrl + chain_flag_line(slot, p, seq)) as u64,
+                )
+            }?;
+            self.sending.push((side, p % rails, ticket));
+            Ok(())
+        };
+        // Post the 2-hop critical-path (forwarded) direction first on a ring
+        // (even -> side 1, odd -> side 0), then the 1-hop side on the other rail.
+        if is_ring {
+            for (p, &(off, len)) in parts.iter().enumerate() {
+                post_side(p, off, len, usize::from((p & 1) == 0))?;
+            }
+            for (p, &(off, len)) in parts.iter().enumerate() {
+                post_side(p, off, len, usize::from((p & 1) != 0))?;
+            }
+        } else {
+            for (p, &(off, len)) in parts.iter().enumerate() {
+                for side in 0..n_links {
+                    post_side(p, off, len, side)?;
+                }
             }
         }
         Ok(true)

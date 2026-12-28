@@ -9,16 +9,28 @@ use anyhow::Result;
 #[path = "deferred_slice.rs"]
 mod deferred_slice;
 
-pub use deferred_slice::{SliceAxis, decode_deferred_csf_scale, with_deferred_slice};
+#[path = "read_ahead.rs"]
+mod read_ahead;
 
-/// Run `f` over `len` bytes at `start` within a deferred tensor (buffered:
-/// there is no `O_DIRECT` here).
-pub fn with_deferred_bytes<T>(
+pub use deferred_slice::{
+    SliceAxis, SliceBytes, decode_deferred_csf_scale, read_deferred_slice, with_deferred_slice,
+};
+pub use read_ahead::{Limits, read_ahead};
+
+/// The shard at `path`, for its header, and its length.
+pub(crate) fn open_header(path: &std::path::Path) -> Result<(std::fs::File, u64)> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    Ok((file, len))
+}
+
+/// The `len` bytes at `start` within a deferred tensor (buffered: there is no
+/// `O_DIRECT` here).
+fn read_deferred_bytes(
     d: &crate::weights::DeferredTensor,
     start: usize,
     len: usize,
-    f: impl FnOnce(&[u8]) -> Result<T>,
-) -> Result<T> {
+) -> Result<Vec<u8>> {
     use std::os::windows::fs::FileExt;
     let file = std::fs::File::open(&d.path)?;
     let mut buf = vec![0u8; len];
@@ -33,5 +45,15 @@ pub fn with_deferred_bytes<T>(
         );
         done += n;
     }
-    f(&buf)
+    Ok(buf)
+}
+
+/// Run `f` over what [`read_deferred_bytes`] reads.
+pub fn with_deferred_bytes<T>(
+    d: &crate::weights::DeferredTensor,
+    start: usize,
+    len: usize,
+    f: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    f(&read_deferred_bytes(d, start, len)?)
 }

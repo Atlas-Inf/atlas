@@ -233,6 +233,11 @@ impl GrammarState {
         self.strict
     }
 
+    /// Whether this grammar uses host-side auto-literal XML dispatch repair.
+    pub fn uses_auto_literal_dispatch(&self) -> bool {
+        self.auto_literal_dispatch
+    }
+
     /// Fill the allowed-token bitmask for the next decode step.
     ///
     /// Returns `true` if the bitmask constrains at least one token (i.e., is not

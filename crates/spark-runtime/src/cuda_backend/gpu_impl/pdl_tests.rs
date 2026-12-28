@@ -67,7 +67,7 @@ fn waits_first(signature: &str, body: &str) -> bool {
             .collect();
         return regions.len() >= 2 && regions.iter().all(|r| weight_param(signature, r));
     }
-    body.starts_with("atlas_pdl_enter();")
+    body.starts_with("atlas_pdl_enter();") || body.starts_with("atlas_pdl_enter_serial();")
 }
 
 /// Whether `src` defines a function `name` whose body waits first.

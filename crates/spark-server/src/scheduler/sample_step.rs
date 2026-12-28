@@ -355,8 +355,11 @@ pub fn sample_token(
     suppress_ids: &[u32],
     levers: &crate::scheduler::logit_processors::SamplingLevers,
 ) -> Result<u32> {
-    if temperature == 0.0 && suppress_ids.is_empty() {
-        return model.argmax_on_device(logits, 0);
+    if temperature == 0.0 && std::env::var_os("ATLAS_DUMP_LOGITS_PATH").is_none() {
+        let tok = model.argmax_on_device(logits, 0)?;
+        if !suppress_ids.contains(&tok) {
+            return Ok(tok);
+        }
     }
     let vocab_size = model.vocab_size();
     // Read logits from device. Gemma-4 dense single-token decode produces FP32

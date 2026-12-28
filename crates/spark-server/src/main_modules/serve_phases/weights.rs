@@ -45,6 +45,36 @@ pub(crate) fn quant_multiplier(config: &ModelConfig) -> Option<f64> {
     }
 }
 
+/// OneCopy, from `--serve-weights` or `--fetch-weights`: before any shard is
+/// opened, and on every rank before it waits for another.
+pub(crate) fn one_copy(args: &cli::ServeArgs, model_dir: &Path) -> Result<()> {
+    if args.serve_weights.is_none() && args.fetch_weights.is_none() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        use_fast_load(args),
+        "OneCopy (--serve-weights, --fetch-weights) needs the fast weight loader (ATLAS_FAST_LOAD)"
+    );
+    #[cfg(unix)]
+    {
+        use spark_runtime::fast_weights::one_copy;
+        if let Some(addr) = args.serve_weights {
+            let addr = one_copy::serve(model_dir, addr)?;
+            tracing::info!("OneCopy: serving this machine's weights to the other ranks at {addr}");
+        }
+        if let Some(addr) = args.fetch_weights {
+            one_copy::fetch_missing(model_dir, addr)?;
+            tracing::info!("OneCopy: reading the weights that are not here from {addr}");
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = model_dir;
+        anyhow::bail!("OneCopy requires a Unix host")
+    }
+}
+
 pub(crate) fn load_weight_store(
     args: &cli::ServeArgs,
     config: &ModelConfig,
@@ -160,6 +190,7 @@ pub(crate) fn load_weight_store(
             loader.defer_ling_experts = ling;
             loader.peak_memory_multiplier = mult;
             loader.expert_tp = config.expert_tp;
+            loader.defer_mtp_experts = config.expert_tp && config.model_type == "deepseek_v41";
             loader.demand_paged_patterns = demand_paged_patterns(config);
             if !loader.demand_paged_patterns.is_empty() {
                 tracing::info!(

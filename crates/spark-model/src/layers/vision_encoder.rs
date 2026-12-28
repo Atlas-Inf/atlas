@@ -233,6 +233,7 @@ mod receive_only_tests {
             is_qwen3vl_video: false,
             is_inkling2: false,
             omni: None,
+            deepseek_v41: None,
         }
     }
 

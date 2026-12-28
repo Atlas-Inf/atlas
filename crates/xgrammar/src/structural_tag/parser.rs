@@ -170,9 +170,22 @@ fn parse_json_schema(
             }
         },
     };
+    let max_whitespace_cnt = match find(obj, "max_whitespace_cnt") {
+        None => None,
+        Some(JsonValue::Number {
+            as_i64: Some(cap @ 1..=0x7fff_ffff),
+            ..
+        }) => Some(*cap as i32),
+        Some(_) => {
+            return Err(StructuralTagError::invalid(
+                "max_whitespace_cnt must be a positive integer",
+            ));
+        }
+    };
     Ok(Format::JsonSchema {
         json_schema: serialize_compact(schema_val),
         style,
+        max_whitespace_cnt,
     })
 }
 

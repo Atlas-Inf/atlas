@@ -51,7 +51,7 @@ fn the_devices_order_of_a_few_rows_is_the_hosts() -> Result<()> {
             .collect();
         let weights: Vec<f32> = (0..rows * top_k).map(|i| 0.25 + i as f32).collect();
         let host = Plan::new(&chosen, &weights, top_k, slots, experts);
-        let scratch = GroupedScratch::alloc(gpu, rows, top_k, experts, 64)?;
+        let scratch = GroupedScratch::alloc(gpu, rows, rows, top_k, experts, 64)?;
         let on_device = (
             upload(gpu, &le_bytes(&chosen, u32::to_le_bytes))?,
             upload(gpu, &le_bytes(&weights, f32::to_le_bytes))?,

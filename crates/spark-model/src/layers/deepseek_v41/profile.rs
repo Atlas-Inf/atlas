@@ -5,6 +5,8 @@
 //! are GPU time plus the host's, and the run is slower for it.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,22 +18,40 @@ struct Totals {
     tokens: u64,
     /// When the last layer last finished a pass.
     left: Option<Instant>,
+    /// Start of the current pass (to detect & dump long prefill passes immediately).
+    pass_start: Option<Instant>,
+}
+
+static LIVE_ON: AtomicBool = AtomicBool::new(false);
+
+fn env_enabled() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("ATLAS_DSV41_PROFILE").is_ok_and(|v| v == "1"))
+}
+
+fn totals_lock() -> &'static Mutex<Totals> {
+    static STATE: OnceLock<Mutex<Totals>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(Totals {
+            stages: BTreeMap::new(),
+            tokens: 0,
+            left: None,
+            pass_start: None,
+        })
+    })
 }
 
 fn totals() -> Option<&'static Mutex<Totals>> {
-    static ON: OnceLock<Option<Mutex<Totals>>> = OnceLock::new();
-    ON.get_or_init(|| {
-        std::env::var("ATLAS_DSV41_PROFILE")
-            .is_ok_and(|v| v == "1")
-            .then(|| {
-                Mutex::new(Totals {
-                    stages: BTreeMap::new(),
-                    tokens: 0,
-                    left: None,
-                })
-            })
-    })
-    .as_ref()
+    if env_enabled() || LIVE_ON.load(Ordering::Relaxed) {
+        Some(totals_lock())
+    } else {
+        None
+    }
+}
+
+/// Whether `ATLAS_DSV41_PROFILE=1` or live `/run/atlas-carveout/profile` stage profiling is active.
+pub(crate) fn active() -> bool {
+    totals().is_some()
 }
 
 /// Run `body` as stage `name`.
@@ -87,10 +107,21 @@ pub(super) fn end(
 /// head, the sampling, the scheduler, the ranks' commands), stage "between
 /// passes". A gap of seconds is the wait for a request, and is not counted.
 pub(super) fn pass_begins() {
+    if !env_enabled() {
+        let want = Path::new("/run/atlas-carveout/profile").exists();
+        let prev = LIVE_ON.swap(want, Ordering::Relaxed);
+        if want != prev && let Ok(mut t) = totals_lock().lock() {
+            t.stages.clear();
+            t.tokens = 0;
+            t.left = None;
+            t.pass_start = None;
+        }
+    }
     let Some(totals) = totals() else {
         return;
     };
     let mut totals = totals.lock().expect("profile");
+    totals.pass_start = Some(Instant::now());
     if let Some(gap) = totals.left.take().map(|left| left.elapsed())
         && gap < Duration::from_secs(1)
     {
@@ -106,7 +137,44 @@ pub(super) fn pass_ends(gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
         return Ok(());
     };
     gpu.synchronize(stream)?;
-    totals.lock().expect("profile").left = Some(Instant::now());
+    let mut totals = totals.lock().expect("profile");
+    let now = Instant::now();
+    if let Some(start) = totals.pass_start.take()
+        && now.duration_since(start) >= Duration::from_millis(120)
+        && !totals.stages.is_empty()
+    {
+        let all: Duration = totals.stages.values().map(|(t, _)| *t).sum();
+        let mut lines: Vec<String> = totals
+            .stages
+            .iter()
+            .map(|(name, (time, calls))| {
+                format!(
+                    "{name} {:.1} ms ({:.1}%, {calls} calls)",
+                    time.as_secs_f64() * 1e3,
+                    100.0 * time.as_secs_f64() / all.as_secs_f64().max(1e-9)
+                )
+            })
+            .collect();
+        lines.sort_by(|a, b| {
+            let share = |s: &String| -> f64 {
+                s.split('(')
+                    .nth(1)
+                    .and_then(|r| r.split('%').next())
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(0.0)
+            };
+            share(b).total_cmp(&share(a))
+        });
+        tracing::info!(
+            "deepseek_v41 prefill-pass profile, {:.1} ms total ({:.1} ms wall): {}",
+            all.as_secs_f64() * 1e3,
+            now.duration_since(start).as_secs_f64() * 1e3,
+            lines.join("; ")
+        );
+        totals.stages.clear();
+        totals.tokens = 0;
+    }
+    totals.left = Some(now);
     Ok(())
 }
 

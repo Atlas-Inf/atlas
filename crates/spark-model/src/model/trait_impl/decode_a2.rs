@@ -129,8 +129,11 @@ impl TransformerModel {
             self.levers.qwen4exp_batch_fast && self.verify_context_limit().is_none();
         // Native strict serial controls must use the same canonical one-row
         // verifier as speculative verification, including with several owners.
+        // DeepSeek-V4.1 handles its own per-sequence sparse indexer inside
+        // `decode_multi_seq`, so never force it onto the per-seq fallback.
         let hc_perseq = self.native_glm_mtp
             || (self.config.hc_mult > 0
+                && self.config.model_type != "deepseek_v41"
                 && ((qsa_active && !qsa_rows_in_batch)
                     || std::env::var("ATLAS_HC_PERSEQ_DECODE").as_deref() == Ok("1")));
         // Parallel comm: the batched forward has no per-row QSA hook under EP

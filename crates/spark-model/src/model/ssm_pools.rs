@@ -44,7 +44,7 @@ impl SsmPools {
     /// tier) — see `SpillHome::lazy_host_bytes`.
     pub(crate) fn tier_lazy_host_bytes(&self) -> usize {
         self.tier_home.map_or(0, |home| {
-            home.lazy_host_bytes(self.snapshots.spill_blob_bytes())
+            home.lazy_host_bytes(self.snapshots.tier_chunk_bytes())
         })
     }
 
@@ -220,7 +220,7 @@ impl SsmPools {
         // drop path byte-identical; blob sizing tracks the pool's spill layout.
         let (tier_store, tier_home) = super::impl_a1_init::build_ssm_tier_store(
             config,
-            snapshots.spill_blob_bytes(),
+            snapshots.tier_chunk_bytes(),
             pool.num_ssm_layers,
         )?
         .unzip();

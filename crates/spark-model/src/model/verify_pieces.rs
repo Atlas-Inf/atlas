@@ -68,6 +68,12 @@ pub(crate) enum CommOp {
         bytes: usize,
         stream: u64,
     },
+    BroadcastAsync {
+        ptr: u64,
+        bytes: usize,
+        root: usize,
+        stream: u64,
+    },
 }
 
 impl CommOp {
@@ -92,6 +98,18 @@ impl CommOp {
                 ensure!(
                     comm.gather_async(base, stride, bytes, stream)?,
                     "piecewise graph replay: the gather it recorded was refused"
+                );
+                Ok(())
+            }
+            Self::BroadcastAsync {
+                ptr,
+                bytes,
+                root,
+                stream,
+            } => {
+                ensure!(
+                    comm.broadcast_async(ptr, bytes, root, stream)?,
+                    "piecewise graph replay: the broadcast it recorded was refused"
                 );
                 Ok(())
             }
@@ -212,37 +230,78 @@ fn replay(
 fn cached<K>(map: &HashMap<K, Entry>) -> usize {
     map.values()
         .map(|e| match e {
-            Entry::Captured(steps) => graph_count(steps),
+            Entry::Captured { steps, .. } => graph_count(steps),
             _ => 0,
         })
         .sum()
 }
 
+/// Eager visits a warm key must accumulate while the cache is full before
+/// LRU eviction replaces a cold captured entry (prevents single-step thrashing).
+const LRU_EVICT_WARM_HITS: u32 = 2;
+
 /// `(slot, verify rows, first layer of the run)`.
 pub(crate) type PieceKey = (usize, usize, usize);
 
 enum Entry {
-    /// Seen once, eagerly: one-time lazy setup has run before any capture.
-    Warm,
-    Captured(Vec<Step>),
+    /// Seen `hits` times eagerly: one-time lazy setup has run before any capture.
+    Warm(u32),
+    Captured {
+        steps: Vec<Step>,
+        last_used: u64,
+    },
     /// A capture pass failed; this key stays eager.
     Refused,
 }
 
+impl Entry {
+    fn last_used(&self) -> Option<u64> {
+        match self {
+            Self::Captured { last_used, .. } => Some(*last_used),
+            _ => None,
+        }
+    }
+}
+
+struct Cache<K> {
+    entries: HashMap<K, Entry>,
+    clock: u64,
+}
+
+impl<K> Default for Cache<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+}
+
+impl<K> Cache<K> {
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+}
+
 /// Captured runs of one model, keyed by `K`.
 pub(crate) struct Pieces<K> {
-    map: Mutex<HashMap<K, Entry>>,
-    /// Graph count past which new keys stay eager. A ~14-kernel piece costs
-    /// ~0.17-0.25 MiB of unified memory (host RSS ~0.1 MiB of it) on GB10;
-    /// C1 at every verify width 2..=8 is 7 x 84 = 588 graphs. Held until a
-    /// LoRA clear and outside KV-pool sizing: the default 600 is ~100-150
-    /// MiB of the headroom `--gpu-memory-utilization` leaves.
+    cache: Mutex<Cache<K>>,
+    /// Graph count past which new keys stay eager (or evict LRU entries when
+    /// `lru_evict` is enabled). A ~14-kernel piece costs ~0.17-0.25 MiB of
+    /// unified memory (host RSS ~0.1 MiB of it) on GB10; C1 at every verify
+    /// width 2..=8 is 7 x 84 = 588 graphs. Held until a LoRA clear and outside
+    /// KV-pool sizing: the default 600 is ~100-150 MiB of the headroom
+    /// `--gpu-memory-utilization` leaves.
     budget: usize,
     /// Log names: the step (`verify`, `decode`) and the key's fields.
     step: &'static str,
     key_fields: &'static str,
     /// See [`Recorder`]'s `all_reduce_async`.
     capture_collectives: bool,
+    /// When true, recurring warm keys evict least-recently-used captured
+    /// entries instead of staying permanently eager once `budget` fills.
+    lru_evict: bool,
 }
 
 /// The GLM DFlash verify cache.
@@ -290,12 +349,20 @@ impl<K: Eq + Hash + Debug> Pieces<K> {
         capture_collectives: bool,
     ) -> Self {
         Self {
-            map: Mutex::default(),
+            cache: Mutex::default(),
             budget,
             step,
             key_fields,
             capture_collectives,
+            lru_evict: false,
         }
+    }
+
+    /// Enable stream-synchronized LRU eviction once `budget` fills so
+    /// long-lived serving never permanently degrades to eager mode.
+    pub(crate) fn with_lru_eviction(mut self) -> Self {
+        self.lru_evict = true;
+        self
     }
 
     /// Run `body` for `key`: eagerly the first time, captured then replayed
@@ -328,23 +395,37 @@ impl<K: Eq + Hash + Debug> Pieces<K> {
         mut body: impl FnMut(Option<&dyn CommBackend>) -> Result<()>,
     ) -> Result<()> {
         {
-            let mut map = self.map.lock();
-            match map.get(&key) {
-                Some(Entry::Captured(steps)) => return replay(steps, gpu, comm, stream),
-                Some(Entry::Refused) => {
-                    drop(map);
-                    return body(comm);
+            let mut cache = self.cache.lock();
+            if cache.entries.contains_key(&key) {
+                let over_budget = cached(&cache.entries) >= self.budget;
+                let now = if matches!(cache.entries.get(&key), Some(Entry::Captured { .. })) {
+                    cache.tick()
+                } else {
+                    0
+                };
+                match cache.entries.get_mut(&key) {
+                    Some(Entry::Captured { steps, last_used }) => {
+                        *last_used = now;
+                        return replay(steps, gpu, comm, stream);
+                    }
+                    Some(Entry::Refused) => {
+                        drop(cache);
+                        return body(comm);
+                    }
+                    Some(Entry::Warm(hits)) if over_budget => {
+                        if !self.lru_evict || self.budget == 0 || *hits < LRU_EVICT_WARM_HITS {
+                            *hits = hits.saturating_add(1);
+                            drop(cache);
+                            return body(comm);
+                        }
+                    }
+                    Some(Entry::Warm(_)) => {}
+                    None => unreachable!(),
                 }
-                Some(Entry::Warm) if cached(&map) >= self.budget => {
-                    drop(map);
-                    return body(comm);
-                }
-                Some(Entry::Warm) => {}
-                None => {
-                    map.insert(key, Entry::Warm);
-                    drop(map);
-                    return body(comm);
-                }
+            } else {
+                cache.entries.insert(key, Entry::Warm(1));
+                drop(cache);
+                return body(comm);
             }
         }
         let started = Instant::now();
@@ -373,23 +454,74 @@ impl<K: Eq + Hash + Debug> Pieces<K> {
             Ok(steps) => steps,
             Err(e) => {
                 tracing::warn!("piecewise {step} graph refused for {key:?}, running eager: {e:#}");
-                self.map.lock().insert(key, Entry::Refused);
+                self.cache.lock().entries.insert(key, Entry::Refused);
                 return body(comm);
             }
         };
         let replayed = replay(&steps, gpu, comm, stream);
-        let mut map = self.map.lock();
         let graphs = graph_count(&steps);
-        // Logged before the insert takes the key; the replaced entry was
-        // `Warm`, so the total is the cache plus this run.
-        tracing::info!(
-            "piecewise {step} graph {} = {key:?}: {graphs} graphs in {:.1} ms \
-             ({} graphs cached)",
-            self.key_fields,
-            started.elapsed().as_secs_f64() * 1e3,
-            cached(&map) + graphs,
-        );
-        map.insert(key, Entry::Captured(steps));
+        let mut doomed = Vec::new();
+        {
+            let mut cache = self.cache.lock();
+            if self.lru_evict && graphs > self.budget {
+                doomed.push(steps);
+            } else {
+                if self.lru_evict && self.budget > 0 {
+                    while cached(&cache.entries).saturating_add(graphs) > self.budget {
+                        let Some(oldest) =
+                            cache.entries.values().filter_map(Entry::last_used).min()
+                        else {
+                            break;
+                        };
+                        cache.entries.retain(|_, v| {
+                            if v.last_used() == Some(oldest) {
+                                if let Entry::Captured { steps, .. } =
+                                    std::mem::replace(v, Entry::Warm(0))
+                                {
+                                    doomed.push(steps);
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
+                let evicted: usize = doomed.iter().map(|s| graph_count(s)).sum();
+                let now = cache.tick();
+                let total = cached(&cache.entries) + graphs;
+                if evicted > 0 {
+                    tracing::info!(
+                        "piecewise {step} graph {} = {key:?}: {graphs} graphs in {:.1} ms \
+                         ({total} graphs cached, evicted {evicted} LRU graphs)",
+                        self.key_fields,
+                        started.elapsed().as_secs_f64() * 1e3,
+                    );
+                } else {
+                    tracing::info!(
+                        "piecewise {step} graph {} = {key:?}: {graphs} graphs in {:.1} ms \
+                         ({total} graphs cached)",
+                        self.key_fields,
+                        started.elapsed().as_secs_f64() * 1e3,
+                    );
+                }
+                cache.entries.insert(
+                    key,
+                    Entry::Captured {
+                        steps,
+                        last_used: now,
+                    },
+                );
+            }
+        }
+        if !doomed.is_empty() {
+            if let Err(e) = gpu.synchronize(stream) {
+                tracing::warn!("piecewise {step} graph: synchronize before LRU destroy: {e:#}");
+            }
+            for victim in doomed {
+                destroy(&victim, gpu);
+            }
+        }
         replayed
     }
 
@@ -397,10 +529,30 @@ impl<K: Eq + Hash + Debug> Pieces<K> {
     /// slot's runs: everything they bake is a function of the slot alone, so
     /// a later request on the slot replays without a warm-up or capture step.
     pub(crate) fn clear(&self, gpu: &dyn GpuBackend) {
-        for (_, entry) in self.map.lock().drain() {
-            if let Entry::Captured(steps) = entry {
+        for (_, entry) in self.cache.lock().entries.drain() {
+            if let Entry::Captured { steps, .. } = entry {
                 destroy(&steps, gpu);
             }
+        }
+    }
+
+    /// Destroy and remove every cached entry whose key matches `pred`.
+    pub(crate) fn evict(&self, gpu: &dyn GpuBackend, mut pred: impl FnMut(&K) -> bool) {
+        let mut cache = self.cache.lock();
+        let mut doomed = Vec::new();
+        cache.entries.retain(|k, v| {
+            if pred(k) {
+                if let Entry::Captured { steps, .. } = std::mem::replace(v, Entry::Warm(0)) {
+                    doomed.push(steps);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        drop(cache);
+        for steps in doomed {
+            destroy(&steps, gpu);
         }
     }
 }

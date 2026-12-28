@@ -109,7 +109,7 @@ fn engram_layers_replay_the_reference_from_hash_ids() -> Result<()> {
                 streams,
             )?;
             engram.apply(
-                gpu, &scratch, row_dev, scale_dev, slots, slots, streams, 1, None, stream,
+                gpu, &scratch, row_dev, scale_dev, slots, slots, streams, None, 1, None, stream,
             )?;
             values.extend(download(gpu, engram.values, read)?);
             projected.extend(download(gpu, engram.kv, kv)?);

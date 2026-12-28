@@ -102,3 +102,14 @@ fn hybrid_model_with_all_tier_vars_is_ok() {
     )
     .unwrap();
 }
+
+#[test]
+fn aux_only_model_allows_marconi_spill_tier_but_rejects_decode_tier() {
+    let mut dsv41 = dense();
+    dsv41.model_type = "deepseek_v41".to_string();
+    assert!(dsv41.aux_prefix_state());
+    assert!(!dsv41.has_recurrent_state());
+    ensure_ssm_tier_capability_from(&dsv41, &["ATLAS_SSM_TIER"]).unwrap();
+    let err = ensure_ssm_tier_capability_from(&dsv41, &["ATLAS_SSM_DECODE_TIER"]).unwrap_err();
+    assert!(format!("{err:#}").contains("ATLAS_SSM_DECODE_TIER"));
+}

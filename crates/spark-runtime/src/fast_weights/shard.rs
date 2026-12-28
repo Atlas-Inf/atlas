@@ -1,21 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Single-shard buffered/direct I/O and upload; extracted without changing order.
+use super::header::parse_header;
 use super::pinned_upload::PinnedUploader;
-use super::shard_readers::ShardReaders;
-use super::{direct_io, header::parse_header};
+use super::read_ahead::{Limits, read_ahead};
+use super::shard_file::{ShardBytes, ShardFile, open_header};
 use crate::gpu::GpuBackend;
 use crate::weights::nvfp4_csf::{CsfAssembler, csf_part};
 use crate::weights::{WeightDtype, WeightTensor, evict_page_cache, f16_to_bf16_bytes};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+
+/// How far the copier path's readers run ahead of it.
+const READ_AHEAD: Limits = Limits {
+    readers: 8,
+    items: 16,
+    bytes: 1 << 30,
+};
 
 /// Load a single shard with O_DIRECT + pipelined read/copy.
 ///
 /// Plain tensors, with an `uploader`: allocated up front, then read and
 /// copied by its workers in parallel ([`PinnedUploader`]). Every other tensor:
-///   reader threads: pread tensors into aligned buffers ([`ShardReaders`]) ──▶
+///   reader threads: read tensors into aligned buffers ([`read_ahead`]) ──▶
 ///   main thread:    recv, in tensor order → copy_h2d → store tensor
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_shard_fast(
@@ -36,10 +44,8 @@ pub(super) fn load_shard_fast(
 ) -> Result<()> {
     // Header parsing uses a buffered fd — header is a few KB, cache pollution
     // is negligible and buffered I/O handles short reads cleanly.
-    let mut meta_file = File::open(shard_path)
-        .with_context(|| format!("Failed to open {}", shard_path.display()))?;
-    let mut tensors = parse_header(&mut meta_file)?;
-    let file_size = meta_file.metadata()?.len();
+    let (header, file_size) = open_header(shard_path)?;
+    let mut tensors = parse_header(header, file_size)?;
 
     // Filter down to tensors we actually want (index filter + EP filter).
     if let Some(allow) = tensor_filter {
@@ -107,33 +113,19 @@ pub(super) fn load_shard_fast(
         );
     }
 
-    // File for data reads. Try O_DIRECT; if it fails, fall through to buffered.
-    let (direct_file, using_direct) = match wants_direct
-        .then(|| direct_io::open_direct(shard_path))
-        .transpose()
-    {
-        Ok(Some(f)) => (Some(f), true),
-        Ok(None) => (None, false),
-        Err(e) => {
-            tracing::warn!(
-                "O_DIRECT open failed for {} ({e}); falling back to buffered reads",
-                shard_path.display()
-            );
-            (None, false)
-        }
-    };
-    let buffered_file = File::open(shard_path)?;
-    let data_fd = direct_file.as_ref().unwrap_or(&buffered_file);
-    if prefetch_shards && !using_direct {
-        advise_prefetch_shard(&buffered_file, shard_path, file_size);
+    let file = ShardFile::open(shard_path, wants_direct)?;
+    if wants_direct && !file.is_direct() && file.local().is_some() {
+        tracing::warn!(
+            "O_DIRECT open failed for {}; falling back to buffered reads",
+            shard_path.display()
+        );
     }
-
-    let raw_fd = {
-        use std::os::unix::io::AsRawFd;
-        data_fd.as_raw_fd()
-    };
-
-    let _ = file_size; // retained for future use (tail-fragment buffered read)
+    if let Some(local) = file
+        .local()
+        .filter(|_| prefetch_shards && !file.is_direct())
+    {
+        advise_prefetch_shard(local, shard_path, file_size);
+    }
 
     // Pack mode (opt-in): one cuMemAlloc per shard, tensors carved out at
     // 4096-byte-aligned interior offsets. Skips the ≥1MB→2MB page rounding
@@ -176,7 +168,7 @@ pub(super) fn load_shard_fast(
             .iter()
             .map(|&i| (tensors[i].abs_offset, tensors[i].len))
             .collect();
-        let ptrs = up.upload(raw_fd, using_direct, &spans, |k| {
+        let ptrs = up.upload(&file, &spans, |k| {
             let idx = plain_idx[k];
             match slab.as_ref() {
                 Some((base, offsets)) => Some(base.offset(offsets[idx])),
@@ -201,22 +193,16 @@ pub(super) fn load_shard_fast(
         }
     }
 
-    let mut readers = ShardReaders::spawn(
-        raw_fd,
-        using_direct,
-        copier_idx
-            .iter()
-            .map(|&i| (tensors[i].abs_offset, tensors[i].len))
-            .collect(),
-    );
-
-    // Copier: drains the reads in order, does gpu alloc + copy_h2d, inserts
+    // Copier: takes the reads in order, does gpu alloc + copy_h2d, inserts
     // into the map.
-    for result in &mut readers {
-        let (k, buf, slice_start) = result?;
+    let read = |k: usize| {
+        let meta = &tensors[copier_idx[k]];
+        file.read(meta.abs_offset, meta.len)
+    };
+    let copy = |k: usize, raw: ShardBytes| -> Result<()> {
         let idx = copier_idx[k];
         let meta = &tensors[idx];
-        let raw = &buf.as_slice()[slice_start..slice_start + meta.len];
+        let raw = raw.as_ref();
         // CSF-compressed NVFP4 scales (either encoding): the components are
         // gathered (possibly across shards) and only the decoded E4M3
         // `weight_scale` is uploaded.
@@ -232,7 +218,7 @@ pub(super) fn load_shard_fast(
                     },
                 );
             }
-            continue;
+            return Ok(());
         }
         csf.note_plain(&meta.name)?;
         // F16 shards: convert bytes to BF16 before upload (same length,
@@ -262,16 +248,16 @@ pub(super) fn load_shard_fast(
                 dtype: meta.dtype,
             },
         );
+        Ok(())
+    };
+    let size = |k: usize| tensors[copier_idx[k]].len;
+    read_ahead(READ_AHEAD, copier_idx.len(), size, read, copy)?;
+
+    // Drop any pages we did end up caching on the buffered fallback path.
+    // O_DIRECT reads never hit the page cache, so there it is a cheap no-op.
+    if let Some(local) = file.local() {
+        evict_page_cache(local);
     }
-
-    readers.join()?;
-
-    // Release file handles, then advise the kernel to drop any pages we did
-    // end up caching on the buffered fallback path. O_DIRECT reads never hit
-    // the page cache, so the posix_fadvise is a no-op there but cheap.
-    drop(direct_file);
-    evict_page_cache(&buffered_file);
-    drop(buffered_file);
     Ok(())
 }
 

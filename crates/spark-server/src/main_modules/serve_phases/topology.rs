@@ -199,7 +199,7 @@ pub(crate) fn resolve_topology(
 #[cfg(feature = "nccl")]
 fn rank_settings(
     args: &cli::ServeArgs,
-    expert_tp: bool,
+    (expert_tp, aux_only): (bool, bool),
     prefill_budget: usize,
     max_batch_tokens: usize,
     vision_max_pixels: Option<usize>,
@@ -233,7 +233,7 @@ fn rank_settings(
         // As the pool is built, not as given.
         (
             "--ssm-cache-slots",
-            super::build::resolve_ssm_cache_slots(args) as u64,
+            super::build::resolve_ssm_cache_slots_for(args, aux_only) as u64,
         ),
         (
             "--ssm-checkpoint-interval",
@@ -344,9 +344,10 @@ pub(crate) fn init_nccl_comm(
     crate::ep_peer_lifeline::watch(&backend).context("Failed to arm the EP peer lifeline")?;
     // Before any other collective: a rank running another value of one of
     // these would deadlock or mispair the ranks at a prompt-dependent step.
+    let aux_only = config.aux_prefix_state() && config.num_ssm_layers() == 0;
     let mut settings = rank_settings(
         args,
-        config.expert_tp,
+        (config.expert_tp, aux_only),
         prefill_budget,
         max_batch_tokens,
         config.vision.as_ref().and_then(|v| v.max_pixels),
@@ -413,10 +414,10 @@ mod tests {
 
     /// The names of the settings two launches would disagree on.
     fn differing(a: (&[&str], usize, usize), b: (&[&str], usize, usize)) -> Vec<&'static str> {
-        let settings = |(argv, prefill_budget, max_batch_tokens): (&[&str], usize, usize)| {
+        let settings = |(argv, pb, mbt): (&[&str], usize, usize)| {
             let argv = ["spark", "some/model"].iter().chain(argv);
             let args = crate::cli::ServeArgs::parse_from(argv);
-            super::rank_settings(&args, false, prefill_budget, max_batch_tokens, None)
+            super::rank_settings(&args, (false, false), pb, mbt, None)
         };
         let (a, b) = (settings(a), settings(b));
         a.iter()
@@ -482,8 +483,8 @@ mod tests {
     fn the_vision_pixel_bound_is_compared() {
         // It sizes the encoder's capacity and output window on each rank.
         let args = crate::cli::ServeArgs::parse_from(["spark", "some/model"]);
-        let a = super::rank_settings(&args, false, 8192, 8196, Some(16_777_216));
-        let b = super::rank_settings(&args, false, 8192, 8196, Some(1_048_576));
+        let a = super::rank_settings(&args, (false, false), 8192, 8196, Some(16_777_216));
+        let b = super::rank_settings(&args, (false, false), 8192, 8196, Some(1_048_576));
         let differ: Vec<_> = a
             .iter()
             .zip(&b)

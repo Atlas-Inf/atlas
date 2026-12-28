@@ -62,9 +62,15 @@ pub(in crate::nccl_backend::rdma_pair) fn recv_index(
     }
 }
 
-/// Slots of rank `rank`'s fused region.
+/// Slots of one parity bank of rank `rank`'s fused region.
 pub(in crate::nccl_backend::rdma_pair) fn entries(rank: usize) -> usize {
     nraw(rank) + if rank == 0 || rank == 3 { 2 } else { 5 }
+}
+
+/// Slot index of `entry` in parity bank `bank` (`0` or `1`) of rank `rank`'s
+/// double-buffered fused region.
+pub(in crate::nccl_backend::rdma_pair) fn slot(rank: usize, bank: usize, entry: usize) -> usize {
+    bank * entries(rank) + entry
 }
 
 /// The origin whose pieces a middle rank forwards in a fused op (b down at
@@ -77,10 +83,18 @@ pub(in crate::nccl_backend::rdma_pair) fn forwarded(rank: usize) -> Option<(usiz
     }
 }
 
-/// A fused op's size field: `RS_BIT`, `FUSED_BIT` and the payload in
-/// 512-byte units from bit 3.
-pub(in crate::nccl_backend::rdma_pair) fn code(bytes: usize) -> usize {
-    super::RS_BIT | super::FUSED_BIT | (bytes / 512) << 3
+/// A fused op's size field: `RS_BIT`, `FUSED_BIT`, the parity bank bit, and
+/// the payload in 512-byte units from bit 3.
+pub(in crate::nccl_backend::rdma_pair) fn code(bytes: usize, bank: usize) -> usize {
+    super::RS_BIT
+        | super::FUSED_BIT
+        | if bank != 0 { super::FUSED_BANK_BIT } else { 0 }
+        | (bytes / 512) << 3
+}
+
+/// Parity bank (`0` or `1`) encoded in a fused op's size field.
+pub(in crate::nccl_backend::rdma_pair) fn bank(code: usize) -> usize {
+    usize::from(code & super::FUSED_BANK_BIT != 0)
 }
 
 /// A fused op's split of `seg`-byte segments (at most `cap`): pieces a

@@ -157,9 +157,13 @@ impl ChatTokenizer {
             );
         }
 
-        // Data segments of the Qwen4 encoding must not recognize special
-        // tokens: the same tokenizer.json minus `added_tokens`.
-        let plain_tokenizer = if chat_encoding == ChatEncoding::Qwen4 {
+        // Data segments of the Qwen4 and DeepSeek-V4.1 (1214) encodings must not
+        // recognize special tokens: the same tokenizer.json minus `added_tokens`.
+        let plain_tokenizer = if matches!(
+            chat_encoding,
+            ChatEncoding::Qwen4
+                | ChatEncoding::Deepseek(crate::tokenizer::deepseek_v4::Dialect::V41)
+        ) {
             let mut json: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(&tokenizer_path)
                     .map_err(|e| anyhow::anyhow!("Failed to read tokenizer: {e}"))?,

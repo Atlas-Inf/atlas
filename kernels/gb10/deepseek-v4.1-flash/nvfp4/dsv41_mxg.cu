@@ -96,6 +96,9 @@ static __device__ __forceinline__ void mxg_copy16(unsigned int to, const void* f
 static __device__ __forceinline__ void mxg_copy8(unsigned int to, const void* from) {
     asm volatile("cp.async.ca.shared.global [%0],[%1],8;\n" : : "r"(to), "l"(from));
 }
+static __device__ __forceinline__ void mxg_copy4(unsigned int to, const void* from) {
+    asm volatile("cp.async.ca.shared.global [%0],[%1],4;\n" : : "r"(to), "l"(from));
+}
 
 // Sixteen rows of 32 E4M3 codes as the multiply's first operand: `at` is
 // this lane's row of the four 8-row, 16-byte matrices.
@@ -189,7 +192,7 @@ extern "C" __global__ void __launch_bounds__(MXG_THREADS) dsv41_mxg(
     const unsigned int i = threadIdx.x, warp = i >> 5, lane = i & 31u;
     const unsigned int g = lane >> 2, t = lane & 3u;
     const unsigned int half = warp & 1u, group = warp >> 1;
-    const unsigned int steps = K / 32u, stages = steps / MXG_STAGE;
+    const unsigned int steps = K / 32u, stages = (steps + MXG_STAGE - 1u) / MXG_STAGE;
     const unsigned char* expert = slab + (unsigned long long)tile.expert * stride;
     const unsigned long long block_row = (unsigned long long)blockIdx.x * row_step;
     // Weight row `row` of the block's 128, and its scales.
@@ -233,8 +236,10 @@ extern "C" __global__ void __launch_bounds__(MXG_THREADS) dsv41_mxg(
         for (unsigned int j = 0; j < 512u / MXG_THREADS; ++j) {
             const unsigned int piece = (quarter * (512u / MXG_THREADS) + j) * MXG_THREADS + i;
             const unsigned int row = piece / (2u * MXG_STAGE), at = piece % (2u * MXG_STAGE);
-            mxg_copy8(to + (at >> 1) * MXG_W_STEP + row * 32u + (at & 1u) * 16u,
-                      weights(row) + (unsigned long long)st * (MXG_STAGE * 16u) + at * 8u);
+            if (st * MXG_STAGE + (at >> 1) < steps) {
+                mxg_copy8(to + (at >> 1) * MXG_W_STEP + row * 32u + (at & 1u) * 16u,
+                          weights(row) + (unsigned long long)st * (MXG_STAGE * 16u) + at * 8u);
+            }
         }
     };
     // Sub-stage `u` of the pairs' codes: 16 bytes a piece, 4 pieces a pair.
@@ -258,20 +263,37 @@ extern "C" __global__ void __launch_bounds__(MXG_THREADS) dsv41_mxg(
     // piece, 4 pieces a row or a pair. A piece past the last step is not
     // read, here or in memory.
     auto scales_in = [&](unsigned int sb) {
-        const unsigned int to = sm_at + (sb & 1u) * MXG_W_SET + 8u;
+        auto copy_scale = [&](unsigned int dst_off, const unsigned char* src, unsigned int rem) {
+            const unsigned long long addr = (unsigned long long)src;
+            if (rem == 8u && (addr & 7ull) == 0ull) {
+                mxg_copy8(sm_at + dst_off, src);
+            } else if (rem == 8u && (addr & 3ull) == 0ull) {
+                mxg_copy4(sm_at + dst_off, src);
+                mxg_copy4(sm_at + dst_off + 4u, src + 4u);
+            } else if ((rem & 1u) == 0u && (addr & 1ull) == 0ull) {
+                const unsigned short* s16 = (const unsigned short*)src;
+                unsigned short* d16 = (unsigned short*)(sm + dst_off);
+                for (unsigned int b = 0; b < (rem >> 1); ++b) d16[b] = s16[b];
+            } else {
+                for (unsigned int b = 0; b < rem; ++b) sm[dst_off + b] = src[b];
+            }
+        };
         #pragma unroll
         for (unsigned int j = 0; j < (MXG_COLS + MXG_ROWS) * 4u / MXG_THREADS; ++j) {
             const unsigned int piece = j * MXG_THREADS + i, at = piece & 3u;
             const unsigned int step = sb * MXG_SCALES + at * 8u;
             if (step >= steps) continue;
+            const unsigned int rem = steps - step < 8u ? steps - step : 8u;
             if (piece < MXG_COLS * 4u) {
                 const unsigned int row = piece >> 2;
-                mxg_copy8(to + at * MXG_W_STEP + row * 32u, weight_scales(row) + step);
+                copy_scale((sb & 1u) * MXG_W_SET + 8u + at * MXG_W_STEP + row * 32u,
+                           weight_scales(row) + step, rem);
             } else {
                 const unsigned int pair = (piece >> 2) - MXG_COLS;
-                if (pair < tile.count)
-                    mxg_copy8(to - 8u + MXG_PAIR_SCALES(pair, at),
-                              sfa + (unsigned long long)*pair_row(pair) * steps + step);
+                if (pair < tile.count) {
+                    copy_scale((sb & 1u) * MXG_W_SET + MXG_PAIR_SCALES(pair, at),
+                               sfa + (unsigned long long)*pair_row(pair) * steps + step, rem);
+                }
             }
         }
     };
@@ -298,7 +320,7 @@ extern "C" __global__ void __launch_bounds__(MXG_THREADS) dsv41_mxg(
         }
     }
 
-    const unsigned int subs = MXG_STAGE / MXG_SUB, total = stages * subs;
+    const unsigned int subs = MXG_STAGE / MXG_SUB, total = steps / MXG_SUB;
     const unsigned int blocks = (steps + MXG_SCALES - 1u) / MXG_SCALES;
     #pragma unroll
     for (unsigned int q = 0; q < subs; ++q) weights_in(0u, q);
@@ -350,6 +372,39 @@ extern "C" __global__ void __launch_bounds__(MXG_THREADS) dsv41_mxg(
         __syncthreads();
     }
     if (act_codes == nullptr) {
+        if (out0 == out1 && half_row == 64u && (out_stride & 7u) == 0u && (block_row & 7u) == 0u) {
+            // Stage the [128, 128] BF16 tile through sm (padded stride 136 =
+            // 34,816 B <= MXG_SHARED) and flush with 128-byte coalesced uint4
+            // stores (eliminates 8x cacheline write amplification on pair_out).
+            asm volatile("cp.async.wait_all;\n" ::);
+            __syncthreads();
+            constexpr unsigned int SM_STRIDE = 136u;
+            __nv_bfloat16* tile_sm = (__nv_bfloat16*)sm;
+            if (sets > 0u) {
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const unsigned int r0 = group * 64u + (unsigned int)p * 16u + g, r1 = r0 + 8u;
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        const unsigned int col = half * 64u + (unsigned int)c * 8u + 2u * t;
+                        if (r0 < tile.count)
+                            *(__nv_bfloat162*)(tile_sm + r0 * SM_STRIDE + col) =
+                                __floats2bfloat162_rn(acc[p][c][0], acc[p][c][1]);
+                        if (r1 < tile.count)
+                            *(__nv_bfloat162*)(tile_sm + r1 * SM_STRIDE + col) =
+                                __floats2bfloat162_rn(acc[p][c][2], acc[p][c][3]);
+                    }
+                }
+            }
+            __syncthreads();
+            const unsigned int row_off = i >> 4, col8 = i & 15u;
+            for (unsigned int r = row_off; r < tile.count; r += MXG_THREADS >> 4) {
+                *reinterpret_cast<uint4*>(
+                    out0 + (unsigned long long)(tile.first + r) * out_stride + block_row +
+                    col8 * 8u) = *reinterpret_cast<const uint4*>(tile_sm + r * SM_STRIDE + col8 * 8u);
+            }
+            return;
+        }
         if (sets == 0u) return;
         __nv_bfloat16* out = half ? out1 : out0;
         #pragma unroll
@@ -407,12 +462,17 @@ extern "C" __global__ void __launch_bounds__(MXG_THREADS) dsv41_mxg(
         }
         const float scale = dsv41_fp8_scale(amax);
         const unsigned long long row = block_row + block * 32u;
-        unsigned char* dst = act_codes + pair * act_rows + row;
+        unsigned int cpack[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        #pragma unroll
         for (int j = 0; j < 32; ++j) {
             const float scaled = fminf(fmaxf(v[j] / scale, -448.0f), 448.0f);
-            dst[j] = (unsigned char)__nv_cvt_float_to_fp8(dsv41_round_e4m3(scaled),
-                                                          __NV_SATFINITE, __NV_E4M3);
+            const unsigned int code = (unsigned char)__nv_cvt_float_to_fp8(
+                dsv41_round_e4m3(scaled), __NV_SATFINITE, __NV_E4M3);
+            cpack[j >> 2] |= code << (8 * (j & 3));
         }
+        uint4* dst4 = reinterpret_cast<uint4*>(act_codes + pair * act_rows + row);
+        dst4[0] = make_uint4(cpack[0], cpack[1], cpack[2], cpack[3]);
+        dst4[1] = make_uint4(cpack[4], cpack[5], cpack[6], cpack[7]);
         act_sf[pair * (act_rows / 32u) + row / 32u] =
             (unsigned char)(dsv41_exponent(scale) + 127);
     }

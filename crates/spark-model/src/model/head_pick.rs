@@ -66,7 +66,13 @@ struct Hold {
     /// The hold the next read costs, and the picks since the last read.
     next: u32,
     unread: u32,
+    /// True after one isolated read (e.g. a single `</think>` transition on a
+    /// greedy request); a second read before `ISOLATED_CLEAR` unread picks
+    /// triggers the exponential hold-off for sampled requests.
+    warned: bool,
 }
+
+const ISOLATED_CLEAR: u32 = 4;
 
 impl Default for Hold {
     fn default() -> Self {
@@ -75,6 +81,7 @@ impl Default for Hold {
             left: 0,
             next: HOLD_FIRST,
             unread: 0,
+            warned: false,
         }
     }
 }
@@ -89,14 +96,23 @@ impl Hold {
     /// A step that picked.
     fn picked_a_step(&mut self) {
         self.unread += 1;
+        if self.unread >= ISOLATED_CLEAR {
+            self.warned = false;
+        }
         if self.unread >= SETTLED {
             self.next = HOLD_FIRST;
         }
     }
 
-    /// A picked step's logits were read: no picks for a while, and for
-    /// twice as long the next time.
+    /// A picked step's logits were read: tolerate isolated reads (such as
+    /// one-shot `</think>` masks or a single sampled stream in a multi-seq
+    /// greedy batch), and back off exponentially when reads repeat.
     fn was_read(&mut self) {
+        if !self.warned {
+            self.warned = true;
+            self.unread = 0;
+            return;
+        }
         self.left = self.next;
         self.next = (self.next * 2).min(HOLD_MOST);
         self.unread = 0;
@@ -112,17 +128,53 @@ pub fn check_requested() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_DSV41_HEAD_PICK_CHECK").as_deref() == Ok("1"))
 }
 
+/// Per-step materialized-row accumulator for `HeadPicks`: decides when a
+/// picked step's logits were read substantially enough (`total_rows <= 4` or at
+/// least half of `total_rows` across all sequences in the step) to trigger
+/// `Hold::was_read`, at most once per step.
+pub(crate) struct StepReadTracker {
+    step_read_rows: AtomicUsize,
+    last_read_step: AtomicU32,
+}
+
+impl StepReadTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            step_read_rows: AtomicUsize::new(0),
+            last_read_step: AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.step_read_rows.store(0, Relaxed);
+    }
+
+    pub(crate) fn read_rows(&self) -> usize {
+        self.step_read_rows.load(Relaxed)
+    }
+
+    pub(crate) fn record(&self, step: u32, run_rows: usize, total_rows: usize) -> bool {
+        let acc = self.step_read_rows.fetch_add(run_rows, Relaxed) + run_rows;
+        let substantial = total_rows <= 4 || acc.saturating_mul(2) >= total_rows;
+        substantial && self.last_read_step.swap(step, Relaxed) != step
+    }
+}
+
 pub struct HeadPicks {
     pick: HeadPick,
     /// Whether the ranks pick: the same on every rank at every step.
     on: AtomicBool,
     hold: Mutex<Hold>,
     /// The last pick: its step, its rows, the hidden rows it read, and
-    /// whether its rows of the logits may still be marked.
+    /// per-row bitmask of rows still marked (`0..64` in `marked_mask`, `>=64`
+    /// in `marked_hi`). `reads` tracks materialized rows per step so C >= 3
+    /// sampled batches trigger hold-off cleanly.
     step: AtomicU32,
     rows: AtomicUsize,
     normed: AtomicU64,
-    marked: AtomicBool,
+    marked_mask: AtomicU64,
+    marked_hi: AtomicBool,
+    reads: StepReadTracker,
 }
 
 impl HeadPicks {
@@ -134,7 +186,34 @@ impl HeadPicks {
             step: AtomicU32::new(0),
             rows: AtomicUsize::new(0),
             normed: AtomicU64::new(0),
-            marked: AtomicBool::new(false),
+            marked_mask: AtomicU64::new(0),
+            marked_hi: AtomicBool::new(false),
+            reads: StepReadTracker::new(),
+        }
+    }
+
+    #[inline]
+    fn row_marked(&self, row: usize) -> bool {
+        if row < 64 {
+            (self.marked_mask.load(Relaxed) & (1u64 << row)) != 0
+        } else {
+            self.marked_hi.load(Relaxed)
+        }
+    }
+
+    #[inline]
+    fn clear_rows(&self, start: usize, end: usize) {
+        let lo_end = end.min(64);
+        if start < lo_end {
+            let bits = if lo_end - start >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << (lo_end - start)) - 1) << start
+            };
+            self.marked_mask.fetch_and(!bits, Relaxed);
+        }
+        if end > 64 {
+            self.marked_hi.store(false, Relaxed);
         }
     }
 }
@@ -178,7 +257,14 @@ impl TransformerModel {
         picks.step.store(step, Relaxed);
         picks.rows.store(rows, Relaxed);
         picks.normed.store(normed.0, Relaxed);
-        picks.marked.store(true, Relaxed);
+        picks.reads.reset();
+        let mask = if rows >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << rows) - 1
+        };
+        picks.marked_mask.store(mask, Relaxed);
+        picks.marked_hi.store(rows > 64, Relaxed);
         picks.hold.lock().picked_a_step();
         Ok(Some(picked))
     }
@@ -230,15 +316,12 @@ impl TransformerModel {
         let Some(picks) = self.head_pick.as_ref() else {
             return Ok(None);
         };
-        if !picks.marked.load(Relaxed) {
-            return Ok(None);
-        }
         let row_bytes = self.config.vocab_size * 2;
         let Some(offset) = logits_ptr.0.checked_sub(self.buffers.logits().0) else {
             return Ok(None);
         };
         let row = offset as usize / row_bytes;
-        if row >= picks.rows.load(Relaxed) {
+        if row >= picks.rows.load(Relaxed) || !picks.row_marked(row) {
             return Ok(None);
         }
         let mut bytes = [0u8; Mark::BYTES];
@@ -247,7 +330,7 @@ impl TransformerModel {
         let token = Mark::read(&bytes, picks.step.load(Relaxed));
         if token.is_none() {
             // A head has run over the row since.
-            picks.marked.store(false, Relaxed);
+            picks.clear_rows(row, row + 1);
         }
         Ok(token.map(|token| (row, token)))
     }
@@ -261,48 +344,120 @@ impl TransformerModel {
         logits_ptr: DevicePtr,
         n: usize,
     ) -> Result<Option<Vec<u32>>> {
-        let row_bytes = self.config.vocab_size * 2;
-        let mut picked = Vec::with_capacity(n);
-        for i in 0..n {
-            match self.head_marked_row(logits_ptr.offset(i * row_bytes))? {
-                Some((_, token)) => picked.push(token),
-                None if picked.is_empty() => return Ok(None),
-                None => {
-                    self.head_whole_for_read(logits_ptr)?;
-                    return Ok(None);
+        if n == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let Some((row0, tok0)) = self.head_marked_row(logits_ptr)? else {
+            return Ok(None);
+        };
+        if n == 1 {
+            return Ok(Some(vec![tok0]));
+        }
+        let picks = self.head_pick.as_ref().expect("a marked row");
+        if row0 + n <= picks.rows.load(Relaxed) {
+            let mut bytes = vec![0u8; n * 4];
+            self.gpu
+                .copy_d2h(picks.pick.picked().offset(row0 * 4), &mut bytes)?;
+            let picked = bytes
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            return Ok(Some(picked));
+        }
+        self.head_whole_for_read(logits_ptr, n * self.config.vocab_size * 2)?;
+        Ok(None)
+    }
+
+    /// Before `read_bytes` at `logits_ptr` are read: if they overlap rows the
+    /// last pick marked, materialize ONLY the requested `[row0..row1)` rows on
+    /// this rank (instead of the whole batch) and clear only their mark bits.
+    pub(in crate::model) fn head_whole_for_read(
+        &self,
+        logits_ptr: DevicePtr,
+        read_bytes: usize,
+    ) -> Result<()> {
+        let Some(picks) = self.head_pick.as_ref() else {
+            return Ok(());
+        };
+        let total_rows = picks.rows.load(Relaxed);
+        if total_rows == 0 || read_bytes == 0 {
+            return Ok(());
+        }
+        let vocab = self.config.vocab_size;
+        let row_bytes = vocab * 2;
+        let Some(offset) = logits_ptr.0.checked_sub(self.buffers.logits().0) else {
+            return Ok(());
+        };
+        let row0 = offset as usize / row_bytes;
+        if row0 >= total_rows {
+            return Ok(());
+        }
+        let end_off = (offset as usize).saturating_add(read_bytes);
+        let row1 = end_off.div_ceil(row_bytes).min(total_rows);
+        // Find the minimal marked sub-range `[first_m..last_m)` inside `[row0..row1)`.
+        let mut first_m = None;
+        let mut last_m = 0usize;
+        for r in row0..row1 {
+            if picks.row_marked(r) {
+                if first_m.is_none() {
+                    first_m = Some(r);
+                }
+                last_m = r + 1;
+            }
+        }
+        let Some(first_m) = first_m else {
+            return Ok(());
+        };
+        // Verify on-device mark of the first candidate row in case another path overwrote logits.
+        let mut bytes = [0u8; Mark::BYTES];
+        self.gpu.copy_d2h(
+            self.buffers.logits().offset(first_m * row_bytes),
+            &mut bytes,
+        )?;
+        let step = picks.step.load(Relaxed);
+        if Mark::read(&bytes, step).is_none() {
+            picks.clear_rows(0, total_rows);
+            return Ok(());
+        }
+        // If an earlier sequence in this same step already forced a full-head
+        // materialization, this is a multi-sequence sampled batch: materialize
+        // every remaining marked row in ONE batched GEMV sweep instead of
+        // re-reading the 1.32 GB BF16 head C separate times on rank 0.
+        if picks.reads.read_rows() > 0 {
+            let scan_start = last_m;
+            for r in scan_start..total_rows {
+                if picks.row_marked(r) {
+                    last_m = r + 1;
                 }
             }
         }
-        Ok(Some(picked))
-    }
-
-    /// Before the bytes at `logits_ptr` are read: if they lie in a row the
-    /// last pick marked, the head on that step's rows, here, so that they
-    /// are logits; and no picks for a while.
-    pub(in crate::model) fn head_whole_for_read(&self, logits_ptr: DevicePtr) -> Result<()> {
-        if self.head_marked_row(logits_ptr)?.is_none() {
-            return Ok(());
-        }
-        let picks = self.head_pick.as_ref().expect("a marked row");
-        let (rows, vocab) = (picks.rows.load(Relaxed), self.config.vocab_size);
+        let run_rows = last_m - first_m;
+        let hidden = self.config.hidden_size;
         self.head_project(
             HeadArith::Gemv,
-            DevicePtr(picks.normed.load(Relaxed)),
+            DevicePtr(picks.normed.load(Relaxed)).offset(first_m * hidden * 2),
             0,
             vocab,
-            rows,
-            self.buffers.logits(),
+            run_rows,
+            self.buffers.logits().offset(first_m * row_bytes),
             vocab,
             self.gpu.default_stream(),
         )?;
-        picks.marked.store(false, Relaxed);
-        let mut hold = picks.hold.lock();
-        hold.was_read();
-        tracing::debug!(
-            rows,
-            hold = hold.left,
-            "deepseek_v41: a picked step's logits were read; the head in shares for a while"
-        );
+        picks.clear_rows(first_m, last_m);
+        // Accumulate materialized rows across sequences in this step so C >= 3
+        // sampled batches (reading 4 rows per sequence) properly trigger
+        // HeadPick hold-off, while a single isolated read in a greedy batch
+        // keeps HeadPick active.
+        if picks.reads.record(step, run_rows, total_rows) {
+            let mut hold = picks.hold.lock();
+            hold.was_read();
+            tracing::debug!(
+                run_rows,
+                total_rows,
+                hold = hold.left,
+                "deepseek_v41: a picked step's logits were read; the head in shares for a while"
+            );
+        }
         Ok(())
     }
 
@@ -339,36 +494,5 @@ impl TransformerModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{HOLD_FIRST, HOLD_MOST, Hold, SETTLED};
-
-    fn steps(hold: &mut Hold, held: u32) {
-        (0..held).for_each(|_| hold.held_a_step());
-    }
-
-    #[test]
-    fn a_read_step_holds_the_picks_off_twice_as_long_each_time() {
-        let mut hold = Hold::default();
-        assert!(hold.want);
-        // Read: no picks for the first hold, then picks again.
-        hold.was_read();
-        assert!(!hold.want);
-        steps(&mut hold, HOLD_FIRST - 1);
-        assert!(!hold.want);
-        steps(&mut hold, 1);
-        assert!(hold.want);
-        // Read on the first try again: twice as long, up to the most.
-        hold.was_read();
-        steps(&mut hold, 2 * HOLD_FIRST - 1);
-        assert!(!hold.want);
-        steps(&mut hold, 1);
-        assert!(hold.want);
-        (0..20).for_each(|_| hold.was_read());
-        assert_eq!(hold.left, HOLD_MOST);
-        // Picks that nobody reads: the next read costs the first hold.
-        steps(&mut hold, HOLD_MOST);
-        (0..SETTLED).for_each(|_| hold.picked_a_step());
-        hold.was_read();
-        assert_eq!(hold.left, HOLD_FIRST);
-    }
-}
+#[path = "head_pick_tests.rs"]
+mod tests;

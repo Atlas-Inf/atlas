@@ -13,7 +13,7 @@ use crate::AppState;
 use crate::ir::ChatRequest;
 use crate::tool_parser;
 
-use super::super::compact::openai_error_response;
+use super::super::compact::{openai_error_response, openai_error_response_with_param};
 use super::super::inference_impl::tokenize_stop_sequences;
 use super::super::inference_types::GrammarSpec;
 use super::thinking;
@@ -43,7 +43,7 @@ pub(super) struct SamplingSetup {
 #[path = "sampling_setup_tool_rules.rs"]
 mod tool_rules;
 use tool_rules::{
-    preset_penalties_apply, tool_call_bias, tool_choice_required_for_parser,
+    client_requires_call, preset_penalties_apply, tool_call_bias, tool_choice_required_for_parser,
     tool_grammar_escape_applies,
 };
 
@@ -296,11 +296,32 @@ pub(super) fn build_sampling(
         req.logit_bias.clone()
     };
 
+    // Only a grammar makes the model call: without one a required call could
+    // come back as an ordinary answer.
+    let parser = state.tool_call_parser.as_ref();
+    if client_requires_call(req.tool_choice.as_ref())
+        && !parser.is_some_and(|parser| parser.has_tool_grammar())
+    {
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "tool_choice requires a tool call, but this server cannot force one: {}. \
+                 Use tool_choice \"auto\".",
+                parser.map_or_else(
+                    || "it has no tool-call parser".to_string(),
+                    |parser| format!("tool-call parser '{}' has no grammar", parser.name()),
+                )
+            ),
+            Some("tool_choice"),
+            None,
+        ));
+    }
+
     // Tool-choice + parser-driven required mode.
     let tool_choice_required = tool_choice_required_for_parser(
         tools_active,
         req.tool_choice.as_ref(),
-        state.tool_call_parser.as_ref().map(|p| p.name()),
+        parser.map(|p| p.name()),
     );
 
     let tool_choice_none = req
@@ -388,7 +409,7 @@ pub(super) fn build_sampling(
         }
         tools
     };
-    let parser = state.tool_call_parser.as_ref().map(Arc::clone);
+    let parser = parser.map(Arc::clone);
     // Grammar spec (XGrammar structural-tag enforcement).
     let grammar_spec: Option<GrammarSpec> = match choice {
         GrammarChoice::None | GrammarChoice::EscapeHatch => None,

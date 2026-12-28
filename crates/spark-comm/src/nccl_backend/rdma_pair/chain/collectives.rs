@@ -21,18 +21,20 @@ impl RdmaChain {
             "RDMA chain: an all-reduce of {bytes} bytes is not a whole number of BF16 values"
         );
         // Large payloads: a reduce-scatter then an all-gather of the summed
-        // quarters. Every link then carries 3/4 + 3/4 of the payload instead of
-        // three payloads, and the words are the flood's (the reduce-scatter
-        // sums in its tree; the gather copies).
-        let quarter = bytes / MAX_RANKS;
-        if self.oneshot().ranks() == MAX_RANKS
+        // slices. Every link then carries (R-1)/R + (R-1)/R of the payload
+        // instead of (R-1) payloads, and the words are the flood's (the
+        // reduce-scatter sums in its tree; the gather copies).
+        let ranks = self.oneshot().ranks();
+        let can_split = ranks == MAX_RANKS || ranks == 3;
+        let slice = bytes / ranks;
+        if can_split
             && bytes >= AR_SPLIT_MIN
-            && bytes.is_multiple_of(MAX_RANKS * 128)
+            && bytes.is_multiple_of(ranks * 128)
             && ptr.is_multiple_of(16)
-            && self.reduce_scatter(ptr, quarter as i64, quarter, false, stream)?
+            && self.reduce_scatter(ptr, slice as i64, slice, false, stream)?
         {
             ensure!(
-                self.gather(ptr, quarter as i64, quarter, stream)?,
+                self.gather(ptr, slice as i64, slice, stream)?,
                 "RDMA chain: the all-reduce's gather was refused after its reduce-scatter"
             );
             return Ok(true);
@@ -115,8 +117,9 @@ impl RdmaChain {
         fp8: bool,
         stream: u64,
     ) -> Result<bool> {
+        let ranks = self.oneshot().ranks();
         let unit = if fp8 { 8192 } else { 512 };
-        let slice = Self::rs_slice(self.oneshot().max_bytes()) / unit * unit;
+        let slice = Self::rs_slice_for(self.oneshot().max_bytes(), ranks) / unit * unit;
         if slice == 0 || bytes == 0 || !bytes.is_multiple_of(if fp8 { unit } else { 128 }) {
             return Ok(false);
         }
@@ -125,10 +128,13 @@ impl RdmaChain {
             "RDMA chain: a reduce-scatter of {bytes}-byte segments {stride} bytes apart"
         );
         for (at, part) in chunks(bytes, slice, unit) {
-            if !self
-                .oneshot()
-                .reduce_scatter(seg0 + at as u64, stride, 4 * part, fp8, stream)?
-            {
+            if !self.oneshot().reduce_scatter(
+                seg0 + at as u64,
+                stride,
+                ranks * part,
+                fp8,
+                stream,
+            )? {
                 // Only the first op can decline (alignment and size do not
                 // change along the way).
                 ensure!(at == 0, "RDMA chain: reduce-scatter op refused mid-way");
@@ -138,22 +144,22 @@ impl RdmaChain {
         Ok(true)
     }
 
-    /// The four-rank all-to-all (`CommBackend::all_to_all_async`) on
-    /// `stream`: consecutive one-shot ops of a run of every plane's rows
-    /// (`a2a_split`), each capturable like one. `false` (nothing enqueued) when it does
-    /// not apply (not four ranks, the kernel missing, more than two planes, a
-    /// shape no split into ops of whole rows and 128-byte segments serves).
+    /// The three-rank ring or four-rank chain all-to-all
+    /// (`CommBackend::all_to_all_async`) on `stream`: consecutive one-shot ops
+    /// of a run of every plane's rows (`a2a_split`), each capturable like one.
+    /// `false` (nothing enqueued) when it does not apply.
     pub(in crate::nccl_backend) fn all_to_all(
         &self,
         planes: &[crate::AllToAllPlane],
         stream: u64,
     ) -> Result<bool> {
+        let ranks = self.oneshot().ranks();
         let max = self.oneshot().max_bytes().min(oneshot::RS_BIT - 1);
         if max == 0 || planes.is_empty() || planes.len() > 2 {
             return Ok(false);
         }
         let shape: Vec<(usize, usize)> = planes.iter().map(|p| (p.rows, p.row_bytes)).collect();
-        let Some(ops) = a2a_split::ops(&shape, max) else {
+        let Some(ops) = a2a_split::ops_for(&shape, max, ranks) else {
             return Ok(false);
         };
         for (i, op) in ops.iter().enumerate() {
@@ -218,11 +224,20 @@ impl RdmaChain {
         self.oneshot[0].rs_fused_wait(fused, piece, stream)
     }
 
-    /// The per-segment slice of one reduce-scatter op under a one-shot
-    /// maximum of `max` bytes (0: unavailable): whole 512-byte units (so a
-    /// full slice takes the finest pieces, `oneshot::rs_per_segment`) of a
-    /// quarter of the op, below `oneshot::RS_BIT`.
+    /// The per-segment slice of one `ranks`-rank reduce-scatter op under a
+    /// one-shot maximum of `max` bytes (0: unavailable): whole 512-byte units
+    /// of `1 / ranks` of the op, below `oneshot::RS_BIT`.
+    pub(in crate::nccl_backend) fn rs_slice_for(max: usize, ranks: usize) -> usize {
+        if ranks == 0 {
+            return 0;
+        }
+        max.min(oneshot::RS_BIT - 1) / ranks / 512 * 512
+    }
+
+    /// The per-segment slice of one four-rank reduce-scatter op under a
+    /// one-shot maximum of `max` bytes.
+    #[allow(dead_code)]
     pub(in crate::nccl_backend) fn rs_slice(max: usize) -> usize {
-        max.min(oneshot::RS_BIT - 1) / 4 / 512 * 512
+        Self::rs_slice_for(max, MAX_RANKS)
     }
 }

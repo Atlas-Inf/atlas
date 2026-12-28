@@ -33,7 +33,7 @@ use super::mtp_deep_depth::DepthLevers;
 /// Widths tracked individually; anything wider folds into the last bucket.
 ///
 /// MUST cover the MTP dispatch cap ([`spark_model::speculative::mtp_max_seqs`],
-/// default 32) or the fold ALIASES distinct widths onto one bucket. It did:
+/// default 32, 64 on DeepSeek-V4.1) or the fold ALIASES distinct widths onto one bucket. It did:
 /// this was 17 while the cap was raised 16 -> 32 (`69658b873`, 2026-07-30),
 /// so every width in 16..=128 accumulated into bucket 16 and the flush
 /// reported whichever width happened to trip [`PERIOD`]. The `diag_c32`
@@ -52,7 +52,7 @@ use super::mtp_deep_depth::DepthLevers;
 ///
 /// Kill switch `ATLAS_MTP_ACCEPT_FOLD_AT_16` (presence — house convention,
 /// `=0` is NOT off) restores the pre-fix fold for an A/B.
-const MAX_N: usize = 33;
+const MAX_N: usize = 65;
 
 /// PRESENCE check for `ATLAS_MTP_ACCEPT_FOLD_AT_16`: restores the pre-fix
 /// bucket fold (every width >= 16 into one bucket) so the correction is

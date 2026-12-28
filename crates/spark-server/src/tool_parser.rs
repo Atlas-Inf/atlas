@@ -309,8 +309,8 @@ pub trait ToolCallParser: Send + Sync {
     /// `true` for `tool_choice="auto"` (model may also emit free text).
     ///
     /// Return value:
-    /// - `None`        — this parser doesn't support constrained decoding
-    ///                   (currently only `MistralNativeParser`).
+    /// - `None`        — no constrained decoding for this request
+    ///                   (`MistralNativeParser` never, DSML only when required).
     /// - `Some(Ok(g))` — compiled grammar; runtime applies it.
     /// - `Some(Err(_))` — compile failed; runtime logs and skips
     ///                    constraint (model can still emit unconstrained).
@@ -324,13 +324,22 @@ pub trait ToolCallParser: Send + Sync {
     }
 
     /// F69 (2026-04-29): cheap query — does this parser produce a
-    /// non-`None` result from [`Self::compile_tool_grammar`] with at
-    /// least one tool? Used for startup-time validation logs and the
+    /// non-`None` result from [`Self::compile_tool_grammar`] for a required
+    /// call with at least one tool? Without one a required call is refused.
+    /// Also used for startup-time validation logs and the
     /// `ToolCallFormat::has_grammar` derived discriminator.
     ///
     /// Default `false` — parsers that override `compile_tool_grammar`
     /// should also override this to return `true`.
     fn has_tool_grammar(&self) -> bool {
+        false
+    }
+
+    /// Whether a required call is armed strict, as a `response_format` is:
+    /// outside the tool-turn guards, and an error rather than free text when
+    /// a token is refused. For a format without an opener token, whose call
+    /// the scheduler cannot tell from prose.
+    fn strict_required_grammar(&self) -> bool {
         false
     }
 

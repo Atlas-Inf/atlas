@@ -30,4 +30,10 @@ mod tests {
         assert!(!bf16_highway("qwen3_next", true, unread));
         assert!(!bf16_highway("glm5_next", false, unread));
     }
+
+    #[test]
+    fn deepseek_v41_uses_bf16_highway() {
+        assert!(super::super::hc_bf16_for("deepseek_v41"));
+        assert_eq!(super::super::hc_elem_bytes("deepseek_v41"), 2);
+    }
 }

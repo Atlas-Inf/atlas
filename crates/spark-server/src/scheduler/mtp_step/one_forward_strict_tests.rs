@@ -147,6 +147,7 @@ fn strict_sequences_share_one_forward_and_stay_grammar_legal() {
         row(b'{' as u32, false),
         row(b'"' as u32, true),
         row(b'b' as u32, false),
+        row(b'r' as u32, false),
     ]);
     let second = vec![b'{' as u32, ILLEGAL, b'"' as u32];
     let (mut active, _rx) = strict_seqs(vec![(10, bytes(r#"{"b"#)), (20, second.clone())]);
@@ -155,12 +156,12 @@ fn strict_sequences_share_one_forward_and_stay_grammar_legal() {
 
     let seen = model.seen.lock().unwrap();
     assert_eq!(seen.other, Vec::<&str>::new(), "no per-sequence verify");
-    // D-Cut prunes the second member's last draft, as for any batch.
+    // C=2 with <= 16 rows stays uniform (D-Cut skips pruning below width 3).
     let mut tokens = vec![10];
     tokens.extend(bytes(r#"{"b"#));
     tokens.push(20);
-    tokens.extend(&second[..2]);
-    assert_eq!(seen.batched, vec![(vec![4, 3], tokens)]);
+    tokens.extend(&second);
+    assert_eq!(seen.batched, vec![(vec![4, 4], tokens)]);
     for a in &active {
         assert!(a.engine_error.is_none(), "{:?}", a.engine_error);
         assert!(!a.finished);
@@ -171,7 +172,7 @@ fn strict_sequences_share_one_forward_and_stay_grammar_legal() {
         bytes(r#"{""#),
         "the legal draft, then the masked pick in place of the illegal one"
     );
-    assert_eq!(seen.commits, vec![(4, 4), (2, 3)]);
+    assert_eq!(seen.commits, vec![(4, 4), (2, 4)]);
     // Each matcher advanced exactly by what its sequence emitted.
     let gs = active[0].grammar_state.as_mut().unwrap();
     assert!(gs.accept_token(b'i' as u32) && !gs.accept_token(b'Z' as u32));
@@ -190,7 +191,7 @@ fn a_batched_strict_window_crossing_think_end_masks_the_answer_rows() {
         row(b'{' as u32, true),
         row(b'"' as u32, false),
     ];
-    model.bootstrap_rows.extend(rows(r#"{"b"#));
+    model.bootstrap_rows.extend(rows(r#"{"br"#));
     let crossing = vec![b'a' as u32, THINK_END, ILLEGAL];
     let (mut active, _rx) = strict_seqs(vec![(10, crossing), (20, bytes(r#"{"b"#))]);
     active[0].think_ended = false;
@@ -211,8 +212,8 @@ fn a_batched_strict_window_crossing_think_end_masks_the_answer_rows() {
     assert!(!active[0].inside_thinking);
     let gs = active[0].grammar_state.as_mut().unwrap();
     assert!(!gs.accept_token(b'Z' as u32) && gs.accept_token(b'"' as u32));
-    // D-Cut left the second member two drafts: both accepted, then its bonus.
-    assert_eq!(active[1].output_tokens[1..], bytes(r#"{"b"#));
+    // C=2 with <= 16 rows keeps all three drafts: all accepted, plus bonus.
+    assert_eq!(active[1].output_tokens[1..], bytes(r#"{"br"#));
 }
 
 /// A lone strict request whose ceiling the controller raised verifies its

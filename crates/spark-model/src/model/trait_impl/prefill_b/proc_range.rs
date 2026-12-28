@@ -11,7 +11,7 @@ use spark_runtime::gpu::DevicePtr;
 
 use super::super::super::types::TransformerModel;
 use crate::layers::ops;
-use crate::traits::SequenceState;
+use crate::traits::{Model, SequenceState};
 
 pub(in crate::model) enum ProcRange {
     /// Process this many tokens; phase 3+ run normally.
@@ -177,5 +177,103 @@ impl TransformerModel {
                 effective_seq_len_start: chunk_start,
             })
         }
+    }
+
+    /// Resolve the fast-skip end for an `EarlyReturn` cached chunk on this model.
+    pub(super) fn prefill_fast_skip_end(
+        &self,
+        seq: &SequenceState,
+        chunk_end: usize,
+        kv_write_start: usize,
+        total: usize,
+        bs: usize,
+    ) -> usize {
+        let eligible = self.prefill_grid() == 0
+            && seq.collect_prompt_logprobs.is_none()
+            && seq.hss_window_start() == 0
+            && seq.vision.items.is_empty()
+            && seq.vision.grids.is_empty();
+        fast_skip_end(
+            chunk_end,
+            kv_write_start,
+            total,
+            seq.block_table.len() * bs,
+            seq.pc_branch_at,
+            bs,
+            self.prefill_row_multiple(),
+            eligible,
+        )
+    }
+}
+
+/// Fast-forward target for an `EarlyReturn` cached chunk: jumps straight to
+/// the aligned prefix-cache skip boundary (`< total`, `<= adopted_tokens`,
+/// `<= branch_at`) so long Marconi hits skip dummy no-op chunks in one step
+/// across all ranks identically.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fast_skip_end(
+    chunk_end: usize,
+    kv_write_start: usize,
+    total: usize,
+    adopted_tokens: usize,
+    branch_at: Option<usize>,
+    bs: usize,
+    row_multiple: usize,
+    eligible: bool,
+) -> usize {
+    if !eligible || kv_write_start <= chunk_end || total <= 1 {
+        return chunk_end;
+    }
+    let mut end = kv_write_start
+        .min(total.saturating_sub(1))
+        .min(adopted_tokens);
+    if let Some(at) = branch_at.filter(|&a| a > chunk_end) {
+        end = end.min(at);
+    }
+    let bs = bs.max(1);
+    let rm = row_multiple.max(1);
+    let (mut a, mut b) = (bs, rm);
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    let align = (bs / a).saturating_mul(rm).max(1);
+    if align > 1 {
+        end = (end / align) * align;
+    }
+    end.max(chunk_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fast_skip_end;
+
+    #[test]
+    fn fast_skip_jumps_past_dummy_cached_chunks() {
+        // 667,424-token prompt hitting Marconi checkpoint at 665,664 (chunk 0 = 10,240).
+        assert_eq!(
+            fast_skip_end(10_240, 665_664, 667_424, 665_664, None, 16, 1, true),
+            665_664
+        );
+        // Exact full-prompt match stays strictly < total, aligned down to block size.
+        assert_eq!(
+            fast_skip_end(10_240, 32_768, 32_768, 32_768, None, 16, 1, true),
+            32_752
+        );
+        // Planned branch checkpoint ahead of chunk_end caps the jump.
+        assert_eq!(
+            fast_skip_end(10_240, 40_960, 45_000, 40_960, Some(24_576), 16, 1, true),
+            24_576
+        );
+        // Adopted KV blocks and eligibility gate bound the jump cleanly.
+        assert_eq!(
+            fast_skip_end(10_240, 40_960, 45_000, 32_768, None, 16, 1, true),
+            32_768
+        );
+        assert_eq!(
+            fast_skip_end(10_240, 665_664, 667_424, 665_664, None, 16, 1, false),
+            10_240
+        );
     }
 }

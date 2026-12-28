@@ -43,8 +43,24 @@ impl TransformerModel {
         // unless the step is wide (attention captured, its ingest staged).
         let pieces = !probe_layers && self.decode_pieces_admitted(use_graphs, kv_cache, ctx);
         let wide = self.decode_piece_wide(pieces, seq, 1);
+        let dsv41_pieces = !probe_layers && self.dsv41_pieces_admitted(1, ctx);
+        let mut dsv41_uploaded = None;
         for (i, layer) in self.layers.iter().enumerate() {
             if pieces && self.decode_piece_run(i, wide, seq, kv_cache, ctx, stream)? {
+                continue;
+            }
+            if dsv41_pieces
+                && self.dsv41_piece_run(
+                    i,
+                    hidden,
+                    1,
+                    seq,
+                    seq.seq_len,
+                    &mut dsv41_uploaded,
+                    ctx,
+                    stream,
+                )?
+            {
                 continue;
             }
             layer.decode(

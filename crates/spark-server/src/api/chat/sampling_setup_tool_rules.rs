@@ -13,13 +13,17 @@ pub(super) fn tool_choice_required_for_parser(
         return false;
     }
 
-    let explicit_required = tool_choice.is_some_and(|tc| {
-        matches!(tc, tool_parser::ToolChoice::Mode(m) if m == "required")
-            || matches!(tc, tool_parser::ToolChoice::Specific { .. })
-    });
     let parser_required = matches!(parser_name, Some("minimax_xml"));
 
-    explicit_required || parser_required
+    client_requires_call(tool_choice) || parser_required
+}
+
+/// `tool_choice: "required"` or a named function.
+pub(super) fn client_requires_call(tool_choice: Option<&tool_parser::ToolChoice>) -> bool {
+    tool_choice.is_some_and(|tc| {
+        matches!(tc, tool_parser::ToolChoice::Mode(m) if m == "required")
+            || matches!(tc, tool_parser::ToolChoice::Specific { .. })
+    })
 }
 
 /// Whether the model-level tool-grammar escape hatch applies to THIS request.

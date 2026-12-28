@@ -60,7 +60,7 @@ pub(crate) fn self_spec_supported(
 /// could not use. Smaller chunks (mixed steps) can checkpoint more densely;
 /// a full pool then reclaims the LRU cached snapshot or skips that one
 /// checkpoint, which costs recompute on a partial prefix hit, nothing more.
-pub(super) fn resolve_ssm_cache_slots(args: &cli::ServeArgs) -> usize {
+pub(super) fn resolve_ssm_cache_slots_for(args: &cli::ServeArgs, aux_only: bool) -> usize {
     // ATLAS_QWEN4EXP_SNAPSHOT_SLOTS: exactly that many (`ssm_snapshot_budget`).
     if let Some(n) = spark_model::model::ssm_snapshot_budget::snapshot_slots_requested() {
         return n;
@@ -81,7 +81,11 @@ pub(super) fn resolve_ssm_cache_slots(args: &cli::ServeArgs) -> usize {
         .div_ceil(tok_per)
         .saturating_add(8)
         .min(512);
-    requested.max(needed)
+    // Aux-only Marconi pools (`num_ssm_layers == 0`, e.g. DeepSeek-V4.1) hold
+    // 0 B of GPU SSM state per slot and cap host aux via `ssm_snapshot_budget`;
+    // 256 slots avoid cross-session eviction churn under multi-turn traffic.
+    let aux_floor = if aux_only { 256 } else { 0 };
+    requested.max(needed).max(aux_floor)
 }
 
 pub(crate) fn build_prefix_cache(
@@ -136,7 +140,8 @@ pub(crate) fn build_model(
         .mtp_quantization
         .parse()
         .context("Invalid --mtp-quantization value")?;
-    let ssm_cache_slots = resolve_ssm_cache_slots(args);
+    let aux_only = config.aux_prefix_state() && config.num_ssm_layers() == 0;
+    let ssm_cache_slots = resolve_ssm_cache_slots_for(args, aux_only);
     let env_slots = spark_model::model::ssm_snapshot_budget::snapshot_slots_requested();
     if ssm_cache_slots > args.ssm_cache_slots && env_slots.is_none() {
         tracing::warn!(
@@ -440,13 +445,13 @@ mod self_spec_tests {
 mod ssm_slot_floor_tests {
     use clap::Parser;
 
-    use super::resolve_ssm_cache_slots;
+    use super::resolve_ssm_cache_slots_for;
     use crate::cli::ServeArgs;
 
     fn slots(extra: &[&str]) -> usize {
         let mut argv = vec!["spark"];
         argv.extend_from_slice(extra);
-        resolve_ssm_cache_slots(&ServeArgs::parse_from(argv))
+        resolve_ssm_cache_slots_for(&ServeArgs::parse_from(argv), false)
     }
 
     #[test]
@@ -472,6 +477,8 @@ mod ssm_slot_floor_tests {
             slots(&["--max-seq-len", "262144", "--ssm-cache-slots", "0"]),
             0
         );
+        let dsv = ServeArgs::parse_from(["spark", "--max-seq-len", "1048576"]);
+        assert_eq!(super::resolve_ssm_cache_slots_for(&dsv, true), 256);
     }
 }
 

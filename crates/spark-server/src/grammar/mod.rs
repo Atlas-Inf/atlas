@@ -9,6 +9,7 @@
 //!   fills bitmasks, accepts tokens, supports rollback for MTP speculative decode.
 
 mod branch;
+mod compile_dsml;
 mod compile_misc;
 mod compile_tools;
 mod engine;

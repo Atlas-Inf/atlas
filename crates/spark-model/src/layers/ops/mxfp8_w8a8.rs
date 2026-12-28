@@ -53,8 +53,9 @@ pub struct MxW8a8 {
 
 /// Rows per GEMM on the pinned kernel: the tallest height `mx_algo::pinned`
 /// checks it takes (taller passes run in chunks of it; the kernel computes
-/// each row alone, so the bytes are the same).
-pub const MX_PINNED_MAX_ROWS: usize = 8192;
+/// each row alone, so the bytes are the same). `32784` covers both 32K TP=4
+/// (`32768`) and 32K TP=3 (`32784`) in a single unchunked launch.
+pub const MX_PINNED_MAX_ROWS: usize = 32_784;
 impl MxW8a8 {
     /// The W8A8 operand of an untiled `[n, k]` `twin`, its row buckets
     /// tuned up to `m_max` rows ([`mx_prepare`]; `0`, an unknown bound, leaves

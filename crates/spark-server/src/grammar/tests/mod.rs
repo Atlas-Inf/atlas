@@ -5,6 +5,7 @@
 use super::*;
 use crate::tool_parser::ToolDefinition;
 
+mod dsml;
 mod engine_state;
 mod gemma4_required;
 mod hy4;

@@ -67,11 +67,13 @@ __device__ __forceinline__ uint32_t oneshot_ld_acquire_u32(const uint32_t* p) {
 }
 
 // Staging stores into pinned host memory read by the NIC: write-through
-// (mode 1) or plain (mode 2).
+// (mode 1) or plain (mode 2). Callers follow staging loops with
+// `__threadfence_system()`, so per-store `"memory"` clobbers are omitted to
+// allow multiple 16-byte stores in flight.
 __device__ __forceinline__ void oneshot_st_v4(uint4* p, uint4 v, uint32_t mode) {
     if (mode == 1) {
         asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
-                     ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+                     ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
     } else {
         *p = v;
     }

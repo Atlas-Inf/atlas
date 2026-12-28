@@ -27,31 +27,39 @@ use std::path::{Path, PathBuf};
 mod deferred_slice;
 mod direct_io;
 mod header;
+pub mod one_copy;
 mod pinned_upload;
+mod read_ahead;
 mod shard;
-mod shard_readers;
+mod shard_file;
 
-pub use deferred_slice::{SliceAxis, decode_deferred_csf_scale, with_deferred_slice};
+pub use deferred_slice::{
+    SliceAxis, SliceBytes, decode_deferred_csf_scale, read_deferred_slice, with_deferred_slice,
+};
+pub use read_ahead::{Limits, read_ahead};
+pub(crate) use shard_file::open_header;
 
 use header::resolve_shards;
 
-/// Run `f` over `len` bytes at `start` within a deferred tensor, read with
-/// `O_DIRECT` when the filesystem allows it (so the bytes never sit in the
-/// page cache on GB10 unified memory), else buffered.
+/// The `len` bytes at `start` within a deferred tensor, read with `O_DIRECT`
+/// when the filesystem allows it (so the bytes never sit in the page cache on
+/// GB10 unified memory), else buffered.
+fn read_deferred_bytes(
+    d: &crate::weights::DeferredTensor,
+    start: usize,
+    len: usize,
+) -> Result<shard_file::ShardBytes> {
+    shard_file::ShardFile::open(&d.path, true)?.read(d.offset + start as u64, len)
+}
+
+/// Run `f` over what [`read_deferred_bytes`] reads.
 pub fn with_deferred_bytes<T>(
     d: &crate::weights::DeferredTensor,
     start: usize,
     len: usize,
     f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
-    use std::os::unix::io::AsRawFd;
-    let (file, direct) = match direct_io::open_direct(&d.path) {
-        Ok(file) => (file, true),
-        Err(_) => (std::fs::File::open(&d.path)?, false),
-    };
-    let (buf, off) =
-        direct_io::read_tensor_aligned(file.as_raw_fd(), d.offset + start as u64, len, direct)?;
-    f(&buf.as_slice()[off..off + len])
+    f(read_deferred_bytes(d, start, len)?.as_ref())
 }
 
 /// Pure-Rust InstantTensor-style loader. Same public shape as
@@ -148,6 +156,11 @@ pub struct FastSafetensorsLoader {
     /// packed weights and block scales, which the model loader reads from
     /// disk as this rank's slice (see `should_defer_tensor`).
     pub expert_tp: bool,
+    /// Defer `mtp.*` routed experts alongside trunk routed experts under
+    /// `expert_tp` (DeepSeek-V4.1's 3-layer DSpark draft head holds 6.72 GiB
+    /// of routed experts; slicing straight from disk avoids a ~5 GiB peak
+    /// VRAM spike on 3x/4x Spark).
+    pub defer_mtp_experts: bool,
     /// Keep routed Ling experts in the checkpoint for demand paging.
     pub defer_ling_experts: bool,
     /// Modules whose `.weight` and `.weight_scale` are stored in a format the
@@ -190,6 +203,7 @@ impl FastSafetensorsLoader {
             prefetch_shards: false,
             demand_paged_patterns: Vec::new(),
             expert_tp: false,
+            defer_mtp_experts: false,
             defer_ling_experts: false,
             host_decode_modules: std::collections::HashSet::new(),
         }
@@ -213,6 +227,7 @@ impl FastSafetensorsLoader {
             prefetch_shards: false,
             demand_paged_patterns: Vec::new(),
             expert_tp: false,
+            defer_mtp_experts: false,
             defer_ling_experts: false,
             host_decode_modules: std::collections::HashSet::new(),
         }

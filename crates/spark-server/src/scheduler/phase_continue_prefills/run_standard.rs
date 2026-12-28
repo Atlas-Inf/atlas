@@ -68,7 +68,7 @@ pub(super) fn run_standard_chunk_loop(
     // MLA keeps its forced full-remaining chunk (correctness gate above) — the
     // slice budget never applies there.
     let decode_chunk_cap = if p.paused.is_none() {
-        super::decode_share::max_chunk_while_decoding(!active.is_empty())
+        super::decode_share::max_chunk_while_decoding_for(!active.is_empty(), remaining)
     } else {
         None
     };
@@ -308,7 +308,7 @@ pub(super) fn run_standard_chunk_loop(
     };
     match chunk_res {
         Ok(logits) => {
-            p.chunk_offset += chunk_len;
+            p.chunk_offset = p.seq.seq_len.max(p.chunk_offset + chunk_len);
             tracing::info!(
                 "Prefill chunk {}/{} tokens",
                 p.chunk_offset,

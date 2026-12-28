@@ -178,9 +178,20 @@ pub(super) fn build_ssm_tier_store(
         super::ssm_tier::SpillHome,
     )>,
 > {
-    if super::ssm_tier::ssm_tier_enabled() && num_ssm_layers > 0 {
+    let aux_only = num_ssm_layers == 0 && config.aux_prefix_state();
+    if super::ssm_tier::ssm_tier_enabled() && (num_ssm_layers > 0 || aux_only) && blob_bytes > 0 {
         let fp = super::ssm_tier::ModelFingerprint::derive(config, blob_bytes)?;
-        Ok(Some(super::ssm_tier::build_tier_store(fp, blob_bytes)?))
+        let (store, home) = super::ssm_tier::build_tier_store(fp, blob_bytes)?;
+        // Aux-only snapshots already live in host RAM; spilling them back into
+        // an unbounded host-RAM store would double RAM use instead of freeing it.
+        if aux_only && matches!(home, super::ssm_tier::SpillHome::HostRam) {
+            tracing::warn!(
+                "ATLAS_SSM_TIER: aux-only spill tier fell back to host RAM; disabling tier \
+                 (set ATLAS_SSM_TIER_UNIFIED=1 and a usable ATLAS_SSM_TIER_SWAP_DIR)"
+            );
+            return Ok(None);
+        }
+        Ok(Some((store, home)))
     } else {
         Ok(None)
     }

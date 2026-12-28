@@ -262,6 +262,9 @@ fn still_target(
     orig_w: u32,
     max_pixels: Option<usize>,
 ) -> Result<(u32, u32)> {
+    if vcfg.is_deepseek_v41() {
+        return deepseek_v41::target_size(vcfg, orig_h, orig_w);
+    }
     if vcfg.is_inkling2 {
         return inkling2::canvas(vcfg, orig_h, orig_w, max_pixels);
     }
@@ -335,6 +338,9 @@ fn preprocess_probed(probed: ProbedImage, vcfg: &VisionConfig) -> Result<(Vec<f3
         probed.target.1
     );
 
+    if vcfg.is_deepseek_v41() {
+        return deepseek_v41::patchify(vcfg, &img);
+    }
     if vcfg.is_inkling2 {
         return inkling2::patchify(vcfg, &img, max_pixels);
     }
@@ -405,8 +411,10 @@ pub fn image_pad_count(grid_h: usize, grid_w: usize, spatial_merge_size: usize) 
     (grid_h / sms) * (grid_w / sms)
 }
 
+mod deepseek_v41;
 mod inkling2;
 mod probe;
+pub use deepseek_v41::num_image_tokens as deepseek_v41_token_count;
 pub use probe::{ProbedImage, decode_gated, probe_image};
 pub mod fixtures;
 

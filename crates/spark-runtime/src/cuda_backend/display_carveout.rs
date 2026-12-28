@@ -15,6 +15,7 @@
 //! memory-list export was L2-uncached: 266 GB/s and 408 ns.)
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -23,6 +24,9 @@ use crate::gpu::DevicePtr;
 use crate::gpu::carveout::{self, CarveoutArena};
 
 static ARENA: Mutex<Option<CarveoutArena>> = Mutex::new(None);
+/// Bytes by which NVML's per-process device memory counter jumped when the
+/// display carveout was imported and mapped (0 if NVML excludes it).
+static NVML_MAPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The fd and size from the environment, checked once: `None` without a
 /// carveout, or when the fd is not open in this process (a child that only
@@ -62,7 +66,19 @@ pub(super) fn capacity() -> usize {
     if cfg!(atlas_scale) {
         return 0;
     }
-    exported().map_or(0, |(_, size)| size)
+    let total = exported().map_or(0, |(_, size)| size);
+    if total == 0 {
+        return 0;
+    }
+    let used = ARENA.lock().as_ref().map_or(0, CarveoutArena::used);
+    total.saturating_sub(used)
+}
+
+/// Driver-accounted bytes added by mapping the display carveout, so
+/// [`super::AtlasCudaBackend::own_footprint`] does not charge it against the
+/// system-RAM budget when weight buffers use the carveout before KV sizing.
+pub(super) fn nvml_mapped_bytes() -> usize {
+    NVML_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
 pub(super) fn alloc(bytes: usize) -> Result<DevicePtr> {
@@ -117,6 +133,8 @@ fn map() -> Result<CarveoutArena> {
     };
 
     let (fd, size) = exported().context("no display carveout was exported to this process")?;
+    #[cfg(unix)]
+    let nvml_before = super::nvml::process_device_bytes();
     let mut device = 0i32;
     check(unsafe { super::cuCtxGetDevice(&mut device) }, "device")?;
     let mut handle = 0u64;
@@ -150,9 +168,21 @@ fn map() -> Result<CarveoutArena> {
     )?;
     check(unsafe { super::cuMemsetD8Async(va, 0, size, 0) }, "zero")?;
     check(unsafe { super::cuStreamSynchronize(0) }, "zero sync")?;
+    #[cfg(unix)]
+    let nvml_delta = {
+        let after = super::nvml::process_device_bytes();
+        let delta = after
+            .zip(nvml_before)
+            .map_or(0, |(a, b)| a.saturating_sub(b).min(size));
+        NVML_MAPPED_BYTES.store(delta, Ordering::Relaxed);
+        delta
+    };
+    #[cfg(not(unix))]
+    let nvml_delta = 0usize;
     tracing::info!(
-        "Display carveout: {} MiB mapped at 0x{va:x} for KV pools",
-        size >> 20
+        "Display carveout: {} MiB mapped at 0x{va:x} (driver accounting +{} MiB)",
+        size >> 20,
+        nvml_delta >> 20,
     );
     Ok(CarveoutArena::new(va, size))
 }

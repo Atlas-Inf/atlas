@@ -52,7 +52,12 @@ pub(crate) fn ensure_ssm_tier_capability_from(
     config: &ModelConfig,
     set_vars: &[&str],
 ) -> Result<()> {
-    if set_vars.is_empty() || config.has_recurrent_state() {
+    let decode_vars = ["ATLAS_SSM_DECODE_TIER", "ATLAS_SSM_DECODE_RING_ROLL"];
+    let needs_recurrent = set_vars.iter().any(|v| decode_vars.contains(v));
+    if set_vars.is_empty()
+        || config.has_recurrent_state()
+        || (!needs_recurrent && config.aux_prefix_state())
+    {
         return Ok(());
     }
     bail!(

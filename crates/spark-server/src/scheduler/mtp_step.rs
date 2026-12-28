@@ -204,7 +204,7 @@ pub fn step_mtp(
     // `one_forward::plan_verify` (grammarless sequences at their own depth,
     // decode rows where the model verifies them, D-Cut).
     if active.len() > 1 {
-        tracing::info!(
+        tracing::debug!(
             "DFLASH WIDTH n_active={} verify={} boot={} ladder_nd={}",
             active.len(),
             verify_idxs.len(),
@@ -227,12 +227,13 @@ pub fn step_mtp(
     let mut serial_idxs = plan.serial;
     let batchable_idxs = plan.batch;
     let ks = plan.ks;
+    let live_drafts = plan.live_drafts;
 
     // Chunking: the 128-row buffer bound `can_batch_verify` enforces, with
     // the per-chunk sequence cap DERIVED from it (`VERIFY_ROW_BUDGET /
-    // widest rows` — chunk_ranges; n is separately bounded at 32 by
-    // VERIFY_WY_TABLE_SEQS, so the 32:2 shape at 96 rows still fits one
-    // chunk). Default-ladder shapes chunk exactly as before (every default
+    // widest rows` — chunk_ranges; n is separately bounded by the model's
+    // `verify_batch_max_seqs`, 32 or more, so the 32:2 shape at 96 rows still
+    // fits one chunk). Default-ladder shapes chunk exactly as before (every default
     // rung's row total already fit the old 64-row budget in one chunk).
     //
     // History — the SAME stale-cap artifact, twice: rows=4 was once capped at
@@ -244,9 +245,10 @@ pub fn step_mtp(
     // shape above n=8 the same way (fixer r2 2026-07-30: a 16:2 env-ladder
     // leg read `n=8 k_drafts=2` in its accept telemetry — two chunks). The
     // cap is now anchored to the row budget so the artifact class is closed.
-    for (lo, hi) in mtp_dcut::chunk_ranges(&ks) {
+    for (lo, hi) in mtp_dcut::chunk_ranges(&ks, model.verify_batch_max_seqs()) {
         let chunk = &batchable_idxs[lo..hi];
         let chunk_ks = &ks[lo..hi];
+        let chunk_live = live_drafts.as_deref().map(|v| &v[lo..hi]);
         // A lone chunk batches only where the model verifies one sequence's
         // window wider than its own verify serves (`can_batch_verify`:
         // qwen4_exp's exact lane past 4 rows).
@@ -254,50 +256,38 @@ pub fn step_mtp(
             // Collect disjoint &mut refs — the iterator walk requires ASCENDING
             // indices, so sort a copy of the chunk before walking and restore
             // the batch order (with each sequence's k) immediately after.
-            let mut asc: Vec<(usize, usize)> = chunk
+            let mut asc: Vec<(usize, usize, Option<usize>)> = chunk
                 .iter()
                 .copied()
                 .zip(chunk_ks.iter().copied())
+                .enumerate()
+                .map(|(j, (i, k))| (i, k, chunk_live.map(|lv| lv[j])))
                 .collect();
-            asc.sort_unstable();
-            let mut refs: Vec<(&mut ActiveSeq, usize)> = Vec::with_capacity(chunk.len());
+            asc.sort_unstable_by_key(|&(i, _, _)| i);
+            let mut refs: Vec<(&mut ActiveSeq, usize, Option<usize>)> =
+                Vec::with_capacity(chunk.len());
             let mut it = active.iter_mut();
             let mut consumed = 0usize;
-            for &(i, k) in &asc {
+            for &(i, k, lv) in &asc {
                 let a = it.nth(i - consumed).expect("chunk index within active");
                 consumed = i + 1;
-                refs.push((a, k));
+                refs.push((a, k, lv));
             }
-            // Batch order, from the ONE ordering rule shared with the graph
-            // key (`verify_key`), asked with the arm `plan` chose so order
-            // and assignment can never disagree. Canonical (n >=
-            // `CANONICAL_KEY_MIN_WIDTH` = 8, every depth within the drafts
-            // its sequence holds): ssm slots ascending = also deepest-first
-            // under the canonical assignment, so the key is a function of the
-            // depth MULTISET not its arrangement (266 keys → 3 at n=8) and
-            // each depth run owns a consecutive slot block for the
-            // batched-GDN precondition; otherwise deepest-first then slot —
-            // the pre-canonical order byte for byte. Idempotent on `plan`'s
-            // ordered batch under both arms; it still runs because `plan`
-            // returns the batch UNORDERED whenever D-Cut declines (with
-            // uniform `k`, the sort by slot). PERMUTATION ONLY — depths
-            // stay attached to the sequence
-            // `plan` truncated for (`verify_k4_batch_step` pins
-            // `drafts + 1 == ks[i]`). Verdicts are index-mapped inside the
-            // step, so batch order is free to the caller.
             let chunk_slots: Vec<usize> = refs
                 .iter()
-                .map(|(a, _)| a.seq.ssm_slot_idx().unwrap_or(usize::MAX))
+                .map(|(a, _, _)| a.seq.ssm_slot_idx().unwrap_or(usize::MAX))
                 .collect();
-            let chunk_depths: Vec<usize> = refs.iter().map(|&(_, k)| k).collect();
+            let chunk_depths: Vec<usize> = refs.iter().map(|&(_, k, _)| k).collect();
             let order = spark_model::speculative::verify_key::verify_batch_permutation(
                 &chunk_slots,
                 &chunk_depths,
                 plan.canonical,
             );
             let sorted_ks: Vec<usize> = order.iter().map(|&p| chunk_depths[p]).collect();
+            let sorted_live: Option<Vec<usize>> = chunk_live
+                .map(|_| order.iter().map(|&p| refs[p].2.unwrap_or(chunk_depths[p] - 1)).collect());
             let mut slotted: Vec<Option<&mut ActiveSeq>> =
-                refs.into_iter().map(|(a, _)| Some(a)).collect();
+                refs.into_iter().map(|(a, _, _)| Some(a)).collect();
             let mut batch: Vec<&mut ActiveSeq> = order
                 .iter()
                 .map(|&p| {
@@ -323,7 +313,14 @@ pub fn step_mtp(
                 );
             } else {
                 step_verify_k4_batched(
-                    model, &mut batch, sched, &sorted_ks, ladder_nd, num_drafts, verify_ctx,
+                    model,
+                    &mut batch,
+                    sched,
+                    &sorted_ks,
+                    sorted_live.as_deref(),
+                    ladder_nd,
+                    num_drafts,
+                    verify_ctx,
                 );
             }
         } else {
@@ -343,6 +340,10 @@ pub fn step_mtp(
         verify_ctx,
         dflash_verify_raw_argmax,
     );
+    let single_active = active.len() == 1;
+    let dsv41_tree = single_active
+        && model.dflash_tree_supported()
+        && spark_model::speculative::draft_tree::rows_lever() >= 2;
     for &idx in &serial_idxs {
         let a = &mut active[idx];
         crate::scheduler::copy_drafts::mtp::begin_verify(model, sched, a);
@@ -372,7 +373,7 @@ pub fn step_mtp(
                 continue;
             }
         }
-        ladder_truncate(a, &mut drafts, ladder_nd);
+        ladder_truncate(a, &mut drafts, &conf, ladder_nd);
         // A window only the batched verify serves (qwen4_exp's exact lane
         // past 4 rows) that lands here (grammar) takes the 4-row verify; so
         // does a grammar sequence's deep window (`ladder_truncate` leaves it
@@ -394,6 +395,8 @@ pub fn step_mtp(
             || glm_repaired_narrow
             || (native_mtp && drafts.len() >= 2)
             || drafts.len() >= 4
+            || dsv41_tree
+            || crate::scheduler::dflash_conf_width::is_copy(&conf)
         {
             step_verify_dflash(
                 model,

@@ -193,6 +193,7 @@ impl TransformerModel {
             .kernel("argmax", "argmax_bf16_batch")
             .unwrap_or(spark_runtime::gpu::KernelHandle(0));
         let argmax_logits_kernel = gpu.kernel("argmax", "argmax_fp32")?;
+        let gpu_sample = Mutex::new(super::gpu_sample::GpuSampleState::resolve(gpu.as_ref()));
         // `ATLAS_FAST_ARGMAX`: the 16-CTA sliced argmax + merge for the
         // graphed verify rows and any other `verify_argmax_row` user
         // (bit-identical lowest-index max; ~5 us vs ~35 us a row).
@@ -830,6 +831,7 @@ impl TransformerModel {
             fast_argmax,
             argmax_batch_kernel,
             argmax_logits_kernel,
+            gpu_sample,
             batched_embed_kernel,
             fill_slots_kernel,
             decode_graph: Mutex::new(std::collections::HashMap::new()),
@@ -900,6 +902,8 @@ impl TransformerModel {
             fused_graph: Mutex::new(std::collections::HashMap::new()),
             verify_pieces: Default::default(),
             decode_pieces: super::decode_pieces::new_cache(),
+            dsv41_pieces: super::dsv41_pieces::new_cache(),
+            dsv41_multi_pieces: super::dsv41_pieces::new_multi_cache(),
             prefix_cache,
             warm,
             secondary_stream,

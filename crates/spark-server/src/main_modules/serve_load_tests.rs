@@ -60,9 +60,19 @@ fn glm_vision_guard_requires_the_native_glm_module() {
     let glm = [("glm_vision_encoder", &[][..])];
     let qwen = [("vision_encoder", &[][..])];
 
-    assert_eq!(required_vision_module(true), "glm_vision_encoder");
-    assert!(target_has_required_vision_module(true, &glm));
-    assert!(!target_has_required_vision_module(true, &qwen));
+    assert_eq!(required_vision_module(true, false), "glm_vision_encoder");
+    assert!(target_has_required_vision_module(true, false, &glm));
+    assert!(!target_has_required_vision_module(true, false, &qwen));
+}
+
+#[test]
+fn dsv41_vision_guard_requires_the_dsv41_module() {
+    let dsv41 = [("dsv41_vision", &[][..])];
+    let qwen = [("vision_encoder", &[][..])];
+
+    assert_eq!(required_vision_module(false, true), "dsv41_vision");
+    assert!(target_has_required_vision_module(false, true, &dsv41));
+    assert!(!target_has_required_vision_module(false, true, &qwen));
 }
 
 #[test]
@@ -70,9 +80,9 @@ fn qwen_vision_guard_keeps_the_generic_module_name() {
     let qwen = [("vision_encoder", &[][..])];
     let glm = [("glm_vision_encoder", &[][..])];
 
-    assert_eq!(required_vision_module(false), "vision_encoder");
-    assert!(target_has_required_vision_module(false, &qwen));
-    assert!(!target_has_required_vision_module(false, &glm));
+    assert_eq!(required_vision_module(false, false), "vision_encoder");
+    assert!(target_has_required_vision_module(false, false, &qwen));
+    assert!(!target_has_required_vision_module(false, false, &glm));
 }
 
 // `nvfp4_verbatim_prompt` resolves per checkpoint: only a ModelOpt NVFP4

@@ -107,12 +107,34 @@ pub(super) fn enforce_min_length_on_required_strings(
 /// equivalents. Returns `None` only for `false` boolean schemas (which accept
 /// nothing and cannot be meaningfully constrained).
 pub(super) fn sanitize_schema_for_grammar(schema: &serde_json::Value) -> Option<serde_json::Value> {
-    sanitize_recursive(schema, schema, 0)
+    sanitize_schema_inlining(schema, MAX_INLINED_REFS)
+}
+
+/// A type that refers to itself twice doubles at each of the 32 levels it is
+/// inlined to: unbounded, one such schema holds the scheduler thread for good.
+const MAX_INLINED_REFS: u32 = 256;
+
+/// [`sanitize_schema_for_grammar`] with at most `max_refs` references inlined;
+/// the rest stay `$ref`, for a caller that keeps the definitions with them.
+pub(super) fn sanitize_schema_inlining(
+    schema: &serde_json::Value,
+    max_refs: u32,
+) -> Option<serde_json::Value> {
+    let root = Root {
+        schema,
+        refs_left: std::cell::Cell::new(max_refs),
+    };
+    sanitize_recursive(schema, &root, 0)
+}
+
+struct Root<'a> {
+    schema: &'a serde_json::Value,
+    refs_left: std::cell::Cell<u32>,
 }
 
 fn sanitize_recursive(
     schema: &serde_json::Value,
-    root: &serde_json::Value,
+    root: &Root,
     depth: usize,
 ) -> Option<serde_json::Value> {
     if depth > 32 {
@@ -132,8 +154,10 @@ fn sanitize_recursive(
         .get("$ref")
         .and_then(|v| v.as_str())
         .map(String::from)
-        && let Some(resolved) = resolve_local_ref(&ref_str, root)
+        && root.refs_left.get() > 0
+        && let Some(resolved) = resolve_local_ref(&ref_str, root.schema)
     {
+        root.refs_left.set(root.refs_left.get() - 1);
         result.remove("$ref");
         if let Some(resolved_obj) = resolved.as_object() {
             for (k, v) in resolved_obj {
@@ -323,7 +347,10 @@ fn sanitize_recursive(
 }
 
 /// Resolve a local JSON Pointer `$ref` (e.g. `#/$defs/Foo`).
-fn resolve_local_ref(ref_str: &str, root: &serde_json::Value) -> Option<serde_json::Value> {
+pub(super) fn resolve_local_ref(
+    ref_str: &str,
+    root: &serde_json::Value,
+) -> Option<serde_json::Value> {
     let path = ref_str.strip_prefix("#/")?;
     let mut current = root;
     for segment in path.split('/') {

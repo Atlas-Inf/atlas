@@ -441,10 +441,11 @@ impl ModelConfig {
 
     /// Whether a model's only per-sequence state outside the KV cache travels
     /// as its layers' aux blobs on prefix-cache snapshots, with no SSM layers:
-    /// Inkling 2's short-conv states. Such a model resumes a prefix hit from a
+    /// Inkling 2's short-conv states and DeepSeek-V4.1's window + compressed
+    /// keys + Engram history. Such a model resumes a prefix hit from a
     /// restored snapshot, as an SSM model does, never from KV alone.
     pub fn aux_prefix_state(&self) -> bool {
-        self.model_type == "inkling2_loop"
+        matches!(self.model_type.as_str(), "inkling2_loop" | "deepseek_v41")
     }
 
     /// Prompts shorter than this run their last chunk as one pass, without the

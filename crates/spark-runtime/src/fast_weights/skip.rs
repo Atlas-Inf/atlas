@@ -58,7 +58,7 @@ impl FastSafetensorsLoader {
     /// keeps its own replication rules, and the scalars load as usual.
     fn is_expert_tp_slice(&self, name: &str) -> bool {
         self.expert_tp
-            && !name.starts_with("mtp.")
+            && (!name.starts_with("mtp.") || self.defer_mtp_experts)
             // `.scale` is DeepSeek-V4.1's name for an expert's block scales.
             && (name.ends_with(".weight")
                 || name.ends_with(".weight_scale")

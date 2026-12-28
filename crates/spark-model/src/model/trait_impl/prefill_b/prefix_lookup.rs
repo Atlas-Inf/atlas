@@ -51,6 +51,56 @@ impl TransformerModel {
             // placeholder the key does not cover keeps the prompt uncached.
             let key = self.pc_key(seq, tokens);
             let key_tokens: &[u32] = key.as_deref().unwrap_or(tokens);
+            let ep_active = self.multi_rank_protocol_active();
+            // DeepSeek-V4.1 exact full-prompt direct hit: any prompt length
+            // (block-aligned or not) resumes directly from its saved aux +
+            // stashed post-final-norm hidden with 0 forward layers (~10 ms).
+            // NOTE: On EP/TP>1, `ep_min_u32` MUST run unconditionally on all
+            // ranks whenever the feature flags match — never gate the collective
+            // on rank-0-only state such as `seq.collect_prompt_logprobs` (workers
+            // leave it `None`, which would shift every subsequent `ep_min_u32`
+            // off by one and corrupt `reserve_prefill_blocks`).
+            if self.config.model_type == "deepseek_v41"
+                && !reserved
+                && self.ssm_snapshots.is_enabled()
+                && crate::model::mtp_carry::marconi_exact()
+                && crate::model::mtp_carry::exact_direct()
+            {
+                let local_snap = if key.is_some()
+                    && seq.collect_prompt_logprobs.is_none()
+                    && !det_recompute
+                {
+                    self.ssm_snapshots
+                        .lookup_exact_leaf(key_tokens, seq.adapter_id)
+                } else {
+                    None
+                };
+                let agreed = if ep_active {
+                    self.ep_min_u32(u32::from(local_snap.is_some()))? == 1
+                } else {
+                    local_snap.is_some()
+                };
+                if agreed && let Some(snap_id) = local_snap {
+                    if let Some(res) = self
+                        .ssm_snapshots
+                        .with_aux(snap_id, |aux| self.apply_aux_states(seq, aux, stream))
+                    {
+                        res?;
+                    }
+                    seq.prompt_len = total;
+                    seq.prefix_ref_tokens.clear();
+                    seq.cached_prefix_tokens = 0;
+                    seq.cached_prefix_blocks = 0;
+                    seq.marconi_exact_snap = Some(snap_id);
+                    seq.marconi_skip_to = total;
+                    seq.prefix_lookup_skip = true;
+                    seq.prefix_lookup_applied = true;
+                    tracing::info!(
+                        "DeepSeek-V4.1 exact-direct leaf hit: {total} tokens (snapshot {snap_id})"
+                    );
+                    return Ok((total, true));
+                }
+            }
             let mut prefix_match = if key.is_none()
                 || seq.collect_prompt_logprobs.is_some()
                 || self.mla_prefill_needs_full_recompute()
@@ -92,7 +142,6 @@ impl TransformerModel {
             // simply fall through to the no-cache path on both sides.
             // EP *or* pure TP: any multi-rank world must agree on `matched`
             // (rank-local prefix caches can diverge in either topology).
-            let ep_active = self.multi_rank_protocol_active();
             if ep_active && !reserved {
                 let local = prefix_match.matched_tokens as u32;
                 let agreed = self.ep_min_u32(local)? as usize;

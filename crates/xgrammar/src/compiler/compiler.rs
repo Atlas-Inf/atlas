@@ -302,15 +302,18 @@ impl GrammarCompiler {
     /// `GrammarCompiler::CompileStructuralTag`.
     ///
     /// Delegates the structural-tag-JSON -> `GrammarData` conversion to
-    /// the W5 `structural_tag` module (`structural_tag_to_grammar`).
+    /// the W5 `structural_tag` module (`structural_tag_to_grammar`), and a
+    /// grammar over the schema limit is refused.
     pub fn compile_structural_tag(
         &self,
         structural_tag_json: &str,
     ) -> Result<CompiledGrammar, CompileError> {
-        let grammar = structural_tag_to_grammar(structural_tag_json)
-            .map_err(|e| CompileError::StructuralTag(e.to_string()))?;
         let key = CacheKey::StructuralTag(structural_tag_json.to_string());
-        self.get_or_compute(key, usize::MAX, || self.compile_normalized(grammar))
+        self.get_or_compute(key, self.max_schema_grammar_bytes, || {
+            let grammar = structural_tag_to_grammar(structural_tag_json)
+                .map_err(|e| CompileError::StructuralTag(e.to_string()))?;
+            self.compile_normalized(grammar)
+        })
     }
 
     /// Clear the internal compiled-grammar cache *and* the cross-grammar

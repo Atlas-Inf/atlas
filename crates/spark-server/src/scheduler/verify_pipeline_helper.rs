@@ -54,8 +54,11 @@
 
 mod argmax;
 mod batch;
-pub(in crate::scheduler) use batch::{applies as pick_batch_applies, verify_pick_batch};
+#[cfg(test)]
+pub(in crate::scheduler) use batch::verify_pick_batch;
+pub(in crate::scheduler) use batch::{applies as pick_batch_applies, verify_pick_batch_prefix};
 mod fast_masked;
+pub(in crate::scheduler) mod gpu_sample;
 mod prepick;
 pub(in crate::scheduler) mod scored;
 mod scratch;
@@ -244,11 +247,6 @@ pub(super) fn pick_processed(
             stop_token_ids: Vec::new(),
             seed: step_seed,
         };
-        // SAFETY: `f32_logits` is a live Vec<f32> of `vocab_size` elements;
-        // reinterpreting as bytes is the same cast the non-MTP sampler tail
-        // uses (`decode_logits_seq.rs`).
-        let f32_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(f32_logits.as_ptr() as *const u8, vocab_size * 4) };
         let sampled = match absent {
             Some((absent, ids)) => {
                 let present: Vec<(u32, f32)> =
@@ -260,10 +258,11 @@ pub(super) fn pick_processed(
                     absent,
                 )
             }
-            None => Some(spark_runtime::sampler::sample_with_params_history(
-                f32_bytes,
+            None => Some(spark_runtime::sampler::sample_with_params_in_place(
+                &mut f32_logits[..vocab_size],
                 &sampler_shape,
                 &[],
+                step_seed,
             )),
         };
         // Recorded under the Argmax phase: it replaces the argmax pick and

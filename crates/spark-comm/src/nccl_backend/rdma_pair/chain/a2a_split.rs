@@ -10,6 +10,7 @@
 //! ops where six carry it. Planes of the same row count are then cut in
 //! runs as long as fit, the last one shorter.
 
+#[cfg(test)]
 use super::MAX_RANKS;
 
 /// The rows of each plane one op takes: `(first row, rows)` a plane.
@@ -20,20 +21,20 @@ pub(super) type Op = [(usize, usize); 2];
 const EQUAL_WITHIN: usize = 2;
 
 /// The ops of an all-to-all of `planes` (`(rows, row_bytes)` each, one or
-/// two) under a one-shot maximum of `max` bytes, or none where no split
-/// into whole rows and 128-byte segments serves.
-pub(super) fn ops(planes: &[(usize, usize)], max: usize) -> Option<Vec<Op>> {
-    if planes.is_empty() || planes.len() > 2 || max == 0 {
+/// two) across `ranks` ranks under a one-shot maximum of `max` bytes, or none
+/// where no split into whole rows and 128-byte segments serves.
+pub(super) fn ops_for(planes: &[(usize, usize)], max: usize, ranks: usize) -> Option<Vec<Op>> {
+    if planes.is_empty() || planes.len() > 2 || max == 0 || ranks == 0 {
         return None;
     }
     let seg = |n: usize| -> usize { planes.iter().map(|&(rows, bytes)| rows / n * bytes).sum() };
     let fits = |n: usize| {
         planes.iter().all(|&(rows, _)| rows.is_multiple_of(n))
             && seg(n).is_multiple_of(128)
-            && MAX_RANKS * seg(n) <= max
+            && ranks * seg(n) <= max
     };
     let most = planes.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
-    let first = (MAX_RANKS * seg(1)).div_ceil(max).max(1);
+    let first = (ranks * seg(1)).div_ceil(max).max(1);
     let equal = (first..=most).find(|&n| fits(n));
     let shares = |n: usize| -> Vec<Op> {
         (0..n)
@@ -55,7 +56,7 @@ pub(super) fn ops(planes: &[(usize, usize)], max: usize) -> Option<Vec<Op>> {
     let row: usize = planes.iter().map(|&(_, bytes)| bytes).sum();
     if rows > 0 && row > 0 && planes.iter().all(|&(r, _)| r == rows) {
         let unit = (1..=128).find(|u| (u * row).is_multiple_of(128))?;
-        let run = max / (MAX_RANKS * row) / unit * unit;
+        let run = max / (ranks * row) / unit * unit;
         if run > 0 && rows.is_multiple_of(unit) {
             return Some(
                 (0..rows)
@@ -72,6 +73,13 @@ pub(super) fn ops(planes: &[(usize, usize)], max: usize) -> Option<Vec<Op>> {
         }
     }
     equal.map(shares)
+}
+
+/// The ops of a four-rank all-to-all of `planes` under a one-shot maximum of
+/// `max` bytes.
+#[cfg(test)]
+pub(super) fn ops(planes: &[(usize, usize)], max: usize) -> Option<Vec<Op>> {
+    ops_for(planes, max, MAX_RANKS)
 }
 
 #[cfg(test)]
@@ -123,5 +131,18 @@ mod tests {
         assert_eq!(ops(&[(3902, 1024), (3902, 32)], MAX), None);
         assert_eq!(ops(&[], MAX), None);
         assert_eq!(ops(&[(8, 128)], 0), None);
+    }
+
+    #[test]
+    fn three_rank_all_to_all_splits_fit_budget() {
+        let got = super::ops_for(&[(2048, 2560)], MAX, 3).expect("3-rank ops");
+        assert!(got.len() <= 2);
+        let total: usize = got.iter().map(|op| op[0].1).sum();
+        assert_eq!(total, 2048);
+        assert!(got.iter().all(|op| 3 * op[0].1 * 2560 <= MAX));
+        // Codes + scales (1056 bytes/row) on 3 ranks.
+        let got = super::ops_for(&[(1852, 1024), (1852, 32)], MAX, 3).expect("3-rank 2-plane");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], [(0, 1852), (0, 1852)]);
     }
 }

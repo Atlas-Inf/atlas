@@ -126,6 +126,12 @@ pub trait TransformerLayer: Send + Sync {
         false
     }
 
+    /// `&dyn Any` downcast hook for runtime-only fast paths (e.g. piecewise
+    /// CUDA graph capture on DeepSeek-V4.1). Default `None`.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// `&mut dyn Any` downcast hook for post-construction weight overlays (e.g.
     /// the LoRA install walk). Default `None`; overlay-capable layers override.
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -366,6 +372,17 @@ pub trait TransformerLayer: Send + Sync {
         }
     }
 
+    /// Read this layer's 128-row BF16 window ring captured in-pass at `tail_cut`
+    /// (DeepSeek-V4.1 single-pass tail capture). Returns `false` on other layers.
+    fn snapshot_inpass_tail_window_into(
+        &self,
+        _buf: &mut Vec<u8>,
+        _gpu: &dyn GpuBackend,
+        _stream: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// True when this layer WOULD produce aux state — restore sites use it
     /// to decline snapshots that lack aux rather than restore a stale mix.
     fn has_aux_state(&self) -> bool {
@@ -377,6 +394,14 @@ pub trait TransformerLayer: Send + Sync {
     /// The KV budget charges it per pool token, so the pool is sized for the
     /// state that rides along with its tokens.
     fn aux_bytes_per_token(&self) -> usize {
+        0
+    }
+
+    /// Fixed device bytes allocated up front per sequence slot outside the
+    /// paged KV pool (independent of sequence length). Subtracted from the KV
+    /// budget for `max_batch_size` slots so worker startup allocations fit
+    /// cleanly inside the budget.
+    fn aux_bytes_per_sequence(&self) -> usize {
         0
     }
 

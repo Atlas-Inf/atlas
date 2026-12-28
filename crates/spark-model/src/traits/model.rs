@@ -237,6 +237,21 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Whether on-GPU batched BF16 sampling (`sample_bf16_batch`) is available
+    /// for verify/decode rows directly out of `logits_buffer_ptr()`.
+    fn supports_gpu_sample_batch(&self) -> bool {
+        false
+    }
+
+    /// Sample `reqs.len()` rows directly from the model's BF16 logits buffer on
+    /// GPU in one launch (zero `[R, V]` D2H copy).
+    fn sample_logits_batch(
+        &self,
+        _reqs: &[crate::layers::ops::GpuSampleRow<'_>],
+    ) -> Result<Vec<u32>> {
+        bail!("this model does not support GPU batched sampling")
+    }
+
     /// Head only, between a verify's forward and its verdict word: every
     /// rank's best logits of verify rows `[0, rows)` at `temperature`, with
     /// the logits of `specials` (the tokens the host pipeline may mask) and
@@ -1012,6 +1027,12 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Maximum sequences accepted in a single [`Self::decode_verify_batched`]
+    /// forward; the scheduler splits wider batches into multiple chunks.
+    fn verify_batch_max_seqs(&self) -> usize {
+        crate::layer::verify_batch_max_seqs()
+    }
+
     /// Batched K-row verify: `ks.len()` sequences × `ks[i]` rows in ONE eager
     /// forward (flat seq-major rows, `tokens.len() == Σ ks`). Weight matrices
     /// are read once for all `Σ ks` rows. Sequence i occupies rows
@@ -1031,6 +1052,22 @@ pub trait Model: Send + Sync {
     ) -> Result<Vec<u32>> {
         let _ = (tokens, ks, seqs, stream);
         bail!("decode_verify_batched: unsupported by this model")
+    }
+
+    /// Like [`Self::decode_verify_batched`], plus a 64-bit `live_mask` where bit
+    /// `r == 0` marks a DeadRow whose routed MoE work may be skipped (while
+    /// keeping `Σ ks` aligned to a fixed CUDA-graph bucket; caller must never
+    /// accept a dead row). Default ignores `live_mask`.
+    fn decode_verify_batched_masked(
+        &self,
+        tokens: &[u32],
+        ks: &[usize],
+        live_mask: u64,
+        seqs: &mut [&mut SequenceState],
+        stream: u64,
+    ) -> Result<Vec<u32>> {
+        let _ = live_mask;
+        self.decode_verify_batched(tokens, ks, seqs, stream)
     }
 
     /// Whether [`Self::decode_verify_glm_long_owner_rows`] can verify `owners`

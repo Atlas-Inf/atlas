@@ -293,7 +293,11 @@ pub(super) fn bootstrap_one(
     // Adaptive speculation: a suspended seq skips proposing entirely and
     // stays on this serial bootstrap path until the re-probe fires.
     // (`will_propose` is the single spec_allowed evaluation above.)
-    if will_propose {
+    if will_propose
+        && (_mtp_grammar_mask.is_some()
+            || n_active > 1
+            || !crate::scheduler::copy_drafts::skip::propose_dsv41(model, a))
+    {
         match model.run_mtp_propose_multi(
             tok,
             a.seq.seq_len,
@@ -302,7 +306,15 @@ pub(super) fn bootstrap_one(
             0,
             _mtp_grammar_mask.as_deref(),
         ) {
-            Ok(drafts) if !drafts.is_empty() => {
+            Ok(mut drafts) if !drafts.is_empty() => {
+                if _mtp_grammar_mask.is_none() && n_active <= 1 {
+                    crate::scheduler::copy_drafts::skip::graft_tail_dsv41(
+                        model,
+                        a,
+                        &mut drafts,
+                        effective_num_drafts.min(15),
+                    );
+                }
                 tracing::debug!("MTP bootstrap: tok={tok} → drafts={drafts:?}");
                 a.set_proposed_drafts(drafts);
             }

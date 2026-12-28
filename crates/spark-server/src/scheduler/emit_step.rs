@@ -11,7 +11,7 @@ pub(super) use cancel::retire_if_cancelled;
 pub(in crate::scheduler) use think_commit::should_suppress_post_think_eos;
 pub(in crate::scheduler) use think_commit::{
     CommitEnv, EndToken, PickEffects, SpanShadow, advance_thinking, end_token, hard_stop,
-    think_gate, tool_state,
+    think_gate, think_loop_may_fire, tool_state,
 };
 
 #[cfg(test)]
@@ -488,10 +488,10 @@ pub(super) fn strict_refusal(tok: u32, at: usize) -> String {
     tracing::error!(
         tok,
         output_len = at,
-        "response_format grammar refused an emitted token; ending the response with an error"
+        "strict grammar refused an emitted token; ending the response with an error"
     );
     format!(
-        "structured output: token {tok} at output position {at} violates the response_format grammar"
+        "structured output: token {tok} at output position {at} violates the response_format or tool_choice grammar"
     )
 }
 
@@ -510,7 +510,8 @@ pub(super) fn is_strict_refusal(error: &str) -> bool {
 /// too large to compile, which is refused like a strict one. Called once per
 /// request during prefill; a panic inside compilation is caught and reported.
 ///
-/// A `response_format` grammar is marked strict (`opens_in_thinking`: the
+/// A `response_format` grammar, or a required call whose parser asks for it
+/// (`GrammarSpec::is_strict`), is marked strict (`opens_in_thinking`: the
 /// prompt leaves the model inside `<think>`), and failing to arm one is
 /// reported to the client on `sink` as an invalid request (HTTP 400 when
 /// blocking) and returned as `Err`: its output must never come back
@@ -529,30 +530,15 @@ pub fn compile_grammar_state(
     let Some(spec) = grammar_spec.as_ref() else {
         return Ok(None);
     };
-    let strict = spec.is_response_format();
+    let strict = spec.is_strict();
     // Required tool grammars must not force their opener into an explicit
     // reasoning preamble. Later decode already leaves thinking unmasked.
     // GLM's native opener can end thinking and retains its existing path.
-    let defer_required_tool = opens_in_thinking
-        && native_opener.is_none()
-        && matches!(
-            spec,
-            GrammarSpec::ToolCall {
-                use_triggers: false,
-                ..
-            }
-        );
+    let defer_required_tool =
+        opens_in_thinking && native_opener.is_none() && spec.is_required_tool_call();
     // On that path a required call opens with the native token, never with
     // the tag spelled out as text (`GrammarState::pin_required_opener`).
-    let required_opener = native_opener.filter(|_| {
-        matches!(
-            spec,
-            GrammarSpec::ToolCall {
-                use_triggers: false,
-                ..
-            }
-        )
-    });
+    let required_opener = native_opener.filter(|_| spec.is_required_tool_call());
     let native_opener =
         native_opener.filter(|_| matches!(spec, GrammarSpec::ToolCallOrJson { .. }));
     let compiled = match engine.as_mut() {
@@ -577,8 +563,10 @@ pub fn compile_grammar_state(
         // client, not a retryable 500. A tool grammar too large to compile is
         // one too: serving it unconstrained would hide the cause.
         Err(e) if strict || e.contains(GRAMMAR_TOO_LARGE) => {
-            let what = if strict {
+            let what = if spec.is_response_format() {
                 "response_format"
+            } else if strict {
+                "tool_choice"
             } else {
                 "the tool grammar"
             };

@@ -175,6 +175,9 @@ impl TransformerModel {
 
     /// Whether this model can verify a tree exactly.
     pub(super) fn dflash_tree_supported_impl(&self) -> bool {
+        if self.dsv41_tree_supported() {
+            return true;
+        }
         let kv = self.kv_cache.lock();
         self.config.model_type == "qwen3_5"
             && super::super::exact_verify::verify_bit_exact(&self.levers)
@@ -192,11 +195,14 @@ impl TransformerModel {
     }
 
     /// Plan, upload and run the tree verify. Returns each row's argmax.
-    pub(super) fn decode_verify_dflash_tree_impl(
+    pub(in crate::model) fn decode_verify_dflash_tree_impl(
         &self,
         tree: &DraftTree,
         seq: &mut SequenceState,
     ) -> Result<Vec<u32>> {
+        if self.config.model_type == "deepseek_v41" {
+            return self.decode_verify_dflash_tree_dsv41(tree, seq);
+        }
         tree.validate()?;
         let k = tree.rows();
         ensure!(
@@ -380,11 +386,14 @@ impl TransformerModel {
 
     /// Commit the accepted `path` (rows, root first) of the tree verify that
     /// just ran on `seq`.
-    pub(super) fn commit_dflash_tree_impl(
+    pub(in crate::model) fn commit_dflash_tree_impl(
         &self,
         seq: &mut SequenceState,
         path: &[usize],
     ) -> Result<()> {
+        if self.config.model_type == "deepseek_v41" {
+            return self.commit_dflash_tree_dsv41(seq, path);
+        }
         let Some(p) = PENDING.lock().take() else {
             bail!("tree commit without a tree verify");
         };
@@ -478,6 +487,9 @@ impl TransformerModel {
         Ok(())
     }
 }
+
+#[path = "verify_tree_dsv41.rs"]
+mod dsv41;
 
 #[cfg(test)]
 #[path = "verify_tree_tests.rs"]

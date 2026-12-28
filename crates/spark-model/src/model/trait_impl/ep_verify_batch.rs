@@ -39,6 +39,9 @@ impl TransformerModel {
     /// communicator: the exact-batching lane with exact verify rows on a
     /// qwen4_exp pair speaking the v2 protocol, MTP (not DFlash).
     pub(in crate::model) fn batched_verify_under_comm(&self) -> bool {
+        if self.config.model_type == "deepseek_v41" {
+            return self.ep_protocol_v2 && self.multi_rank_protocol_active();
+        }
         self.levers.qwen4exp_batch_fast
             && self.levers.qwen4exp_exact_verify
             && self.ep_protocol_v2
@@ -53,6 +56,7 @@ impl TransformerModel {
         &self,
         tokens: &[u32],
         ks: &[usize],
+        live_mask: u64,
         seqs: &[&mut SequenceState],
     ) -> Result<()> {
         if !self.multi_rank_protocol_active() {
@@ -65,10 +69,12 @@ impl TransformerModel {
         );
         let seq_ids: Vec<u32> = seqs.iter().map(|s| s.slot_idx as u32).collect();
         let ks32: Vec<u32> = ks.iter().map(|&k| k as u32).collect();
+        let mask_words = [live_mask as u32, (live_mask >> 32) as u32];
         self.ep_broadcast_seq_and_cmd(0, EP_CMD_VERIFY_BATCH, true)?;
         self.ep_broadcast_u32(seqs.len() as u32)?;
         self.ep_broadcast_tokens(&seq_ids)?;
         self.ep_broadcast_tokens(&ks32)?;
+        self.ep_broadcast_tokens(&mask_words)?;
         self.ep_broadcast_tokens(tokens)?;
         Ok(())
     }
@@ -104,6 +110,8 @@ impl TransformerModel {
             .into_iter()
             .map(|k| k as usize)
             .collect();
+        let mask_words = self.ep_broadcast_tokens(&[0u32; 2])?;
+        let live_mask = (mask_words[0] as u64) | ((mask_words[1] as u64) << 32);
         let r_total: usize = ks.iter().sum();
         ensure!(
             // 1 = a decode row; `decode_verify_batched_dispatch` holds the
@@ -116,11 +124,13 @@ impl TransformerModel {
         let mut refs = self.ep_worker_slot_refs(&seq_ids, slots)?;
         let stream = self.gpu.default_stream();
         self.wait_secondary_dispatch()?;
-        self.ssm_pool.require_verify_rollback_supported()?;
+        if self.config.model_type != "deepseek_v41" {
+            self.ssm_pool.require_verify_rollback_supported()?;
+        }
         for (seq, &k) in refs.iter_mut().zip(&ks) {
             self.mark_gdn_deferred_commit(seq, k)?;
         }
-        self.decode_verify_batched_dispatch(&tokens, &ks, &mut refs, stream)?;
+        self.decode_verify_batched_dispatch(&tokens, &ks, live_mask, &mut refs, stream)?;
 
         let accepted = self.ep_broadcast_tokens(&vec![0u32; n])?;
         let mut row = 0usize;

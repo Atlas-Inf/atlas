@@ -420,3 +420,78 @@ fn a_rows_mark_is_read_as_its_step_wrote_it() {
     assert_eq!(Mark::read(&bytes, 0x0005_0006), None);
     assert_eq!(Mark::read(&[0u8; Mark::BYTES], 0), None);
 }
+
+#[test]
+#[ignore = "needs a GB10 GPU and the deepseek-v4.1-flash target"]
+fn fp4_certified_head_pick_is_0ulp_and_benchmarks() -> Result<()> {
+    let gpu = backend()?;
+    let stream = gpu.default_stream();
+    let mut rng = Rng(0x4f4c_91c4);
+    let n = 43136usize; // TP=3 Ranks 1 & 2 shard size
+    let hidden = 5120usize;
+    let head: Vec<u16> = (0..n * hidden)
+        .map(|_| bf16(bell(&mut rng) * 0.03))
+        .collect();
+    let on_device = upload(gpu, &le_bytes(&head, u16::to_le_bytes))?;
+    let empty_copy = Mxfp8Weight {
+        data: DevicePtr::NULL,
+        scales: DevicePtr::NULL,
+        tiled: false,
+    };
+    let held = Held {
+        first: 0,
+        count: 1,
+        total: 1,
+    };
+    let fp6 = HeadFp6::build(gpu, on_device, n, hidden, stream)?;
+    let fp4 = HeadFp4::build(gpu, on_device, n, hidden, stream)?;
+    let pick_fp6 = HeadPick::load_with_cert_at(
+        gpu, on_device, empty_copy, held, n, 0, hidden, Some(fp6), None,
+    )?;
+    // Force fp4 path directly by constructing with shared_fp4 and fp6=None
+    let mut pick_fp4 = HeadPick::load_with_cert_at(
+        gpu, on_device, empty_copy, held, n, 0, hidden, Some(fp6), Some(fp4),
+    )?;
+    pick_fp4.fp4 = Some(fp4);
+    pick_fp4.fp6 = None;
+
+    // Build 16 synthetic hidden rows with realistic sharp & medium margins
+    let mut x_host = Vec::with_capacity(16 * hidden);
+    for r in 0..16 {
+        let tok = (r * 2503 + 17) % n;
+        let gain = if r % 4 == 0 { 1.2 } else { 2.8 };
+        for c in 0..hidden {
+            let w = bf16_to_f32(head[tok * hidden + c]);
+            let noise = bell(&mut rng) * 0.015;
+            x_host.push(bf16(w * gain + noise));
+        }
+    }
+    let x_dev = upload(gpu, &le_bytes(&x_host, u16::to_le_bytes))?;
+    for &rows in &[1usize, 6, 16] {
+        let p6_ptr = pick_fp6.pick(gpu, None, x_dev, rows, None, stream)?;
+        let p4_ptr = pick_fp4.pick(gpu, None, x_dev, rows, None, stream)?;
+        gpu.synchronize(stream)?;
+        let mut b6 = vec![0u8; rows * 4];
+        let mut b4 = vec![0u8; rows * 4];
+        gpu.copy_d2h(p6_ptr, &mut b6)?;
+        gpu.copy_d2h(p4_ptr, &mut b4)?;
+        assert_eq!(b6, b4, "HeadFp4 pick must be 0-ULP identical to HeadFp6 (rows={rows})!");
+        let k6 = pick_fp6.kept(gpu, rows)?;
+        let k4 = pick_fp4.kept(gpu, rows)?;
+        let bench = |p: &HeadPick| -> Result<f64> {
+            for _ in 0..5 { p.pick(gpu, None, x_dev, rows, None, stream)?; }
+            gpu.synchronize(stream)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..40 { p.pick(gpu, None, x_dev, rows, None, stream)?; }
+            gpu.synchronize(stream)?;
+            Ok(t0.elapsed().as_secs_f64() * 1e6 / 40.0)
+        };
+        let t6 = bench(&pick_fp6)?;
+        let t4 = bench(&pick_fp4)?;
+        println!(
+            "[HeadPick TP3 N={n} rows={rows:2}] fp6={t6:.1} us (kept={k6:?}) vs fp4={t4:.1} us (kept={k4:?}) -> {:+.1}%",
+            (t6 - t4) * 100.0 / t6
+        );
+    }
+    Ok(())
+}

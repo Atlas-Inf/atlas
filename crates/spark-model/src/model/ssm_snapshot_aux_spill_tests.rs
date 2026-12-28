@@ -178,3 +178,42 @@ fn a_refused_aux_chunk_refuses_the_spill() {
     assert_eq!(store.len(), 0);
     assert!(!p.fault_in_slot(2, 0x5EED_0005, &store, &gpu, 0).unwrap());
 }
+
+/// Aux-only pools (`num_ssm_layers == 0`, e.g. DeepSeek-V4.1-Flash) have
+/// `spill_blob_bytes() == 0` and spill/fault-in strictly through their aux
+/// chunks with the 1 MiB O_DIRECT-aligned stride.
+#[test]
+fn aux_only_pool_spills_and_faults_in_without_ssm_layers() {
+    let gpu = MockGpuBackend::new();
+    let p = SsmSnapshotPool::new(4, 0, 0, 0, 0, 0, 0, true, &gpu).unwrap();
+    assert_eq!(p.spill_blob_bytes(), 0);
+    assert_eq!(
+        p.tier_chunk_bytes(),
+        crate::model::ssm_snapshot_spill::AUX_ONLY_TIER_CHUNK_BYTES
+    );
+    let store = MemBlobStore::new(0);
+    let key = 0x5EED_0006;
+
+    // Empty slot has nothing to spill; missing key faults in as a clean miss.
+    assert!(!p.spill_slot(1, key, &store, &gpu, 0).unwrap());
+    assert!(!p.fault_in_slot(2, key, &store, &gpu, 0).unwrap());
+
+    // Multi-chunk aux (> 1 MiB) round-trips byte-exact without touching GPU SSM buffers.
+    let big_aux = vec![
+        (0, (0..1_200_000usize).map(|i| (i % 251) as u8).collect()),
+        (3, vec![0x5A; 4096]),
+    ];
+    p.set_aux(1, big_aux.clone());
+    assert!(p.spill_slot(1, key, &store, &gpu, 0).unwrap());
+    assert_eq!(
+        store.len(),
+        2,
+        "1.2 MiB aux spans two 1 MiB chunks, no state blob"
+    );
+    p.free(1);
+    assert!(!p.has_aux(1));
+
+    assert!(p.fault_in_slot(2, key, &store, &gpu, 0).unwrap());
+    assert!(p.has_aux(2));
+    assert_eq!(aux_of(&p, 2).unwrap(), big_aux);
+}

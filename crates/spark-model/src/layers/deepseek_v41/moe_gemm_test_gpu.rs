@@ -232,14 +232,16 @@ fn the_tensor_cores_leave_what_the_tile_kernels_leave() -> Result<()> {
         plan.counts(),
         &sc.grouped,
         inner,
-        piece_stride,
         out,
         part_rows,
         n,
-        None,
+        0,
         stream,
     )?;
-    big.project_out(gpu, &slab, &all, coded, sent, part_rows, s.hidden, stream)?;
+    big.project_out(
+        gpu, &slab, &all, coded, sent, part_rows, s.hidden, 0, stream,
+    )?;
+    let _ = piece_stride;
     gpu.synchronize(stream)?;
     let (tiled, got) = (
         download(gpu, out, ROWS * slots * n)?,
@@ -283,8 +285,8 @@ fn runs_of(experts: &[(u32, usize)]) -> Runs {
     }
     Runs {
         tiles,
-        pairs: first,
         pair_of: Vec::new(),
+        pairs: first,
     }
 }
 

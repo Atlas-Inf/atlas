@@ -119,7 +119,7 @@ impl RowSource<'_> {
     /// divide as the method it replaces -- a shard carries its own base offset
     /// AND its own backing file, and resolving one without the other was the
     /// bug this signature exists to prevent.
-    fn row_loc(&self, id: u64) -> (&File, u64) {
+    pub(super) fn row_loc(&self, id: u64) -> (&File, u64) {
         match self.segments {
             None => (self.file, self.base_offset + id * self.row_stride as u64),
             Some(seg) => {

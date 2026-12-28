@@ -82,6 +82,17 @@ impl Model for TransformerModel {
         !self.glm_verify_sample_supported() && self.local_verify_candidates_on()
     }
 
+    fn supports_gpu_sample_batch(&self) -> bool {
+        self.supports_gpu_sample_batch_impl()
+    }
+
+    fn sample_logits_batch(
+        &self,
+        reqs: &[crate::layers::ops::GpuSampleRow<'_>],
+    ) -> Result<Vec<u32>> {
+        self.sample_logits_batch_impl(reqs)
+    }
+
     fn verify_split_candidates(
         &self,
         rows: usize,
@@ -468,6 +479,19 @@ impl Model for TransformerModel {
     }
 
     fn align_prefill_chunk(&self, offset: usize, len: usize, total: usize) -> usize {
+        if self.config.model_type == "deepseek_v41" && offset + len < total {
+            let cap = crate::layers::deepseek_v41::batch_rows();
+            let mut aligned = len.min(cap);
+            if self.config.ep_world_size == 3 && aligned >= 1024 {
+                // Keep non-last TP=3 chunks on LCM(owned_align(3)=24, block=16)=48
+                // so every full chunk runs as 1 owned pass with `defer_expand=true`
+                // (eliminating the trailing 8-row pass + 20x standalone expand_parts).
+                aligned -= aligned % 48;
+            }
+            if aligned > 0 && aligned < len {
+                return aligned;
+            }
+        }
         if self.prefill_grid() == 0
             || offset + len >= total
             || std::env::var("ATLAS_PREFILL_CHUNK_ALIGN").as_deref() == Ok("0")
@@ -829,10 +853,23 @@ impl Model for TransformerModel {
     fn can_batch_verify(&self, ks: &[usize]) -> bool {
         self.can_batch_verify_dispatch(ks)
     }
+    fn verify_batch_max_seqs(&self) -> usize {
+        self.verify_batch_seq_cap()
+    }
     fn decode_verify_batched(
         &self,
         tokens: &[u32],
         ks: &[usize],
+        seqs: &mut [&mut SequenceState],
+        _stream: u64,
+    ) -> Result<Vec<u32>> {
+        self.decode_verify_batched_masked(tokens, ks, u64::MAX, seqs, _stream)
+    }
+    fn decode_verify_batched_masked(
+        &self,
+        tokens: &[u32],
+        ks: &[usize],
+        live_mask: u64,
         seqs: &mut [&mut SequenceState],
         _stream: u64,
     ) -> Result<Vec<u32>> {
@@ -849,8 +886,8 @@ impl Model for TransformerModel {
             self.mark_gdn_deferred_commit(seq, k)?;
         }
         // Over a TP pair the worker runs the same forward (`ep_verify_batch`).
-        self.ep_broadcast_verify_batch(tokens, ks, seqs)?;
-        self.decode_verify_batched_dispatch(tokens, ks, seqs, _stream)
+        self.ep_broadcast_verify_batch(tokens, ks, live_mask, seqs)?;
+        self.decode_verify_batched_dispatch(tokens, ks, live_mask, seqs, _stream)
     }
     fn ep_broadcast_verify_verdicts(&self, accepted: &[u32]) -> Result<()> {
         self.ep_broadcast_verify_verdicts_impl(accepted)
@@ -1518,14 +1555,18 @@ impl TransformerModel {
     ) -> Result<()> {
         // every prefix snapshot collects here: pin the window it resumes from
         self.kv_window.queue_pin(seq);
-        aux_reuse::collect_aux_reuse_into(out, self.layers.len(), |i, buf| {
+        crate::layers::aux_d2h::begin_d2h_batch(self.gpu.as_ref(), stream)?;
+        let res = aux_reuse::collect_aux_reuse_into(out, self.layers.len(), |i, buf| {
             self.layers[i as usize].snapshot_aux_into(
                 seq.layer_states[i as usize].as_ref(),
                 buf,
                 self.gpu.as_ref(),
                 stream,
             )
-        })
+        });
+        let fin = crate::layers::aux_d2h::finish_d2h_batch(self.gpu.as_ref(), stream);
+        res?;
+        fin
     }
 
     /// Whether restoring a snapshot WITHOUT aux blobs would be unsound for
@@ -1549,6 +1590,7 @@ impl TransformerModel {
                 stream,
             )?;
         }
+        crate::layers::aux_d2h::finish_h2d_batch(self.gpu.as_ref(), stream)?;
         Ok(())
     }
 }

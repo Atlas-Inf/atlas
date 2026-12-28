@@ -92,9 +92,11 @@ Atlas expands the multi-turn conversation through the chat template and runs a f
 | `"required"` | Force the model to call any tool |
 | `{"type": "function", "function": {"name": "X"}}` | Force a specific tool |
 
-`"required"` is implemented via the XGrammar grammar (see [XGrammar](../deep-dives/xgrammar.md)) — the grammar masks the "no-tool-call" path, so the sampler can only produce a valid tool-call opening.
+`"required"` is implemented via the XGrammar grammar (see [XGrammar](../deep-dives/xgrammar.md)) — the grammar masks the "no-tool-call" path, so the sampler can only produce a valid tool-call opening. A server that has no such grammar (`mistral`, or no parser at all) answers `"required"` or a named function with HTTP 400.
 
 Argument values are a format's own choice. For the Poolside v1 format (GLM-5.3 Flash, Laguna), a forced or `"required"` call decodes a property with an `enum` or `const` from that set: a string as raw text, any other value as its JSON. Other properties stay free text up to `</arg_value>`. Types, nesting and `required` are not enforced, and `"auto"` leaves every value free. Arguments are delivered in the order the model wrote them, re-encoded as compact JSON.
+
+For DeepSeek-V4 and V4.1, a forced or `"required"` call is held to the tool's parameter schema: types, nesting, `enum` and `required`, with parameters in schema order. A string parameter is free text (no `pattern`, `format` or length). The turn is one call and nothing else, and it fails with an error rather than fall back to prose. `"auto"` decodes without a grammar.
 
 ## Streaming
 

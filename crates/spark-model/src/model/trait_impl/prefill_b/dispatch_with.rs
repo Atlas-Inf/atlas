@@ -62,6 +62,7 @@ impl TransformerModel {
         if let Some(r) = self.grid_cut(tokens, seq, chunk_start, chunk_len, is_last_chunk, stream) {
             return r;
         }
+        let mut dsv41_inpass_cut: Option<usize> = None;
         if is_last_chunk
             && self.config.snapshot_prefix_state()
             && total >= self.config.tail_split_min_tokens()
@@ -72,38 +73,30 @@ impl TransformerModel {
             let bs = self.kv_cache.lock().block_size();
             // One block below the last block boundary strictly under `total`.
             let cut = pc_policy::tail_cut(total, bs);
-            // UNCONDITIONAL. This used to additionally require
-            // `ep_active || peek_matched_tokens(..) > 0`, i.e. it split only on a
-            // WARM request (radix already populated) — which made the prompt take a
-            // DIFFERENT SHAPE cold vs warm: one N-token pass when cold, two passes
-            // [0..cut) + [cut..N) when warm. BF16 accumulation is not associative,
-            // so the two shapes produce different hidden states, and at temperature 0
-            // a near-tied argmax flips. Same prompt, same seed, different answer.
-            //
-            // MEASURED on Puzzle-75B (fresh container, temp 0, exact-hit shortcut
-            // bypassed so this split is the ONLY cold/warm difference):
-            //   34-token prompt (cut=16, split fires warm) : cold "17 barrels"
-            //                                                warm "15 barrels"  DIVERGE
-            //   16-token prompt (cut<=0, split IMPOSSIBLE) : cold == warm       MATCH
-            // The cut threshold predicts the divergence exactly.
-            //
-            // The invariant is already stated for EP>1 in the comment above —
-            // "chunk sequences must be deterministic on (tokens, config)" — it was
-            // just never enforced on a single rank. Splitting unconditionally makes
-            // cold and warm identical by construction, at the cost of one extra pass
-            // on cold prefills that cross the cut.
-            //
-            // `ATLAS_NO_TAIL_SPLIT=1` disables the split entirely (same-binary A/B).
-            // That is the OTHER way to satisfy the invariant — always one pass — and
-            // it keeps the single-pass numerics, at the cost of the warm-turn tail
-            // checkpoint this split exists to create.
             // ATLAS_QWEN4EXP_PREFILL_MIDCHUNK_CKPT: one pass, checkpoint in-pass.
             let in_pass = self.qwen4exp_ckpt_takes_tail();
             // ATLAS_QWEN4EXP_PREFILL_ROWINV: a block-grid cut is off the GDN
             // grid; without the in-pass checkpoint the last chunk stays whole.
             let split_disabled =
                 pc_policy::tail_split_disabled() || pc_policy::rowinv_tail_unsplit(in_pass);
-            if !split_disabled && !in_pass && cut > chunk_start && cut < total {
+            // DeepSeek-V4.1 single-pass in-pass `tail_cut`: capture each layer's
+            // 128-row window at `cut` inside the unsplit pass `[chunk_start..total)`
+            // (eliminating the ~106 ms 2nd pass + 2nd compressed-KV D2H) and
+            // synthesize the `cut` checkpoint from the `exact_leaf` aux blob.
+            let dsv41_inpass = self.config.model_type == "deepseek_v41"
+                && !split_disabled
+                && !in_pass
+                && crate::model::mtp_carry::marconi_exact()
+                && crate::model::mtp_carry::exact_direct()
+                && total >= 1024
+                && cut >= chunk_start + 128
+                && cut < total
+                && total - cut <= 32
+                && crate::layers::deepseek_v41::tail::ced_enabled()
+                && !self.hss_window_slid(seq);
+            if dsv41_inpass {
+                dsv41_inpass_cut = Some(cut);
+            } else if !split_disabled && !in_pass && cut > chunk_start && cut < total {
                 anyhow::ensure!(
                     passengers.is_none(),
                     "GLM fused chunk cannot take the tail-checkpoint split"
@@ -256,9 +249,16 @@ impl TransformerModel {
                 // token→block branches + refcount leaks), and rep-penalty
                 // context — operated on the wrong sequence. Cached chunks
                 // must record their tokens like any other chunk.
+                let advance_end = self.prefill_fast_skip_end(
+                    seq,
+                    chunk_start + chunk_len,
+                    kv_write_start,
+                    total,
+                    bs,
+                );
                 seq.tokens
-                    .extend_from_slice(&tokens[chunk_start..chunk_start + chunk_len]);
-                seq.seq_len = chunk_start + chunk_len;
+                    .extend_from_slice(&tokens[chunk_start..advance_end]);
+                seq.seq_len = advance_end;
                 self.kv_window
                     .trim(seq, &mut kv_cache, self.gpu.as_ref(), stream)?;
                 seq.last_decode_ckpt_block = seq.tokens.len() / bs;
@@ -372,7 +372,30 @@ impl TransformerModel {
             .collect_prompt_logprobs
             .is_some()
             .then(crate::layers::deepseek_v41::tail::whole);
-        let _rest = crate::layers::deepseek_v41::tail::before(total - (chunk_start + chunk_len));
+        // When prefix caching is active for DeepSeek-V4.1, late layers need
+        // their 128-token window populated only on chunks that actually save a
+        // Marconi snapshot (the final chunk, its tail-split boundary, or a
+        // branch checkpoint). Intermediate chunks skip late layers via `tail.rs`.
+        let end_token = chunk_start + chunk_len;
+        let after_chunk = if self.config.model_type == "deepseek_v41"
+            && self.ssm_snapshots.is_enabled()
+            && self.prefix_cache.is_active()
+        {
+            let tail_cut = (self.tail_split_snapshots()
+                && total >= self.config.tail_split_min_tokens()
+                && !pc_policy::tail_split_disabled())
+            .then(|| pc_policy::tail_cut(total, bs));
+            let branch_at = (self.prefill_grid() == 0)
+                .then_some(seq.pc_branch_at)
+                .flatten();
+            crate::layers::deepseek_v41::tail::checkpoint_after(
+                end_token, total, bs, tail_cut, branch_at,
+            )
+        } else {
+            total - end_token
+        };
+        let _rest = crate::layers::deepseek_v41::tail::before(after_chunk);
+        let _inpass = dsv41_inpass_cut.map(crate::layers::deepseek_v41::tail::inpass_cut);
         if !self.prefill_b_exact_direct(seq, chunk_start + chunk_len, is_last_chunk, proc_count) {
             let stopped = self.prefill_b_forward_layers(
                 seq,

@@ -30,6 +30,12 @@ pub(super) fn select_span(
         return Ok(picks);
     }
     let k = argmax_ids.len();
+    if policy == CopyFailurePolicy::LegacyFallback
+        && let Some(picks) =
+            super::gpu_sample::try_gpu_sample_single(model, k, row_base, drafts, None, a, ctx)
+    {
+        return Ok(picks);
+    }
     let vocab = model.vocab_size();
     let mut buf = super::HostRows::take(&ctx.scratch.host_bytes, k * vocab * 2);
     if let Err(error) = copy_rows(model, row_base, ctx, &mut buf) {
@@ -349,24 +355,139 @@ pub(super) fn fast(
         // else: some position needs the penalty-aware pipeline — slow path.
     }
 
+    // ── GRAMMARLESS THINK-BUDGET / FORCED-`</think>` FAST PATH ──
+    // When a greedy grammarless sequence inside `<think>` falls out of the arm
+    // above ONLY because `force_end_thinking` is armed or `thinking_budget` is
+    // within reach of the span (e.g. up to 64 tokens of sentence-boundary
+    // deferral on C=4/C=8 batches), `ForcedThinkEndInjector` either injects
+    // `</think>` unconditionally (overwriting all logits) or ticks
+    // `sentence_defer_count` without touching logits. Replaying that exact
+    // decision via `SpanShadow` keeps `HeadPick` active with zero logits D2H
+    // and byte-exact parity with the slow pipeline.
+    if raw_arms_ok
+        && !masked_verify
+        && ctx.sampling.fast_greedy_chat
+        && a.grammar_state.is_none()
+        && a.inside_thinking
+        && a.temperature == 0.0
+        && !ctx.sampling.force_temp_zero
+        && !a.require_tool_call
+        && ctx.think_end_token.is_some()
+        && thinking_rows_budget_only(a, ctx, argmax_ids)
+        && crate::scheduler::fast_greedy::fast_gate_over_rows(a, argmax_ids)
+            == crate::scheduler::fast_greedy::PenaltyGate::Neutral
+    {
+        let t_fast = std::time::Instant::now();
+        if let Some(picks) = fast_forced_think_span(argmax_ids, a, ctx) {
+            ctx.timing.record(Phase::FastGreedy, t_fast);
+            return Ok(Some(picks));
+        }
+        crate::scheduler::emit_step::PickEffects::clear(a);
+    }
+
     Ok(None)
 }
 
+/// Whether `a` inside `<think>` has all non-budget stages clear (F2 off,
+/// think-loop watchdog quiet, no non-final EOS close) so a greedy neutral span
+/// can evaluate `ForcedThinkEndInjector` on GPU argmaxes without reading logits.
+fn thinking_rows_budget_only(a: &ActiveSeq, ctx: &LogitsContext, argmax_ids: &[u32]) -> bool {
+    let k = argmax_ids.len();
+    let confidence_clear = ctx.sampling.disable_watchdogs || !ctx.watchdog.confidence_early_stop;
+    let loop_clear = !crate::scheduler::emit_step::think_loop_may_fire(a, ctx, argmax_ids);
+    let eos_closes = ctx.watchdog.honor_eos_inside_thinking
+        && argmax_ids[..k.saturating_sub(1)]
+            .iter()
+            .any(|t| a.eos_tokens.contains(t));
+    confidence_clear && loop_clear && !eos_closes
+}
+
+/// Replay `ForcedThinkEndInjector` + `SpanShadow` across a neutral greedy
+/// grammarless span without reading logits. Returns `None` if any post-close
+/// row would need the host pipeline (e.g. structural token or non-neutral bias).
+fn fast_forced_think_span(
+    argmax_ids: &[u32],
+    a: &mut ActiveSeq,
+    ctx: &LogitsContext,
+) -> Option<Vec<u32>> {
+    use crate::scheduler::confidence::{
+        MAX_SENTENCE_DEFER_TOKENS, THINK_DEFER_ABS_CEILING, THINK_DEFER_BUDGET_FACTOR,
+        should_inject_think_end,
+    };
+    let end_tok = ctx.think_end_token?;
+    let k = argmax_ids.len();
+    let span = crate::scheduler::emit_step::SpanShadow::begin(
+        a,
+        crate::scheduler::emit_step::CommitEnv::of_ctx(ctx),
+        k,
+    );
+    let mut picks = Vec::with_capacity(k);
+    let mut ok = true;
+    for (i, &raw_tok) in argmax_ids.iter().enumerate() {
+        let pick = if a.inside_thinking && a.force_end_thinking {
+            let at_sentence_boundary = a
+                .output_tokens
+                .last()
+                .copied()
+                .and_then(|prev| {
+                    ctx.boundary_mask
+                        .as_deref()
+                        .and_then(|m| m.get(prev as usize).copied())
+                })
+                .unwrap_or(false);
+            let defer_hard_override = match a.thinking_budget {
+                Some(b) => a.thinking_tokens >= b.saturating_mul(THINK_DEFER_BUDGET_FACTOR),
+                None => a.thinking_tokens >= THINK_DEFER_ABS_CEILING,
+            } || a.sentence_defer_count >= MAX_SENTENCE_DEFER_TOKENS;
+            if should_inject_think_end(
+                a.force_end_thinking,
+                a.in_code_fence,
+                at_sentence_boundary,
+                defer_hard_override,
+            ) {
+                end_tok
+            } else {
+                a.sentence_defer_count = a.sentence_defer_count.saturating_add(1);
+                if crate::scheduler::fast_greedy::raw_pick_masked(a, raw_tok) {
+                    ok = false;
+                    break;
+                }
+                raw_tok
+            }
+        } else {
+            if crate::scheduler::fast_greedy::tool_pin_armed(a)
+                || crate::scheduler::fast_greedy::raw_pick_masked(a, raw_tok)
+            {
+                ok = false;
+                break;
+            }
+            raw_tok
+        };
+        picks.push(pick);
+        if !span.pick(a, pick, i) {
+            ok = false;
+            break;
+        }
+    }
+    span.end(a);
+    ok.then_some(picks)
+}
+
 /// Whether no pipeline stage can act on a greedy, grammarless span of
-/// `argmax_ids` inside `<think>`, so the grammarless GPU-argmax arm may
-/// serve it there too. Inside `<think>` the stages that can move a pick
-/// other than the ids `raw_pick_masked` already sends to the host are F2's
-/// confidence stop, the forced-`</think>` injector (which acts only once
-/// `force_end_thinking` is armed by the thinking budget at commit, F2, or
-/// the think-loop watchdog), and an implicit mid-span close via
-/// `honor_eos_inside_thinking`. The exact span replay advances
-/// `thinking_tokens` row by row, so the budget must stay out of reach for
-/// the whole span, neither watchdog may run, and no non-final row may
+/// `argmax_ids` inside `<think>`, so the GPU-argmax arm may serve it there
+/// too. Inside `<think>` the stages that can move a pick other than the ids
+/// `raw_pick_masked` already sends to the host are F2's confidence stop, the
+/// forced-`</think>` injector (which acts only once `force_end_thinking` is
+/// armed by the thinking budget at commit, F2, or the think-loop watchdog),
+/// and an implicit mid-span close via `honor_eos_inside_thinking`. The exact
+/// span replay advances `thinking_tokens` row by row, so the budget must stay
+/// out of reach for the whole span, F2 must be off, the think-loop watchdog
+/// must not fire on any non-final row `0..k-1`, and no non-final row may
 /// implicitly close thinking via EOS.
 pub(super) fn thinking_rows_raw(a: &ActiveSeq, ctx: &LogitsContext, argmax_ids: &[u32]) -> bool {
     let k = argmax_ids.len();
-    let watchdogs_quiet = ctx.sampling.disable_watchdogs
-        || (!ctx.watchdog.confidence_early_stop && !ctx.watchdog.enable_think_loop_watchdog);
+    let confidence_clear = ctx.sampling.disable_watchdogs || !ctx.watchdog.confidence_early_stop;
+    let loop_clear = !crate::scheduler::emit_step::think_loop_may_fire(a, ctx, argmax_ids);
     let budget_clear = a
         .thinking_budget
         .is_none_or(|b| (a.thinking_tokens as usize).saturating_add(k) < b as usize);
@@ -374,7 +495,7 @@ pub(super) fn thinking_rows_raw(a: &ActiveSeq, ctx: &LogitsContext, argmax_ids: 
         && argmax_ids[..k.saturating_sub(1)]
             .iter()
             .any(|t| a.eos_tokens.contains(t));
-    !a.force_end_thinking && watchdogs_quiet && budget_clear && !eos_closes
+    !a.force_end_thinking && confidence_clear && loop_clear && budget_clear && !eos_closes
 }
 
 /// The host pipeline over a span's copied rows (`buf`: `[k, vocab]` BF16).

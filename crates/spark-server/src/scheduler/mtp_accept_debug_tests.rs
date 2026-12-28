@@ -7,8 +7,9 @@
 #[test]
 fn bucket_table_covers_the_mtp_dispatch_cap() {
     assert_eq!(BUCKETS.len(), MAX_N);
-    // The compiled default cap is 32, so 32 must be individually tracked.
-    const { assert!(MAX_N > 32) };
+    // The compiled default cap is 32 and DeepSeek-V4.1 sets 64, so 64 must be
+    // individually tracked.
+    const { assert!(MAX_N > 64) };
     // And it must cover whatever cap THIS process is configured for
     // (CI does not set the override; an operator who raises it past the
     // table re-introduces the documented fold).

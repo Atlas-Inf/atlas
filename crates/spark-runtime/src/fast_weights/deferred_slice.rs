@@ -15,7 +15,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::cell::RefCell;
 
-use super::with_deferred_bytes;
+use super::{read_deferred_bytes, with_deferred_bytes};
 use crate::weights::WeightStore;
 use crate::weights::nvfp4_csf::{CsfEncoding, decode_parts, parts_of};
 use crate::weights::nvfp4_csf32::GeometryCache;
@@ -31,9 +31,10 @@ pub enum SliceAxis {
     Cols,
 }
 
-/// Run `f` over rank `rank` of `world`'s `axis` slice of the deferred tensor
-/// `name`, of full shape `[rows, row_bytes]`: a plain deferred tensor, or a
-/// CSF-compressed scale whose components were deferred.
+/// A slice's bytes, as read or as made from what was read.
+pub type SliceBytes = Box<dyn AsRef<[u8]> + Send>;
+
+/// Run `f` over what [`read_deferred_slice`] reads.
 #[allow(clippy::too_many_arguments)]
 pub fn with_deferred_slice<T>(
     store: &WeightStore,
@@ -45,9 +46,29 @@ pub fn with_deferred_slice<T>(
     world: usize,
     f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
+    let bytes = read_deferred_slice(store, name, rows, row_bytes, axis, rank, world)?;
+    f((*bytes).as_ref())
+}
+
+/// Rank `rank` of `world`'s `axis` slice of the deferred tensor `name`, of
+/// full shape `[rows, row_bytes]`: a plain deferred tensor, or a CSF-compressed
+/// scale whose components were deferred.
+pub fn read_deferred_slice(
+    store: &WeightStore,
+    name: &str,
+    rows: usize,
+    row_bytes: usize,
+    axis: SliceAxis,
+    rank: usize,
+    world: usize,
+) -> Result<SliceBytes> {
+    let splits = match axis {
+        SliceAxis::Rows => rows.is_multiple_of(world),
+        SliceAxis::Cols => row_bytes.is_multiple_of(world),
+    };
     ensure!(
-        world > 0 && rank < world && rows.is_multiple_of(world) && row_bytes.is_multiple_of(world),
-        "{name} [{rows}, {row_bytes} bytes] does not split {world} ways (rank {rank})"
+        world > 0 && rank < world && splits,
+        "{name} [{rows}, {row_bytes} bytes] does not split {world} ways along {axis:?} (rank {rank})"
     );
     let (start, len) = match axis {
         SliceAxis::Rows => {
@@ -56,10 +77,7 @@ pub fn with_deferred_slice<T>(
         }
         SliceAxis::Cols => (0, rows * row_bytes),
     };
-    let take = |bytes: &[u8]| match axis {
-        SliceAxis::Rows => f(bytes),
-        SliceAxis::Cols => f(&column_slice(bytes, row_bytes, rank, row_bytes / world)),
-    };
+    let columns = |bytes: &[u8]| column_slice(bytes, row_bytes, rank, row_bytes / world);
     if let Some(d) = store.deferred(name) {
         ensure!(
             d.shape.len() == 2
@@ -68,7 +86,11 @@ pub fn with_deferred_slice<T>(
             "{name} has shape {:?}, expected [{rows}, {row_bytes} bytes]",
             d.shape
         );
-        return with_deferred_bytes(d, start, len, take);
+        let bytes = read_deferred_bytes(d, start, len)?;
+        return Ok(match axis {
+            SliceAxis::Rows => Box::new(bytes),
+            SliceAxis::Cols => Box::new(columns(bytes.as_ref())),
+        });
     }
     if let Some(decoded) = decode_deferred_csf_scale(store, name) {
         let (bytes, shape) = decoded?;
@@ -77,7 +99,10 @@ pub fn with_deferred_slice<T>(
             shape == [rows, row_bytes],
             "{name} decodes to {shape:?}, expected [{rows}, {row_bytes}]"
         );
-        return take(&bytes[start..start + len]);
+        return Ok(Box::new(match axis {
+            SliceAxis::Rows => bytes[start..start + len].to_vec(),
+            SliceAxis::Cols => columns(&bytes),
+        }));
     }
     bail!("{name} was not deferred by the fast loader")
 }

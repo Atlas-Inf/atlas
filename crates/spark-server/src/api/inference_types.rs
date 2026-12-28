@@ -95,6 +95,28 @@ impl GrammarSpec {
             Self::JsonObject | Self::JsonSchema { .. } | Self::ToolCallOrJson { .. }
         )
     }
+
+    /// A call the client required (or the parser always requires).
+    pub fn is_required_tool_call(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                use_triggers: false,
+                ..
+            }
+        )
+    }
+
+    /// Output that must conform or fail: a `response_format`, or a required
+    /// call of a parser that arms it so.
+    pub fn is_strict(&self) -> bool {
+        match self {
+            Self::ToolCall { parser, .. } => {
+                self.is_required_tool_call() && parser.strict_required_grammar()
+            }
+            _ => self.is_response_format(),
+        }
+    }
 }
 
 /// Request submitted to the scheduler.

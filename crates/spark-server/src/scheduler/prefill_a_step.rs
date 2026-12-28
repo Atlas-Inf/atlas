@@ -240,7 +240,7 @@ pub fn start_chunked_prefill(
             req_require_tool_call && grammar_state.is_none() && tool_call_start_token.is_some();
         let tool_request = tool_request_for(grammar_state.as_ref(), use_legacy_tool_call);
         let now = Instant::now();
-        let cached_prompt_tok = seq.cached_prefix_tokens as u32;
+        let cached_prompt_tok = super::cached_usage::cached_tokens(&seq);
         let mut a = ActiveSeq {
             seq,
             session_hash: req_session_hash,
@@ -539,13 +539,14 @@ pub fn start_chunked_prefill(
         tracing::error!("prefill_a_step: stream_wait_event(default_stream, prefill_event): {e:#}");
     }
 
-    // chunk_offset = chunk_len; DRY comes from the request (api.rs
-    // `sampling_presets.tools.dry_*`), 0.0 leaves it inert.
+    // chunk_offset = seq.seq_len (fast-skipped past Marconi cached chunks when
+    // EarlyReturn jumped ahead); DRY comes from the request (`sampling_presets.tools`).
+    let chunk_offset = seq.seq_len.max(chunk_len);
     let mut p = super::prefill_a_step_params::build_prefill_in_progress(
         prompt_tokens,
         req_session_hash,
         seq,
-        chunk_len,
+        chunk_offset,
         max_tokens,
         req_min_tokens,
         eos_tokens.to_vec(),
@@ -675,7 +676,7 @@ pub fn start_chunked_prefill(
         if !spontaneous_think {
             super::ttft_trace::visible_at_prefill(p.seq.slot_idx);
         }
-        let cached_prompt_tok = p.seq.cached_prefix_tokens as u32;
+        let cached_prompt_tok = super::cached_usage::cached_tokens(&p.seq);
         // The promotion constructor builds the ActiveSeq, so a prompt that
         // fits one chunk decodes under the same min_tokens end-token ban as a
         // multi-chunk one.

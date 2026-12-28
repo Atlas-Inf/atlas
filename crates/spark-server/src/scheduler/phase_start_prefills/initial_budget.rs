@@ -26,9 +26,28 @@ pub(super) fn capped_initial_chunk_budget(
     glm_c4_sparse: bool,
     cap_for_active_decoders: bool,
 ) -> usize {
-    let base = initial_chunk_budget(configured, arena, idle, glm_c4_sparse);
-    match super::super::phase_continue_prefills::decode_share::max_chunk_while_decoding(
+    capped_initial_chunk_budget_for(
+        configured,
+        arena,
+        idle,
+        glm_c4_sparse,
         cap_for_active_decoders,
+        usize::MAX,
+    )
+}
+
+pub(super) fn capped_initial_chunk_budget_for(
+    configured: usize,
+    arena: usize,
+    idle: bool,
+    glm_c4_sparse: bool,
+    cap_for_active_decoders: bool,
+    prompt_len: usize,
+) -> usize {
+    let base = initial_chunk_budget(configured, arena, idle, glm_c4_sparse);
+    match super::super::phase_continue_prefills::decode_share::max_chunk_while_decoding_for(
+        cap_for_active_decoders,
+        prompt_len,
     ) {
         Some(cap) => base.min(cap),
         None => base,

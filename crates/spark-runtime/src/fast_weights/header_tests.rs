@@ -5,6 +5,7 @@
 //! F16 bytes, and every other F16 tensor still stages as BF16 for conversion.
 
 use super::*;
+use std::fs::File;
 use std::io::Write;
 
 /// Writes a safetensors file whose tensors are all zero bytes and returns it
@@ -37,7 +38,7 @@ fn write_safetensors(tag: &str, tensors: &[(&str, &str, &[usize], usize)]) -> Fi
 
 #[test]
 fn exl3_tensors_stage_with_raw_dtypes() {
-    let mut file = write_safetensors(
+    let file = write_safetensors(
         "dtypes",
         &[
             ("a.trellis", "I16", &[2, 3], 2),
@@ -47,7 +48,7 @@ fn exl3_tensors_stage_with_raw_dtypes() {
             ("b.weight", "F16", &[4], 2),
         ],
     );
-    let metas = parse_header(&mut file).unwrap();
+    let metas = parse_header(&file, file.metadata().unwrap().len()).unwrap();
     let get = |name: &str| metas.iter().find(|t| t.name == name).unwrap();
 
     assert_eq!(get("a.trellis").dtype, WeightDtype::Int16);
@@ -67,8 +68,8 @@ fn exl3_tensors_stage_with_raw_dtypes() {
 
 #[test]
 fn unknown_dtype_is_still_refused() {
-    let mut file = write_safetensors("unknown", &[("x.weight", "C64", &[1], 8)]);
-    let Err(err) = parse_header(&mut file) else {
+    let file = write_safetensors("unknown", &[("x.weight", "C64", &[1], 8)]);
+    let Err(err) = parse_header(&file, file.metadata().unwrap().len()) else {
         panic!("a C64 tensor must be refused");
     };
     assert!(format!("{err:#}").contains("C64"), "{err:#}");
@@ -78,11 +79,11 @@ fn unknown_dtype_is_still_refused() {
 /// container exactly as the buffered loader maps them.
 #[test]
 fn a_csf_u32_stream_stages_as_bytes() {
-    let mut file = write_safetensors(
+    let file = write_safetensors(
         "u32",
         &[("e.weight_scale.nvfp4_csf_exceptions", "U32", &[81], 4)],
     );
-    let metas = parse_header(&mut file).unwrap();
+    let metas = parse_header(&file, file.metadata().unwrap().len()).unwrap();
     assert_eq!(metas[0].dtype, WeightDtype::UInt8);
     assert_eq!(metas[0].len, 324);
     assert!(!metas[0].from_f16);

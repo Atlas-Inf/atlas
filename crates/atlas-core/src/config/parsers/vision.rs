@@ -72,6 +72,7 @@ pub(crate) fn parse_vision_config(raw: &serde_json::Value) -> Option<VisionConfi
         min_pixels: None,
         video_pixels: None,
         omni: None,
+        deepseek_v41: None,
     })
 }
 
@@ -248,5 +249,6 @@ pub(crate) fn parse_glm5_vision_config(
         min_pixels: None,
         video_pixels: None,
         omni: None,
+        deepseek_v41: None,
     }))
 }

@@ -233,6 +233,11 @@ impl GpuBackend for AtlasCudaBackend {
         }
     }
 
+    fn set_l2_persist_window(&self, stream: u64, ptr: DevicePtr, bytes: usize) -> Result<()> {
+        super::l2_policy::set_window(stream, ptr, bytes, self.stream_is_capturing(stream));
+        Ok(())
+    }
+
     fn synchronize(&self, stream: u64) -> Result<()> {
         let status = unsafe { cuStreamSynchronize(stream) };
         if status != 0 {

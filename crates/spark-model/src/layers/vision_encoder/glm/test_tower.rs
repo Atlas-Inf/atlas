@@ -47,6 +47,7 @@ pub(crate) fn config() -> VisionConfig {
         min_pixels: None,
         video_pixels: None,
         omni: None,
+        deepseek_v41: None,
     }
 }
 

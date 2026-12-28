@@ -135,6 +135,14 @@ fn cuda_version_from_build_system() -> (usize, usize) {
             return (major, minor);
         }
     }
+    // Forward-compat for newer CUDA 13.x toolkits (e.g. 13.5) using the latest 13.x driver ABI.
+    if let Some((maj, min)) = version_number.split_once('.') {
+        if let (Ok(13), Ok(m)) = (maj.parse::<usize>(), min.parse::<usize>()) {
+            if m >= 1 {
+                return (13, 1);
+            }
+        }
+    }
     panic!("Unsupported cuda toolkit version: `{version_number}`. Please raise a github issue.")
 }
 

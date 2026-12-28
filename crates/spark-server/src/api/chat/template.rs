@@ -48,9 +48,12 @@ pub(super) fn render_template(
         crate::ir::ReasoningEffort::as_str
     });
 
-    // Build JSON messages with structured tool_calls for Jinja.
-    let mut json_messages =
-        build_json_messages_for(messages, state.tokenizer.tool_call_ids_in_template);
+    // Build JSON messages with structured tool_calls for Jinja / native encoders.
+    let mut json_messages = build_json_messages_for(
+        messages,
+        state.tokenizer.tool_call_ids_in_template,
+        state.tokenizer.uses_deepseek_v4_encoding(),
+    );
     // When TSCG is enabled the parser's `system_prompt()` has already
     // placed the compact tool signatures into messages[0]; passing
     // `tools` to Jinja as well would re-render the full JSON schema and
@@ -230,12 +233,13 @@ mod thinking_tests;
 /// Roles arrive canonical (`developer` → `system` normalization happens
 /// at MsgEntry build time).
 pub(super) fn build_json_messages(messages: &[MsgEntry]) -> Vec<serde_json::Value> {
-    build_json_messages_for(messages, false)
+    build_json_messages_for(messages, false, false)
 }
 
 fn build_json_messages_for(
     messages: &[MsgEntry],
     include_tool_call_ids: bool,
+    deepseek_v4: bool,
 ) -> Vec<serde_json::Value> {
     messages
         .iter()
@@ -255,7 +259,16 @@ fn build_json_messages_for(
                 for part in &m.parts {
                     match part {
                         MsgContentPart::Media(crate::ir::MediaKind::Image) => {
-                            items.push(serde_json::json!({"type": "image"}));
+                            if deepseek_v4 {
+                                // DeepSeek-V4.1's native encoder validates that
+                                // every image block carries a source; media bytes
+                                // were already validated and extracted in msg_entry.
+                                items.push(
+                                    serde_json::json!({"type": "image", "source": "admitted"}),
+                                );
+                            } else {
+                                items.push(serde_json::json!({"type": "image"}));
+                            }
                         }
                         MsgContentPart::Media(crate::ir::MediaKind::Video) => {
                             items.push(serde_json::json!({"type": "video"}));

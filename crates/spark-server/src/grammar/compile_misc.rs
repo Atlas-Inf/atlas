@@ -142,7 +142,7 @@ impl GrammarEngine {
     /// normal pretty-printing (newline + indent) while making runaway
     /// whitespace grammar-illegal, so the matcher forces a structural
     /// token instead.
-    const MAX_JSON_SCHEMA_WHITESPACE: i32 = 8;
+    pub(super) const MAX_JSON_SCHEMA_WHITESPACE: i32 = 8;
     /// Whitespace between JSON tokens (bounded by the cap above).
     const JSON_ANY_WHITESPACE: bool = true;
     /// Unlisted properties are refused unless the schema allows them.

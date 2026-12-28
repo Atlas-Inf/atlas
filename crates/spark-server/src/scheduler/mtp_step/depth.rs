@@ -63,8 +63,17 @@ pub(super) fn lone_dflash_width(
     }
 }
 
-/// Cap a grammarless serial verify at the step's ladder depth.
-pub(super) fn ladder_truncate(a: &ActiveSeq, drafts: &mut Vec<u32>, ladder_nd: usize) {
+/// Cap a grammarless serial verify at the step's ladder depth (preserving wide
+/// copy-draft rounds up to the model's own verify ceiling).
+pub(super) fn ladder_truncate(
+    a: &ActiveSeq,
+    drafts: &mut Vec<u32>,
+    conf: &[f32],
+    ladder_nd: usize,
+) {
+    if crate::scheduler::dflash_conf_width::is_copy(conf) {
+        return;
+    }
     // The n=1 path does not pass through the batched partition's depth
     // truncation above.  Honor the same ladder decision here so a K5
     // proposal can immediately step down to the cheaper K3 verifier.

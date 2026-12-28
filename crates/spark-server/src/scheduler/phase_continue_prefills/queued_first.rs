@@ -42,12 +42,13 @@ pub(super) fn run(
     let Some(mut chunk_len) = p.queued_first_chunk.take() else {
         return false;
     };
+    let total = p.prompt_tokens.len();
     if p.paused.is_none()
-        && let Some(cap) = super::decode_share::max_chunk_while_decoding(!active.is_empty())
+        && let Some(cap) =
+            super::decode_share::max_chunk_while_decoding_for(!active.is_empty(), total)
     {
         chunk_len = chunk_len.min(cap);
     }
-    let total = p.prompt_tokens.len();
     let is_last = chunk_len >= total;
     if p.paused.is_none() {
         tracing::info!(
@@ -87,7 +88,7 @@ pub(super) fn run(
             return true;
         }
     };
-    p.chunk_offset = chunk_len;
+    p.chunk_offset = p.seq.seq_len.max(chunk_len);
     if let Err(e) = model.record_event(prefill_event, prefill_stream) {
         tracing::warn!("Queued prefill record_event: {e:#}");
     }
@@ -116,7 +117,7 @@ pub(super) fn run(
             }
         }
     } else {
-        tracing::info!("Prefill chunk {chunk_len}/{total} tokens");
+        tracing::info!("Prefill chunk {}/{total} tokens", p.chunk_offset);
     }
     true
 }

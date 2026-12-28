@@ -20,6 +20,8 @@ pub(super) enum Land {
     /// The four-rank chain's reduce-scatter of segments `stride` bytes
     /// apart (`oneshot_rs4`).
     ReduceScatter(i64),
+    /// The four-rank ring's symmetric 1-hop pairwise reduce-scatter.
+    ReduceScatterRing(i64),
     /// The four-rank chain's all-to-all (`oneshot_a2a4`).
     AllToAll(A2a),
     /// The fused reduce-scatter (`oneshot_rs4_fused`) of segments `stride`
@@ -163,6 +165,7 @@ impl OneShot {
             Land::Root(root) => (root, 0),
             Land::Gather(stride) => (ranks + 1, stride),
             Land::ReduceScatter(stride) => (ranks + 2, stride),
+            Land::ReduceScatterRing(stride) => (ranks + 5, stride),
             Land::AllToAll(_) => (ranks + 3, 0),
             Land::Fused(stride, _) => (ranks + 4, stride),
         };
@@ -186,7 +189,10 @@ impl OneShot {
         // (pipelined, piece by piece), and run every block.
         let rs = matches!(
             land,
-            Land::ReduceScatter(_) | Land::AllToAll(_) | Land::Fused(..)
+            Land::ReduceScatter(_)
+                | Land::ReduceScatterRing(_)
+                | Land::AllToAll(_)
+                | Land::Fused(..)
         );
         let kernel = self.kernel.load(Ordering::Relaxed);
         let fits = match region {
@@ -195,13 +201,6 @@ impl OneShot {
         };
         if kernel == 0 || !fits {
             return Ok(false);
-        }
-        // Whether a fused op may follow (`fused` module doc): not right
-        // after one, until an op every rank hears from its neighbours.
-        match land {
-            Land::Fused(..) => self.fused_last.store(true, Ordering::Relaxed),
-            Land::Root(_) => {}
-            _ => self.fused_last.store(false, Ordering::Relaxed),
         }
         let ctrl = self.dev + ctrl_off(self.cfg.max, self.shape.origins()) as u64;
         let stage = ctrl + STAGE as u64;
@@ -212,14 +211,16 @@ impl OneShot {
         };
         let fence = self.stage_on_stream(stage, src, bytes, sm, stream)?;
         let blocks = if rs {
-            RS_BLOCKS
+            rs_blocks()
+        } else if bytes <= 65536 {
+            (bytes / 16).div_ceil(THREADS).clamp(1, 4)
         } else {
             (bytes / 16).div_ceil(THREADS).clamp(1, MAX_BLOCKS)
         } as u32;
-        // The kernel's pieces: a reduce-scatter's (`rs_pieces`), else the
+        // The kernel's pieces: a reduce-scatter's (`rs_pieces_for`), else the
         // flood's.
         let rails = if rs {
-            (MAX_RANKS * rs_per_segment(bytes)) as u32
+            (ranks * rs_per_segment_for(bytes, ranks)) as u32
         } else {
             pieces(bytes, self.cfg.stripe_min).len() as u32
         };

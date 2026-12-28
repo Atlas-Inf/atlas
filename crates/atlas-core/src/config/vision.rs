@@ -106,6 +106,9 @@ pub struct VisionConfig {
     /// vision config as the RADIO preprocessing/encoder family rather
     /// than the Qwen-VL one.
     pub omni: Option<OmniVisionConfig>,
+    /// DeepSeek-V4.1 (`deepseek_v41_vision`) ViT + 3×3 Aligner parameters.
+    /// `Some` selects the DeepSeek-V4.1 image preprocessor and vision tower.
+    pub deepseek_v41: Option<DeepseekV41VisionConfig>,
 }
 
 /// `(min, max)` vision tokens per still and per video, as GLM-5.3's nested
@@ -142,6 +145,42 @@ impl VisionConfig {
     pub fn merger_input_size(&self) -> usize {
         self.spatial_merge_size * self.spatial_merge_size * self.hidden_size
     }
+
+    /// True when this vision config belongs to DeepSeek-V4.1 (`deepseek_v41_vision`).
+    pub fn is_deepseek_v41(&self) -> bool {
+        self.deepseek_v41.is_some()
+    }
+
+    /// Prompt placeholder tokens (and encoder output rows) occupied by one
+    /// temporal group with pre-merge patch grid `grid_h × grid_w`.
+    ///
+    /// DeepSeek-V4.1 pads the patch grid up to multiples of `downsample_ratio`
+    /// and frames each row with a newline plus start/end delimiters:
+    /// `n_llm_h * (n_llm_w + 1) + 2`. Every other tower emits
+    /// `(grid_h / sms) * (grid_w / sms)`.
+    pub fn token_count(&self, grid_h: usize, grid_w: usize) -> usize {
+        let sms = self.spatial_merge_size.max(1);
+        if self.is_deepseek_v41() {
+            let n_llm_h = grid_h.div_ceil(sms);
+            let n_llm_w = grid_w.div_ceil(sms);
+            n_llm_h * (n_llm_w + 1) + 2
+        } else {
+            (grid_h / sms) * (grid_w / sms)
+        }
+    }
+}
+
+/// DeepSeek-V4.1 (`deepseek_v41_vision`) ViT + 3×3 Aligner parameters.
+#[derive(Debug, Clone)]
+pub struct DeepseekV41VisionConfig {
+    /// 2D axial RoPE theta (`10000.0`).
+    pub rope_theta: f64,
+    /// Maximum LLM tokens per image (`1024`), including start/end/newline tokens.
+    pub max_image_tokens: usize,
+    /// Minimum pixel area before upscaling (`295936` = 544²).
+    pub min_pixels: usize,
+    /// Optional aspect clamp (`max_wh_ratio`, `None` in 1017/1214).
+    pub max_wh_ratio: Option<usize>,
 }
 
 /// RADIO-tower parameters for `nemotron_h_omni`. Mirrors the keys the

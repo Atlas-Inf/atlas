@@ -47,6 +47,24 @@ impl SsmSnapshotPool {
         }
         let timing = std::env::var_os("ATLAS_SSM_TIER_TIMING").is_some();
         let t0 = std::time::Instant::now();
+        if self.num_ssm_layers == 0 {
+            if !self.has_spilled_aux(key) {
+                return Ok(false);
+            }
+            let bytes = self.tier_chunk_bytes();
+            let mut guard = self.spill_staging.acquire(gpu, bytes)?;
+            let kind = guard.kind();
+            let blob = guard.as_mut_slice();
+            let hit = self.fault_in_aux(snap_slot, key, store, blob)?;
+            if timing {
+                tracing::info!(
+                    "SSM aux-only fault-in: chunk={} B  total={}us  hit={hit}  staging={kind}",
+                    bytes,
+                    t0.elapsed().as_micros(),
+                );
+            }
+            return Ok(hit);
+        }
         let bytes = self.spill_blob_bytes();
         let mut guard = self.spill_staging.acquire(gpu, bytes)?;
         let kind = guard.kind();

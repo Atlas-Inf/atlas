@@ -127,6 +127,10 @@ pub(crate) struct SsmSnapshotPool {
     /// `vec![0u8; 66_846_720]` per event was part of the measured ~400 ms
     /// spill. Freed from `TransformerModel::drop` via `free_staging`.
     pub(super) spill_staging: super::ssm_spill_staging::SpillStaging,
+    /// Bounded LRU of exact full-prompt leaf snapshots (`(tokens, adapter_id, snap_slot)`)
+    /// for aux-only models (`deepseek_v41`) so exact replays of ANY length (not
+    /// just block-aligned lengths) resume directly with 0 forward layers.
+    pub(super) exact_leaves: Mutex<std::collections::VecDeque<(Vec<u32>, u64, usize)>>,
 }
 
 impl SsmSnapshotPool {
@@ -179,6 +183,7 @@ impl SsmSnapshotPool {
                 h_bf16_to_f32_k: KernelHandle(0),
                 h_f32_to_f16_k: KernelHandle(0),
                 spill_staging: Default::default(),
+                exact_leaves: Mutex::new(std::collections::VecDeque::new()),
             });
         }
 
@@ -278,6 +283,7 @@ impl SsmSnapshotPool {
             ),
             h_f32_to_f16_k: crate::layers::try_kernel(gpu, "ssm_h_dtype", "ssm_h_state_f32_to_f16"),
             spill_staging: Default::default(),
+            exact_leaves: Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -531,6 +537,7 @@ impl SsmSnapshotPool {
     /// tag: a freed slot carries no restorable state, so leaving the tag
     /// would make [`Self::session_has_history`] report phantom history.
     pub(super) fn free(&self, snap_slot: usize) {
+        self.exact_leaves.lock().retain(|(_, _, s)| *s != snap_slot);
         self.slot_has_hidden.lock().remove(&snap_slot);
         self.session_tags.lock().remove(&snap_slot);
         // Clear each blob IN PLACE rather than removing the entry: the
@@ -553,6 +560,49 @@ impl SsmSnapshotPool {
     /// Attach chunk-boundary aux layer state to a saved snapshot.
     pub(super) fn set_aux(&self, snap_slot: usize, blobs: Vec<(u32, Vec<u8>)>) {
         self.aux_blobs.lock().insert(snap_slot, blobs);
+    }
+
+    /// Record an exact full-prompt leaf snapshot for direct 0-forward replay
+    /// (bounded to 4 entries; frees any displaced entry cleanly).
+    pub(super) fn register_exact_leaf(&self, tokens: Vec<u32>, adapter_id: u64, snap_slot: usize) {
+        const MAX_EXACT_LEAVES: usize = 4;
+        let mut evicted = Vec::new();
+        {
+            let mut leaves = self.exact_leaves.lock();
+            leaves.retain(|(t, a, s)| {
+                if *a == adapter_id && *t == tokens {
+                    evicted.push(*s);
+                    false
+                } else {
+                    true
+                }
+            });
+            leaves.push_back((tokens, adapter_id, snap_slot));
+            while leaves.len() > MAX_EXACT_LEAVES {
+                if let Some((_, _, old)) = leaves.pop_front() {
+                    evicted.push(old);
+                }
+            }
+        }
+        for old in evicted {
+            if old != snap_slot {
+                self.free(old);
+            }
+        }
+    }
+
+    /// Look up an exact full-prompt leaf snapshot that holds both aux state
+    /// and a stashed post-final-norm hidden vector.
+    pub(super) fn lookup_exact_leaf(&self, tokens: &[u32], adapter_id: u64) -> Option<usize> {
+        let slot = {
+            let leaves = self.exact_leaves.lock();
+            leaves
+                .iter()
+                .rev()
+                .find(|(t, a, _)| *a == adapter_id && t.as_slice() == tokens)
+                .map(|(_, _, s)| *s)
+        }?;
+        (self.has_hidden(slot) && self.has_aux(slot)).then_some(slot)
     }
 
     // `has_aux` / `take_aux` / `with_aux` (the capacity-reuse aux accessors)
