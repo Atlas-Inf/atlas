@@ -49,6 +49,32 @@ fn positions_match_the_reference() {
     }
 }
 
+/// The layouts of huggingface/transformers#52100: a newline after a frame is
+/// text, not part of the canvas.
+#[test]
+fn a_newline_after_a_frame_is_text() {
+    let (s, e, n) = (MARKERS.image_start, MARKERS.image_end, MARKERS.newline);
+    let (i, v) = (IMAGE_PAD, VIDEO_PAD);
+    let image = [1, s, i, i, i, i, e, n, 2, 3];
+    assert_eq!(
+        walk(&image, &[(1, 2, 2)]).unwrap(),
+        [
+            vec![0, 1, 1, 1, 1, 1, 1, 4, 5, 6],
+            vec![0, 0, 1, 1, 2, 2, 3, 4, 5, 6],
+            vec![0, 0, 1, 2, 1, 2, 3, 4, 5, 6],
+        ]
+    );
+    let clip = [1, s, v, v, v, v, e, n, s, v, v, v, v, e, 2];
+    assert_eq!(
+        walk(&clip, &[(1, 2, 2), (1, 2, 2)]).unwrap(),
+        [
+            vec![0, 1, 1, 1, 1, 1, 1, 4, 6, 6, 6, 6, 6, 6, 9],
+            vec![0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 6, 7, 7, 8, 9],
+            vec![0, 0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 6, 7, 8, 9],
+        ]
+    );
+}
+
 #[test]
 fn text_only_is_linear() {
     let [t, h, w] = walk(&[5, 6, 7], &[]).unwrap();

@@ -56,8 +56,14 @@ fn embeddings_match_transformers() {
             .map(|(p, h, w)| (p.as_slice(), *h, *w))
             .collect();
         let stream = gpu.default_stream();
-        let shapes = tower.forward_batched(&crops, &gpu, stream).unwrap();
-        gpu.synchronize(stream).unwrap();
+        let encode = || {
+            let start = std::time::Instant::now();
+            let shapes = tower.forward_batched(&crops, &gpu, stream).unwrap();
+            gpu.synchronize(stream).unwrap();
+            (start.elapsed(), shapes)
+        };
+        encode();
+        let (took, shapes) = (0..5).map(|_| encode()).min_by_key(|r| r.0).unwrap();
         let rows: usize = shapes.iter().map(|s| s.2).sum();
 
         let want = golden.get(name).unwrap();
@@ -83,7 +89,7 @@ fn embeddings_match_transformers() {
         let worst = per_row.iter().copied().fold(1.0, f64::min);
         let mean = per_row.iter().sum::<f64>() / rows as f64;
         eprintln!(
-            "{name}: {} crops, {rows} tokens, cosine mean {mean:.6} worst {worst:.6}",
+            "{name}: {} crops, {rows} tokens, {took:.1?}, cosine mean {mean:.6} worst {worst:.6}",
             crops.len()
         );
         assert!(
