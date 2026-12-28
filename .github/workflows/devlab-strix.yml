@@ -151,8 +151,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./target/release/spark --version | tee -a "$GITHUB_STEP_SUMMARY"
+          SHIM=""
+          for d in $(ls -dt target/release/build/atlas-kernels-*/out 2>/dev/null); do
+            if ls "$d"/libcuda.so* >/dev/null 2>&1; then SHIM="$d"; break; fi
+          done
+          if [ -z "$SHIM" ]; then
+            echo "::error::no target/release/build/atlas-kernels-*/out contains libcuda.so*"
+            exit 1
+          fi
+          LD_LIBRARY_PATH="$SHIM:${ATLAS_ROCM_HOME:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" ./target/release/spark --version | tee -a "$GITHUB_STEP_SUMMARY"
           ATLAS_SKIP_BUILD=1 cargo test -p atlas-kernels --lib 2>&1 | tail -5 | tee -a "$GITHUB_STEP_SUMMARY"
+          ATLAS_SKIP_BUILD=1 cargo test -p atlas-kernels --test ssm_h_dtype_contract 2>&1 | tail -5 | tee -a "$GITHUB_STEP_SUMMARY"
           echo "validate: PASS" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # bench: run one script from scripts/devlab/ against the build above, on the runner's gfx1151.
