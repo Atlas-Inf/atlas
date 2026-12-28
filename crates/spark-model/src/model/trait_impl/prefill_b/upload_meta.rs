@@ -188,6 +188,19 @@ impl TransformerModel {
                             &mut full_h,
                             &mut full_w,
                         );
+                    } else if let Some(markers) = mrope_pos::CanvasMarkers::of(&self.config) {
+                        // MiniCPM-V's canvas is anchored on the marker tokens
+                        // around each crop.
+                        mrope_pos::build_minicpmv(
+                            tokens,
+                            &grids[grid_base..grid_hi],
+                            &markers,
+                            pad_id,
+                            video_pad_id,
+                            &mut full_t,
+                            &mut full_h,
+                            &mut full_w,
+                        )?;
                     } else if let Some(v) = glm_vision {
                         // GLM-5 expands a video into per-frame image markers
                         // and timestamp text; its structural markers require

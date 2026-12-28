@@ -172,6 +172,11 @@ mod ling;
 
 pub(crate) use ling::{build_ling, ling_rope_delta};
 
+#[path = "mrope_pos/minicpmv.rs"]
+mod minicpmv;
+
+pub(crate) use minicpmv::{CanvasMarkers, build_minicpmv, minicpmv_rope_delta};
+
 /// GLM-5 position walk for the checkpoint's expanded prompt form. Images use
 /// one image marker triple. Videos use
 /// `video_start, (image_start, image_pad*, image_end, timestamp*)*, video_end`;

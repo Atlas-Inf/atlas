@@ -222,3 +222,82 @@ jobs:
             echo "::error::expected the EXL3 arity pins to run and pass"
             exit 1
           }
+
+  compile-strix-hip:
+    name: hipcc -> HSACO (all strix-hip targets)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # ROCm's Ubuntu 24.04 image ships hipcc and the HIP headers/runtime. HSACO
+    # emission for gfx1151 is a pure cross-compile, so no AMD GPU is required.
+    container: rocm/dev-ubuntu-24.04:7.2.4
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          apt-get update -qq && apt-get install -y -qq curl build-essential pkg-config >/dev/null
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Compile every strix-hip kernel target
+        env:
+          ATLAS_TARGET_HW: strix-hip
+          ATLAS_TARGET_MODEL: "*"
+          ATLAS_TARGET_QUANT: nvfp4
+          ATLAS_HIPCC: /opt/rocm/bin/hipcc
+          CUDARC_CUDA_VERSION: "12080"
+        run: |
+          set -euo pipefail
+          export ATLAS_HIP_COMPAT_INCLUDE="$PWD/crates/atlas-kernels/hip/compat"
+          export PATH="/opt/rocm/bin:$PATH"
+          hipcc --version | head -3
+          cargo test -p atlas-kernels --no-run 2>&1 | tail -40
+
+      - name: Confirm strix-hip kernels and HIP shims were actually compiled
+        run: |
+          set -euo pipefail
+          # Existence, not absence: a tree that was ever built with
+          # ATLAS_SKIP_BUILD=1 can retain skip-stub target_ptx.rs files forever.
+          real=$(find target -name 'target_ptx.rs' -exec head -1 {} + 2>/dev/null \
+                   | grep -c 'do not edit' || true)
+          if [ "${real:-0}" -eq 0 ]; then
+            echo "::error::every generated target_ptx.rs is build.rs's SKIP STUB — hipcc was never invoked."
+            echo "::error::ATLAS_SKIP_BUILD must not be set for this job."
+            exit 1
+          fi
+          # HipTarget emits HIP code objects as `.co` today; accept `.hsaco` too
+          # so this assertion survives a future extension rename.
+          hsaco=$(find target \( -name '*.hsaco' -o -name '*.co' \) | wc -l)
+          echo "compiled $hsaco HSACO kernel module(s) across $real real target(s)"
+          # 9 strix-hip targets produce hundreds of blobs; 50 only asserts that
+          # target resolution did not collapse to a near-empty set.
+          if [ "$hsaco" -lt 50 ]; then
+            echo "::error::only $hsaco HSACO kernel modules — expected hundreds; the build resolved too few targets"
+            exit 1
+          fi
+          for shim in libcuda.so libcudart.so libcublasLt.so; do
+            if [ -z "$(find target/debug/build -path "*/atlas-kernels-*/out/$shim" -print -quit)" ]; then
+              echo "::error::HIP shim $shim missing under target/debug/build/atlas-kernels-*/out/"
+              exit 1
+            fi
+          done
+          echo "HIP shims present: libcuda.so libcudart.so libcublasLt.so"
+
+      - name: Run strix-hip contract tests
+        env:
+          ATLAS_TARGET_HW: strix-hip
+          ATLAS_TARGET_MODEL: "*"
+          ATLAS_TARGET_QUANT: nvfp4
+          ATLAS_HIPCC: /opt/rocm/bin/hipcc
+          CUDARC_CUDA_VERSION: "12080"
+        run: |
+          set -euo pipefail
+          export ATLAS_HIP_COMPAT_INCLUDE="$PWD/crates/atlas-kernels/hip/compat"
+          export PATH="/opt/rocm/bin:$PATH"
+          cargo test -p atlas-kernels --test ssm_h_dtype_contract

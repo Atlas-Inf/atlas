@@ -21,17 +21,23 @@ use axum::response::Response;
 
 use atlas_core::config::VisionConfig;
 use spark_model::VisionItem;
-use spark_model::vision_preprocess::{ProbedImage, probe_image};
+use spark_model::vision_preprocess::{
+    ProbedImage, ProbedSlices, image_pad_count, probe_image, probe_slices,
+};
 
 use super::super::super::compact::openai_error_response;
 use super::super::vision_admit::Admission;
 use super::{MediaInput, VideoDecode, glm5_vision};
 use crate::ir::MediaKind;
-use crate::tokenizer::{Glm5VisionPlaceholder, QwenVisionKind, QwenVisionPlaceholder};
+use crate::tokenizer::{
+    Glm5VisionPlaceholder, MiniCpmVisionPlaceholder, QwenVisionKind, QwenVisionPlaceholder,
+};
 
 /// An item sized but (for a still) not yet decoded.
 enum Sized {
     Still(ProbedImage),
+    /// MiniCPM-V: one still becomes several items, an overview and slices.
+    Sliced(ProbedSlices),
     /// GLM keeps one item for the whole clip. Qwen splits the temporal groups
     /// into one item each so admission and chunked vision encoding can bound a
     /// long clip by the encoder window. The group buffers are moved out of
@@ -81,7 +87,7 @@ fn qwen_video_rows_ceiling(
 }
 
 /// The items of `media`, in order; fills `pad_counts` and, for GLM,
-/// `placeholders`.
+/// `placeholders`; for MiniCPM-V, `minicpmv_placeholders`.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
 pub(super) fn preprocess_media(
     media: &[MediaInput],
@@ -92,6 +98,7 @@ pub(super) fn preprocess_media(
     pad_counts: &mut [usize],
     placeholders: &mut Vec<Glm5VisionPlaceholder>,
     qwen_placeholders: &mut Vec<QwenVisionPlaceholder>,
+    minicpmv_placeholders: &mut Vec<MiniCpmVisionPlaceholder>,
 ) -> Result<Vec<VisionItem>, Response> {
     let sms = vcfg.spatial_merge_size;
     // Legacy short-video profiles retain their decode gate and final admission.
@@ -103,13 +110,20 @@ pub(super) fn preprocess_media(
     let mut actual_video_rows = 0usize;
     for input in media {
         sized.push(match input.kind {
+            MediaKind::Image if vcfg.minicpmv.is_some() => {
+                let probed = probe_slices(&input.uri, vcfg).map_err(image_error)?;
+                for (h, w) in probed.patch_grids() {
+                    admission.note(image_pad_count(h, w, sms))?;
+                }
+                Sized::Sliced(probed)
+            }
             MediaKind::Image => {
                 let probed =
                     probe_image(&input.uri, vcfg, vision_max_pixels).map_err(image_error)?;
                 admission.note(probed.pad_count(sms))?;
                 Sized::Still(probed)
             }
-            MediaKind::Video if vcfg.is_inkling2 => {
+            MediaKind::Video if vcfg.is_inkling2 || vcfg.minicpmv.is_some() => {
                 return Err(openai_error_response(
                     StatusCode::BAD_REQUEST,
                     "this model takes images, not video".to_string(),
@@ -210,6 +224,23 @@ pub(super) fn preprocess_media(
                     });
                 }
                 items.push(item);
+            }
+            Sized::Sliced(probed) => {
+                let slice_cols = probed.slice_cols();
+                let crops = probed.preprocess(vcfg).map_err(image_error)?;
+                let crops: Vec<VisionItem> = crops
+                    .into_iter()
+                    .map(|(pixels, h, w)| admitted.attach(VisionItem::image(pixels, h, w)))
+                    .collect();
+                let mut pads = crops.iter().map(|crop| crop.pad_count(sms));
+                let placeholder = MiniCpmVisionPlaceholder {
+                    overview_pads: pads.next().expect("every image has an overview crop"),
+                    slice_pads: pads.collect(),
+                    slice_cols,
+                };
+                pad_counts[idx] = placeholder.pad_count();
+                minicpmv_placeholders.push(placeholder);
+                items.extend(crops);
             }
             Sized::Video {
                 items: video_items,

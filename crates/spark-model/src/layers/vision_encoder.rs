@@ -232,6 +232,7 @@ mod receive_only_tests {
             video_pixels: None,
             is_qwen3vl_video: false,
             is_inkling2: false,
+            minicpmv: None,
             omni: None,
         }
     }

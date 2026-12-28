@@ -111,7 +111,7 @@ pub(super) fn rowwise_fp8_enabled() -> bool {
 /// `[N/128, K/128]` block grid or a per-tensor scalar and refuses this shape;
 /// this one accepts only this shape. A tensor cannot satisfy both, so the two
 /// arms can never both claim a projection.
-pub(super) fn proj_is_fp8_per_row(store: &WeightStore, prefix: &str) -> bool {
+pub(crate) fn proj_is_fp8_per_row(store: &WeightStore, prefix: &str) -> bool {
     let Ok(w) = store.get(&format!("{prefix}.weight")) else {
         return false;
     };

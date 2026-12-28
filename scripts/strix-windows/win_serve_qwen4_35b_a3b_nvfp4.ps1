@@ -210,4 +210,8 @@ switch ($Thinking) {
     'on' { $ServeArgs += '--default-chat-template-kwargs', (Get-ThinkingOnKwarg) }
     'off' { $ServeArgs += '--disable-thinking' }
 }
+# cargo/spark progress and [meminfo] diagnostics are stderr lines, not errors.
+# Windows PowerShell 5.1 otherwise promotes them into NativeCommandError under
+# the script-wide Stop preference and kills the serve pipeline on startup.
+$ErrorActionPreference = 'Continue'
 & $Bin @ServeArgs 2>&1 | Tee-Object -FilePath $Log

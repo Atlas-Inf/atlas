@@ -555,19 +555,150 @@ void vision_bf16_copy(
 #define VIT_FA_KSTRIDE (VIT_FA_DP + 8)
 #define VIT_FA_VSTRIDE (VIT_FA_BN + 8)
 
+#if defined(__HIP_PLATFORM_AMD__)
+// gfx1151: the same tiles on WMMA 16x16x16 (dense_gemm_tc.cu documents the
+// fragments). Both products are computed transposed, S^T = K Q^T and
+// O^T = V^T P^T: a WMMA result fixes the column per lane, so each lane then
+// owns one query, a row reduction stays inside a lane pair, and P^T is already
+// the second operand once the pair exchanges its halves.
+typedef __bf16 vit_v16bf __attribute__((ext_vector_type(16)));
+typedef float vit_v8f __attribute__((ext_vector_type(8)));
+
+extern "C" __global__ void __launch_bounds__(128) vit_flash_attention_d72(
+    const __nv_bfloat16* __restrict__ Qr,   // [H, seq, 72] rotated
+    const __nv_bfloat16* __restrict__ Kr,   // [H, seq, 72] rotated
+    const __nv_bfloat16* __restrict__ QKV,  // [seq, 3*H*72] (V read from here)
+    __nv_bfloat16* __restrict__ O,          // [seq, H*72]
+    unsigned int seq, unsigned int H) {
+    __shared__ __align__(16) __nv_bfloat16 s_k[VIT_FA_BN][VIT_FA_KSTRIDE];
+    __shared__ __align__(16) __nv_bfloat16 s_vt[VIT_FA_DP][VIT_FA_VSTRIDE];
+    const unsigned int head = blockIdx.y;
+    const unsigned int hidden = H * VIT_FA_D;
+    const size_t qkv_stride = 3 * (size_t)hidden;
+    const __nv_bfloat16* k_base = Kr + (size_t)head * seq * VIT_FA_D;
+    const __nv_bfloat16* v_base = QKV + 2 * (size_t)hidden + head * VIT_FA_D;
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const unsigned int slot = lane & 15, half = lane >> 4;
+    const unsigned int query = blockIdx.x * VIT_FA_BM + warp * 16 + slot;
+
+    // This lane's query, columns 72..79 zero.
+    alignas(16) __nv_bfloat16 q_row[VIT_FA_DP] = {};
+    if (query < seq) {
+        const __nv_bfloat16* q = Qr + ((size_t)head * seq + query) * VIT_FA_D;
+        #pragma unroll
+        for (int d = 0; d < VIT_FA_D; d += 8)
+            *(uint4*)&q_row[d] = *(const uint4*)(q + d);
+    }
+    vit_v16bf q[5];
+    #pragma unroll
+    for (int ks = 0; ks < 5; ++ks) memcpy(&q[ks], &q_row[ks * 16], 32);
+
+    // The pads of both tiles stay zero for the whole kernel.
+    for (unsigned int key = threadIdx.x; key < VIT_FA_BN; key += 128)
+        *(uint4*)&s_k[key][VIT_FA_D] = make_uint4(0, 0, 0, 0);
+    for (unsigned int c = threadIdx.x; c < (VIT_FA_DP - VIT_FA_D) * (VIT_FA_BN / 8); c += 128)
+        *(uint4*)&s_vt[VIT_FA_D + c / (VIT_FA_BN / 8)][c % (VIT_FA_BN / 8) * 8] =
+            make_uint4(0, 0, 0, 0);
+
+    const float scale_log2 = rsqrtf((float)VIT_FA_D) * 1.4426950408889634f;
+    float m = -INFINITY, l = 0.0f;
+    vit_v8f o[5];
+    #pragma unroll
+    for (int dt = 0; dt < 5; ++dt) o[dt] = vit_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (unsigned int kv0 = 0; kv0 < seq; kv0 += VIT_FA_BN) {
+        __syncthreads();  // the previous tile is no longer being read
+        for (unsigned int c = threadIdx.x; c < VIT_FA_BN * (VIT_FA_D / 8); c += 128) {
+            unsigned int key = c / (VIT_FA_D / 8), d = (c % (VIT_FA_D / 8)) * 8;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kv0 + key < seq) {
+                kv = *(const uint4*)(k_base + (size_t)(kv0 + key) * VIT_FA_D + d);
+                vv = *(const uint4*)(v_base + (size_t)(kv0 + key) * qkv_stride + d);
+            }
+            *(uint4*)&s_k[key][d] = kv;
+            const __nv_bfloat16* v8 = reinterpret_cast<const __nv_bfloat16*>(&vv);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) s_vt[d + e][key] = v8[e];
+        }
+        __syncthreads();
+
+        // s[nt][e]: this query against key kv0 + 16*nt + 2*e + half.
+        vit_v8f s[4];
+        float top = m;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            s[nt] = vit_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int ks = 0; ks < 5; ++ks) {
+                vit_v16bf k;
+                memcpy(&k, &s_k[nt * 16 + slot][ks * 16], 32);
+                s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(k, q[ks], s[nt]);
+            }
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                bool valid = kv0 + nt * 16 + 2 * e + half < seq;
+                s[nt][e] = valid ? s[nt][e] * scale_log2 : -INFINITY;
+                top = fmaxf(top, s[nt][e]);
+            }
+        }
+        // Every tile holds a valid key for one of the pair, so this is finite.
+        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 16));
+        const float alpha = exp2f(m - top);
+        m = top;
+        l *= alpha;
+        #pragma unroll
+        for (int dt = 0; dt < 5; ++dt) o[dt] *= alpha;
+
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            alignas(16) __nv_bfloat16 mine[8], other[8];
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float p = exp2f(s[nt][e] - m);
+                l += p;
+                mine[e] = f32_to_bf16(p);
+            }
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                ((unsigned int*)other)[w] =
+                    __shfl_xor_sync(0xffffffffu, ((const unsigned int*)mine)[w], 16);
+            __nv_bfloat16 both[16];
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                both[2 * e] = half ? other[e] : mine[e];
+                both[2 * e + 1] = half ? mine[e] : other[e];
+            }
+            vit_v16bf p;
+            memcpy(&p, both, 32);
+            #pragma unroll
+            for (int dt = 0; dt < 5; ++dt) {
+                vit_v16bf v;
+                memcpy(&v, &s_vt[dt * 16 + slot][nt * 16], 32);
+                o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v, p, o[dt]);
+            }
+        }
+    }
+
+    l += __shfl_xor_sync(0xffffffffu, l, 16);
+    if (query >= seq) return;
+    const float inv = 1.0f / l;
+    __nv_bfloat16* out = O + (size_t)query * hidden + head * VIT_FA_D;
+    #pragma unroll
+    for (int dt = 0; dt < 5; ++dt)
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            unsigned int d = dt * 16 + 2 * e + half;
+            if (d < VIT_FA_D) out[d] = f32_to_bf16(o[dt][e] * inv);
+        }
+}
+#else
 __device__ __forceinline__ void vit_mma_bf16(float c[4], const unsigned int a[4],
                                              unsigned int b0, unsigned int b1) {
-#if defined(__HIP_PLATFORM_AMD__)
-    // strix-hip: the lane-exact stand-in (crates/atlas-kernels/hip/compat/atlas_ptx_emu.h); every
-    // caller below runs it with the whole wave (rows past seq are zero fragments, not branches).
-    atlas_emu::mma_m16n8k16<false>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
-#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#endif
 }
 
 __device__ __forceinline__ unsigned int vit_pack_bf16(float lo, float hi) {
@@ -712,3 +843,4 @@ extern "C" __global__ void __launch_bounds__(128) vit_flash_attention_d72(
                 __floats2bfloat162_rn(o[dt][2] * inv1, o[dt][3] * inv1);
     }
 }
+#endif  // __HIP_PLATFORM_AMD__

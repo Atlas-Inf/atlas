@@ -203,6 +203,15 @@ pub(crate) fn load_model(
                 max_pixels: d.max_pixels,
             })
         });
+        if let Some(m) = v.minicpmv.as_mut() {
+            if let Some(n) = super::vision_processor::read_max_slice_nums(&model_dir)? {
+                m.max_slice_nums = n;
+            }
+            tracing::info!(
+                "MiniCPM-V image slicing: at most {} slices",
+                m.max_slice_nums
+            );
+        }
         v.is_qwen3vl_video =
             super::vision_processor::read_is_qwen3vl_video(&model_dir).unwrap_or_default();
     }

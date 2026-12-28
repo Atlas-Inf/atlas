@@ -166,6 +166,21 @@ pub(crate) struct QwenVisionPlaceholder {
     pub(crate) timestamps: Vec<f32>,
 }
 
+/// One MiniCPM-V image after CPU preprocessing: the pads of its overview crop
+/// and of each slice, `slice_cols` slices to a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MiniCpmVisionPlaceholder {
+    pub(crate) overview_pads: usize,
+    pub(crate) slice_pads: Vec<usize>,
+    pub(crate) slice_cols: usize,
+}
+
+impl MiniCpmVisionPlaceholder {
+    pub(crate) fn pad_count(&self) -> usize {
+        self.overview_pads + self.slice_pads.iter().sum::<usize>()
+    }
+}
+
 /// Wrapper around tokenizers::DecodeStream that hides the generic parameters.
 /// O(1) per step vs O(n) for full re-decode.
 pub struct StreamingDecoder<'a> {

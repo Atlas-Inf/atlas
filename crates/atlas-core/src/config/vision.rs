@@ -23,6 +23,11 @@ pub struct VisionConfig {
     /// projector. Images are not resized: each 40x40 tile is one token.
     /// `rms_norm_eps` holds its LayerNorm epsilon.
     pub is_inkling2: bool,
+    /// MiniCPM-V 4.7's tower: a ViT with learned positions that merges 2x2
+    /// after [`MiniCpmVisionConfig::insert_layer`] and again at its output,
+    /// fed an overview crop plus slices per image. `rms_norm_eps` holds its
+    /// LayerNorm epsilon, `spatial_merge_size` both merges (4).
+    pub minicpmv: Option<MiniCpmVisionConfig>,
     /// Input channel count for the visual patch embed (GLM uses 3).
     pub in_channels: usize,
     /// Number of ViT transformer blocks (depth=27).
@@ -106,6 +111,23 @@ pub struct VisionConfig {
     /// vision config as the RADIO preprocessing/encoder family rather
     /// than the Qwen-VL one.
     pub omni: Option<OmniVisionConfig>,
+}
+
+/// What MiniCPM-V 4.7 adds to [`VisionConfig`]. Its `<image>`/`</image>`
+/// markers are `image_start_token_id`/`image_end_token_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MiniCpmVisionConfig {
+    /// The 2x2 window merger runs after this encoder layer (0-based).
+    pub insert_layer: usize,
+    /// Side of the learned position table's square grid (70).
+    pub position_side: usize,
+    pub slice_start_token_id: u32,
+    pub slice_end_token_id: u32,
+    /// Ends a row of slices.
+    pub newline_token_id: u32,
+    /// Most slices one image is cut into: the checkpoint's
+    /// `preprocessor_config.json`, installed by the server at load.
+    pub max_slice_nums: usize,
 }
 
 /// `(min, max)` vision tokens per still and per video, as GLM-5.3's nested

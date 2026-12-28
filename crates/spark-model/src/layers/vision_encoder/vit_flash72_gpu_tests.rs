@@ -42,8 +42,10 @@ fn upload(gpu: &dyn GpuBackend, v: &[u16]) -> Result<spark_runtime::gpu::DeviceP
 #[test]
 #[ignore = "requires a CUDA host"]
 fn vit_flash_attention_d72_matches_fp64_reference() -> Result<()> {
-    let target = atlas_kernels::ptx_for_exact_target("qwen3.8-27b", "nvfp4")
-        .context("resolve the 27B CUDA kernel target")?;
+    let target = ["qwen3.8-27b", "minicpm-v-4.7-35b-a3b"]
+        .iter()
+        .find_map(|model| atlas_kernels::ptx_for_exact_target(model, "nvfp4"))
+        .context("this build has no target with the kernel")?;
     let gpu = spark_runtime::cuda_backend::AtlasCudaBackend::new(0, &target.modules)
         .context("create CUDA backend")?;
     let gpu: &dyn GpuBackend = &gpu;

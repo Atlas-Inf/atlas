@@ -16,6 +16,7 @@ qwen3_5_moe = "qwen3_coder"    # Qwen3.5-35B, Qwen3.5-122B — native XML format
 qwen3_5     = "qwen3_coder"    # Qwen3.5-27B Dense — native XML format
 qwen3_6_moe = "qwen3_coder"    # Qwen3.6-35B — same XML format; MRoPE-interleaved only differs at kernel layer
 holo3_1_moe = "qwen3_coder"    # Holo3.1-35B-A3B — Qwen3.5 MoE VLM, native XML format
+minicpmv4_7 = "qwen3_coder"    # MiniCPM-V 4.7 — Qwen3.6 text model, native XML format
 nemotron_h  = "qwen3_coder"    # Nemotron-H 30B — native XML format
 nemotron_h_omni = "qwen3_coder" # Nemotron 3.5 Super VL — template emits the same XML <tool_call><function= format
 qwen3_next  = "hermes"        # Qwen3-Next-80B
@@ -49,6 +50,7 @@ qwen3_5_moe = "qwen"
 qwen3_5     = "qwen"
 qwen3_6_moe = "qwen"
 holo3_1_moe = "qwen"
+minicpmv4_7 = "qwen"
 nemotron_h  = "deepseek_r1"    # Nemotron-H ships the nano_v3 (DeepSeek-R1) parser
 nemotron_h_omni = "deepseek_r1" # Nemotron 3.5 Super VL — same <think></think> contract
 deepseek_v4 = "deepseek_r1"    # DeepSeek-V4-Flash — official <think>/</think>; enables the reasoning

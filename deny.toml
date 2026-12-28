@@ -20,6 +20,9 @@ ignore = [
     # but its maintainer stepped away; replacements (e.g. `pastey`)
     # exist but the deps that use it haven't migrated yet.
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; proc-macro is feature-complete and pulled in by transitive deps we don't control" },
+    # `pin-utils` — archived upstream with no replacement release; reached
+    # only through other crates.
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils is unmaintained; no newer release exists and it is pulled in by transitive deps we don't control" },
 ]
 
 [licenses]
