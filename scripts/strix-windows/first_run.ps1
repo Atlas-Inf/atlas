@@ -264,7 +264,7 @@ function Check-Gpu {
 }
 
 # ---------------------------------------------------------------------------
-# kernels/ leans on git symlinks that CHAIN (strix-hip/foo.cu -> ../../strix/foo.cu
+# kernels/strix-hip/ leans on git symlinks that CHAIN (strix-hip/foo.cu -> ../../strix/foo.cu
 # -> ../../gb10/foo.cu). Git for Windows defaults to core.symlinks=false and checks
 # each one out as a ~32 byte TEXT FILE containing the link target path, so hipcc is
 # handed a few hundred path strings where kernel sources should be. build.rs stops
@@ -275,57 +275,18 @@ function Check-Gpu {
 # that is correct no matter what state the working tree is in, and is re-runnable.
 function Phase-Symlinks {
     Head 'Kernel symlinks'
-    Push-Location $RepoRoot
-    try {
-        $links = @{}
-        foreach ($line in (git ls-files -s kernels/)) {
-            if ($line -match '^120000 ([0-9a-f]{40}) \d+\s+(.+)$') {
-                $links[$matches[2]] = (git cat-file blob $matches[1])
-            }
-        }
-        if ($links.Count -eq 0) { Ok 'no symlink entries under kernels/'; return }
-
-        $written = 0; $ok = 0; $failed = @()
-        foreach ($link in $links.Keys) {
-            # Follow the chain to a path that is not itself a link entry. A
-            # single-hop resolve just leaves a stub pointing at another stub.
-            $cur = $link; $hops = 0
-            while ($links.ContainsKey($cur)) {
-                $dir = Split-Path $cur -Parent
-                $joined = if ($dir) { "$dir/$($links[$cur])" } else { $links[$cur] }
-                $parts = New-Object System.Collections.Generic.List[string]
-                foreach ($p in $joined -split '[\\/]+') {
-                    if ($p -eq '.' -or $p -eq '') { continue }
-                    elseif ($p -eq '..') { if ($parts.Count) { $parts.RemoveAt($parts.Count - 1) } }
-                    else { $parts.Add($p) }
-                }
-                $cur = ($parts -join '/')
-                if (++$hops -gt 10) { break }
-            }
-            if ($links.ContainsKey($cur)) { $failed += "$link (cycle)"; continue }
-
-            # Content comes from the index, not the working tree: on a broken clone
-            # the destination may itself still be a stub.
-            $sha = (git ls-files -s -- $cur) -replace '^\d+ ([0-9a-f]{40}).*$', '$1'
-            if ($sha -notmatch '^[0-9a-f]{40}$') { $failed += "$link -> $cur (no blob)"; continue }
-
-            # LF, UTF-8, no BOM, matching what git stores. Set-Content/Out-File
-            # would write CRLF and a BOM and leave all of them permanently dirty.
-            $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes(
-                        (@(git cat-file blob $sha) -join "`n") + "`n")
-            $dest = Join-Path $RepoRoot ($link -replace '/', '\')
-            if ((Test-Path $dest) -and
-                ([System.IO.File]::ReadAllBytes($dest).Length -eq $bytes.Length) -and
-                (-not (Compare-Object ([System.IO.File]::ReadAllBytes($dest)) $bytes -SyncWindow 0))) {
-                $ok++; continue
-            }
-            [System.IO.File]::WriteAllBytes($dest, $bytes)
-            $written++
-        }
-        if ($failed.Count) { $failed | ForEach-Object { Bad "symlink: $_" }; throw 'symlink repair failed' }
-        Ok "$written materialised, $ok already correct (of $($links.Count))"
-        Warn "these now show as modified in 'git status' -- real content where git expects a link blob. Do NOT commit them."
-    } finally { Pop-Location }
+    $materialize = Join-Path $RepoRoot 'scripts\strix-windows\materialize_symlinks.py'
+    if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+        throw 'python is required to materialise kernel symlinks byte-exactly (https://www.python.org/downloads/).'
+    }
+    # PowerShell 5.1 decodes native stdout before it ever reaches a variable, so
+    # capturing `git cat-file` there corrupts non-ASCII CUDA sources and can
+    # leave chained-link stubs behind. The Python helper is the byte-exact SSOT:
+    # it resolves every strix-hip link through ls-tree/cat-file and writes raw
+    # blob bytes, never through a real symlink.
+    & python $materialize $RepoRoot
+    if ($LASTEXITCODE -ne 0) { throw "symlink repair failed ($LASTEXITCODE)" }
+    Warn "these now show as modified in 'git status' -- real content where git expects a link blob. Do NOT commit them."
 }
 
 # ---------------------------------------------------------------------------
