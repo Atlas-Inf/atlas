@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Intel Arc Pro B70 (Xe2) target for openbmb/MiniCPM-V-4.7-35B-A3B (`minicpmv4_7`):
+# text, vision tower and the DSpark drafter. The kernels are in libatlas_intel.so
+# (crates/spark-runtime/intel); this file is metadata.
+#
+# The official FP8 release (38 GB) does not fit 32 GB while it is requantized.
+# Serve the NVFP4 checkpoint scripts/quantize_moe_experts_nvfp4.py writes, with
+# scripts/serve-minicpmv-intel-b70.sh.
+
+[model]
+name = "minicpm-v-4.7-35b-a3b"
+hf_id = "openbmb/MiniCPM-V-4.7-35B-A3B-FP8"
+architecture = "Gated DeltaNet + Full Attention + MoE + canvas MRoPE"
+params = "35B"
+active_params = "3B"
+
+layers_total = 40
+layers_linear_attention = 30
+layers_full_attention = 10
+layer_pattern = "3:1 (linear, linear, linear, full)"
+
+moe_experts = 256
+moe_topk = 8
+moe_intermediate = 512
+shared_expert_intermediate = 512
+
+hidden_dim = 2048
+head_dim = 256
+q_heads = 16
+kv_heads = 2
+
+vocab_size = 248144
+max_position_embeddings = 262144
+rope_theta = 10000000
+partial_rotary_factor = 0.25
+attn_output_gate = true
+mrope_interleaved = true
+mrope_section = [11, 11, 10]
+
+# config.json declares one MTP layer; no checkpoint ships its tensors.
+mtp_layers = 0
+vision = true
+
+[[model_types]]
+model_type = "minicpmv4_7"
+hidden_size = 2048
+
+# DSpark drafter: 5 full-attention layers, block 15, Markov head rank 256. The
+# head predicts each row's successor, so all of the block's rows are drafts.
+[dflash]
+draft_model = "openbmb/MiniCPM-V-4.7-35B-A3B-DSpark"
+gamma = 8
+mask_token_id = 248076
+target_layer_ids = [3, 11, 19, 27, 35]
+
+# Thinking: the checkpoint's generation_config.json.
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+# Instruct mode: the model card's recommendation.
+[sampling.non_thinking]
+temperature = 0.7
+top_p = 0.95
+top_k = 100
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.03
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+# As above without the repetition penalty, which would act on the envelope's
+# own repeated tags.
+[sampling.tools]
+temperature = 0.7
+top_p = 0.95
+top_k = 100
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+[behavior]
+# The shipped template closes the reasoning block unless the request sets
+# `enable_thinking`.
+thinking_default = false
+thinking_in_tools = true
+max_thinking_budget = 8192
+# The checkpoint ships no k_scale/v_scale: an FP8 cache would clip.
+default_kv_dtype = "bf16"
+default_num_drafts = 1

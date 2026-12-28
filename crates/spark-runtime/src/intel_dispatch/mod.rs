@@ -11,6 +11,7 @@ use crate::gpu::KernelHandle;
 pub(crate) mod ffi;
 pub(crate) mod ffi_w3;
 mod registry;
+mod vision;
 mod wave2;
 mod wave3;
 
@@ -83,6 +84,12 @@ fn dispatch_launch_inner(
             bail!("IntelGpuBackend::launch({id:?}) failed with code {rc}");
         }
         if trace_sync { let s_rc = unsafe { crate::intel_backend::atlas_intel_sync(ctx) }; if s_rc != 0 { bail!("IntelGpuBackend::sync({id:?}) failed {s_rc}"); } }
+        return Ok(());
+    }
+    if let Some(rc) = unsafe { vision::dispatch(ctx, id, params) } {
+        if rc != 0 {
+            bail!("IntelGpuBackend::launch({id:?}) failed with code {rc}");
+        }
         return Ok(());
     }
     let rc = unsafe {

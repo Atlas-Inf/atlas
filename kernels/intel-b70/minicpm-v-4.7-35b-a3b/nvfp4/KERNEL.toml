@@ -1,0 +1,2 @@
+# Intel B70 SYCL kernels are AOT-compiled into libatlas_intel.so by icpx (-device bmg).
+[build]

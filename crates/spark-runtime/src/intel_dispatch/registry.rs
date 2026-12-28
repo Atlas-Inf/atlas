@@ -176,6 +176,16 @@ pub(crate) enum KernelId {
     GdnWy5Defer = 225, GdnWy6Defer = 226, GdnWy7Defer = 227, GdnWy8Defer = 228,
     GdnWy9Defer = 229, GdnWy10Defer = 230, GdnWy11Defer = 231, GdnWy12Defer = 232,
     GdnWy13Defer = 233, GdnWy14Defer = 234, GdnWy15Defer = 235, GdnWy16Defer = 236,
+    // Vision towers
+    VisionAddBias = 250,
+    VisionGelu = 251,
+    VisionGeluErf = 252,
+    VisionLayerNormTo = 253,
+    VitRopeDeinterleave = 254,
+    VitAttentionD72 = 255,
+    VisionSpatialMerge = 256,
+    MiniCpmWindowAttention = 257,
+    MiniCpmWindowMean = 258,
     // Unused init-time probes (fail loudly ONLY if actually launched at runtime)
     UnimplementedTrap = 9999,
 }
@@ -269,12 +279,24 @@ impl KernelId {
             225 => Self::GdnWy5Defer, 226 => Self::GdnWy6Defer, 227 => Self::GdnWy7Defer, 228 => Self::GdnWy8Defer,
             229 => Self::GdnWy9Defer, 230 => Self::GdnWy10Defer, 231 => Self::GdnWy11Defer, 232 => Self::GdnWy12Defer,
             233 => Self::GdnWy13Defer, 234 => Self::GdnWy14Defer, 235 => Self::GdnWy15Defer, 236 => Self::GdnWy16Defer,
+            250 => Self::VisionAddBias,
+            251 => Self::VisionGelu,
+            252 => Self::VisionGeluErf,
+            253 => Self::VisionLayerNormTo,
+            254 => Self::VitRopeDeinterleave,
+            255 => Self::VitAttentionD72,
+            256 => Self::VisionSpatialMerge,
+            257 => Self::MiniCpmWindowAttention,
+            258 => Self::MiniCpmWindowMean,
             _ => return None,
         })
     }
 }
 
 pub(crate) fn resolve_kernel(module: &str, func_name: &str) -> Result<KernelHandle> {
+    if let Some(id) = super::vision::resolve(module, func_name) {
+        return Ok(KernelHandle(id as u64));
+    }
     let id = match (module, func_name) {
         // Wave 1
         ("norm" | "rms_norm", "rms_norm") => KernelId::RmsNorm,

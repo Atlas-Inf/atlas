@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# MiniCPM-V-4.7-35B-A3B on Intel Arc Pro B70 (32 GB, Xe2 / bmg-g31).
+#
+#   scripts/serve-minicpmv-intel-b70.sh [ar|dspark] [extra spark serve args...]
+#
+# MODEL_DIR is the NVFP4 checkpoint scripts/quantize_moe_experts_nvfp4.py writes from
+# openbmb/MiniCPM-V-4.7-35B-A3B; DRAFT_DIR is openbmb/MiniCPM-V-4.7-35B-A3B-DSpark.
+set -euo pipefail
+
+MODE="${1:-ar}"
+if [[ $# -gt 0 ]]; then shift; fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SPARK_BIN="${SPARK_BIN:-$ROOT_DIR/target/release/spark}"
+MODEL_DIR="${MODEL_DIR:-$HOME/models/minicpm-v-nvfp4}"
+DRAFT_DIR="${DRAFT_DIR:-$HOME/models/minicpm-v-dspark}"
+
+# One untransposed copy of the experts: the prefill copies would not fit 32 GB.
+export ATLAS_SKIP_MOE_TRANSPOSE=1
+export ATLAS_HOLO_FAST_MOE_LAYERS=none
+export ATLAS_SSM_DECODE_RING=0
+export ATLAS_DISABLE_METRICS=1
+
+ARGS=(
+    serve "$MODEL_DIR"
+    --bind "${HOST:-127.0.0.1}"
+    --port "${PORT:-8895}"
+    --max-seq-len "${MAX_SEQ:-8192}"
+    --max-batch-size "${MAX_BATCH:-1}"
+    --max-prefill-tokens "${PREFILL_CHUNK:-2048}"
+    --gpu-memory-utilization "${GPU_UTIL:-0.96}"
+    --oom-guard-mb 512
+    --kv-cache-dtype bf16
+    --ssm-cache-slots 0
+)
+case "$MODE" in
+    ar) ;;
+    dspark) ARGS+=(--dflash --draft-model "$DRAFT_DIR") ;;
+    *) echo "Unknown mode: $MODE (expected: ar | dspark)" >&2; exit 2 ;;
+esac
+exec "$SPARK_BIN" "${ARGS[@]}" "$@"

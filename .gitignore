@@ -159,4 +159,5 @@ bench/qwen4_exp/qwen4exp_forward_golden.npz
 
 # Intel oneAPI kernel library (build-intel.sh)
 /crates/spark-runtime/intel/.obj/
+/crates/spark-runtime/intel/.cpu/
 /crates/spark-runtime/intel/libatlas_intel.so

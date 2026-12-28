@@ -25,7 +25,12 @@ extern "C" {
 
 void *atlas_intel_init(char *name_buf, size_t name_cap, uint64_t *total_mem_out, uint32_t *sm_out) {
     try {
-        std::vector<sycl::device> gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+        // ATLAS_INTEL_DEVICE=cpu: the OpenCL CPU device, to run kernel tests
+        // without the GPU (needs a library built with INTEL_LIB_DEVICE=cpu).
+        const char *want = std::getenv("ATLAS_INTEL_DEVICE");
+        const bool cpu = want && std::strcmp(want, "cpu") == 0;
+        std::vector<sycl::device> gpus = sycl::device::get_devices(
+            cpu ? sycl::info::device_type::cpu : sycl::info::device_type::gpu);
         if (gpus.empty()) return nullptr;
         // Prefer discrete Intel Arc Pro B70 over Lunar Lake iGPU.
         sycl::device chosen = gpus[0];
