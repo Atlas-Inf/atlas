@@ -690,9 +690,9 @@ impl BlockDiffusionDraftHead {
                         let _ = std::fs::write("/tmp/atlas_block_logits_pre.bin", &pre);
                     }
                 }
-                // #102: grammar-mask rows 0/1 (anchor + draft 0 — both predict
-                // pos+1, the position the live matcher covers). In-place -inf;
-                // rows 2..γ-1 keep the boundary-truncation guard.
+                // #102: grammar-mask the rows that predict pos+1, the position
+                // the live matcher covers (`draft_rows`). In-place -inf; the
+                // later rows keep the boundary-truncation guard.
                 if let Some(mask) = grammar_bitmask.filter(|_| self.kernels.grammar_bitmask.0 != 0)
                 {
                     let mask_k = self.kernels.grammar_bitmask;
@@ -708,7 +708,7 @@ impl BlockDiffusionDraftHead {
                         );
                     } else {
                         gpu.copy_h2d(&bytes[..words * 4], scratch.grammar_bitmask_dev)?;
-                        for row in 0..2usize.min(self.gamma) {
+                        for row in self.next_token_rows() {
                             ops::apply_grammar_bitmask(
                                 gpu,
                                 mask_k,
@@ -1193,11 +1193,9 @@ impl BlockDiffusionDraftHead {
         // 1+N block layout (vLLM `_prepare_dflash_inputs_kernel` sample_off=1):
         // mask rows 1..γ predict drafts 1..γ−1; the anchor row (0) predicts the
         // block bonus and goes LAST, so the scheduler's num_drafts truncation
-        // keeps exactly the mask-row drafts in verify order.
-        let drafts: Vec<u32> = (1..self.gamma)
-            .chain(std::iter::once(0))
-            .map(|i| row_order[i])
-            .collect();
+        // keeps exactly the mask-row drafts in verify order. A
+        // `sample_from_anchor` block is all drafts, in row order.
+        let drafts: Vec<u32> = self.verify_order().map(|i| row_order[i]).collect();
         // ATLAS_DFLASH_DEBUG_DUMP_FULL=1 (one-shot): log all γ drafts so
         // we can compare against the PyTorch reference run on the same
         // captured target_hidden. Static guard mirrors the input dump.
@@ -1239,8 +1237,8 @@ impl BlockDiffusionDraftHead {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let drafts: Vec<u32> = (1..self.gamma)
-            .chain(std::iter::once(0))
+        let drafts: Vec<u32> = self
+            .verify_order()
             .map(|i| row_order[i])
             .take(cap)
             .collect();

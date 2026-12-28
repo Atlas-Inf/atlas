@@ -141,19 +141,22 @@ impl BlockDiffusionDraftHead {
         // the captured tail). Do not H2D a stack [u8;4] here — that
         // pointer dies after capture and every replay uses garbage prev.
         let _ = last_token;
-        // Row 0 = anchor bonus: plain argmax, never Markov-biased.
-        ops::argmax_bf16(
-            gpu,
-            self.kernels.argmax,
-            scratch.logits,
-            scratch.draft_tokens_dev,
-            self.vocab_size as u32,
-            stream,
-        )?;
-        // Rows 1..γ−1 = mask rows. prev is last_token for row 1, then the
+        let first = self.first_draft_row();
+        if first > 0 {
+            // Row 0 = anchor bonus: plain argmax, never Markov-biased.
+            ops::argmax_bf16(
+                gpu,
+                self.kernels.argmax,
+                scratch.logits,
+                scratch.draft_tokens_dev,
+                self.vocab_size as u32,
+                stream,
+            )?;
+        }
+        // The draft rows. prev is last_token for the first, then the
         // just-written draft_tokens_dev[i-1].
-        for i in 1..self.gamma {
-            let prev_dev = if i == 1 {
+        for i in first..self.gamma {
+            let prev_dev = if i == first {
                 scratch.markov_prev_dev
             } else {
                 scratch.draft_tokens_dev.offset((i - 1) * 4)

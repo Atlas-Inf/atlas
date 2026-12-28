@@ -304,6 +304,24 @@ impl DflashConfig {
             .unwrap_or(false)
     }
 
+    /// The anchor row is the block's first draft: declared, or implied by a
+    /// DeepSpec `projector_type: dspark` head (vLLM's `dspark` speculator).
+    pub fn drafts_from_anchor(&self) -> bool {
+        let sub = self.dflash_config.as_ref();
+        self.sample_from_anchor
+            .or_else(|| sub.and_then(|c| c.sample_from_anchor))
+            .unwrap_or_else(|| self.is_deepspec_dspark())
+    }
+
+    /// A DeepSpec DSpark drafter. It shares its architecture name with
+    /// Lightning's, whose contract does not apply to it.
+    pub fn is_deepspec_dspark(&self) -> bool {
+        self.dflash_config
+            .as_ref()
+            .and_then(|c| c.projector_type.as_deref())
+            == Some("dspark")
+    }
+
     /// Causal γ-block attention: HF `is_causal` wins over
     /// `dflash_config.causal`; both absent ⇒ bidirectional.
     pub fn query_causal(&self) -> bool {

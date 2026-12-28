@@ -14,8 +14,8 @@ impl BlockDiffusionDraftHead {
         ctx: &crate::layer::ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        // #102: grammar-mask each masked seq's logits rows 0/1 (anchor +
-        // draft 0 — both predict pos+1). The pre-pass writes -inf in
+        // #102: grammar-mask each masked seq's logits rows that predict
+        // pos+1 (`draft_rows`). The pre-pass writes -inf in
         // place; the selector/Markov arms below stay unchanged.
         if self.kernels.grammar_bitmask.0 != 0
             && let Some(masks) = grammar_bitmasks
@@ -65,7 +65,7 @@ impl BlockDiffusionDraftHead {
                     };
                     ctx.gpu.copy_h2d(bytes, mask_dev)?;
                 }
-                for row in 0..2usize.min(self.gamma) {
+                for row in self.next_token_rows() {
                     crate::layers::ops::apply_grammar_bitmask(
                         ctx.gpu,
                         self.kernels.grammar_bitmask,

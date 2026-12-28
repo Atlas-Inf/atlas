@@ -43,11 +43,11 @@ fn sampled_rows_reorder_masks_before_unbiased_anchor() {
     let input = valid(2);
     let sampled = vec![10, 11, 12, 13, 20, 21, 22, 23];
     assert_eq!(
-        input.reorder_sampled_rows(&sampled).unwrap(),
+        input.reorder_sampled_rows(&sampled, 1).unwrap(),
         vec![vec![11, 12, 13, 10], vec![21, 22, 23, 20]]
     );
     assert!(matches!(
-        input.reorder_sampled_rows(&sampled[..7]),
+        input.reorder_sampled_rows(&sampled[..7], 1),
         Err(DsparkBatchInputError::LengthMismatch {
             field: "sampled_rows",
             expected: 8,
@@ -152,7 +152,9 @@ fn batched_backbone_reaches_every_remaining_layer_in_serial_operation_order() {
     assert!(tail.contains("exact NVFP4 LM-head batch kernel is unresolved"));
     assert!(final_norm < lm_head && lm_head < argmax);
     let markov = &tail_source[tail_source.find("fn run_batched_markov").unwrap()..];
-    let depth_loop = markov.find("for depth in 1..self.gamma").unwrap();
+    let depth_loop = markov
+        .find("for depth in self.first_draft_row()..self.gamma")
+        .unwrap();
     let embed = markov.find("ops::batched_embed").unwrap();
     let project = markov.find("ops::dense_gemv_batchm").unwrap();
     let bias = markov.find("ops::dflash_batch_add_depth_bias").unwrap();

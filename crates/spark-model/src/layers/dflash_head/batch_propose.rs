@@ -345,7 +345,7 @@ impl BlockDiffusionDraftHead {
                 .flat_map(|record| record.chunks_exact(4).take(self.gamma))
                 .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
                 .collect();
-            Some(batch_inputs.reorder_sampled_rows(&row_tokens)?)
+            Some(batch_inputs.reorder_sampled_rows(&row_tokens, self.first_draft_row())?)
         } else {
             None
         };

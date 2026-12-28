@@ -427,3 +427,45 @@ fn optional_confidence_and_adaptive_declarations_must_be_false() {
         "{error:#}"
     );
 }
+
+/// OpenBMB's DeepSpec drafters carry Lightning's architecture name.
+#[test]
+fn a_deepspec_dspark_drafter_is_not_lightning() {
+    let value = serde_json::json!({
+        "architectures": ["Qwen3DSparkModel"],
+        "block_size": 15,
+        "dflash_config": {
+            "enable_confidence_head": true,
+            "mask_token_id": 248076,
+            "projector_type": "dspark",
+            "target_layer_ids": [3, 11, 19, 27, 35]
+        },
+        "markov_rank": 256,
+        "hidden_size": 2048,
+        "num_hidden_layers": 5,
+        "intermediate_size": 6144,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248144
+    });
+    let store = required_store();
+    let args = DflashBuildArgs {
+        drafter_store: &store,
+        drafter_config: parse_value(&value),
+        gamma: None,
+        window_size: Some(4096),
+        alt: None,
+    };
+    assert!(args.drafter_config.drafts_from_anchor());
+    assert!(!args.drafter_config.query_causal());
+    assert!(!crate::factory::dspark_admission::declares_exact_lightning(
+        &args
+    ));
+    assert!(!parse_value(&official_value()).drafts_from_anchor());
+    let mut target = ModelConfig::qwen3_next_80b_nvfp4();
+    let admitted = admit_lightning_dspark_build(&args, &target, 14, 16, KvCacheDtype::Bf16);
+    assert!(admitted.unwrap().is_none());
+    target.tp_world_size = 2;
+    assert!(admit_lightning_dspark_build(&args, &target, 14, 16, KvCacheDtype::Bf16).is_err());
+}
