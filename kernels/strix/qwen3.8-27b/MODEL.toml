@@ -292,6 +292,8 @@ gdn_verify_fused_conv_kn_f32 = "f32 accumulation variant of fused conv verify; r
 [expected_absent.ssm_h_dtype]
 ssm_h_state_f16_to_f32 = "FP16 h-state converter; ATLAS_SSM_H_FP16 off."
 ssm_h_state_f32_to_f16 = "Same, reverse direction."
+ssm_h_state_f32_to_bf16 = "BF16 h-state converter (PR #526); qwen4_exp BF16 h-state is off on this target."
+ssm_h_state_bf16_to_f32 = "Same, reverse direction."
 
 [expected_absent.dense_gemv_fp8w]
 dense_gemv_fp8w = "Redundant probe; GDN FP8 projections resolve through gemv_fp8w (compiled)."

@@ -250,6 +250,8 @@ gated_delta_rule_wy2_f16 = "FP16 h-state wy2; ATLAS_SSM_H_FP16 off."
 [expected_absent.ssm_h_dtype]
 ssm_h_state_f16_to_f32 = "FP16 h-state converter; only under ATLAS_SSM_H_FP16 (off)."
 ssm_h_state_f32_to_f16 = "Same, reverse direction."
+ssm_h_state_f32_to_bf16 = "BF16 h-state converter (PR #526); qwen4exp_h_bf16 is !cfg!(atlas_hip) and off on this target."
+ssm_h_state_bf16_to_f32 = "Same, reverse direction."
 
 # ── attention: TurboQuant KV prefill family + fused rope + Hadamard ────────
 [expected_absent.prefill_paged_turbo2]
