@@ -5,6 +5,7 @@
 #   ./serve-amd.sh                                  # nvidia/Qwen3.8-27B-NVFP4 (default)
 #   ./serve-amd.sh unsloth/Qwen3.8-27B-NVFP4        # or any local snapshot path
 #   PORT=9000 MAX_SEQ_LEN=32768 ./serve-amd.sh
+#   ./serve-amd.sh openbmb/MiniCPM-V-4.7-35B-A3B-FP8       # images + text
 #   DFLASH=1 DRAFT_MODEL=/path/to/dflash2 ./serve-amd.sh   # DFlash2 spec decode
 #   SSM_CKPT_INTERVAL=128 ./serve-amd.sh   # coarser SSM snapshots for long ctx
 #   THINKING=off ./serve-amd.sh            # engine thinking kill switch
@@ -96,6 +97,19 @@ if [ "$IS_QWEN4_35B" = 1 ]; then
   SSM_CKPT_INTERVAL="${SSM_CKPT_INTERVAL:-2048}"
   MAX_SEQ_LEN="${MAX_SEQ_LEN:-40960}"
   GPU_UTIL="${GPU_UTIL:-0.75}"
+fi
+
+# ── MiniCPM-V-4.7 defaults ───────────────────────────────────────────────────
+# No checkpoint ships MTP weights, so no speculation. One image can take ~2.7K
+# tokens, so the generic 4096 context is too short.
+IS_MINICPMV=0
+case "$MODEL:${MODEL_NAME:-}" in
+  *MiniCPM-V-4.7*|*minicpm-v-4.7*) IS_MINICPMV=1 ;;
+esac
+if [ "$IS_MINICPMV" = 1 ]; then
+  NUM_DRAFTS="${NUM_DRAFTS:-0}"
+  MAX_SEQ_LEN="${MAX_SEQ_LEN:-32768}"
+  GPU_UTIL="${GPU_UTIL:-0.80}"
 fi
 
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
@@ -230,7 +244,7 @@ fi
 # strict audit: empty ALLOW_FALLBACKS keeps the boot refusing a new
 # unresolved lookup. Every other model keeps the escape hatch above.
 ALLOW_FALLBACKS=(--dangerously-allow-unresolved-kernel-lookups)
-[ "$IS_QWEN4_35B" = 1 ] && ALLOW_FALLBACKS=()
+{ [ "$IS_QWEN4_35B" = 1 ] || [ "$IS_MINICPMV" = 1 ]; } && ALLOW_FALLBACKS=()
 
 # --model-name only matters when MODEL is a local snapshot path and you want the
 # API to report the canonical repo id (as the benchmark configs expect).
