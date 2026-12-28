@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::*;
+use super::{retire::retained, *};
 #[test]
 fn exact_scope_and_lookahead() {
     let k = Key::new(Some("a"), &[1, 5, 7, 9]);
@@ -51,4 +51,34 @@ fn vision_prefix_keys_match_same_image_and_isolate_different_images() {
     // Different image with identical dimensions never falsely hits.
     assert_eq!(k2_a.matches(Some("omp"), &key2_b), 0);
     assert_eq!(k2_a.matches(Some("omp"), &key3_bb), 0);
+}
+#[test]
+fn tick_carries_cancelled_tags() {
+    let parse = |line: &str| serde_json::from_str::<Tick>(line);
+    assert!(parse(r#"{"tick":[]}"#).unwrap().cancel.is_empty());
+    assert_eq!(
+        parse(r#"{"tick":[],"cancel":[3,5]}"#).unwrap().cancel,
+        [3, 5]
+    );
+    assert!(parse(r#"{"tick":[],"stop":[3]}"#).is_err());
+}
+#[test]
+fn a_retired_prompt_keeps_only_computed_kv() {
+    // Finished, or cancelled while decoding or after its checkpoint: all of it.
+    assert_eq!(retained(100, 0, 99), 100);
+    assert_eq!(retained(100, 40, 99), 100);
+    // A closed thought ends the key two tokens before the prompt does.
+    assert_eq!(retained(98, 0, 99), 98);
+    // Cancelled during prefill: the checkpoint it resumed from, or nothing.
+    assert_eq!(retained(100, 40, 40), 41);
+    assert_eq!(retained(100, 40, 98), 41);
+    assert_eq!(retained(100, 0, 98), 0);
+    // The kept key still matches the turn that wrote the older checkpoint.
+    let turn = [1, 5, 7, 9, 2, 8];
+    let mut key = Key::new(None, &turn);
+    let cached = Key::new(None, &turn[..4]).matches(None, &turn);
+    key.ids
+        .truncate(retained(key.ids.len(), cached, cached + 1));
+    assert_eq!(key.matches(None, &turn), cached);
+    assert_eq!(key.matches(None, &turn[..4]), cached);
 }

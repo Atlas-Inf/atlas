@@ -23,6 +23,8 @@ struct Arrival {
 #[serde(deny_unknown_fields)]
 struct Tick {
     tick: Vec<Arrival>,
+    #[serde(default)]
+    cancel: Vec<usize>,
 }
 use spill::Key;
 struct Work<'g> {
@@ -641,6 +643,10 @@ impl<'g> Scheduler<'g> {
         self.queue.extend(tick.tick);
         s.prefix.clear();
         s.placement = None;
+        let mut done = Vec::new();
+        for tag in tick.cancel {
+            done.extend(self.cancel(s, tag)?);
+        }
         self.admit(s)?;
         let active = self
             .slots
@@ -654,7 +660,6 @@ impl<'g> Scheduler<'g> {
             .iter()
             .filter_map(|v| v.job.as_ref())
             .any(|w| w.lane.ids.is_empty());
-        let mut done = Vec::new();
         for _ in 0..if prefill_pending { 1 } else { 4 } {
             let mut rows = Vec::new();
             for (i, slot) in self.slots.iter_mut().enumerate() {
@@ -677,32 +682,13 @@ impl<'g> Scheduler<'g> {
             }
         }
         for i in 0..self.slots.len() {
-            let slot = &mut self.slots[i];
-            if !slot
+            if self.slots[i]
                 .job
                 .as_ref()
                 .is_some_and(|w| !w.lane.ids.is_empty() && !w.lane.active())
             {
-                continue;
+                done.push(self.retire(s, i)?);
             }
-            let w = slot.job.take().unwrap();
-            let l = w.lane;
-            self.epoch += 1;
-            slot.touched = self.epoch;
-            let keep = slot.key.as_ref().unwrap().ids.len() - 1;
-            if keep == 0 {
-                slot.key = None;
-            }
-            Self::resize(s, i, keep)?;
-            let mut row = json!({"ids":l.ids,"prompt":l.req.ids.len(),"cached":w.cached,"cache_source":if w.from_disk{"nvme"}else if w.cached>0{"device"}else{"cold"},"joined":w.joined,"peak_lanes":w.peak,"admission_s":w.admission_s,"ttft_s":l.ttft,"elapsed_s":l.end,"drafted":l.drafted,"accepted":l.accepted,"decode_tps":(l.ids.len()-1) as f64/(l.end-l.ttft).max(1e-9)});
-            if w.vision_images > 0 {
-                row["vision_s"] = json!(w.vision_s);
-                row["vision_images"] = json!(w.vision_images);
-                row["vision_skipped"] = json!(w.vision_skipped);
-                row["vision_hits"] = json!(w.vision_hits);
-                row["vision_encoded"] = json!(w.vision_encoded);
-            }
-            done.push(json!({"tag":w.tag,"row":row}));
         }
         let pool = s.engine.pool.as_ref().unwrap();
         Ok(json!({"done":done,"kv_mapped_tokens":pool.used(),"queued":self.queue.len()}))
@@ -710,3 +696,5 @@ impl<'g> Scheduler<'g> {
 }
 #[path = "driver.rs"]
 mod driver;
+#[path = "retire.rs"]
+mod retire;

@@ -116,7 +116,11 @@ Assign unique integer tags. Each tick produces zero or more stream
 events keyed by tag in the `lane` field, then one object with `done`,
 `queued` and `kv_mapped_tokens`. Each completed entry contains its
 `tag` and final `row`. Continue sending arrivals or `{"tick":[]}` until
-all tags finish. An error aborts outstanding work. Drain before raw
+all tags finish. To drop requests, name their tags in the next tick, as in
+`{"tick":[],"cancel":[1]}`. Each one still finishes in `done`, with the
+tokens it had. The slot keeps its prompt checkpoint, or the older one it
+resumed from if prefill had not reached a new one. Tags that already
+finished are ignored. An error aborts outstanding work. Drain before raw
 or scoring requests; image requests run directly inside the continuous
 scheduler alongside text lanes. The trusted owner must bound the input and
 keep session scopes separate. Reuse checks both the exact token prefix
