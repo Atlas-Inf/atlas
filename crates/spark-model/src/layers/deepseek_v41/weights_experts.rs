@@ -4,7 +4,7 @@
 //! computes, in one slab a part (`weights.rs`).
 
 use anyhow::{Context, Result, ensure};
-use spark_runtime::fast_weights::{SliceAxis, with_deferred_slice};
+use spark_runtime::fast_weights::{Limits, SliceAxis, SliceBytes, read_ahead, read_deferred_slice};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::WeightStore;
 
@@ -13,29 +13,71 @@ use super::parts::{self, PartKernels};
 use super::shape::Shape;
 use super::weights::ExpertSlab;
 
-/// Part `part` of `total` of one routed-expert tensor `name` (`[rows,
-/// row_bytes]` bytes) into `dst`: `1 / total` of its rows or of its columns.
-/// The tensor is read from disk where the loader left it there, and from the
-/// device otherwise.
+/// How far the reads of a block's experts run ahead of the device, which takes
+/// them one at a time. On GB10 a TP3 rank's reads of a layer take 3.5 s one at
+/// a time and 0.6 s eight at a time; sixteen are no faster and hold more.
+const READ_AHEAD: Limits = Limits {
+    readers: 8,
+    items: 64,
+    bytes: 256 << 20,
+};
+
+/// One tensor of a routed expert: `[rows, row_bytes]` bytes, of which a part
+/// keeps rows or columns.
+struct ExpertTensor {
+    name: String,
+    rows: usize,
+    row_bytes: usize,
+    axis: SliceAxis,
+}
+
+/// Every tensor of the routed experts of the block named `layer`, in the order
+/// the slab takes them: by expert, then `w1`, `w3`, `w2`, then weight, scale.
+fn expert_tensors(layer: &str, experts: usize, inter: usize, hidden: usize) -> Vec<ExpertTensor> {
+    let mut out = Vec::with_capacity(experts * 6);
+    for expert in 0..experts {
+        for (w, rows, columns, axis) in [
+            ("w1", inter, hidden, SliceAxis::Rows),
+            ("w3", inter, hidden, SliceAxis::Rows),
+            ("w2", hidden, inter, SliceAxis::Cols),
+        ] {
+            for (tensor, row_bytes) in [("weight", columns / 2), ("scale", columns / 32)] {
+                out.push(ExpertTensor {
+                    name: format!("{layer}.ffn.experts.{expert}.{w}.{tensor}"),
+                    rows,
+                    row_bytes,
+                    axis,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Part `part` of `total` of one routed-expert tensor into `dst`: `1 / total`
+/// of its rows or of its columns. `read` is that part where the loader left
+/// the tensor on disk; without it the tensor is on the device.
 #[allow(clippy::too_many_arguments)]
 fn expert_part(
     store: &WeightStore,
     gpu: &dyn GpuBackend,
     kernels: &PartKernels,
-    name: &str,
-    rows: usize,
-    row_bytes: usize,
-    axis: SliceAxis,
+    tensor: &ExpertTensor,
+    read: Option<SliceBytes>,
     part: usize,
     total: usize,
     dst: DevicePtr,
     stream: u64,
 ) -> Result<()> {
-    if !store.contains(name) {
-        return with_deferred_slice(store, name, rows, row_bytes, axis, part, total, |bytes| {
-            gpu.copy_h2d(bytes, dst)
-        });
+    if let Some(bytes) = read {
+        return gpu.copy_h2d((*bytes).as_ref(), dst);
     }
+    let &ExpertTensor {
+        ref name,
+        rows,
+        row_bytes,
+        axis,
+    } = tensor;
     let whole = store.get(name)?;
     ensure!(
         whole.shape == [rows, row_bytes] && whole.dtype.byte_size() == 1,
@@ -131,69 +173,78 @@ pub(super) fn expert_slab(
     } else {
         None
     };
-    for expert in 0..shape.experts {
-        let prefix = format!("{layer}.ffn.experts.{expert}");
-        for (projection, name, rows, columns, axis) in [
-            (0, "w1", inter, hidden, SliceAxis::Rows),
-            (1, "w3", inter, hidden, SliceAxis::Rows),
-            (2, "w2", hidden, inter, SliceAxis::Cols),
-        ] {
-            let slice = slab.slice(expert, projection);
-            let (dst_d, dst_s, tiled_s) = staging.unwrap_or((slice.data, slice.scales, DevicePtr::NULL));
-            for (tensor, row_bytes, dst) in [
-                ("weight", columns / 2, dst_d),
-                ("scale", columns / 32, dst_s),
-            ] {
-                expert_part(
-                    store,
-                    gpu,
-                    kernels,
-                    &format!("{prefix}.{name}.{tensor}"),
-                    rows,
-                    row_bytes,
-                    axis,
-                    part,
-                    total,
-                    dst,
-                    stream,
-                )
-                .with_context(|| format!("{prefix}.{name}.{tensor}"))?;
-            }
-            if staging.is_some() {
-                let (nr, nc) = if projection < 2 {
-                    (inter_part, hidden)
-                } else {
-                    (hidden, inter_part)
-                };
-                let tile_scales_dst = if compact_scales { tiled_s } else { slice.scales };
-                l3::tile_fp4(
-                    gpu,
-                    l3_kernels,
-                    dst_d,
-                    dst_s,
-                    slice.data,
-                    tile_scales_dst,
-                    nr,
-                    nc,
-                    stream,
-                )?;
-                if let Some((exc_staging, exc_counter)) = compact_tmp {
-                    let mat_idx = expert * 3 + projection;
-                    l3::build_scale_code_compact_mat(
-                        gpu,
-                        l3_kernels,
-                        tile_scales_dst,
-                        slab.scale_code.offset(mat_idx * mat_stride),
-                        exc_staging,
-                        exc_counter,
-                        scale_bytes,
-                        max_exc_tiles,
-                        stream,
-                    )?;
-                }
-            }
+    let tensors = expert_tensors(layer, shape.experts, inter, hidden);
+    let read = |i: usize| -> Result<Option<SliceBytes>> {
+        let t = &tensors[i];
+        if store.contains(&t.name) {
+            return Ok(None);
         }
-    }
+        read_deferred_slice(store, &t.name, t.rows, t.row_bytes, t.axis, part, total).map(Some)
+    };
+    let take = |i: usize, bytes: Option<SliceBytes>| -> Result<()> {
+        let (expert, projection, is_scale) = (i / 6, i % 6 / 2, i % 2 == 1);
+        let slice = slab.slice(expert, projection);
+        let (dst_d, dst_s, tiled_s) =
+            staging.unwrap_or((slice.data, slice.scales, DevicePtr::NULL));
+        let dst = if is_scale { dst_s } else { dst_d };
+        expert_part(
+            store,
+            gpu,
+            kernels,
+            &tensors[i],
+            bytes,
+            part,
+            total,
+            dst,
+            stream,
+        )
+        .with_context(|| tensors[i].name.clone())?;
+        if !is_scale || staging.is_none() {
+            return Ok(());
+        }
+        let (nr, nc) = if projection < 2 {
+            (inter_part, hidden)
+        } else {
+            (hidden, inter_part)
+        };
+        let tile_scales_dst = if compact_scales {
+            tiled_s
+        } else {
+            slice.scales
+        };
+        l3::tile_fp4(
+            gpu,
+            l3_kernels,
+            dst_d,
+            dst_s,
+            slice.data,
+            tile_scales_dst,
+            nr,
+            nc,
+            stream,
+        )?;
+        if let Some((exc_staging, exc_counter)) = compact_tmp {
+            let mat_idx = expert * 3 + projection;
+            l3::build_scale_code_compact_mat(
+                gpu,
+                l3_kernels,
+                tile_scales_dst,
+                slab.scale_code.offset(mat_idx * mat_stride),
+                exc_staging,
+                exc_counter,
+                scale_bytes,
+                max_exc_tiles,
+                stream,
+            )?;
+        }
+        Ok(())
+    };
+    // A column slice is taken from the whole matrix, so that is what it holds.
+    let bytes = |i: usize| match tensors[i].axis {
+        SliceAxis::Rows => tensors[i].rows / total * tensors[i].row_bytes,
+        SliceAxis::Cols => tensors[i].rows * tensors[i].row_bytes,
+    };
+    read_ahead(READ_AHEAD, tensors.len(), bytes, read, take)?;
     if let Some((exc_staging, exc_counter)) = compact_tmp {
         gpu.synchronize(stream)?;
         let mut raw_cnt = [0u8; 4];
@@ -260,3 +311,7 @@ pub(super) fn release_experts(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "weights_experts_tests.rs"]
+mod tests;

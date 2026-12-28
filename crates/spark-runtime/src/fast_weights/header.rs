@@ -7,7 +7,6 @@ use crate::weights::WeightDtype;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -97,11 +96,11 @@ pub(super) fn resolve_shards(
     Ok((shards, None))
 }
 
-/// Parse the safetensors header of an open file. Tensor offsets in the header
+/// Parse the safetensors header of a `file_len`-byte file, read from its
+/// start. Tensor offsets in the header
 /// are relative to the start of the data section; we convert to absolute file
 /// offsets up-front so downstream callers only need the fd.
-pub(super) fn parse_header(file: &mut File) -> Result<Vec<TensorMeta>> {
-    let file_len = file.metadata()?.len();
+pub(super) fn parse_header(mut file: impl Read, file_len: u64) -> Result<Vec<TensorMeta>> {
     let mut size_buf = [0u8; 8];
     file.read_exact(&mut size_buf)?;
     let header_size = u64::from_le_bytes(size_buf) as usize;

@@ -27,31 +27,39 @@ use std::path::{Path, PathBuf};
 mod deferred_slice;
 mod direct_io;
 mod header;
+pub mod one_copy;
 mod pinned_upload;
+mod read_ahead;
 mod shard;
-mod shard_readers;
+mod shard_file;
 
-pub use deferred_slice::{SliceAxis, decode_deferred_csf_scale, with_deferred_slice};
+pub use deferred_slice::{
+    SliceAxis, SliceBytes, decode_deferred_csf_scale, read_deferred_slice, with_deferred_slice,
+};
+pub use read_ahead::{Limits, read_ahead};
+pub(crate) use shard_file::open_header;
 
 use header::resolve_shards;
 
-/// Run `f` over `len` bytes at `start` within a deferred tensor, read with
-/// `O_DIRECT` when the filesystem allows it (so the bytes never sit in the
-/// page cache on GB10 unified memory), else buffered.
+/// The `len` bytes at `start` within a deferred tensor, read with `O_DIRECT`
+/// when the filesystem allows it (so the bytes never sit in the page cache on
+/// GB10 unified memory), else buffered.
+fn read_deferred_bytes(
+    d: &crate::weights::DeferredTensor,
+    start: usize,
+    len: usize,
+) -> Result<shard_file::ShardBytes> {
+    shard_file::ShardFile::open(&d.path, true)?.read(d.offset + start as u64, len)
+}
+
+/// Run `f` over what [`read_deferred_bytes`] reads.
 pub fn with_deferred_bytes<T>(
     d: &crate::weights::DeferredTensor,
     start: usize,
     len: usize,
     f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
-    use std::os::unix::io::AsRawFd;
-    let (file, direct) = match direct_io::open_direct(&d.path) {
-        Ok(file) => (file, true),
-        Err(_) => (std::fs::File::open(&d.path)?, false),
-    };
-    let (buf, off) =
-        direct_io::read_tensor_aligned(file.as_raw_fd(), d.offset + start as u64, len, direct)?;
-    f(&buf.as_slice()[off..off + len])
+    f(read_deferred_bytes(d, start, len)?.as_ref())
 }
 
 /// Pure-Rust InstantTensor-style loader. Same public shape as

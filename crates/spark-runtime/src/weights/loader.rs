@@ -222,7 +222,7 @@ pub(crate) fn read_safetensor_header(
     path: &Path,
 ) -> Result<Vec<(String, Vec<usize>, safetensors::Dtype)>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)
+    let (mut file, _) = crate::fast_weights::open_header(path)
         .with_context(|| format!("Pre-flight: failed to open {}", path.display()))?;
 
     // Safetensors format: 8-byte LE header size, then JSON header, then data.
