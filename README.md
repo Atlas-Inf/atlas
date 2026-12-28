@@ -81,7 +81,7 @@ One multi-model binary auto-selects the right kernels from `config.json` at star
 | Nemotron-3.5-Lightning | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` | 30B / 3B | Mamba-2 + attn + MoE + DSpark drafter | `@atlas/nemotron-3.5-lightning-30b-a3b-nvfp4-dspark` | GB10 & Strix |
 | DeepSeek-V4 / V4.1-Flash | `nvidia/DeepSeek-V4-Flash-NVFP4` | MoE | MLA + MoE (+ Engram & 4-node switchless ring on V4.1) | `@atlas/deepseek-v4-flash-nvfp4-ep2` | EP=2 / 4-node ring |
 | GLM-5.3-Flash | `nvidia/GLM-5.3-Flash-NVFP4` | 320B / 18B | FlashKDA + MLA + MoE, FP8 g128 KV | 2× GB10 TP2/EP2 | 2 Sparks |
-| MiniCPM-V-4.7 | `openbmb/MiniCPM-V-4.7-35B-A3B-FP8` | 35B / 3B | GDN + attn + MoE, sliced-image vision | `./serve-amd.sh openbmb/MiniCPM-V-4.7-35B-A3B-FP8` · GB10 target | **76** GB10 · **39** Strix |
+| MiniCPM-V-4.7 | `openbmb/MiniCPM-V-4.7-35B-A3B-FP8` | 35B / 3B | GDN + attn + MoE, sliced-image vision | `./serve-amd.sh openbmb/MiniCPM-V-4.7-35B-A3B-FP8` · GB10 target | **78** GB10 · **48** Strix |
 | Ling-3.2-Air / HY4-Flash | `inclusionAI/Ling-3.2-Air-FP8` · `HYV4Flash` | MoE | Native FP8 strict / Compressed DSA MLA + Engram | `@atlas/ling-3.2-air` · GB10 target | GB10 |
 | Mistral-Small-4 / Gemma-4 / Ripple-65B | `mistralai/…`, `nvidia/Gemma-4-…`, `ricursiveAI/Ripple-65B-…` | 26B-119B | MLA / GeGLU / Sliding+Full + DFlash2 | `@atlas/mistral-small-4-119b-nvfp4` · `gemma-4-…` · `ricursive-ripple-65b-…` | 33 / 67 / DFlash2 |
 | Qwen3.5-35B-A3B / 122B / Qwen3-Next | `Sehyo/Qwen3.5-35B-A3B-NVFP4` (`-122B`), `nvidia/Qwen3-Next-80B` | 35B-122B | GDN/SSM + MoE, MTP | `@atlas/qwen3.5-35b-a3b-nvfp4` (`-122b-…-ep2`) | **131** (35B) · 46 (122B EP=2) |
