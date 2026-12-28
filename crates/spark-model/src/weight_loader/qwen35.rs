@@ -275,6 +275,10 @@ impl ModelWeightLoader for Qwen35WeightLoader {
             Some(v) => v.clone(),
             None => return Ok(None),
         };
+        if vcfg.minicpmv.is_some() {
+            let tower = crate::minicpmv_vision::MiniCpmVisionTower::new(store, config, gpu)?;
+            return Ok(Some(crate::layers::VisionTower::MiniCpmV(Box::new(tower))));
+        }
         // AEON-7's v2 NVFP4 re-quant (and other multimodal-preserved
         // checkpoints quantized via AutoModelForImageTextToText) keeps
         // the canonical nested layout `model.language_model.visual.*`

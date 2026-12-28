@@ -174,6 +174,7 @@ mod fp8_policy_tests;
 mod fp8_preservation;
 mod loaders_b;
 mod rowwise_fp8;
+pub(crate) use rowwise_fp8::proj_is_fp8_per_row;
 
 pub struct Qwen35DenseWeightLoader;
 

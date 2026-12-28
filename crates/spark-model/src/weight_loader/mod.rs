@@ -30,7 +30,7 @@ mod nemotron;
 mod nllb;
 mod qwen3;
 mod qwen35;
-mod qwen35_dense;
+pub(crate) mod qwen35_dense;
 mod qwen3_vl;
 #[cfg_attr(test, allow(unreachable_pub))]
 pub(crate) mod qwen4_exp;

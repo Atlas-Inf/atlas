@@ -193,6 +193,7 @@ fn moe_persist_marker_lookup_resolves_or_is_declared_on_every_moe_target() {
         "laguna",
         "longcat_flash",
         "longcat_flash_ngram",
+        "minicpmv4_7",
         "minimax_m2",
         "mistral",
         "qwen3_5_moe",

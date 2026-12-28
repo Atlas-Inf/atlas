@@ -106,7 +106,7 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
         // Only difference is MRoPE-interleaved layout + attn_output_gate on
         // full-attention layers — both handled at forward-pass layer time,
         // not during weight loading.
-        "qwen3_6_moe" | "holo3_1_moe" => Ok(Box::new(Qwen35WeightLoader)),
+        "qwen3_6_moe" | "holo3_1_moe" | "minicpmv4_7" => Ok(Box::new(Qwen35WeightLoader)),
         // Nemotron-H family (Mamba-2 + MoE + Attention), including Puzzle
         // (heterogeneous per-block MoE intermediate / top-k) and the 3.5
         // Super VL omni wrapper (same backbone under `language_model.`).

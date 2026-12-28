@@ -11,7 +11,7 @@ use axum::response::Response;
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::tokenizer::{Glm5VisionPlaceholder, QwenVisionPlaceholder};
+use crate::tokenizer::{Glm5VisionPlaceholder, MiniCpmVisionPlaceholder, QwenVisionPlaceholder};
 
 use super::super::compact::{compact_messages, openai_error_response};
 use super::msg_entry::{MsgContentPart, MsgEntry};
@@ -34,6 +34,7 @@ pub(super) fn render_template(
     image_pad_counts: &[usize],
     vision_placeholders: &[Glm5VisionPlaceholder],
     qwen_vision_placeholders: &[QwenVisionPlaceholder],
+    minicpmv_placeholders: &[MiniCpmVisionPlaceholder],
     enable_thinking: bool,
     thinking_budget: Option<u32>,
     reasoning_effort: Option<crate::ir::ReasoningEffort>,
@@ -184,6 +185,19 @@ pub(super) fn render_template(
                 return Err(openai_error_response(
                     StatusCode::BAD_REQUEST,
                     format!("Qwen vision placeholder error: {e}"),
+                ));
+            }
+        }
+    } else if !minicpmv_placeholders.is_empty() {
+        match state
+            .tokenizer
+            .expand_minicpmv_vision_placeholders(prompt_tokens, minicpmv_placeholders)
+        {
+            Ok(tokens) => tokens,
+            Err(e) => {
+                return Err(openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("MiniCPM-V image placeholder error: {e}"),
                 ));
             }
         }

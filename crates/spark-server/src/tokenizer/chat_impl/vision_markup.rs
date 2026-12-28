@@ -44,6 +44,18 @@ const VISION_MARKUP: &[&str] = &[
     "<|video|>",
 ];
 
+/// MiniCPM-V's crop markers, which its canvas positions are read from. Only
+/// for a tokenizer that has every one: `<image>` alone is another family's
+/// placeholder.
+const MINICPMV_MARKUP: &[&str] = &[
+    "<image>",
+    "</image>",
+    "<slice>",
+    "</slice>",
+    "<image_id>",
+    "</image_id>",
+];
+
 /// Sentinel delimiters: Unicode noncharacters, which never appear in
 /// interchanged text.
 const OPEN: char = '\u{FDD0}';
@@ -201,11 +213,15 @@ impl ChatTokenizer {
             .sum()
     }
 
-    /// The [`VISION_MARKUP`] markers that are single added tokens here.
+    /// The [`VISION_MARKUP`] markers that are single added tokens here, and
+    /// [`MINICPMV_MARKUP`] where all of it is.
     fn vision_markup(&self) -> Vec<String> {
+        let single = |m: &&&str| self.encode(m).is_ok_and(|ids| ids.len() == 1);
+        let minicpmv = MINICPMV_MARKUP.iter().all(|m| single(&m));
         VISION_MARKUP
             .iter()
-            .filter(|m| self.encode(m).is_ok_and(|ids| ids.len() == 1))
+            .filter(single)
+            .chain(MINICPMV_MARKUP.iter().filter(|_| minicpmv))
             .map(|m| (*m).to_string())
             .collect()
     }

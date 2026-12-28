@@ -1,0 +1,1 @@
+../../../gb10/minicpm-v-4.7-35b-a3b/nvfp4/minicpmv_vision.cu

@@ -4,6 +4,29 @@
 //! Kept out of `serve.rs` (an allow-listed-size file) — see AGENTS.md's
 //! 500-LoC cap.
 
+use anyhow::Context;
+
+/// The slices one image may be cut into, as the checkpoint's
+/// `preprocessor_config.json` declares it (`max_slice_nums`, MiniCPM-V).
+pub(super) fn read_max_slice_nums(model_dir: &std::path::Path) -> anyhow::Result<Option<usize>> {
+    let path = model_dir.join("preprocessor_config.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let Some(declared) = json.get("max_slice_nums") else {
+        return Ok(None);
+    };
+    let n = declared.as_u64().filter(|&n| n > 0).with_context(|| {
+        format!(
+            "{}: max_slice_nums {declared} is not a positive integer",
+            path.display()
+        )
+    })?;
+    Ok(Some(n as usize))
+}
+
 /// Whether the checkpoint's VIDEO processor is HF's Qwen3VL — the nested
 /// per-temporal-group prompt shape whose MRoPE gives every group a t=1
 /// plane. Read from the same preprocessor files the image bound comes from:

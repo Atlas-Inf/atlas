@@ -357,11 +357,16 @@ fn patchify_rgb(
         // CatmullRom is the `image` crate's closest match to HF's PIL bicubic resampler.
         image::imageops::resize(&img, tw, th, image::imageops::FilterType::CatmullRom)
     };
+    Ok(patches(&img, vcfg))
+}
 
+/// The normalised patches of an image already at its target size:
+/// `(pixels, grid_h, grid_w)`.
+fn patches(img: &RgbImage, vcfg: &VisionConfig) -> (Vec<f32>, usize, usize) {
     let ps = vcfg.patch_size;
     let tp = vcfg.temporal_patch_size;
-    let grid_h = (th as usize) / ps;
-    let grid_w = (tw as usize) / ps;
+    let grid_h = (img.height() as usize) / ps;
+    let grid_w = (img.width() as usize) / ps;
     let num_patches = grid_h * grid_w;
     // Flattened patch dim: C × temporal_patch_size × patch_size × patch_size
     let patch_dim = 3 * tp * ps * ps;
@@ -393,7 +398,7 @@ fn patchify_rgb(
         }
     }
 
-    Ok((pixels, grid_h, grid_w))
+    (pixels, grid_h, grid_w)
 }
 
 /// Number of image pad tokens produced per image after the vision
@@ -406,7 +411,9 @@ pub fn image_pad_count(grid_h: usize, grid_w: usize, spatial_merge_size: usize) 
 }
 
 mod inkling2;
+mod minicpmv;
 mod probe;
+pub use minicpmv::{MINICPMV_MAX_CROP_PATCHES, ProbedSlices, probe_slices};
 pub use probe::{ProbedImage, decode_gated, probe_image};
 pub mod fixtures;
 

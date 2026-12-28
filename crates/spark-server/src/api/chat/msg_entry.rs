@@ -16,7 +16,7 @@ use atlas_core::config::VisionConfig;
 use crate::ir::{ContentPart, ImageData, MediaKind, Message, Role};
 
 use super::super::compact::openai_error_response;
-use crate::tokenizer::{Glm5VisionPlaceholder, QwenVisionPlaceholder};
+use crate::tokenizer::{Glm5VisionPlaceholder, MiniCpmVisionPlaceholder, QwenVisionPlaceholder};
 
 mod glm5_vision;
 mod media;
@@ -181,6 +181,9 @@ pub(super) struct BuildOut {
     /// the renderer uses this to split each video into timestamped frame
     /// ranges after Jinja rendering.
     pub(super) qwen_vision_placeholders: Vec<QwenVisionPlaceholder>,
+    /// MiniCPM-V-specific crop layout of each image. Empty for every other
+    /// family.
+    pub(super) minicpmv_placeholders: Vec<MiniCpmVisionPlaceholder>,
 }
 
 /// Bytes of data URIs (base64, about 4/3 of the fetched bytes) the remote
@@ -364,6 +367,7 @@ pub(super) fn build_msg_entries_admitted(
     let mut image_pad_counts: Vec<usize> = Vec::new();
     let mut vision_placeholders: Vec<Glm5VisionPlaceholder> = Vec::new();
     let mut qwen_vision_placeholders: Vec<QwenVisionPlaceholder> = Vec::new();
+    let mut minicpmv_placeholders: Vec<MiniCpmVisionPlaceholder> = Vec::new();
     let mut consecutive_tool_errors: u32 = 0;
     // BW1 bash-wandering watchdog: tally tool-call productivity across the
     // conversation so a steering nudge can fire if the agent explores/runs
@@ -618,6 +622,7 @@ pub(super) fn build_msg_entries_admitted(
             &mut image_pad_counts,
             &mut vision_placeholders,
             &mut qwen_vision_placeholders,
+            &mut minicpmv_placeholders,
         )?;
     }
 
@@ -644,6 +649,7 @@ pub(super) fn build_msg_entries_admitted(
         image_pad_counts,
         vision_placeholders,
         qwen_vision_placeholders,
+        minicpmv_placeholders,
     })
 }
 

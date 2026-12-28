@@ -22,6 +22,7 @@ pub(crate) fn config() -> VisionConfig {
         is_qwen3vl_video: false,
         is_bailing_vl: false,
         is_inkling2: false,
+        minicpmv: None,
         is_glm5_next: true,
         in_channels: 3,
         depth: 2,

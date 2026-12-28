@@ -40,7 +40,8 @@
     ricursive:
       'M12 2a10 10 0 100 20 10 10 0 000-20zm0 2a8 8 0 110 16 8 8 0 010-16zm0 3a5 5 0 100 10 5 5 0 000-10zm0 2a3 3 0 110 6 3 3 0 010-6z',
     thinkingmachines: 'M4 4h16v3h-6.5v13h-3V7H4V4z',
-    inclusionai: 'M6 3h3v15h9v3H6V3z'
+    inclusionai: 'M6 3h3v15h9v3H6V3z',
+    openbmb: 'M4 20V4h3.5L12 11l4.5-7H20v16h-3.5V10L12 17l-4.5-7v10H4z'
   };
 
   // selected vendor + per-vendor selected subfamily (Svelte 5 runes)

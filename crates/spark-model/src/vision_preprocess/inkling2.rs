@@ -154,6 +154,7 @@ mod tests {
     fn cfg() -> VisionConfig {
         VisionConfig {
             is_inkling2: true,
+            minicpmv: None,
             patch_size: 20,
             spatial_merge_size: 2,
             temporal_patch_size: 1,

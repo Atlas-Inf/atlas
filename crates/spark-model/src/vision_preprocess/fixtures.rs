@@ -16,7 +16,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn data_uri(mime: &str, bytes: &[u8]) -> String {
+pub(crate) fn data_uri(mime: &str, bytes: &[u8]) -> String {
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
     format!("data:{mime};base64,{b64}")
 }
@@ -111,6 +111,7 @@ pub fn qwen_config() -> VisionConfig {
         video_pixels: None,
         is_qwen3vl_video: false,
         is_inkling2: false,
+        minicpmv: None,
         omni: None,
     }
 }
