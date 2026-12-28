@@ -21,7 +21,6 @@ pub struct Qwen35WeightLoader;
 /// A quantized tensor's resident pointer: resident if materialize uploaded
 /// it natively, else the deferred shard bytes uploaded verbatim (the vision
 /// NVFP4 tensors stay deferred — nothing else consumes them).
-#[cfg(feature = "cuda")]
 fn vision_tensor_ptr(
     store: &WeightStore,
     name: &str,
@@ -55,7 +54,6 @@ fn vision_tensor_ptr(
     Ok((p, d.dtype, d.shape.clone()))
 }
 
-#[cfg(feature = "cuda")]
 fn vision_weight(
     store: &WeightStore,
     prefix: &str,
@@ -115,7 +113,6 @@ fn vision_weight(
 /// A vision linear `{prefix}.weight` as BF16: BF16 as stored, FP8 (MXFP8
 /// or block) and W4A16 NVFP4 expanded, F32 narrowed. Shared with the GLM ViT.
 /// (Ported from Enntity/atlas PR #199, AGPL-3.0-only.)
-#[cfg(feature = "cuda")]
 pub(crate) fn vision_dense_auto(
     store: &WeightStore,
     prefix: &str,

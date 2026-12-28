@@ -97,14 +97,16 @@ pub mod bench;
 // T1 write-back cache composite (wraps any StorageBackend). cuda but not verbs.
 #[cfg(feature = "cuda")]
 pub mod cascade_backend;
-#[cfg(feature = "cuda")]
+#[cfg(all(not(feature = "cuda"), feature = "intel"))]
+pub mod intel_pinned;
+#[cfg(any(feature = "cuda", feature = "intel"))]
 pub mod expert_arena;
 #[cfg(feature = "cuda")]
 pub mod expert_tier;
 // NVMe-backed n-gram embedding row cache (LongCat / Qwen3.8-Flash-Next):
 // pinned GPU-addressable slots + host-side CLOCK eviction, same arena
 // primitive as the expert tier.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 pub mod ngram_cache;
 // Positional reads (`read_at` / `read_exact_at`) on unix and Windows alike.
 pub mod pread;
@@ -160,7 +162,7 @@ pub use expert_tier_rdma::RdmaTier;
 pub use high_speed_swap::{HighSpeedSwap, install_local, local_installed, with_local};
 #[cfg(all(feature = "cuda", atlas_rdma_verbs))]
 pub use kv_paging::KvPagingBackend;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 pub use ngram_cache::NgramRowCache;
 #[cfg(all(feature = "cuda", atlas_rdma_verbs))]
 pub use rdma_kv_backend::RdmaKvBackend;
@@ -191,6 +193,8 @@ mod rdma_verbs_probe_tests;
 mod stubs;
 #[cfg(not(feature = "cuda"))]
 pub use stubs::{HighSpeedSwap, install_local, local_installed, with_local};
+#[cfg(not(any(feature = "cuda", feature = "intel")))]
+pub use stubs::NgramRowCache;
 
 #[cfg(feature = "cuda")]
 pub use predictor::{Predictor, PredictorDims};

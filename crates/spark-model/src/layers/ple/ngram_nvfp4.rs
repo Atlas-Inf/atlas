@@ -26,10 +26,11 @@
 //! and the main cache holds those whole rows, with no block-scale arena: one
 //! read per miss, and the same bytes reach the same decode.
 
-#[cfg(any(test, feature = "cuda"))]
+#![cfg_attr(not(any(feature = "cuda", feature = "intel")), allow(dead_code))]
+#[cfg(any(test, feature = "cuda", feature = "intel"))]
 use anyhow::Context as _;
 use anyhow::{Result, ensure};
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(any(test, feature = "cuda", feature = "intel"))]
 use atlas_core::modelopt_codec::nvfp4_rows_to_bf16;
 
 /// Row geometry of an NVFP4 n-gram table.
@@ -108,7 +109,7 @@ pub fn check_packed_stride(stride: usize, spec: &Nvfp4RowGeom, scaled: bool) -> 
 /// serving path decodes in `batched_embed_nvfp4`. `packed[i]` and
 /// `scales[i]` are row `i`'s bytes from the weight and block-scale caches.
 /// Returns little-endian BF16.
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(any(test, feature = "cuda", feature = "intel"))]
 pub fn decode_rows_bf16(
     spec: &Nvfp4RowGeom,
     packed: &[Vec<u8>],

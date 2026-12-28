@@ -16,6 +16,7 @@ metal = [
     "dep:dispatch2",
     "atlas-core/metal",
 ]
+intel = ["atlas-core/intel"]
 test-utils = []
 
 [[bin]]

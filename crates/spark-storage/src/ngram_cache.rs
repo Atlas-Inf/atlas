@@ -335,6 +335,7 @@ impl NgramRowCache {
 
     /// The backing file of a flat (non-segmented) table, so a caller can
     /// check it is the file it validated (`ngram_pack::PackedTable`).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn backing_file(&self) -> &File {
         &self.file
     }
@@ -387,7 +388,7 @@ impl NgramRowCache {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 pub mod resident;
 /// The decide+fault cluster (`resolve`, `prefetch`, `resolve_inner`,
 /// `drop_reservations`, `fetch_many`, `end_batch`, `victim`) — split out for

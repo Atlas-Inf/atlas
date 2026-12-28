@@ -24,7 +24,7 @@ pub enum NgramTable {
     /// 121 GB box: the tables are the model's largest tensors and its least
     /// bandwidth-hungry (12 rows ~ 3 KB per token), so demoting them buys
     /// back tens of GB for KV.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "intel"))]
     Cached(Box<spark_storage::NgramRowCache>),
     /// FP4-Local's NVFP4 table held ENTIRELY on device (`ATLAS_PLE_RESIDENT`):
     /// packed U8 rows `[rows_total, 80]` and their E4M3 block scales
@@ -32,7 +32,7 @@ pub enum NgramTable {
     /// indexes `rows`/`scales` by `row_id - row_base` exactly as it indexes a
     /// cache arena by slot. `row_base` exists so a later head-sharded variant
     /// (rank owns a contiguous head range) is a small change; it is 0 today.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "intel"))]
     ResidentNvfp4 {
         rows: spark_runtime::gpu::DevicePtr,
         scales: spark_runtime::gpu::DevicePtr,
@@ -41,7 +41,7 @@ pub enum NgramTable {
     },
     /// Whole FP8-E4M3 PLE table held directly on device (`ATLAS_PLE_RESIDENT=1`)
     /// with a single per-tensor f32 scale (e.g. Qwen4-35B-A3B-NVFP4's 20 GB table).
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "intel"))]
     ResidentFp8 {
         rows: spark_runtime::gpu::DevicePtr,
         scale: f32,
@@ -56,7 +56,7 @@ impl NgramTable {
     /// of time (PLE: a pure function of the prompt). Returns the number of
     /// rows faulted in; `Ok(0)` for resident tables, which need no warm.
     pub fn prefetch(&mut self, row_ids: &[u64]) -> Result<usize> {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "intel"))]
         if let Self::Cached(cache) = self {
             return cache.prefetch(row_ids);
         }
@@ -68,7 +68,7 @@ impl NgramTable {
     /// the only kind with rows to warm into. Always false without `cuda`,
     /// where the `Cached` variant does not exist at all.
     pub fn is_row_cached(&self) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "intel"))]
         if matches!(self, Self::Cached(_)) {
             return true;
         }

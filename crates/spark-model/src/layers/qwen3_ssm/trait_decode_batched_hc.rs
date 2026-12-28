@@ -396,6 +396,18 @@ impl Qwen3SsmLayer {
         } else if self.ffn.is_dense() {
             self.ffn.forward_prefill(normed2, num_tokens, ctx, stream)?;
         } else if generic_arm {
+            #[cfg(feature = "intel")]
+            if num_tokens >= 4
+                && self
+                    .ffn
+                    .forward_token_major_decode(normed2, num_tokens, ctx, stream)
+                    .is_ok()
+            {
+                // Intel Xe2: batched token-major MoE avoids 8x serial kernel launches.
+            } else {
+                self.ffn.forward_batched(normed2, num_tokens, ctx, stream)?;
+            }
+            #[cfg(not(feature = "intel"))]
             self.ffn.forward_batched(normed2, num_tokens, ctx, stream)?;
         } else {
             anyhow::bail!(

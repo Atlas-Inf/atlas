@@ -133,7 +133,7 @@ impl NgramEmbedding {
             // NVMe-backed table: fault the rows in and REPLACE the ids with
             // their slot indices, then gather from the arena exactly as if it
             // were a small resident table.
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "intel"))]
             if let NgramTable::Cached(cache) = &mut self.tables[index] {
                 let mut slots: Vec<u32> = Vec::with_capacity(seq_len);
                 cache.resolve(tail, &mut slots)?;
@@ -209,9 +209,9 @@ impl NgramEmbedding {
                     td as u32,
                     stream,
                 )?,
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "intel"))]
                 NgramTable::Cached(_) => unreachable!("resolved above"),
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "intel"))]
                 NgramTable::ResidentNvfp4 { .. } | NgramTable::ResidentFp8 { .. } => anyhow::bail!(
                     "ngram embed: the resident PLE table is PLE-only; this \
                      model's n-gram tables gather BF16/FP8 rows"

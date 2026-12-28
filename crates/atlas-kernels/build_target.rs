@@ -6,6 +6,9 @@
 // is reachable through `super::build_target::*`.
 
 use std::path::PathBuf;
+
+#[path = "build_target_intel.rs"]
+mod build_target_intel;
 use std::process::Command;
 
 use super::build_codegen::find_cuda_dir;
@@ -462,6 +465,7 @@ fn find_xcrun() -> PathBuf {
 
 /// Resolve the compilation target from the HARDWARE.toml vendor field.
 /// Falls back to NVIDIA if no vendor is specified.
+
 pub(super) fn resolve_compute_target(vendor: Option<&str>) -> Box<dyn ComputeTarget> {
     match vendor.unwrap_or("nvidia") {
         "nvidia" | "cuda" => {
@@ -480,8 +484,9 @@ pub(super) fn resolve_compute_target(vendor: Option<&str>) -> Box<dyn ComputeTar
         "hip" => Box::new(HipTarget {
             hipcc: find_hipcc(),
         }),
+        "intel" | "sycl" => Box::new(build_target_intel::IntelTarget),
         other => panic!(
-            "Unsupported compute vendor '{other}'. Supported: nvidia, apple, amd, hip.\n\
+            "Unsupported compute vendor '{other}'. Supported: nvidia, apple, amd, hip, intel.\n\
              To add support for a new vendor, implement the ComputeTarget trait \n\
              in atlas-kernels/build_target.rs and atlas-core/src/compute.rs."
         ),

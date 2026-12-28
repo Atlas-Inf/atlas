@@ -73,7 +73,7 @@ fn main() {
     // code objects is future work. The windows/amd-hip build is compile-only
     // (hosted runners have no AMD GPU), so emit the empty registry rather than
     // panicking on a missing nvcc. SCALE (`strix`) keeps nvcc — it ships one.
-    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip") {
+    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip") || std::env::var("CARGO_FEATURE_INTEL").is_ok() {
         emit_stub();
         println!("cargo:rerun-if-changed=build.rs");
         return;
@@ -83,7 +83,7 @@ fn main() {
     // code objects is future work. The windows/amd-hip build is compile-only
     // (hosted runners have no AMD GPU), so emit the empty registry rather than
     // panicking on a missing nvcc. SCALE (`strix`) keeps nvcc — it ships one.
-    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip") {
+    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip") || std::env::var("CARGO_FEATURE_INTEL").is_ok() {
         emit_stub();
         println!("cargo:rerun-if-changed=build.rs");
         return;
@@ -140,7 +140,15 @@ fn link_libcuda() {
             println!("cargo:rustc-link-search=native={dir}");
         }
     }
-    println!("cargo:rustc-link-lib=dylib=cuda");
+    if std::env::var("CARGO_FEATURE_INTEL").is_ok() {
+        let mdir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let idir = mdir.join("../spark-runtime/intel");
+        println!("cargo:rustc-link-search=native={}", idir.display());
+        println!("cargo:rustc-link-lib=dylib=atlas_intel");
+    }
+    if std::env::var("CARGO_FEATURE_CUDA").is_ok() {
+        println!("cargo:rustc-link-lib=dylib=cuda");
+    }
 }
 
 fn compile_kernels() {

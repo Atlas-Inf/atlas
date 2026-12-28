@@ -43,6 +43,13 @@ fn main() {
         println!("cargo:rustc-cfg=atlas_hip");
     }
 
+    if std::env::var_os("CARGO_FEATURE_INTEL").is_some() {
+        let intel_dir =
+            std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("intel");
+        println!("cargo:rustc-link-search=native={}", intel_dir.display());
+        println!("cargo:rustc-link-lib=dylib=atlas_intel");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", intel_dir.display());
+    }
     if matches!(
         std::env::var("ATLAS_SKIP_BUILD").as_deref(),
         Ok("1") | Ok("true")

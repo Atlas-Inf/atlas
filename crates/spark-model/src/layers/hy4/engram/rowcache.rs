@@ -8,6 +8,7 @@
 //! slots with O_DIRECT reads, and rewrite the lookup ids to slot indices.
 //! This module is the thin HY4 adapter over `spark_storage::NgramRowCache`.
 
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
 use super::Hy4Engram;
 use anyhow::{Result, ensure};
 

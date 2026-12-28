@@ -130,7 +130,7 @@ impl PleLayer {
             .map_err(|_| anyhow::anyhow!("PLE gather_done mutex poisoned"))?;
         Self::release_prev_pins(&mut table, gpu, stream, gather_done)?;
         let table_va = match &mut *table {
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "intel"))]
             NgramTable::Cached(cache) => {
                 // Host resolves row -> slot (the ids are host-side anyway) and
                 // faults missing rows off NVMe into the pinned, GPU-addressable
@@ -191,7 +191,7 @@ impl PleLayer {
                 // produced garbage input embeddings.
                 DevicePtr(va)
             }
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "intel"))]
             NgramTable::ResidentNvfp4 {
                 rows,
                 row_base,
@@ -275,7 +275,7 @@ impl PleLayer {
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "intel"))]
     fn slots_staging_ptr(&self, need: usize, gpu: &dyn GpuBackend) -> Result<*mut u8> {
         let mut staging = self
             .slots_staging

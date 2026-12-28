@@ -19,7 +19,7 @@ use anyhow::Result;
 /// checkpoint and a GB10 to reveal, and this needs neither.
 // Reached from `PleLayer::new` only under cuda; its own tests exercise it on
 // every backend, which is the point — the guard is pure.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "intel")), allow(dead_code))]
 pub(super) fn gather_matches_element_size(
     stride: usize,
     head_dim: usize,

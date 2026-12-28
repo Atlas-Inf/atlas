@@ -146,7 +146,7 @@ impl PackedTable {
     }
 
     /// The row cache over this table, opened on the validated file.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "intel"))]
     pub fn open_row_cache(&self, slots: usize) -> Result<crate::NgramRowCache> {
         let cache = crate::NgramRowCache::open_at(
             &self.path,

@@ -52,8 +52,36 @@ impl Qwen3AttentionLayer {
                 stream,
             )?;
         }
+        #[cfg(feature = "intel")]
+        let token_major_done = if exact_rows.is_none()
+            && n >= 4
+            && !self.ffn.is_dense()
+            && self
+                .ffn
+                .forward_token_major_decode(c.normed, n, ctx, stream)
+                .is_ok()
+        {
+            ops::hc_post_site(
+                ctx.gpu,
+                self.hc_post_k,
+                hc,
+                ctx.buffers.moe_output(),
+                hc_streams,
+                post,
+                comb,
+                hc_streams,
+                n as u32,
+                h as u32,
+                stream,
+            )?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "intel"))]
+        let token_major_done = false;
         // Per-token sequential FFN (MLA models always take this path).
-        for i in (0..n).filter(|_| exact_rows.is_none()) {
+        for i in (0..n).filter(|_| exact_rows.is_none() && !token_major_done) {
             let normed2_i = c.normed.offset(i * c.h * c.bf16);
             let moe_out = self.ffn.forward(normed2_i, ctx, stream)?;
             // hc_streams is the FP32 mHC highway (4 bytes/elem), not BF16.

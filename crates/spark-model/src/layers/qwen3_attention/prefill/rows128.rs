@@ -18,8 +18,12 @@
 //! audits are unchanged. They are process-wide: the lever is read once and a
 //! process drives one GPU backend.
 
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg(feature = "cuda")]
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+#[cfg(feature = "cuda")]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};

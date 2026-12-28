@@ -16,6 +16,7 @@ default = ["cuda"]
 # pure-config / type modules only (the weight_peer WIRE types included).
 cuda = ["dep:spark-runtime", "spark-runtime/cuda"]
 metal = []
+intel = ["dep:spark-runtime", "spark-runtime/intel"]
 
 [dependencies]
 cufile-sys = { path = "../cufile-sys" }
