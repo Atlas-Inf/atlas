@@ -2,7 +2,7 @@
 
 //! The tower against transformers, image file to image tokens.
 //!
-//! `ATLAS_MINICPMV_ORACLE` names a directory holding the checkpoint's
+//! `target/minicpmv-oracle` at the repo root holds the checkpoint's
 //! `config.json`, its vision tensors (`vision_weights.safetensors`), the
 //! images `small.png` and `big.png`, and `golden.safetensors`: per image the
 //! reference's `[tokens, 2048]` f32 embeddings under the image's name.
@@ -26,10 +26,9 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[test]
-#[ignore = "needs a GPU, a real kernel build and ATLAS_MINICPMV_ORACLE"]
+#[ignore = "needs a GPU, a real kernel build and target/minicpmv-oracle"]
 fn embeddings_match_transformers() {
-    let dir = std::env::var("ATLAS_MINICPMV_ORACLE").expect("ATLAS_MINICPMV_ORACLE");
-    let dir = Path::new(&dir);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/minicpmv-oracle");
     let kernels = atlas_kernels::ptx_for_exact_target(TARGET, "nvfp4").expect("target kernels");
     let gpu = AtlasCudaBackend::new(0, &kernels.modules).unwrap();
     let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
