@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Same-box head-to-head: Spectral Compute SCALE 1.8.0 (pure CUDA -> gfx1151)
-# vs. Native strix-hip (Wave 29, 3b09a9b06) on Qwen4-35B-A3B NVFP4 + 1207 MTP.
+# Same-box head-to-head: Spectral Compute SCALE (pure CUDA -> gfx1151) vs. native
+# strix-hip on Qwen4-35B-A3B NVFP4 + 1207 MTP.
+#
+#   scripts/devlab/qwen4_scale_poc.sh [tarball path or URL]   (default: the public scale-latest)
 set -euo pipefail
 ROOT="$(pwd)"
+SRC="${1:-https://pkgs.scale-lang.com/tar/scale-latest-amd64.tar.xz}"
 OUT="${DEVLAB_OUT:-/tmp/scale-poc}"
 WORK="/tmp/scale-work"
 mkdir -p "$OUT" "$WORK"
@@ -12,13 +15,14 @@ log() { echo "[$(date -u +%H:%M:%S)Z] $*" | tee -a "$RES"; }
 
 log "host=$(hostname) ref=$(git rev-parse --short HEAD) kernel=$(uname -r)"
 
-# ── Phase 0: Install SCALE 1.8.0 in /tmp/scale-work (OUTSIDE $DEVLAB_OUT!) ──
+# ── Phase 0: Install SCALE in /tmp/scale-work (OUTSIDE $DEVLAB_OUT!) ──
 SCALE_ROOT="$WORK/scale-latest"
 mkdir -p "$SCALE_ROOT"
 TAR="$SCALE_ROOT/scale-latest-amd64.tar.xz"
 if [ ! -d "$SCALE_ROOT/extracted" ]; then
-  log "=== downloading newest SCALE tarball into $SCALE_ROOT ==="
-  curl -L --fail --retry 3 -o "$TAR" "https://pkgs.scale-lang.com/tar/scale-latest-amd64.tar.xz"
+  log "=== fetching SCALE from ${SRC%%\?*} ==="
+  if [ -f "$SRC" ]; then ln -sf "$(realpath "$SRC")" "$TAR"; else curl -L --fail --retry 3 -o "$TAR" "$SRC"; fi
+  log "tarball sha256 $(sha256sum "$TAR" | cut -c1-16)"
   mkdir -p "$SCALE_ROOT/extracted"
   tar -xf "$TAR" -C "$SCALE_ROOT/extracted"
   rm -f "$TAR"
@@ -32,8 +36,8 @@ NVCC="$CUDA_PATH/bin/nvcc"
 log "SCALE_HOME=$SCALE_HOME"
 "$NVCC" --version 2>&1 | head -n 4 | tee -a "$RES" || true
 
-# ── Phase 1: Build Atlas (ATLAS_TARGET_HW=strix, pure CUDA via SCALE 1.8.0) ──
-log "=== Phase 1: Building Atlas with SCALE 1.8.0 (ATLAS_TARGET_HW=strix, qwen4-35b-a3b) ==="
+# ── Phase 1: Build Atlas (ATLAS_TARGET_HW=strix, pure CUDA via SCALE) ──
+log "=== Phase 1: Building Atlas with SCALE (ATLAS_TARGET_HW=strix, qwen4-35b-a3b) ==="
 t0=$(date +%s)
 SCALE_BUILD_OK=0
 if ATLAS_TARGET_HW=strix ATLAS_TARGET_MODEL=qwen4-35b-a3b ATLAS_TARGET_QUANT=nvfp4 \
@@ -46,7 +50,7 @@ else
   grep -E "error:|fatal error:|failed to compile|FAILED:" "$OUT/build-scale.log" | head -35 | tee -a "$RES" || tail -n 35 "$OUT/build-scale.log" | tee -a "$RES"
 fi
 
-# ── Phase 2: Same-Box Head-to-Head (SCALE 1.8.0 vs Native strix-hip) ──
+# ── Phase 2: Same-Box Head-to-Head (SCALE vs Native strix-hip) ──
 if [ "$SCALE_BUILD_OK" = 1 ]; then
   CK="$(python3 -c 'from huggingface_hub import snapshot_download; print(snapshot_download("RadixArk/Qwen4-35B-A3B-NVFP4"))')"
   # Extract 1207 MTP single-file overlay into /tmp/scale-work/mtp_1207.safetensors
@@ -164,7 +168,7 @@ PYB
     done
     if [ "$ok" = 1 ]; then
       log "$label READY!"
-      run_bench "$label" "$PORT"
+      run_bench "$label" "$PORT" || log "$label BENCH FAILED"
       grep "mtp_accept_debug: Done:" "$logf" | head -8 | sed "s/^/  [$label-acc] /" | tee -a "$RES" || true
     else
       log "$label FAILED TO START (tail 35 lines):"
@@ -173,14 +177,17 @@ PYB
     kill -INT $pid 2>/dev/null || true; sleep 4; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; sleep 4
   }
 
-  # Arm 1: SCALE 1.8.0 (pure CUDA -> gfx1151, 1207 MTP K=4)
-  serve_and_bench "scale-1.8-1207-k4" "$WORK/target-scale/release/spark" \
-    "$CUDA_PATH/lib:/opt/rocm/lib:${LD_LIBRARY_PATH:-}" \
-    "ATLAS_TARGET_HW=strix SCALE_HOME=$SCALE_HOME ATLAS_W4A16_VARIANT=v1 ATLAS_NO_FP8_PREDEQUANT=1 ATLAS_NO_CUBLASLT=1 ATLAS_FP8_LDMAB=0" \
-    "--dangerously-allow-unresolved-kernel-lookups"
+  # Arm 1: SCALE with no workarounds. Arm 1b, only if arm 1 fails: the two SCALE 1.8.0 needed.
+  SCALE_ENV="ATLAS_TARGET_HW=strix SCALE_HOME=$SCALE_HOME ATLAS_W4A16_VARIANT=v1 ATLAS_NO_FP8_PREDEQUANT=1"
+  scale_arm() {
+    serve_and_bench "$1" "$WORK/target-scale/release/spark" "$CUDA_PATH/lib:/opt/rocm/lib:${LD_LIBRARY_PATH:-}" \
+      "$SCALE_ENV $2" "--dangerously-allow-unresolved-kernel-lookups"
+  }
+  scale_arm scale-stock ""
+  grep -q '\[scale-stock\] prefill' "$RES" || scale_arm scale-workarounds "ATLAS_NO_CUBLASLT=1 ATLAS_FP8_LDMAB=0"
 
-  # Arm 2: Native strix-hip (Wave 29 3b09a9b06, 1207 MTP K=4, EXACT SAME BOX!)
-  serve_and_bench "strix-hip-w29-1207-k4" "$ROOT/target/release/spark" \
+  # Arm 2: native strix-hip at this ref
+  serve_and_bench "strix-hip" "$ROOT/target/release/spark" \
     "/opt/rocm/lib:${LD_LIBRARY_PATH:-}" "" ""
 fi
 log "SCALE POC DONE"
