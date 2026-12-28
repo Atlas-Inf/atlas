@@ -2,6 +2,11 @@
 #include <hip/hip_bf16.h>
 typedef __hip_bfloat16  __nv_bfloat16;
 typedef __hip_bfloat162 __nv_bfloat162;
+// __float2bfloat16_rn has no HIP spelling on ROCm; HIP's __float2bfloat16 is
+// round-to-nearest-even (matching CUDA's cvt.rn.bf16.f32).
+__device__ __forceinline__ __nv_bfloat16 __float2bfloat16_rn(const float a) {
+    return __float2bfloat16(a);
+}
 // __floats2bfloat162_rn has no HIP spelling on ROCm. Packing two independent
 // __float2bfloat16 (RN) conversions is the same arithmetic — CUDA's builtin
 // is exactly two cvt.rn.bf16.f32 lanes — so this keeps gb10 semantics.
