@@ -9,11 +9,12 @@
 use anyhow::{Context, Result};
 
 use super::{
-    LayerType, ModelConfig, default_conv_kernel, default_partial_rotary, default_rms_eps,
-    default_rope_theta, finalize_config, parse_bailing_moe_v3_vl, parse_deepseek_v4,
-    parse_deepseek_v41, parse_gemma4_params, parse_glm5_next, parse_inkling2_loop, parse_laguna,
-    parse_longcat_ngram, parse_minimax_m2, parse_mistral_params, parse_quantization_config,
-    parse_qwen4_exp, parse_ricursive, parse_step3p7, parse_vision_config, validate_config,
+    LayerType, ModelConfig, apply_minicpmv, default_conv_kernel, default_partial_rotary,
+    default_rms_eps, default_rope_theta, finalize_config, parse_bailing_moe_v3_vl,
+    parse_deepseek_v4, parse_deepseek_v41, parse_gemma4_params, parse_glm5_next,
+    parse_inkling2_loop, parse_laguna, parse_longcat_ngram, parse_minimax_m2, parse_mistral_params,
+    parse_quantization_config, parse_qwen4_exp, parse_ricursive, parse_step3p7,
+    parse_vision_config, validate_config,
 };
 
 use super::dispatch_nemotron;
@@ -76,7 +77,7 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
 
     match top_model_type {
         "hy_v4_flash" => super::parsers::hy4::parse_hy4(&raw),
-        "qwen3_vl_moe" | "qwen3_5_moe" | "qwen3_5" => {
+        "qwen3_vl_moe" | "qwen3_5_moe" | "qwen3_5" | "minicpmv4_7" => {
             let text_config = raw
                 .get("text_config")
                 .context("qwen3_5_moe config missing text_config")?;
@@ -185,6 +186,9 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
                     == Some(248_056)
             {
                 config.model_type = "holo3_1_moe".to_string();
+            }
+            if top_model_type == "minicpmv4_7" {
+                apply_minicpmv(&mut config, &raw)?;
             }
             finalize_config(&mut config, &raw)?;
             Ok(config)

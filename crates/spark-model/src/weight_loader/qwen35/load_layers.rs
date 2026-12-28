@@ -14,6 +14,7 @@ use super::super::{ModelWeightLoader, QuantFormat, WeightFormat};
 use crate::layer::TransformerLayer;
 use crate::layers::{FfnComponent, MoeLayer, Qwen3AttentionLayer};
 use crate::tp_shard::{TpShardKind, load_qkvo_tp, shard_fp8_block_scaled};
+use crate::weight_loader::qwen35_dense::proj_is_fp8_per_row;
 use crate::weight_map::{
     AttentionWeights, DenseWeight, Nvfp4Variant, QuantizedWeight, dense_auto, detect_nvfp4_variant,
     load_fp8_block_scaled_as_fp8weight, load_kv_scales, load_moe_qwen35,
@@ -27,7 +28,9 @@ use crate::weight_map::{
 /// 2D `.weight_scale`; both are accepted (`load_fp8_block_scaled_as_fp8weight`
 /// resolves either). A *scalar* `.weight_scale` (ModelOpt per-tensor FP8) is
 /// NOT native-block here → returns false so those route through the
-/// per-tensor dense/NVFP4 path instead of the native-FP8 fast arm.
+/// per-tensor dense/NVFP4 path instead of the native-FP8 fast arm. So is a
+/// PER-ROW `[N,1]` one: the block kernels would index it as a grid and read
+/// other rows' multipliers without faulting.
 fn proj_is_native_fp8(store: &WeightStore, prefix: &str) -> bool {
     let is_fp8_weight = store
         .get(&format!("{prefix}.weight"))
@@ -38,7 +41,7 @@ fn proj_is_native_fp8(store: &WeightStore, prefix: &str) -> bool {
             .get(&format!("{prefix}.weight_scale"))
             .map(|s| s.shape.len() == 2)
             .unwrap_or(false);
-    is_fp8_weight && has_block_scale
+    is_fp8_weight && has_block_scale && !proj_is_fp8_per_row(store, prefix)
 }
 
 pub(super) fn load_layers(
@@ -96,7 +99,17 @@ pub(super) fn load_layers(
     // variant. This determines which kernels are used for
     // decode/prefill/verify.
     let modelopt_mixed_precision = is_holo_modelopt_mixed_precision(config);
-    let quant_format = if variant == Nvfp4Variant::Fp8Dequanted {
+    // Per-row FP8 (`[N,1]` scales: MiniCPM-V 4.7's FP8 release) has no native
+    // kernels: its experts requantize to NVFP4, its attention runs as BF16.
+    let first_expert = config.local_expert_range().0;
+    let per_row_fp8 = proj_is_fp8_per_row(
+        store,
+        &format!(
+            "{}.mlp.experts.{first_expert}.gate_proj",
+            config.layer_prefix(0)
+        ),
+    );
+    let quant_format = if variant == Nvfp4Variant::Fp8Dequanted && !per_row_fp8 {
         QuantFormat::Fp8
     } else {
         QuantFormat::Nvfp4
@@ -298,7 +311,7 @@ pub(super) fn load_layers(
         // 40 layers ≈ 80 MB. Non-FP8 variants keep the runtime
         // NVFP4 quantize (matched-shape self-compensation with
         // the on-disk NVFP4 experts).
-        let gate_nvfp4 = if native_fp8 {
+        let gate_nvfp4 = if native_fp8 || per_row_fp8 {
             None
         } else {
             Some(quantize_to_nvfp4(
@@ -571,6 +584,9 @@ pub(super) fn load_layers(
                     && dequant_attn_to_bf16
                     && !(force_nvfp4_all || fp4_proj_decode)
                     && proj_is_native_fp8(store, &format!("{lp}.self_attn.q_proj")))
+                    || (per_row_fp8
+                        && !(force_nvfp4_all || fp4_proj_decode)
+                        && proj_is_fp8_per_row(store, &format!("{lp}.self_attn.q_proj")))
                     || (modelopt_mixed_precision && !native_modelopt_attn && !fp4_proj_decode) =>
             {
                 // ── BF16-dequant attention (diagnostic, TP=1) ──
@@ -1023,3 +1039,7 @@ fn is_holo_modelopt_mixed_precision(config: &ModelConfig) -> bool {
             qc.quant_method == "modelopt" && qc.quant_algo.eq_ignore_ascii_case("MIXED_PRECISION")
         })
 }
+
+#[cfg(test)]
+#[path = "load_layers/native_fp8_tests.rs"]
+mod native_fp8_tests;

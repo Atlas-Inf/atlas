@@ -284,16 +284,21 @@ pub(crate) fn load_moe_qwen35(
         load_expert(&format!("{p}.shared_expert"))?
     };
 
-    let mut experts = Vec::with_capacity(num_experts);
-    for e in 0..num_experts {
-        if skip_routed_experts || !config.is_local_expert(e) {
-            experts.push(ExpertWeight::null());
-        } else if is_fused {
-            experts.push(load_expert_fused(e)?);
-        } else {
-            experts.push(load_expert(&format!("{p}.experts.{e}"))?);
+    let experts = if !skip_routed_experts && per_row_experts::is_per_row(store, &p, config) {
+        per_row_experts::load(store, &p, num_experts, gpu, config, qctx)?
+    } else {
+        let mut experts = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            if skip_routed_experts || !config.is_local_expert(e) {
+                experts.push(ExpertWeight::null());
+            } else if is_fused {
+                experts.push(load_expert_fused(e)?);
+            } else {
+                experts.push(load_expert(&format!("{p}.experts.{e}"))?);
+            }
         }
-    }
+        experts
+    };
 
     // Fused layout (BF16 or FP8 source) shares ONE `experts.gate_up_proj` +
     // `experts.down_proj` tensor across all experts (sliced by offset), so it
