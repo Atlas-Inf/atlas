@@ -236,24 +236,23 @@ pub(super) fn build_logprobs(
     if response.logprobs.is_empty() {
         return None;
     }
-    Some(ir::ChoiceLogprobs {
-        content: response
-            .logprobs
+    Some(token_logprobs(&state.tokenizer, &response.logprobs))
+}
+
+/// Sampled-token logprobs as the IR container, tokens decoded to text.
+pub(super) fn token_logprobs(
+    tokenizer: &crate::tokenizer::ChatTokenizer,
+    logprobs: &[super::inference_types::TokenLogprobs],
+) -> ir::ChoiceLogprobs {
+    let text = |id: u32| tokenizer.decode(&[id]).unwrap_or_default();
+    ir::ChoiceLogprobs {
+        content: logprobs
             .iter()
-            .map(|lp| {
-                let token_str = state.tokenizer.decode(&[lp.token_id]).unwrap_or_default();
-                ir::TokenLogprob {
-                    token: token_str,
-                    logprob: lp.logprob,
-                    top: lp
-                        .top
-                        .iter()
-                        .map(|&(tid, lp_val)| {
-                            (state.tokenizer.decode(&[tid]).unwrap_or_default(), lp_val)
-                        })
-                        .collect(),
-                }
+            .map(|lp| ir::TokenLogprob {
+                token: text(lp.token_id),
+                logprob: lp.logprob,
+                top: lp.top.iter().map(|&(id, v)| (text(id), v)).collect(),
             })
             .collect(),
-    })
+    }
 }
