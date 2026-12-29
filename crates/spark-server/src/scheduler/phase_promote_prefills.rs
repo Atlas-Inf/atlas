@@ -94,7 +94,7 @@ pub(super) fn promote_completed_prefills(
             && let ResponseSink::Streaming(ref tx) = p.sink
             && !super::mod_helpers::bounded_stream_send(
                 tx,
-                StreamEvent::Token(first),
+                first_token_event(first, p.first_logprobs.as_ref()),
                 "promote first token",
             )
         {
@@ -165,6 +165,7 @@ pub(super) fn build_active_seq_from_prefill(
         glm_tool_boundary.filter(|_| p.tools_present),
         limits.message_open,
     );
+    let recorded = (immediate_finish || !spontaneous_think) && p.max_tokens > 0;
     let mut seq = p.seq;
     // The min_tokens end-token ban, for every chunked prompt (one chunk or more).
     spark_model::traits::EosBan::for_request(seq.prompt_len, p.min_tokens, &p.eos_tokens)
@@ -173,11 +174,7 @@ pub(super) fn build_active_seq_from_prefill(
         seq,
         session_hash: p.session_hash,
         last_token: first,
-        output_tokens: if (!immediate_finish && spontaneous_think) || p.max_tokens == 0 {
-            vec![]
-        } else {
-            vec![first]
-        },
+        output_tokens: if recorded { vec![first] } else { vec![] },
         remaining: if immediate_finish {
             0
         } else {
@@ -261,7 +258,12 @@ pub(super) fn build_active_seq_from_prefill(
         decode_start: now,
         seed: p.seed,
         top_logprobs: p.top_logprobs,
-        logprobs_data: Vec::new(),
+        // An unrecorded first token (spontaneous think) keeps none.
+        logprobs_data: if recorded {
+            p.first_logprobs.into_iter().collect()
+        } else {
+            vec![]
+        },
         timeout_at: p.timeout_at,
         adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
     }

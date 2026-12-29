@@ -136,6 +136,8 @@ pub(super) struct PrefillInProgress {
     pub grammar_state: Option<GrammarState>,
     pub seed: Option<u64>,
     pub top_logprobs: Option<u8>,
+    /// The first token's logprobs, from its sampling to the promotion.
+    pub first_logprobs: Option<crate::api::TokenLogprobs>,
     pub timeout_at: Option<Instant>,
 }
 

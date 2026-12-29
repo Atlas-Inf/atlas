@@ -3,8 +3,8 @@
 //! SSOT for the on-GPU greedy fast-path penalty gate (#237, fix 4a).
 //!
 //! Both greedy-under-grammar fast paths — the MTP verify helper
-//! (`verify_pipeline_helper::verify_pick_all_with_pipeline`) and the MTP
-//! bootstrap sampler (`sample_step::sample_token_with_grammar`) — used to
+//! (`verify_pipeline_helper::verify_pick_all_with_pipeline`) and the
+//! first-token sampler (`sample_step::sample_first_token`) — used to
 //! require ALL penalties exactly neutral before skipping the host pipeline
 //! (D2H + 248K-vocab dequant + mask + penalties + argmax). That gate is
 //! stricter than necessary: at effective-greedy the emission is an argmax,
