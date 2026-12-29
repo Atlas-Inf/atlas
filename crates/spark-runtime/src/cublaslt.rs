@@ -26,7 +26,7 @@ mod mx_algo;
 pub use grouped::{
     bf16_grouped_gemm_act_weight_t, bf16_grouped_gemm_act_weight_t_strided_in_order,
 };
-pub use mx_algo::{fp8_gemm_mx_pinned_prepare, fp8_gemm_mx_prepare};
+pub use mx_algo::{fp8_gemm_mx_pinned_prepare, fp8_gemm_mx_prepare, nvfp4_gemm_pinned_prepare};
 // The MXFP8 kernel choice's introspection, for tests and benches only.
 #[cfg(any(test, feature = "test-utils"))]
 pub use fp8::fp8_gemm_act_weight_t_mx_candidate;
@@ -402,6 +402,52 @@ pub fn bf16_gemm_act_weight_t_f32out(
         stream,
     )
     .map(|_| ())
+}
+
+/// BF16 output from packed NVFP4 A and B, both with Lt tiled E4M3 scales.
+/// Each pair holds [data, scales]. Alpha restores the product of global scales.
+pub fn nvfp4_gemm_act_weight_t_pinned(
+    activation: [u64; 2],
+    weight: [u64; 2],
+    out: u64,
+    shape: [u32; 3],
+    alpha: f32,
+    stream: u64,
+) -> Result<()> {
+    nvfp4_gemm_act_weight_t_pinned_beta(activation, weight, out, shape, alpha, 0.0, stream)
+}
+
+/// Same as [`nvfp4_gemm_act_weight_t_pinned`] with explicit `beta` accumulation
+/// (`out = alpha * (act @ weight^T) + beta * out`), used for 2-term residual W4A4.
+pub fn nvfp4_gemm_act_weight_t_pinned_beta(
+    activation: [u64; 2],
+    weight: [u64; 2],
+    out: u64,
+    [m, n, k]: [u32; 3],
+    alpha: f32,
+    beta: f32,
+    stream: u64,
+) -> Result<()> {
+    let ctx = ctx()?;
+    let ops = fixed_algo::Operands::Nvfp4 {
+        weight_sf: weight[1],
+        act_sf: activation[1],
+    };
+    let p = fixed_algo::Problem::with(m, n, k, ops)?;
+    let algo = mx_algo::pinned(ctx, n, k, ops)?;
+    anyhow::ensure!(
+        mx_algo::takes(ctx, &p, &algo),
+        "NVFP4 algo rejected {m} x {n} x {k}"
+    );
+    mx_algo::matmul_scaled_beta(
+        ctx,
+        &p,
+        &algo,
+        [weight[0], activation[0], out],
+        stream,
+        alpha,
+        beta,
+    )
 }
 
 #[cfg(test)]

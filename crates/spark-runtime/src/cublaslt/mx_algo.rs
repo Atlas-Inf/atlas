@@ -202,10 +202,32 @@ pub(super) fn matmul(
     ctx: &Ctx,
     p: &Problem,
     algo: &Algo,
-    [weight, act, out]: [u64; 3],
+    ptrs: [u64; 3],
     stream: u64,
 ) -> Result<()> {
-    let (alpha, beta) = (1.0f32, 0.0f32);
+    matmul_scaled(ctx, p, algo, ptrs, stream, 1.)
+}
+
+pub(super) fn matmul_scaled(
+    ctx: &Ctx,
+    p: &Problem,
+    algo: &Algo,
+    ptrs: [u64; 3],
+    stream: u64,
+    alpha: f32,
+) -> Result<()> {
+    matmul_scaled_beta(ctx, p, algo, ptrs, stream, alpha, 0.0f32)
+}
+
+pub(super) fn matmul_scaled_beta(
+    ctx: &Ctx,
+    p: &Problem,
+    algo: &Algo,
+    [weight, act, out]: [u64; 3],
+    stream: u64,
+    alpha: f32,
+    beta: f32,
+) -> Result<()> {
     // SAFETY: the problem's handles outlive the call; the pointers are the
     // caller's device buffers of the problem's shapes.
     let st = unsafe {
@@ -269,7 +291,7 @@ pub(super) fn select(
 
 #[path = "mx_pinned.rs"]
 mod mx_pinned;
-pub use mx_pinned::fp8_gemm_mx_pinned_prepare;
+pub use mx_pinned::{fp8_gemm_mx_pinned_prepare, nvfp4_gemm_pinned_prepare};
 pub(super) use mx_pinned::pinned;
 
 /// Cache `tuned` under `key` and return it, unless the entry already there
