@@ -216,7 +216,8 @@ fn every_finish_site_is_a_recorded_decision() {
     // (rollback-declined — the cut Pi.dev received as a generic max-tokens
     // stop while the only truthful record was a server-side WARN line).
     // Unnamed remainder (deliberate): natural stops — the model sampled EOS,
-    // the token budget / context ceiling hit, the cooperative cancel flag,
+    // the token budget / context ceiling hit, a client `stop` string
+    // (`finish_on_stop_string`), the cooperative cancel flag,
     // and `<|im_start|>` (eos-registered; see INTENTIONAL_STOP above for
     // why naming it would reintroduce the opposite mislabel). The verify span
     // replay (`think_commit/shadow.rs`) finishes only its replay, which is
@@ -228,7 +229,7 @@ fn every_finish_site_is_a_recorded_decision() {
             9,
             1,
         ),
-        ("emit_step.rs", include_str!("emit_step.rs"), 7, 4),
+        ("emit_step.rs", include_str!("emit_step.rs"), 8, 4),
         (
             "emit_step/think_commit.rs",
             include_str!("emit_step/think_commit.rs"),

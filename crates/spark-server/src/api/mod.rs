@@ -28,6 +28,7 @@
 //! - `strip`              — legacy `strip_thinking_tags` for completions
 //! - `tests/`             — extracted `sanitizer_tests` module split four ways
 
+pub mod blocking_tx;
 pub mod chat;
 pub mod chat_blocking;
 mod chat_blocking_choice;
@@ -67,6 +68,7 @@ mod tests;
 // part of the public surface but happens to be unreferenced this build
 // (Request types kept for external clients / schema generation, plus
 // `compact_messages` whose handler is wired directly in serve_router).
+pub use blocking_tx::BlockingTx;
 pub use chat::chat_completions;
 pub(crate) use chat::chat_completions_inner;
 pub(crate) use chat::{ChatOutcome, ResponseEcho};
