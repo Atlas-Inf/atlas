@@ -12,11 +12,13 @@ mod glm_chain;
 mod gpu_init;
 mod hy4;
 mod independent;
+mod kernel_override;
 mod native_mtp;
 mod ssm_h_fp16;
 pub(crate) use gpu_init::{init_gpu_backend, post_load_memory_audit};
 pub(crate) use hy4::validate as validate_hy4_speculation;
 pub(crate) use independent::prepare_reserve;
+pub(crate) use kernel_override::apply_kernel_dir_overrides;
 use ssm_h_fp16::ssm_h_fp16_preconditions;
 
 pub(crate) struct ReservePreflight {

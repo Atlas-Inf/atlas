@@ -3,6 +3,7 @@
 //! Model-scoped CUDA kernel registry — loads kernel blobs once into the
 //! process context and caches raw `CUmodule` / `CUfunction` handles.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -101,7 +102,7 @@ pub struct AtlasRegistry {
     host: Arc<CudaHost>,
     /// Retained blobs for lazy cudarc `CudaModule` creation when `function()`
     /// is called; production launches use `raw_modules` directly.
-    blobs: HashMap<&'static str, &'static [u8]>,
+    blobs: HashMap<&'static str, Cow<'static, [u8]>>,
     modules: Mutex<HashMap<&'static str, Arc<CudaModule>>>,
     /// Raw CUmodule handles for direct cuLaunchKernel access.
     raw_modules: HashMap<&'static str, *mut c_void>,
@@ -130,7 +131,7 @@ impl Drop for AtlasRegistry {
 const MODULE_LOAD_THREADS: usize = 8;
 
 /// One loaded raw `CUmodule` (as a `usize` so it crosses the loader threads).
-type LoadedRawBlob = (&'static str, &'static [u8], usize);
+type LoadedRawBlob = (&'static str, Cow<'static, [u8]>, usize);
 
 fn is_binary_blob(blob: &[u8]) -> bool {
     blob.starts_with(b"\x7fELF")
@@ -141,7 +142,7 @@ fn is_binary_blob(blob: &[u8]) -> bool {
 
 /// Load one kernel blob through the raw CUDA driver API (`cuModuleLoadData`).
 /// Caller must have bound the target context to the current thread.
-fn load_raw_blob(name: &'static str, blob: &'static [u8]) -> Result<*mut c_void> {
+fn load_raw_blob(name: &'static str, blob: &[u8]) -> Result<*mut c_void> {
     let mut raw_mod: *mut c_void = std::ptr::null_mut();
     let status = if is_binary_blob(blob) {
         // Self-describing binary object (fatbin / ELF / offload bundle).
@@ -162,11 +163,7 @@ fn load_raw_blob(name: &'static str, blob: &'static [u8]) -> Result<*mut c_void>
 }
 
 /// Lazily load a cudarc `CudaModule` for callers of [`AtlasRegistry::function`].
-fn load_cudarc_module(
-    ctx: &Arc<CudaContext>,
-    name: &str,
-    blob: &'static [u8],
-) -> Result<Arc<CudaModule>> {
+fn load_cudarc_module(ctx: &Arc<CudaContext>, name: &str, blob: &[u8]) -> Result<Arc<CudaModule>> {
     let ptx = if is_binary_blob(blob) {
         Ptx::from_binary(blob.to_vec())
     } else {
@@ -196,6 +193,18 @@ impl AtlasRegistry {
         ordinal: usize,
         kernel_blobs: &[(&'static str, &'static [u8])],
     ) -> Result<Arc<Self>> {
+        let blobs: Vec<_> = kernel_blobs
+            .iter()
+            .map(|(name, blob)| (*name, Cow::Borrowed(*blob)))
+            .collect();
+        Self::load_cow(ordinal, &blobs)
+    }
+
+    /// Load kernel modules from borrowed or owned blobs.
+    pub fn load_cow(
+        ordinal: usize,
+        kernel_blobs: &[(&'static str, Cow<'static, [u8]>)],
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self::init(host(ordinal)?, kernel_blobs)?))
     }
 
@@ -219,7 +228,7 @@ impl AtlasRegistry {
 
     fn init(
         host: Arc<CudaHost>,
-        kernel_blobs: &[(&'static str, &'static [u8])],
+        kernel_blobs: &[(&'static str, Cow<'static, [u8]>)],
     ) -> Result<AtlasRegistry> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let ctx = &host.ctx;
@@ -248,10 +257,12 @@ impl AtlasRegistry {
                         }
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(name, blob)) = kernel_blobs.get(i) else {
+                            let Some((name, blob)) = kernel_blobs.get(i) else {
                                 break;
                             };
-                            let r = load_raw_blob(name, blob);
+                            let name = *name;
+                            let blob = blob.clone();
+                            let r = load_raw_blob(name, blob.as_ref());
                             if r.is_err() {
                                 next.store(kernel_blobs.len(), Ordering::Relaxed);
                             }
@@ -310,10 +321,10 @@ impl AtlasRegistry {
         let module = if let Some(m) = guard.get(module_name) {
             m.clone()
         } else {
-            let (&key, &blob) = self.blobs.get_key_value(module_name).ok_or_else(|| {
+            let (&key, blob) = self.blobs.get_key_value(module_name).ok_or_else(|| {
                 AtlasError::ModuleLoad(format!("Module '{module_name}' not loaded"))
             })?;
-            let m = load_cudarc_module(&self.host.ctx, module_name, blob)?;
+            let m = load_cudarc_module(&self.host.ctx, module_name, blob.as_ref())?;
             guard.insert(key, m.clone());
             m
         };
