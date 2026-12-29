@@ -351,7 +351,9 @@ impl AnthropicTranslator {
                 self.finished = true;
             }
             // Empty text/reasoning fragments.
-            StreamDelta::Content { .. } | StreamDelta::Reasoning { .. } => {}
+            StreamDelta::Content { .. }
+            | StreamDelta::Reasoning { .. }
+            | StreamDelta::Logprobs(_) => {}
         }
     }
 
