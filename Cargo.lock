@@ -143,6 +143,7 @@ dependencies = [
  "atlas-closure",
  "atlas-core",
  "serde_json",
+ "sha2",
  "toml",
 ]
 
