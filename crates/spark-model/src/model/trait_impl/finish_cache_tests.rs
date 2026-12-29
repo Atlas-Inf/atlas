@@ -198,3 +198,57 @@ fn actual_free_keeps_the_nodes_another_prompt_put_on_the_output() {
         assert_eq!(after.matched_tokens, 28, "{ctx}");
     }
 }
+
+/// One turn on the real entry points: prefill `tokens[..prompt]` in two
+/// chunks, decode the rest, finish and free. Returns the matched prompt.
+fn run_turn(f: &Fixture, tokens: &[u32], prompt: usize) -> usize {
+    let cached = f
+        .model
+        .prefix_cache
+        .peek_matched_tokens(&tokens[..prompt], 4, 0);
+    let mut seq = Fixture::sequence();
+    for (start, len, last) in [(0, 8, false), (8, prompt - 8, true)] {
+        f.model
+            .prefill_chunk(&tokens[..prompt], &mut seq, start, len, last, CALLER)
+            .unwrap();
+    }
+    while seq.block_table.len() * 4 < tokens.len() {
+        let block = f.model.kv_cache.lock().alloc_block().unwrap();
+        seq.block_table.push(block);
+    }
+    seq.tokens.extend_from_slice(&tokens[prompt..]);
+    seq.seq_len = tokens.len();
+    f.model.cache_sequence(&seq);
+    f.model.free_sequence(&mut seq).unwrap();
+    cached
+}
+
+/// Without recurrent state, the next turn matches the reply too when the prompt
+/// ended inside a block, and a retry of the first turn leaves the longer
+/// conversation matchable.
+#[test]
+fn a_reply_stays_cached_when_the_prompt_ends_inside_a_block() {
+    for prompt in 14..=15 {
+        let tokens: Vec<u32> = (1..=24).collect();
+        let mut f = Fixture::with_tail_split(1, 1, 0);
+        f.disable_capture();
+        f.model.config.layer_types = vec![atlas_core::config::LayerType::FullAttention];
+        assert_eq!(run_turn(&f, &tokens[..20], prompt), 0, "prompt {prompt}");
+        let cache = &f.model.prefix_cache;
+        assert_eq!(
+            cache.peek_matched_tokens(&tokens, 4, 0),
+            20,
+            "prompt {prompt}"
+        );
+        run_turn(&f, &tokens[..20], prompt);
+        assert_eq!(
+            cache.peek_matched_tokens(&tokens, 4, 0),
+            20,
+            "retry, prompt {prompt}"
+        );
+        // Nothing stays pinned: the pool drains and every block comes back.
+        let evicted = cache.evict(usize::MAX).physical;
+        assert_eq!(evicted.len(), 5, "prompt {prompt}");
+        assert_eq!(cache.stats().0, 0, "prompt {prompt}");
+    }
+}

@@ -175,7 +175,8 @@ mod qwen4exp;
 mod rolling;
 pub(in crate::model) use flag::{enabled, qwen4exp_enabled, qwen4exp_requested, span_blocks};
 pub(crate) use rolling::LeafCell;
-use rolling::{FinishLeaf, leaf_copies, leaf_save, owned_from};
+pub(super) use rolling::owned_from;
+use rolling::{FinishLeaf, leaf_copies, leaf_save};
 
 /// Head to worker: cache your mirror of this slot's sequence (then the usual
 /// free follows). Sent only with the flag on.

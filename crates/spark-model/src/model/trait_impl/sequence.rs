@@ -19,6 +19,7 @@ use super::super::block_mgmt::{
 use super::super::ssm_pool::SsmStatePool;
 use super::super::ssm_snapshot::SsmSnapshotPool;
 use super::super::types::{PinnedMetaStaging, TransformerModel};
+use super::finish_leaf::owned_from;
 use crate::layer::{
     AttnMetadataDev, ForwardContext, GdnPrefillBuffers, LayerState, SsmLayerState, TransformerLayer,
 };
@@ -100,12 +101,23 @@ impl TransformerModel {
                     }
                     acquired
                 } else {
+                    // The block the prompt ends inside is created here, not by
+                    // the prefill: the sequence owns it, or its release takes
+                    // the node to zero references and the reply is never
+                    // matched again. Models that also restore a snapshot keep
+                    // the old bound: it would bring decode-time snapshots into
+                    // reach, which have given wrong answers (`finish_leaf`).
+                    let prefilled = if self.config.snapshot_prefix_state() {
+                        seq.prompt_len
+                    } else {
+                        owned_from(seq.prompt_len, bs)
+                    };
                     self.prefix_cache.insert(
                         &seq.tokens,
                         &seq.block_table,
                         &seq.disk_block_ids,
                         bs,
-                        seq.prompt_len,
+                        prefilled,
                         seq.adapter_id,
                     )
                 };
