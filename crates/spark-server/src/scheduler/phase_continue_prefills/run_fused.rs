@@ -10,7 +10,7 @@
 
 use spark_model::traits::Model;
 
-use super::super::sample_first_token;
+use super::super::sample_prefill_token;
 use super::super::types::{ActiveSeq, PrefillInProgress};
 use super::super::verify_dflash_step::step_verify_glm_long_with;
 
@@ -140,18 +140,10 @@ pub(super) fn try_fused_chunk(
             // Before the owners' tails, which restore their rows over the
             // logits this sample reads.
             if is_last {
-                first = Some(sample_first_token(
+                first = Some(sample_prefill_token(
                     model,
                     logits,
-                    p.temperature,
-                    p.top_k,
-                    p.top_p,
-                    p.min_p,
-                    &crate::scheduler::min_tokens_ban::first_token_suppress(
-                        &p.eos_tokens,
-                        p.min_tokens,
-                    ),
-                    p.grammar_state.as_mut(),
+                    p,
                     &sched.levers.sampling(),
                 ));
             }

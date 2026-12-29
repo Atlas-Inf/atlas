@@ -19,7 +19,7 @@
 use spark_model::traits::{Model, SequenceState};
 
 use super::super::phase_promote_prefills::promote_completed_prefills;
-use super::super::sample_first_token;
+use super::super::sample_prefill_token;
 use super::super::ttft_trace;
 use super::super::types::{ActiveSeq, PrefillInProgress};
 use crate::api::InferenceRequest;
@@ -118,17 +118,7 @@ pub(super) fn run(
                     if let Err(e) = super::super::prefill_normalization::initial(model, &p.seq) {
                         tracing::warn!("SSM state normalization failed: {e:#}");
                     }
-                    let first = sample_first_token(
-                        model,
-                        logits,
-                        p.temperature,
-                        p.top_k,
-                        p.top_p,
-                        p.min_p,
-                        &p.eos_tokens,
-                        p.grammar_state.as_mut(),
-                        &sched.levers.sampling(),
-                    );
+                    let first = sample_prefill_token(model, logits, p, &sched.levers.sampling());
                     match first {
                         Ok(t) => {
                             tracing::info!("Packed prefill first token: {t}");

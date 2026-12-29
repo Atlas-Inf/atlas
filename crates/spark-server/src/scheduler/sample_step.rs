@@ -334,59 +334,168 @@ pub fn verify_resample(model: &dyn Model, argmax_tokens: &[u32], temperature: f3
         .collect()
 }
 
-/// Sample one token from device logits, applying temperature/top-k/top-p/min-p if non-greedy.
-///
-/// `suppress_ids`: token IDs to mask to -inf before sampling (e.g. EOS on first token).
-///
-/// P1-4 (2026-07-09): `min_p` is the sequence's RESOLVED min_p (request
-/// value with the MODEL.toml `min_p_floor` already applied by
-/// `sampling_setup`). This site previously hardcoded `min_p: 0.0` in its
-/// internal `SamplingParams`, so the only stochastic first-token sample
-/// under MTP bypassed the FP8 argmax-flip safety net the floor documents
-/// (min_p_floor = 0.05 on this model family). Kill-switch:
-/// `ATLAS_NO_MTP_MINP=1` restores the old 0.0 literal via [`effective_min_p`].
-pub fn sample_token(
+/// The sampler seed of one output position. Mixing the request seed first keeps
+/// nearby seeds (and the choices of one `n > 1` request) on unrelated streams:
+/// `seed + position` would give seed 8 the draws of seed 7, one token later.
+pub(super) fn step_seed(seed: Option<u64>, position: usize) -> Option<u64> {
+    // SplitMix64's finaliser.
+    let mix = |mut z: u64| {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    seed.map(|s| mix(s).wrapping_add(position as u64))
+}
+
+/// The request's sampling settings as its first token needs them (penalties
+/// have no history yet).
+pub struct FirstTokenParams<'a> {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub top_n_sigma: f32,
+    /// RESOLVED min_p: the request's value with the MODEL.toml floor applied.
+    pub min_p: f32,
+    /// Never sampled (`min_tokens_ban::first_token_suppress`).
+    pub suppress_ids: &'a [u32],
+    pub logit_bias: &'a [(u32, f32)],
+    /// `logit_bias` may hold the `<tool_call>` opener nudge of a request with
+    /// tools, meant for later positions: its boosts are then left out.
+    pub tools_present: bool,
+    pub seed: Option<u64>,
+    pub top_logprobs: Option<u8>,
+}
+
+/// [`sample_first_token`] for a prompt whose prefill just completed; keeps the
+/// token's logprobs for the promotion.
+pub fn sample_prefill_token(
     model: &dyn Model,
     logits: DevicePtr,
-    temperature: f32,
-    top_k: u32,
-    top_p: f32,
-    min_p: f32,
-    suppress_ids: &[u32],
+    p: &mut PrefillInProgress,
     levers: &crate::scheduler::logit_processors::SamplingLevers,
 ) -> Result<u32> {
-    if temperature == 0.0 && suppress_ids.is_empty() {
-        return model.argmax_on_device(logits, 0);
+    let (tok, logprobs) = sample_first_token(
+        model,
+        logits,
+        &FirstTokenParams {
+            temperature: p.temperature,
+            top_k: p.top_k,
+            top_p: p.top_p,
+            top_n_sigma: p.top_n_sigma,
+            min_p: p.min_p,
+            suppress_ids: &crate::scheduler::min_tokens_ban::first_token_suppress(
+                &p.eos_tokens,
+                p.min_tokens,
+            ),
+            logit_bias: &p.logit_bias,
+            tools_present: p.tools_present,
+            seed: p.seed,
+            top_logprobs: p.top_logprobs,
+        },
+        p.grammar_state.as_mut(),
+        levers,
+    )?;
+    p.first_logprobs = logprobs;
+    Ok(tok)
+}
+
+/// The first token as a stream event, with its logprobs when there are any.
+pub fn first_token_event(tok: u32, logprobs: Option<&crate::api::TokenLogprobs>) -> StreamEvent {
+    match logprobs {
+        Some(lp) => StreamEvent::TokenWithLogprobs(tok, lp.clone()),
+        None => StreamEvent::Token(tok),
+    }
+}
+
+/// Sample the FIRST generated token from the prefill's final logits, outside
+/// the per-step decode loop, and its logprobs when the request wants them.
+///
+/// An active grammar masks the token and then advances past it (`#131`), as
+/// the decode loop does for every later one. A strict grammar whose response
+/// opens inside `<think>` starts after `</think>`: this token is reasoning
+/// (`GrammarState::masks_first_token`).
+pub fn sample_first_token(
+    model: &dyn Model,
+    logits: DevicePtr,
+    p: &FirstTokenParams,
+    mut grammar_state: Option<&mut GrammarState>,
+    levers: &crate::scheduler::logit_processors::SamplingLevers,
+) -> Result<(u32, Option<crate::api::TokenLogprobs>)> {
+    let masks = grammar_state
+        .as_deref()
+        .is_some_and(GrammarState::masks_first_token);
+    let (tok, logprobs) = pick_first_token(
+        model,
+        logits,
+        p,
+        grammar_state.as_deref_mut().filter(|_| masks),
+        levers,
+    )?;
+    if let Some(gs) = grammar_state {
+        // A native tool opener ends the reasoning as the grammar's first output
+        // token (`GrammarState::opens_output`): the matcher sees it. A tool
+        // grammar that refuses a token it masked keeps going; the emit path
+        // disengages it on any later desync.
+        let feeds = masks || gs.opens_output(tok);
+        if feeds && !gs.accept_token(tok) && (gs.is_strict() || !masks) {
+            anyhow::bail!(crate::scheduler::emit_step::strict_refusal(tok, 0));
+        }
+    }
+    Ok((tok, logprobs))
+}
+
+fn pick_first_token(
+    model: &dyn Model,
+    logits: DevicePtr,
+    p: &FirstTokenParams,
+    mut grammar_state: Option<&mut GrammarState>,
+    levers: &crate::scheduler::logit_processors::SamplingLevers,
+) -> Result<(u32, Option<crate::api::TokenLogprobs>)> {
+    let logit_bias: Vec<(u32, f32)> = p
+        .logit_bias
+        .iter()
+        .copied()
+        .filter(|&(_, bias)| bias < 0.0 || !p.tools_present)
+        .collect();
+    // On-GPU greedy pick: with nothing to add to the row, its argmax is the
+    // answer whenever the grammar allows it. A union's pending branch is chosen
+    // by mass over the full row (`GrammarState::choose_branch`).
+    let greedy = p.temperature == 0.0 || levers.force_temp_zero;
+    if greedy && p.suppress_ids.is_empty() && logit_bias.is_empty() && p.top_logprobs.is_none() {
+        match grammar_state.as_deref_mut() {
+            None => return Ok((model.argmax_on_device(logits, 0)?, None)),
+            Some(gs) if levers.fast_greedy_grammar && !gs.branch_pending() => {
+                let top1 = model.argmax_on_device(logits, 0)?;
+                if gs.is_terminated() || {
+                    gs.fill_bitmask();
+                    gs.is_token_allowed(top1)
+                } {
+                    return Ok((top1, None));
+                }
+            }
+            Some(_) => {}
+        }
     }
     let vocab_size = model.vocab_size();
-    // Read logits from device. Gemma-4 dense single-token decode produces FP32
-    // logits via the FP32 lm_head + softcap path (margin between top-1 and
-    // top-2 sits on a BF16 representable boundary at value 16-32, so storing
-    // BF16 there flips the greedy argmax). Other paths still produce BF16
-    // and need expansion. Dispatch by `logits_ptr_is_fp32`.
-    let mut f32_logits: Vec<f32> = if model.logits_ptr_is_fp32(logits) {
+    // Gemma-4 dense produces FP32 logits (its top-1/top-2 margin sits on a BF16
+    // representable boundary); every other path BF16.
+    let mut row: Vec<f32> = if model.logits_ptr_is_fp32(logits) {
         let mut buf = vec![0u8; vocab_size * 4];
         model.copy_logits_to_host(logits, &mut buf)?;
-        // SAFETY: buf has length vocab_size * 4 and the device kernel wrote
-        // little-endian f32 values; reinterpret is byte-equivalent on x86/arm.
-        let f32_slice: &[f32] =
-            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const f32, vocab_size) };
-        f32_slice.to_vec()
+        buf.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
     } else {
-        let mut bf16_buf = vec![0u8; vocab_size * 2];
-        model.copy_logits_to_host(logits, &mut bf16_buf)?;
-        (0..vocab_size)
-            .map(|i| {
-                let lo = bf16_buf[i * 2];
-                let hi = bf16_buf[i * 2 + 1];
-                bf16_to_f32(lo, hi)
-            })
+        let mut buf = vec![0u8; vocab_size * 2];
+        model.copy_logits_to_host(logits, &mut buf)?;
+        buf.chunks_exact(2)
+            .map(|c| bf16_to_f32(c[0], c[1]))
             .collect()
     };
     // Raw-logits dump for numerics triage (`ATLAS_DUMP_LOGITS_PATH=/dir`):
-    // appends this step's FP32 logits to a flat binary. The reporting APIs
-    // only expose post-softmax values, which cannot distinguish flat from
-    // mis-scaled from stale; raw rows across consecutive steps can.
+    // appends this row as flat FP32. The reporting APIs only expose
+    // post-softmax values, which cannot tell flat from mis-scaled from stale.
     if let Ok(dir) = std::env::var("ATLAS_DUMP_LOGITS_PATH") {
         use std::io::Write;
         let path = std::path::Path::new(&dir).join("logits_stok.bin");
@@ -395,316 +504,44 @@ pub fn sample_token(
             .append(true)
             .open(&path)
         {
-            let bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(f32_logits.as_ptr() as *const u8, vocab_size * 4)
-            };
-            let _ = f.write_all(bytes);
+            let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = f.write_all(&bytes);
         }
     }
-    // Suppress EOS tokens on first token by setting to -inf.
-    for &id in suppress_ids {
-        if (id as usize) < vocab_size {
-            f32_logits[id as usize] = f32::NEG_INFINITY;
+    for &id in p.suppress_ids {
+        if let Some(v) = row.get_mut(id as usize) {
+            *v = f32::NEG_INFINITY;
         }
     }
-    if temperature == 0.0 {
-        // Greedy argmax over FP32.
-        //
-        // FIRST-WINS on exact ties: unified with the GPU argmax kernels
-        // (lowest-lane), every verify pick and torch.argmax/vLLM greedy —
-        // BF16 logits tie exactly, and last-wins here made serial decode
-        // emit a different token than verify picked (lossy spec-off != gamma
-        // on tool-call requests, which always take this host path).
-        let best = spark_runtime::sampler::argmax_first_wins_f32(&f32_logits);
-        return Ok(best);
-    }
-    let f32_bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(f32_logits.as_ptr() as *const u8, vocab_size * 4) };
-    Ok(sample_with_params(
-        f32_bytes,
-        &SamplingParams {
-            temperature,
-            top_k,
-            top_p,
-            top_n_sigma: 0.0,
-            // P1-4 (2026-07-09): caller's resolved min_p, not a 0.0 literal.
-            min_p: effective_min_p(min_p, levers),
-            logit_bias: Vec::new(),
-            repetition_penalty: 1.0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            repetition_penalty_window: 0,
-            lz_penalty: DEFAULT_LZ_PENALTY,
-            dry_multiplier: DEFAULT_DRY_MULTIPLIER,
-            dry_base: DEFAULT_DRY_BASE,
-            dry_allowed_length: DEFAULT_DRY_ALLOWED_LENGTH,
-            dry_sequence_breakers: Vec::new(),
-            max_tokens: 0,
-            stop_token_ids: Vec::new(),
-            seed: None,
-        },
-    ))
-}
-
-/// Sample one token from device logits with optional grammar constraint.
-///
-/// Like `sample_token` but also applies grammar bitmask when `grammar_state`
-/// is provided. Always uses host-side sampling when grammar is active (can't
-/// use GPU argmax since grammar bitmask is CPU-side).
-///
-/// `penalties` + `history` carry the sequence's configured repetition /
-/// presence / frequency / LZ / DRY penalties (built via [`penalty_params_for`])
-/// and the output-token history. These are applied via the shared
-/// [`apply_penalties_and_bias`] helper AFTER the grammar bitmask + EOS
-/// suppression and BEFORE the temperature decision — the same order the
-/// non-MTP `process_seq_logits` path uses — so MTP-bootstrap-emitted tokens
-/// see the same penalties as the non-MTP path. Backward-compatible: a
-/// no-op when the penalties are neutral (rep==1.0, dry==0.0, etc.).
-pub fn sample_token_with_grammar(
-    model: &dyn Model,
-    logits: DevicePtr,
-    temperature: f32,
-    top_k: u32,
-    top_p: f32,
-    suppress_ids: &[u32],
-    mut grammar_state: Option<&mut GrammarState>,
-    penalties: &SamplingParams,
-    history: &[u32],
-    levers: &crate::scheduler::logit_processors::SamplingLevers,
-) -> Result<u32> {
-    // ── FAST PATH (#3, 2026-06-02): on-GPU greedy pick under grammar ──
-    // The MTP bootstrap sample (~1 token/step) otherwise D2Hs + dequants the
-    // full 248k vocab + applies the bitmask on host. When greedy (temp=0 or
-    // ATLAS_FORCE_TEMP_ZERO), penalties neutral, and no suppress list, the
-    // masked-greedy pick == the GPU argmax whenever that argmax is grammar-
-    // allowed (global max ∩ allowed-set = the max). Emit it directly; fall back
-    // to the host path below only when the argmax is grammar-disallowed.
-    // Mirrors the verify-path fast path. Kill-switch ATLAS_DISABLE_FAST_GREEDY=1.
-    //
-    // #237 (fix 4a): penalty-neutrality relaxed to the SSOT `fast_greedy`
-    // gate shared with the verify helper — reduce-only penalties cannot flip
-    // an argmax that is not in the scoped `history` and has a positive raw
-    // logit (proof in `fast_greedy` module docs). `history` here is already
-    // the scoped span the slow path feeds to `apply_penalties_and_bias`.
-    // A union's pending branch is chosen by mass over the full row
-    // (`GrammarState::choose_branch`), never by the top token alone.
-    let branch_pending = grammar_state
-        .as_deref()
-        .is_some_and(GrammarState::branch_pending);
-    if levers.fast_greedy_grammar
-        && suppress_ids.is_empty()
-        && (temperature == 0.0 || levers.force_temp_zero)
-        && !branch_pending
-    {
-        let gate = crate::scheduler::fast_greedy::classify_penalties(penalties);
-        if gate != crate::scheduler::fast_greedy::PenaltyGate::Blocked {
-            let top1 = model.argmax_on_device(logits, 0)?;
-            let immune = gate == crate::scheduler::fast_greedy::PenaltyGate::Neutral
-                || crate::scheduler::fast_greedy::argmax_immune(top1, history, || {
-                    crate::scheduler::fast_greedy::logit_is_positive(
-                        model,
-                        logits,
-                        0,
-                        model.vocab_size(),
-                        top1,
-                    )
-                });
-            if immune {
-                let allowed = match grammar_state.as_mut() {
-                    Some(gs) => {
-                        if gs.is_terminated() {
-                            true
-                        } else {
-                            gs.fill_bitmask();
-                            gs.is_token_allowed(top1)
-                        }
-                    }
-                    None => true,
-                };
-                if allowed {
-                    return Ok(top1);
-                }
-            }
-        }
-    }
-
-    let vocab_size = model.vocab_size();
-    let mut bf16_buf = vec![0u8; vocab_size * 2];
-    model.copy_logits_to_host(logits, &mut bf16_buf)?;
-    let mut f32_logits: Vec<f32> = (0..vocab_size)
-        .map(|i| {
-            let lo = bf16_buf[i * 2];
-            let hi = bf16_buf[i * 2 + 1];
-            bf16_to_f32(lo, hi)
-        })
-        .collect();
-    for &id in suppress_ids {
-        if (id as usize) < vocab_size {
-            f32_logits[id as usize] = f32::NEG_INFINITY;
-        }
-    }
-    // Apply grammar bitmask (when a grammar is active).
     if let Some(gs) = grammar_state {
         gs.fill_bitmask();
-        gs.choose_branch(&f32_logits);
-        gs.apply_bitmask_to_logits(&mut f32_logits);
+        gs.choose_branch(&row);
+        gs.apply_bitmask_to_logits(&mut row);
     }
-    // SSOT penalties + bias on the post-mask logits, using the seq's
-    // output-token history — identical stage to the non-MTP path.
-    apply_penalties_and_bias(&mut f32_logits, penalties, history);
-    if temperature == 0.0 {
-        // FIRST-WINS — same tie unification as the branch above.
-        let best = spark_runtime::sampler::argmax_first_wins_f32(&f32_logits);
-        return Ok(best);
-    }
-    let f32_bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(f32_logits.as_ptr() as *const u8, vocab_size * 4) };
-    // Penalties already applied in place above; pass neutral penalty params
-    // to `sample_with_params` (which re-runs the helper with empty history,
-    // a guaranteed no-op) so the stochastic top-k/top-p/min-p pipeline runs.
-    Ok(sample_with_params(
-        f32_bytes,
-        &SamplingParams {
-            temperature,
-            top_k,
-            top_p,
-            top_n_sigma: 0.0,
-            // P1-4 (2026-07-09): thread the sequence's resolved min_p from
-            // the SSOT `penalties` struct (built by `penalty_params_for`,
-            // which copies `a.min_p` — request value + MODEL.toml
-            // `min_p_floor` applied in `sampling_setup`). This was a
-            // hardcoded 0.0, so the MTP BOOTSTRAP token — one of only two
-            // stochastic sample points under MTP — bypassed the FP8
-            // argmax-flip safety net the floor documents. Kill-switch:
-            // ATLAS_NO_MTP_MINP=1 restores the 0.0 literal.
-            min_p: effective_min_p(penalties.min_p, levers),
-            logit_bias: Vec::new(),
-            repetition_penalty: 1.0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            repetition_penalty_window: 0,
-            lz_penalty: DEFAULT_LZ_PENALTY,
-            dry_multiplier: DEFAULT_DRY_MULTIPLIER,
-            dry_base: DEFAULT_DRY_BASE,
-            dry_allowed_length: DEFAULT_DRY_ALLOWED_LENGTH,
-            dry_sequence_breakers: Vec::new(),
-            max_tokens: 0,
-            stop_token_ids: Vec::new(),
-            seed: None,
-        },
-    ))
-}
-
-/// Sample the FIRST generated token after prefill, applying the grammar
-/// constraint when one is active.
-///
-/// `#131`: the very first decode token is produced from the prefill's final
-/// logits in [`crate::scheduler::prefill_b_step`], OUTSIDE the per-step
-/// `process_seq_logits` / `emit_step` decode loop. The plain [`sample_token`]
-/// used there does NOT mask against the grammar, so the model's first token is
-/// free — under a `json_schema` (or any) grammar it emits a leading prose token
-/// (e.g. `Here` / the schema `name`) BEFORE the grammar's opening `{`, which
-/// breaks strict parsing and bleeds prose into the first string value. The
-/// per-step `accept_token` in `emit_step` also only covers tokens `2..N`, so
-/// the matcher would still sit at its start state when token 2 decodes.
-///
-/// This helper closes both gaps for the first token: it masks the logits with
-/// the grammar bitmask (forcing a grammar-legal first token — leading
-/// whitespace or `{`) and then advances the matcher with the accepted token,
-/// exactly mirroring the mask-then-`accept_token` order the decode loop uses
-/// for every subsequent token. With no grammar it is byte-identical to
-/// [`sample_token`] (PCND: no behavior change on the non-grammar path).
-///
-/// Penalties are neutral here (empty history on the first token makes every
-/// penalty a no-op), matching the existing non-grammar first-token contract.
-///
-/// P1-4 (2026-07-09): `min_p` is the sequence's RESOLVED min_p (request
-/// value with the MODEL.toml `min_p_floor` already applied by
-/// `sampling_setup`), threaded from the prefill call sites that previously
-/// let a hardcoded 0.0 reach the sampler. The first token is the other of
-/// the only two stochastic sample points under MTP (with the bootstrap),
-/// so the unfloored min_p let the FP8/NVFP4 degenerate logit tail be
-/// sampled exactly where the floor was designed to block it. Kill-switch:
-/// `ATLAS_NO_MTP_MINP=1` restores the 0.0 literals via [`effective_min_p`].
-pub fn sample_first_token(
-    model: &dyn Model,
-    logits: DevicePtr,
-    temperature: f32,
-    top_k: u32,
-    top_p: f32,
-    min_p: f32,
-    suppress_ids: &[u32],
-    grammar_state: Option<&mut GrammarState>,
-    levers: &crate::scheduler::logit_processors::SamplingLevers,
-) -> Result<u32> {
-    // A strict grammar whose response opens inside `<think>` starts after
-    // `</think>`: this token is reasoning (GrammarState::masks_first_token).
-    let gs = match grammar_state {
-        Some(gs) if gs.masks_first_token() => gs,
-        reasoning => {
-            let tok = sample_token(
-                model,
-                logits,
-                temperature,
-                top_k,
-                top_p,
-                min_p,
-                suppress_ids,
-                levers,
-            )?;
-            // A native tool opener ends that reasoning as the grammar's first
-            // output token (`GrammarState::opens_output`): the matcher sees it.
-            if let Some(gs) = reasoning.filter(|gs| gs.opens_output(tok))
-                && !gs.accept_token(tok)
-            {
-                anyhow::bail!(crate::scheduler::emit_step::strict_refusal(tok, 0));
-            }
-            return Ok(tok);
-        }
+    let mut params = SamplingParams {
+        temperature: p.temperature,
+        top_k: p.top_k,
+        top_p: p.top_p,
+        top_n_sigma: p.top_n_sigma,
+        min_p: effective_min_p(p.min_p, levers),
+        logit_bias,
+        seed: step_seed(p.seed, 0),
+        ..SamplingParams::greedy(0)
     };
-    let neutral = SamplingParams {
-        temperature,
-        top_k,
-        top_p,
-        top_n_sigma: 0.0,
-        // P1-4 (2026-07-09): resolved min_p, consumed via `penalties.min_p`
-        // inside `sample_token_with_grammar` (kill-switch applied there).
-        min_p,
-        logit_bias: Vec::new(),
-        repetition_penalty: 1.0,
-        presence_penalty: 0.0,
-        frequency_penalty: 0.0,
-        repetition_penalty_window: 0,
-        lz_penalty: 0.0,
-        dry_multiplier: 0.0,
-        dry_base: DEFAULT_DRY_BASE,
-        dry_allowed_length: DEFAULT_DRY_ALLOWED_LENGTH,
-        dry_sequence_breakers: Vec::new(),
-        max_tokens: 0,
-        stop_token_ids: Vec::new(),
-        seed: None,
+    // Into the row itself, so that the logprobs include it.
+    apply_penalties_and_bias(&mut row, &params, &[]);
+    params.logit_bias.clear();
+    let tok = if greedy {
+        // First-wins on exact ties, like the GPU argmax and every verify pick.
+        spark_runtime::sampler::argmax_first_wins_f32(&row)
+    } else {
+        let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        sample_with_params(&bytes, &params)
     };
-    let tok = sample_token_with_grammar(
-        model,
-        logits,
-        temperature,
-        top_k,
-        top_p,
-        suppress_ids,
-        Some(gs),
-        &neutral,
-        &[],
-        levers,
-    )?;
-    // Advance the matcher past the first token (emit_step and the decode loop
-    // accept tokens 2..N). The mask makes a refusal impossible unless it was
-    // bypassed: a strict (response_format) grammar then fails the request like
-    // every other strict refusal; a tool grammar keeps going and the emit-path
-    // disengage handles any later desync.
-    if !gs.accept_token(tok) && gs.is_strict() {
-        anyhow::bail!(crate::scheduler::emit_step::strict_refusal(tok, 0));
-    }
-    Ok(tok)
+    let logprobs = p
+        .top_logprobs
+        .map(|k| extract_logprobs_from_f32(&row, tok, k as usize));
+    Ok((tok, logprobs))
 }
 
 #[cfg(test)]

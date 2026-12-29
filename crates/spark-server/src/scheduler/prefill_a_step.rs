@@ -581,22 +581,7 @@ pub fn start_chunked_prefill(
 
     if is_last {
         // Single chunk covered the entire prompt — get first token.
-        // #131: constrain the FIRST token with the grammar (and advance the
-        // matcher). Mirrors prefill_b_step; no-op when no grammar is active.
-        // P1-4 (2026-07-09): thread the resolved `min_p` (request +
-        // MODEL.toml floor) — previously a hardcoded 0.0 inside the sampler.
-        // Kill-switch: ATLAS_NO_MTP_MINP=1.
-        let first = match sample_first_token(
-            model,
-            logits,
-            temperature,
-            top_k,
-            top_p,
-            min_p,
-            &crate::scheduler::min_tokens_ban::first_token_suppress(eos_tokens, req_min_tokens),
-            p.grammar_state.as_mut(),
-            &sched.levers.sampling(),
-        ) {
+        let first = match sample_prefill_token(model, logits, &mut p, &sched.levers.sampling()) {
             Ok(t) => {
                 tracing::info!("Prefill first token: {t}");
                 t
@@ -660,7 +645,7 @@ pub fn start_chunked_prefill(
             && let ResponseSink::Streaming(ref tx) = p.sink
             && !super::mod_helpers::bounded_stream_send(
                 tx,
-                StreamEvent::Token(first),
+                first_token_event(first, p.first_logprobs.as_ref()),
                 "prefill_a first token",
             )
         {

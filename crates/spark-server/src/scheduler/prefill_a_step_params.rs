@@ -99,6 +99,7 @@ pub(super) fn build_prefill_in_progress(
         grammar_state,
         seed,
         top_logprobs,
+        first_logprobs: None,
         timeout_at,
     }
 }
