@@ -216,7 +216,7 @@ pub enum InferenceRequest {
         echo: bool,
         /// Request timeout as absolute deadline. None = no timeout.
         timeout_at: Option<std::time::Instant>,
-        response_tx: tokio::sync::oneshot::Sender<anyhow::Result<InferenceResponse>>,
+        response_tx: super::blocking_tx::BlockingTx,
     },
     /// Streaming: sends tokens as they're generated.
     Streaming {
@@ -349,6 +349,9 @@ pub struct TokenLogprobs {
 pub struct InferenceResponse {
     pub output_tokens: Vec<u32>,
     pub finish_reason: String,
+    /// A client stop string ended the sequence: the last token completes that
+    /// string and is not an end token.
+    pub stop_matched: bool,
     pub time_to_first_token_ms: f64,
     pub decode_time_ms: f64,
     /// Per-token logprobs (populated when top_logprobs is requested).

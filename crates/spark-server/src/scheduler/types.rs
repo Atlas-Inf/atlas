@@ -11,11 +11,10 @@
 
 use std::time::Instant;
 
-use anyhow::Result;
 use spark_model::traits::SequenceState;
 
 use crate::api::inference_types::RepetitionDetectionParams;
-use crate::api::{InferenceRequest, InferenceResponse, StreamEvent};
+use crate::api::{InferenceRequest, StreamEvent};
 use crate::grammar::GrammarState;
 
 /// Shared queue between receiver thread and scheduler.
@@ -50,7 +49,7 @@ pub(super) struct VisionSlice {
 
 /// How to deliver results for an active sequence.
 pub(super) enum ResponseSink {
-    Blocking(Option<tokio::sync::oneshot::Sender<Result<InferenceResponse>>>),
+    Blocking(Option<crate::api::BlockingTx>),
     Streaming(tokio::sync::mpsc::Sender<StreamEvent>),
 }
 

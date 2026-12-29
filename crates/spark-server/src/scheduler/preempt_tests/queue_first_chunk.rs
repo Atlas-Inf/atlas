@@ -47,7 +47,7 @@ fn sched(queue: bool, srpt: bool) -> SchedCtx {
 /// token from the first sample, which the stub then draws on the host.
 pub(super) fn request(len: usize) -> (InferenceRequest, RespRx) {
     let (response_tx, rx) = tokio::sync::oneshot::channel();
-    let mut req = test_request!(Blocking, response_tx,);
+    let mut req = test_request!(Blocking, response_tx: response_tx.into(),);
     if let InferenceRequest::Blocking {
         prompt_tokens,
         min_tokens,
