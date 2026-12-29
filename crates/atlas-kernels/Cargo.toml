@@ -16,13 +16,15 @@ toml = "0.8"
 # happened to hold when the record was written.
 atlas-closure = { path = "../atlas-closure" }
 serde_json.workspace = true
+sha2.workspace = true
 
-# Same crate the build script already pulls, so Cargo.lock is unchanged.
+# serde_json is already a workspace dependency, so it adds no external crate.
 # `tests/kernel_shadow_detector.rs` reads the `[modules]` and `[shadow_exempt]`
 # tables out of the real KERNEL.toml files rather than restating them.
 [dev-dependencies]
 toml = "0.8"
 serde_json.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true
