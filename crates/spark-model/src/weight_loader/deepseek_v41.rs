@@ -70,10 +70,12 @@ impl ModelWeightLoader for DeepSeekV41WeightLoader {
     }
 
     /// The layers keep their attention cache themselves, per sequence
-    /// (`layers::deepseek_v41::SeqState`), and nothing reads the paged pool,
-    /// so it is given the narrowest key there is.
+    /// (`layers::deepseek_v41::SeqState`, budgeted via `aux_bytes_per_token`),
+    /// and nothing reads the paged pool's device buffers, so every layer takes
+    /// `(0, 0)` and skips unused K/V device allocations while keeping full
+    /// logical block bookkeeping.
     fn kv_layer_dims(&self, config: &ModelConfig) -> Vec<(usize, usize)> {
-        vec![(1, 2); config.num_hidden_layers]
+        vec![(0, 0); config.num_hidden_layers]
     }
 
     fn load_embedding(

@@ -72,7 +72,14 @@ impl PagedKvCache {
             // asymmetric (e.g. Bf16KTurbo3V) the K pool is allocated bf16-sized
             // and the V pool is allocated turbo3-sized — avoids the 4× V over-
             // allocation that would result from a single MAX-sized stride.
+            // Layers with zero block bytes (e.g. DeepSeek-V4.1, which stores all
+            // attention KV in its own per-sequence SeqState) need only logical
+            // block bookkeeping and skip device pool allocations.
             let k_block_bytes = config.k_block_bytes_for_layer(i);
+            if k_block_bytes == 0 {
+                layers.push(LayerPool::window_layer(&config, i));
+                continue;
+            }
             let k_pool_bytes = k_slots * k_block_bytes;
             // Preserve allocation-failure rollback for both ordinary K/V pools
             // and GLM's shared latent pool. An alias owns only one allocation.

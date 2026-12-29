@@ -452,3 +452,27 @@ fn alloc_after_free_round_trip_returns_same_block_lifo() {
     cache.free_block(b3);
     cache.free_block(recycled);
 }
+
+#[test]
+fn zero_dim_layers_skip_device_pool_allocations() {
+    use atlas_core::scope::ModelResource;
+    let gpu = MockGpuBackend::new();
+    let cfg = KvCacheConfig {
+        block_size: 16,
+        num_kv_heads: 1,
+        head_dim: 576,
+        num_layers: 4,
+        dtype: KvCacheDtype::Fp8,
+        layer_dtypes: vec![],
+        layer_dims: vec![(0, 0); 4],
+        cache_blocks_per_seq: None,
+    };
+    assert_eq!(cfg.block_bytes_kv_all_layers(), 0);
+    let mut cache = PagedKvCache::new(cfg, 32, &gpu).unwrap();
+    assert_eq!(cache.num_blocks(), 32);
+    assert_eq!(cache.num_free_blocks(), 32);
+    let b = cache.alloc_block().unwrap();
+    cache.free_block(b);
+    assert_eq!(cache.num_free_blocks(), 32);
+    cache.release(&gpu).unwrap();
+}

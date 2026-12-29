@@ -169,7 +169,9 @@ fn tune_glibc_allocator() {
     const M_TRIM_THRESHOLD: i32 = -1;
     const M_MMAP_THRESHOLD: i32 = -3;
     const M_ARENA_MAX: i32 = -8;
-    const THRESHOLD_BYTES: i32 = 128 * 1024;
+    // 64 KiB (below TP=3 120 KiB expert scale slices) so parallel `read_ahead`
+    // scale reads return directly via `munmap` instead of fragmenting arenas.
+    const THRESHOLD_BYTES: i32 = 64 * 1024;
     const MAX_ARENAS: i32 = 4;
 
     unsafe extern "C" {

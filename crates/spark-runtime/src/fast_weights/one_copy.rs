@@ -297,7 +297,15 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            unsafe {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                malloc_trim(0);
+            }
+        }
     }
 }
 

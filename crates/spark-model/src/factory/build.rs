@@ -1133,6 +1133,14 @@ pub fn build_model(
         }
     }
 
+    // All checkpoint shards (layers, vision, drafter) are loaded by here.
+    // Release OneCopy client connections and trim glibc load-time arenas before
+    // sampling `free_memory()` so unified-memory KV sizing sees reclaimed RAM
+    // rather than transient 8-thread `read_ahead` heap and TCP socket buffers.
+    #[cfg(unix)]
+    spark_runtime::fast_weights::one_copy::hang_up();
+    trim_host_heap();
+
     let total_mem = gpu.total_memory()?;
     let actual_free = gpu.free_memory()?;
     let gib = kv_budget::gib;
@@ -1752,4 +1760,16 @@ pub fn build_model(
     // nothing owning the ability to release it.
     model.adopt_weight_store(store);
     Ok(Box::new(model))
+}
+
+/// Return load-time glibc heap arenas to the OS before unified-memory KV sizing
+/// queries `MemAvailable`. No-op off Linux glibc.
+fn trim_host_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        malloc_trim(0);
+    }
 }

@@ -462,8 +462,9 @@ pub(super) fn blocks_with_aux(
     } else {
         kv.block_bytes_kv_all_layers()
     };
-    anyhow::ensure!(per_block > 0, "KV cache block size is zero");
-    Ok(budget / (per_block + aux_per_token * kv.block_size))
+    let total_per_block = per_block + aux_per_token * kv.block_size;
+    anyhow::ensure!(total_per_block > 0, "KV cache block size is zero");
+    Ok(budget / total_per_block)
 }
 
 #[cfg(test)]

@@ -467,5 +467,23 @@ fn the_pool_is_never_larger_than_the_sizing_it_replaced_gave() {
     }
 }
 
+#[test]
+fn blocks_with_aux_allows_zero_pool_when_aux_positive() {
+    let kv = spark_runtime::kv_cache::KvCacheConfig {
+        block_size: 16,
+        num_kv_heads: 1,
+        head_dim: 576,
+        num_layers: 40,
+        dtype: spark_runtime::kv_cache::KvCacheDtype::Fp8,
+        layer_dtypes: vec![],
+        layer_dims: vec![(0, 0); 40],
+        cache_blocks_per_seq: None,
+    };
+    let budget = gib(4.0);
+    let blocks = blocks_with_aux(&kv, budget, 898, false).unwrap();
+    assert_eq!(blocks, budget / (898 * 16));
+    assert!(blocks_with_aux(&kv, budget, 0, false).is_err());
+}
+
 #[path = "kv_budget_tests/tail.rs"]
 mod tail;
