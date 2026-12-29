@@ -1169,6 +1169,8 @@ fn resolve_targets(workspace_root: &std::path::Path) -> Vec<Target> {
     // Expand model wildcard (exclude the `common/` shared-kernel dir,
     // which has no MODEL.toml).
     let models: Vec<String> = if model_spec == "*" {
+        // A target added later must not leave the old list compiled in.
+        println!("cargo:rerun-if-changed={}", hw_dir.display());
         list_subdirs(&hw_dir)
             .into_iter()
             .filter(|d| hw_dir.join(d).join("MODEL.toml").exists())

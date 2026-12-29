@@ -87,8 +87,13 @@ fn embeddings_match_transformers() {
             "{name}: {} crops, {rows} tokens, {took:.1?}, cosine mean {mean:.6} worst {worst:.6}",
             crops.len()
         );
+        let mut lowest: Vec<(f64, usize)> = per_row.iter().copied().zip(0..).collect();
+        lowest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        eprintln!("  lowest (cosine, token): {:.4?}", &lowest[..6]);
+        // transformers' own tower in BF16 scores mean 0.9997 against this FP32 golden, and
+        // a few flat patches of `big` (token 43 above all) are its lowest as well.
         assert!(
-            mean > 0.999 && worst > 0.99,
+            mean > 0.9995 && worst > 0.98,
             "{name}: mean {mean} worst {worst}"
         );
     }

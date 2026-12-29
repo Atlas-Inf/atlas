@@ -4,8 +4,9 @@
 #
 #   scripts/serve-minicpmv-intel-b70.sh [ar|dspark] [extra spark serve args...]
 #
-# MODEL_DIR is the NVFP4 checkpoint scripts/quantize_moe_experts_nvfp4.py writes from
-# openbmb/MiniCPM-V-4.7-35B-A3B; DRAFT_DIR is openbmb/MiniCPM-V-4.7-35B-A3B-DSpark.
+# MODEL_DIR (24 GB) comes from the BF16 release, on the CPU:
+#   scripts/quantize_moe_experts_nvfp4.py <openbmb/MiniCPM-V-4.7-35B-A3B dir> ~/models/minicpm-v-nvfp4
+# DRAFT_DIR is openbmb/MiniCPM-V-4.7-35B-A3B-DSpark as published.
 set -euo pipefail
 
 MODE="${1:-ar}"
@@ -17,6 +18,7 @@ MODEL_DIR="${MODEL_DIR:-$HOME/models/minicpm-v-nvfp4}"
 DRAFT_DIR="${DRAFT_DIR:-$HOME/models/minicpm-v-dspark}"
 
 # One untransposed copy of the experts: the prefill copies would not fit 32 GB.
+export ATLAS_MOE_TRANSPOSE=0
 export ATLAS_SKIP_MOE_TRANSPOSE=1
 export ATLAS_HOLO_FAST_MOE_LAYERS=none
 export ATLAS_SSM_DECODE_RING=0
