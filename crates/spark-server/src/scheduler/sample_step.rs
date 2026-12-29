@@ -47,19 +47,15 @@ impl PositionKind {
 /// history slice that repetition / presence / frequency / LZ / DRY penalties
 /// see, cut to AFTER the last completed `</tool_call>`.
 ///
-/// With parallel tool calls the full-generation history compounds the
-/// repetition penalty on the SECOND call's structural scaffold: the divide is
-/// per OCCURRENCE (`logit /= rep_penalty` once per history hit, so 1.1^k), and
-/// by call 2 the exact scaffold tokens from call 1 (`\n`=198, `</`=510,
-/// `>`=29, `<tool_call>`) are crushed and lose to space-prefixed BPE variants
-/// (` </`=672, ` >`=835) — breaking the close literal and garbling the call
-/// (live 2026-07-02, hermes on Qwen3.6-27B: call 2 = `Berlin </ parameter >`
-/// drift, and the penalized inter-call `<tool_call>`/`\n` suppressed the
-/// third call outright). Scoping the history to the current segment gives
-/// every call the same penalty landscape the FIRST call had — the one the
-/// presets were tuned on — while keeping the intra-call anti-attractor role
-/// (A1) fully intact. Whole-block call repetition is still bounded by the
-/// post-completion open cap and the loop watchdogs.
+/// With parallel tool calls the full-generation history would penalise the
+/// SECOND call's structural scaffold for having appeared in the first: the
+/// exact tokens (`\n`, `</`, `>`, `<tool_call>`) can then lose to
+/// space-prefixed BPE variants (` </`, ` >`), garbling the close literal or
+/// suppressing the next call (live 2026-07-02, hermes on Qwen3.6-27B). Scoping
+/// the history to the current segment gives every call the penalty landscape
+/// the FIRST call had, and keeps the intra-call anti-attractor role (A1).
+/// Whole-block call repetition is still bounded by the post-completion open
+/// cap and the loop watchdogs.
 ///
 /// No completed call in the history (single-call turns, plain chat,
 /// `tool_call_end_token=None`) => the full history, byte-identical to the
@@ -740,69 +736,27 @@ mod penalty_scope_tests {
         assert_eq!(penalty_history_scope(&toks, Some(CLOSE)), &[] as &[u32]);
     }
 
-    /// The live failure mechanism, demonstrated at the sampler level: the
-    /// repetition penalty divides PER OCCURRENCE, so a structural token used
-    /// k times across previous calls is at 1/1.1^k by the next call — enough
-    /// to lose to an unpenalized space-prefixed variant. The scoped history
-    /// restores the first-call landscape.
+    /// A scaffold token of a finished call is not penalised in the next one, so
+    /// it cannot lose to a space-prefixed variant the model likes slightly less.
     #[test]
-    fn scoped_history_prevents_cross_call_penalty_compounding() {
+    fn a_finished_calls_scaffold_is_not_penalised_in_the_next() {
         use crate::scheduler::{SamplingParams, apply_penalties_and_bias};
-        const NL: u32 = 198; // '\n' — exact scaffold token
-        const NL_VARIANT: u32 = 695; // ' \n' — space-prefixed BPE variant
-
+        const NL: u32 = 198; // '\n'
+        const NL_VARIANT: u32 = 695; // ' \n'
         let params = SamplingParams {
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-            top_n_sigma: 0.0,
-            min_p: 0.0,
-            logit_bias: Vec::new(),
-            // MODEL.toml [sampling.tools] default for Qwen3.6-27B.
             repetition_penalty: 1.1,
-            repetition_penalty_window: 0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            lz_penalty: 0.0,
-            dry_multiplier: 0.0,
-            dry_base: 1.75,
-            dry_allowed_length: 2,
-            dry_sequence_breakers: Vec::new(),
-            max_tokens: 0,
-            stop_token_ids: Vec::new(),
-            seed: None,
+            ..SamplingParams::greedy(0)
         };
-
-        // Call 1 used '\n' six times; the variant never appeared. The model
-        // slightly prefers the exact token (as at T=0 on the real scaffold).
-        let full_history: Vec<u32> = vec![NL; 6]
-            .into_iter()
-            .chain([10, 11, CLOSE, NL]) // close + separator newline
-            .collect();
-
-        let mut logits = vec![0.0f32; 1000];
-        logits[NL as usize] = 10.0;
-        logits[NL_VARIANT as usize] = 8.5;
-        apply_penalties_and_bias(&mut logits, &params, &full_history);
-        assert!(
-            logits[NL_VARIANT as usize] > logits[NL as usize],
-            "unscoped: 1.1^7 compounding must flip the scaffold token (the bug): {} vs {}",
-            logits[NL as usize],
-            logits[NL_VARIANT as usize],
-        );
-
-        let mut logits = vec![0.0f32; 1000];
-        logits[NL as usize] = 10.0;
-        logits[NL_VARIANT as usize] = 8.5;
-        let scoped = penalty_history_scope(&full_history, Some(CLOSE));
-        assert_eq!(scoped, &[NL], "segment = separator newline only");
-        apply_penalties_and_bias(&mut logits, &params, scoped);
-        assert!(
-            logits[NL as usize] > logits[NL_VARIANT as usize],
-            "scoped: one occurrence must NOT flip the scaffold token: {} vs {}",
-            logits[NL as usize],
-            logits[NL_VARIANT as usize],
-        );
+        let history = [NL, 10, 11, CLOSE];
+        let picks_variant = |history: &[u32]| {
+            let mut logits = vec![0.0f32; 1000];
+            logits[NL as usize] = 10.0;
+            logits[NL_VARIANT as usize] = 9.5;
+            apply_penalties_and_bias(&mut logits, &params, history);
+            logits[NL_VARIANT as usize] > logits[NL as usize]
+        };
+        assert!(picks_variant(&history));
+        assert!(!picks_variant(penalty_history_scope(&history, Some(CLOSE))));
     }
 
     #[test]

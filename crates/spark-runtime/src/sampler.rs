@@ -67,7 +67,7 @@ pub struct SamplingParams {
     /// Per-token logit bias: (token_id, bias_value) pairs.
     /// Applied additively to raw logits before any filtering.
     pub logit_bias: Vec<(u32, f32)>,
-    /// Repetition penalty: multiply logits of previously-seen tokens.
+    /// Repetition penalty: scale the logit of each previously-seen token, once.
     /// 1.0 = disabled. Recommended: 1.05-1.1.
     pub repetition_penalty: f32,
     /// Repetition penalty window: only consider the last N tokens.
@@ -83,13 +83,12 @@ pub struct SamplingParams {
     /// 0.0 = disabled. 1.0 = moderate (default). Based on arXiv:2504.20131.
     pub lz_penalty: f32,
     /// DRY (Don't Repeat Yourself) penalty multiplier. From llama.cpp.
-    /// Uses Z-algorithm O(n) sequence matching with exponential penalty.
     /// 0.0 = disabled. Recommended: 0.8.
     pub dry_multiplier: f32,
     /// DRY penalty base for exponential scaling. penalty = multiplier * base^(match_len - allowed_len).
     /// Recommended: 1.75.
     pub dry_base: f32,
-    /// DRY minimum match length before penalty applies. Sequences shorter than this are ignored.
+    /// DRY minimum match length before penalty applies. Shorter matches are ignored.
     /// Recommended: 2.
     pub dry_allowed_length: u32,
     /// DRY sequence breaker token IDs. Delimiters (newlines, colons, quotes, braces) that
@@ -304,15 +303,14 @@ pub fn apply_lz_penalty(logits: &mut [f32], history: &[u32], penalty: f32) {
     }
 }
 
-/// DRY (Don't Repeat Yourself) penalty. Ported from llama.cpp PR #9702.
+/// DRY (Don't Repeat Yourself) penalty, with llama.cpp's semantics.
 ///
-/// Uses suffix matching to find the longest repeated sequence ending at the current
-/// position in the token history. For each candidate token, checks if appending it
-/// would extend a previously-seen sequence. Applies exponential penalty:
+/// Wherever an earlier stretch of `history` equals its current ending, the
+/// token that followed that stretch would extend the repeat. Each such token is
+/// penalised once, for its longest match of at least `allowed_length` tokens:
 ///   `penalty = multiplier * base^(match_length - allowed_length)`
 ///
-/// Sequence breakers (e.g., newlines, quotes, braces) reset tracking, preventing
-/// false positives in structured output like JSON tool calls.
+/// A match never crosses a sequence breaker.
 pub fn apply_dry_penalty(
     logits: &mut [f32],
     history: &[u32],
@@ -324,57 +322,25 @@ pub fn apply_dry_penalty(
     if history.is_empty() || multiplier == 0.0 {
         return;
     }
-    let n = logits.len();
-    let hist_len = history.len();
     let allowed = allowed_length as usize;
-
-    // Build suffix match table: for each position i in history, find the length
-    // of the longest suffix of history[..hist_len] that matches starting at i.
-    // This is a simplified Z-function approach.
-    let mut match_lengths = vec![0usize; hist_len];
-    for i in (0..hist_len.saturating_sub(1)).rev() {
-        // Check if history[i] is a sequence breaker — reset match length
-        if breakers.contains(&history[i]) {
-            match_lengths[i] = 0;
-            continue;
+    let last = history.len() - 1;
+    let mut longest = std::collections::HashMap::<u32, usize>::new();
+    for end in 0..last {
+        // history[..=end] against the whole history, compared backwards.
+        let len = history[..=end]
+            .iter()
+            .rev()
+            .zip(history.iter().rev())
+            .take_while(|(a, b)| a == b && !breakers.contains(a))
+            .count();
+        if len >= allowed.max(1) {
+            let best = longest.entry(history[end + 1]).or_insert(len);
+            *best = len.max(*best);
         }
-        // Match history[i..] against history[hist_len - 1 - k..] for increasing k
-        let mut len = 0;
-        let mut j = i;
-        let mut k = hist_len - 1;
-        while j < k && history[j] == history[k] {
-            len += 1;
-            if breakers.contains(&history[j]) {
-                break;
-            }
-            if j == 0 {
-                break;
-            }
-            j -= 1;
-            k -= 1;
-        }
-        // Correction: we want the match starting at position (i) comparing with the suffix
-        // This gives us: if we see history[i..i+len] == history[hist_len-len..hist_len],
-        // then the token at history[i+len] (if it existed) would extend the repeat.
-        match_lengths[i] = len;
     }
-
-    // For each position where a match of length > allowed was found, the token
-    // that FOLLOWS the match in history (history[i - 1] looking backward from the match start)
-    // would extend a repeat if generated next. Penalize it.
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..hist_len.saturating_sub(1) {
-        let len = match_lengths[i];
-        if len > allowed {
-            // The token at history[i + len] (one past the match) would extend the repeat
-            let extend_pos = i + len;
-            if extend_pos < hist_len {
-                let token = history[extend_pos] as usize;
-                if token < n {
-                    let penalty = multiplier * base.powi((len - allowed) as i32);
-                    logits[token] -= penalty;
-                }
-            }
+    for (token, len) in longest {
+        if let Some(logit) = logits.get_mut(token as usize) {
+            *logit -= multiplier * base.powi((len - allowed) as i32);
         }
     }
 }
@@ -405,51 +371,38 @@ pub fn apply_penalties_and_bias(
 ) {
     let n = logits.len();
 
-    // ── 0. Windowed repetition penalty: penalize recently seen tokens ──
-    // Window=0 uses full history; window>0 uses only the last N tokens.
-    // Skip when rep_penalty <= 0.0 — the divide at the next branch would
-    // produce inf for positive logits and 0 for negative, poisoning the
-    // distribution. (Caller intent for 0.0 is unclear; treat as no-op.)
-    let rep_penalty = params.repetition_penalty;
-    if rep_penalty != 1.0 && rep_penalty > 0.0 && !token_history.is_empty() {
-        let window = params.repetition_penalty_window as usize;
-        let effective = if window > 0 && window < token_history.len() {
-            &token_history[token_history.len() - window..]
-        } else {
-            token_history
+    // ── 0. Repetition, presence and frequency penalties ──
+    // The history is the last `repetition_penalty_window` tokens (0 = all).
+    // Repetition scales a seen token's logit once, however often it was seen
+    // (HF, vLLM, SGLang and llama.cpp agree); only frequency counts.
+    //   repetition: z' = z / r if z > 0, else z * r
+    //   presence:   z' = z - b
+    //   frequency:  z' = z - a * count
+    // A repetition penalty <= 0 has no meaning and is ignored.
+    let rep_penalty = if params.repetition_penalty > 0.0 {
+        params.repetition_penalty
+    } else {
+        1.0
+    };
+    let freq_pen = params.frequency_penalty;
+    let pres_pen = params.presence_penalty;
+    if rep_penalty != 1.0 || freq_pen != 0.0 || pres_pen != 0.0 {
+        let window = match params.repetition_penalty_window as usize {
+            0 => token_history.len(),
+            w => w.min(token_history.len()),
         };
-        for &tid in effective {
-            if (tid as usize) < n {
-                let logit = &mut logits[tid as usize];
+        let mut counts = std::collections::HashMap::<u32, u32>::new();
+        for &tid in &token_history[token_history.len() - window..] {
+            *counts.entry(tid).or_insert(0) += 1;
+        }
+        for (tid, count) in counts {
+            if let Some(logit) = logits.get_mut(tid as usize) {
                 if *logit > 0.0 {
                     *logit /= rep_penalty;
                 } else {
                     *logit *= rep_penalty;
                 }
-            }
-        }
-    }
-
-    // ── 0b. OpenAI-style additive penalties (presence + frequency) ──
-    // Presence: z'ⱼ = zⱼ − β (flat, if token appeared at all)
-    // Frequency: z'ⱼ = zⱼ − α · cⱼ (proportional to occurrence count)
-    let freq_pen = params.frequency_penalty;
-    let pres_pen = params.presence_penalty;
-    if (freq_pen != 0.0 || pres_pen != 0.0) && !token_history.is_empty() {
-        let window = params.repetition_penalty_window as usize;
-        let effective = if window > 0 && window < token_history.len() {
-            &token_history[token_history.len() - window..]
-        } else {
-            token_history
-        };
-        // Count occurrences per token
-        let mut counts = std::collections::HashMap::<u32, u32>::new();
-        for &tid in effective {
-            *counts.entry(tid).or_insert(0) += 1;
-        }
-        for (&tid, &count) in &counts {
-            if (tid as usize) < n {
-                logits[tid as usize] -= freq_pen * count as f32 + pres_pen;
+                *logit -= freq_pen * count as f32 + pres_pen;
             }
         }
     }
