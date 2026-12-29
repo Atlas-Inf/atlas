@@ -75,6 +75,31 @@ pub trait ReasoningParser: Send + Sync {
     }
 }
 
+/// The first `tag` in `text` that is not argument text of a complete tool
+/// call: a call may well write a file that mentions `</think>`.
+pub(crate) fn find_outside_calls(text: &str, tag: &str) -> Option<usize> {
+    const ENVELOPES: [(&str, &str); 4] = [
+        ("<tool_call>", "</tool_call>"),
+        ("<|tool_call>", "<tool_call|>"),
+        ("<function=", "</function>"),
+        ("<invoke ", "</invoke>"),
+    ];
+    let inside_call = |pos: usize| {
+        ENVELOPES.iter().any(|(open, close)| {
+            let (before, after) = text.split_at(pos);
+            before
+                .rfind(open)
+                .is_some_and(|o| !before[o..].contains(close))
+                && after
+                    .find(close)
+                    .is_some_and(|c| !after[..c].contains(open))
+        })
+    };
+    text.match_indices(tag)
+        .map(|(pos, _)| pos)
+        .find(|&pos| !inside_call(pos))
+}
+
 /// Supported reasoning-block formats. One variant per model family — see
 /// the module docs for the delimiter/contract of each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -104,61 +104,59 @@ pub(super) fn parse_gemma4_native_call(text: &str) -> Option<ToolCall> {
 }
 
 /// Convert Gemma-4 native `{key:<|"|>val<|"|>,...}` to JSON `{"key":"val",...}`.
+///
+/// A `<|"|>` string is raw text up to the next `<|"|>`, as the chat template
+/// renders it, so whatever it holds is escaped. A plain `"` string is JSON
+/// already (the grammar-constrained form) and passes through.
 pub(super) fn gemma4_to_json(native: &str) -> String {
-    // Replace <|"|> pairs with "
-    let s = native.replace("<|\"|>", "\"");
-    // Now we need to quote unquoted keys: `key:` → `"key":`
-    // Keys are word characters before a `:` that aren't already quoted
-    let mut result = String::with_capacity(s.len() + 32);
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '"' {
-            // Skip quoted strings entirely
-            result.push('"');
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    result.push(chars[i]);
-                    i += 1;
-                }
-                result.push(chars[i]);
-                i += 1;
-            }
-            if i < chars.len() {
-                result.push('"');
-                i += 1;
-            }
-        } else if chars[i].is_alphanumeric() || chars[i] == '_' {
-            // Potential unquoted key — accumulate until we see `:` or non-key char
-            let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            let word = &s[start..i];
-            if i < chars.len() && chars[i] == ':' {
-                // This is a key — quote it
-                result.push('"');
-                result.push_str(word);
-                result.push('"');
+    const QUOTE: &str = "<|\"|>";
+    let mut out = String::with_capacity(native.len() + 32);
+    let mut rest = native;
+    while let Some(c) = rest.chars().next() {
+        let taken = if let Some(value) = rest.strip_prefix(QUOTE) {
+            // An unterminated string stays open, which the caller's parse rejects.
+            let (len, closed) = value
+                .find(QUOTE)
+                .map_or((value.len(), 0), |p| (p, QUOTE.len()));
+            let json = serde_json::Value::from(&value[..len]).to_string();
+            out.push_str(if closed > 0 {
+                &json
             } else {
-                // Not a key — check if it's a keyword (true/false/null)
-                match word {
-                    "true" | "false" | "null" => result.push_str(word),
-                    _ => {
-                        // Unknown bare word — quote it as a string
-                        result.push('"');
-                        result.push_str(word);
-                        result.push('"');
-                    }
-                }
+                &json[..json.len() - 1]
+            });
+            QUOTE.len() + len + closed
+        } else if c == '"' {
+            let mut escaped = false;
+            let end = rest[1..].find(|c| {
+                let close = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                close
+            });
+            let len = end.map_or(rest.len(), |p| p + 2);
+            out.push_str(&rest[..len]);
+            len
+        } else if c.is_alphanumeric() || matches!(c, '_' | '-') {
+            let len = rest
+                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '+' | '.'))
+                .unwrap_or(rest.len());
+            let word = &rest[..len];
+            // A key or an unknown bare word is a string; a number or a
+            // keyword is a value of its own.
+            if rest[len..].starts_with(':')
+                || serde_json::from_str::<serde_json::Value>(word).is_err()
+            {
+                out.push_str(&serde_json::Value::from(word).to_string());
+            } else {
+                out.push_str(word);
             }
+            len
         } else {
-            result.push(chars[i]);
-            i += 1;
-        }
+            out.push(c);
+            c.len_utf8()
+        };
+        rest = &rest[taken..];
     }
-    result
+    out
 }
 
 /// Shared tool_choice instruction appended to all system prompts.

@@ -160,6 +160,20 @@ impl StreamingToolDetector {
     }
 }
 
+/// What follows `call:` when an envelope's body is a Gemma-4 native call. Only
+/// at the start: elsewhere the marker is argument text.
+pub(super) fn gemma4_call_body(body: &str) -> Option<&str> {
+    let body = body.trim_start();
+    body.strip_prefix("call:")
+        .or_else(|| body.strip_prefix("_call:"))
+}
+
+/// Whether an envelope's body is a JSON (Hermes) call, so XML in it is
+/// argument text.
+pub(super) fn is_json_call(body: &str) -> bool {
+    body.trim_start().starts_with('{')
+}
+
 /// Extract function name from partial tool call buffer for incremental streaming.
 /// Handles Poolside v1, Hermes JSON, Qwen3-Coder XML, Gemma-4, and Mistral native.
 pub(super) fn extract_streaming_name(buffer: &str, poolside: bool) -> Option<String> {
@@ -181,17 +195,14 @@ pub(super) fn extract_streaming_name(buffer: &str, poolside: bool) -> Option<Str
         }
     }
     // Gemma-4 native: call:NAME{
-    if let Some(start) = buffer.find("call:") {
-        let after = &buffer[start + 5..]; // len("call:") = 5
-        if let Some(end) = after.find('{') {
-            let name = after[..end].trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
+    if let Some(after) = gemma4_call_body(buffer) {
+        let name = after[..after.find('{')?].trim();
+        return (!name.is_empty()).then(|| name.to_string());
     }
     // Qwen3-Coder: <function=NAME>
-    if let Some(start) = buffer.find("<function=") {
+    if !is_json_call(buffer)
+        && let Some(start) = buffer.find("<function=")
+    {
         let after = &buffer[start + "<function=".len()..];
         if let Some(end) = after.find(['>', '\n', '<']) {
             let mut name = after[..end].trim().to_string();
@@ -228,14 +239,9 @@ pub(super) fn extract_streaming_name(buffer: &str, poolside: bool) -> Option<Str
 /// Find where arguments start in the buffer, after the name header.
 /// Returns byte offset into buffer where argument content begins.
 pub(super) fn find_args_start(buffer: &str) -> usize {
-    // Gemma-4: after call:NAME{
-    if let Some(pos) = buffer.find("call:")
-        && let Some(brace) = buffer[pos..].find('{')
-    {
-        return pos + brace + 1;
-    }
     // Qwen3-Coder: after <function=NAME>\n
-    if let Some(pos) = buffer.find("<function=")
+    if !is_json_call(buffer)
+        && let Some(pos) = buffer.find("<function=")
         && let Some(gt) = buffer[pos..].find('>')
     {
         let after_gt = pos + gt + 1;
