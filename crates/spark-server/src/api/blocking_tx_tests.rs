@@ -31,7 +31,7 @@ fn ends_on_the_token_that_completes_the_first_stop() {
     let mut w = watch(&["", "zzz", "seven eight"]).unwrap();
     assert_eq!(stops_at(&mut w, "six seven eight nine"), Some(15));
     let mut w = watch(&["é!"]).unwrap();
-    assert_eq!(stops_at(&mut w, "caf\u{e9}! ok"), Some(6));
+    assert_eq!(stops_at(&mut w, "one\u{e9}! ok"), Some(6));
     let mut w = watch(&["abd"]).unwrap();
     assert_eq!(stops_at(&mut w, "ab abc"), None);
     assert!(watch(&[""]).is_none());
