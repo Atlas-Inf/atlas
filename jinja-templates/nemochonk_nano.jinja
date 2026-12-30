@@ -109,3 +109,6 @@
         {{- raise_exception('Only user, assistant and tool roles are supported, got ' + message['role'] + '.') }}
     {%- endif %}
 {%- endfor %}
+{%- if reasoning_effort == 'none' and (add_generation_prompt is not defined or add_generation_prompt) and loop_messages|length > 0 and loop_messages[-1]['role'] != 'assistant' %}
+    {{- '[THINK][/THINK]' }}
+{%- endif %}

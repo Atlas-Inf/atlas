@@ -38,10 +38,15 @@ fn nemochonk_reasoning_effort_levels_render_model_settings() {
             },
         )
         .unwrap();
+        let suffix = if effort == "none" {
+            "[THINK][/THINK]"
+        } else {
+            ""
+        };
         assert_eq!(
             rendered,
             format!(
-                "<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]Hello[/INST]"
+                "<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]Hello[/INST]{suffix}"
             )
         );
     }
