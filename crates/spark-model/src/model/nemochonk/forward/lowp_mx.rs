@@ -61,7 +61,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    pub(super) fn mx_small_proj(&self, [x, w, e, y]: [P; 4], [m, n, k]: [u32; 3]) -> Result<()> {
+    pub(crate) fn mx_small_proj(&self, [x, w, e, y]: [P; 4], [m, n, k]: [u32; 3]) -> Result<()> {
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
             let name = match (rows <= 8, rows <= 16, self.w.tiled) {

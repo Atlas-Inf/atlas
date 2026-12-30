@@ -70,6 +70,39 @@ fn nemochonk_medium_maps_to_high_and_unset_defaults_high() {
 }
 
 #[test]
+fn nemochonk_enable_thinking_false_without_effort_defaults_none() {
+    let rendered = render_nemochonk(
+        &[user("Hello")],
+        None,
+        RenderFlags {
+            enable_thinking: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rendered.contains(r#"[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS]"#));
+}
+
+#[test]
+fn nemochonk_wire_efforts_normalize_to_checkpoint_vocabulary() {
+    for (wire, expected) in [("minimal", "low"), ("xhigh", "max"), ("max", "max")] {
+        let rendered = render_nemochonk(
+            &[user("Hello")],
+            None,
+            RenderFlags {
+                enable_thinking: true,
+                reasoning_effort: Some(wire),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rendered.contains(&format!(
+            r#"[MODEL_SETTINGS]{{"reasoning_effort": "{expected}"}}[/MODEL_SETTINGS]"#
+        )));
+    }
+}
+
+#[test]
 fn nemochonk_system_prompt_precedes_model_settings() {
     let messages = [json!({"role": "system", "content": "sys"}), user("Hello")];
     let rendered = render_nemochonk(
@@ -161,7 +194,7 @@ fn nemochonk_rejects_unknown_effort_and_images() {
         None,
         RenderFlags {
             enable_thinking: true,
-            reasoning_effort: Some("xhigh"),
+            reasoning_effort: Some("bogus"),
             ..Default::default()
         },
     )
