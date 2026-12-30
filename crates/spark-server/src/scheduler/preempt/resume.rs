@@ -191,12 +191,14 @@ pub(in crate::scheduler) fn resume_swapped_seqs(
         if free_blocks_reclaiming(model, want) < want {
             return;
         }
+        let began = Instant::now();
         match super::super::lifecycle::resume_swapped_seq(model, swapped.remove(idx), spill) {
             Ok(a) => {
                 tracing::info!(
-                    "Swap-in: restored seq (seq_len={}, blocks={})",
+                    "Swap-in: restored seq (seq_len={}, blocks={}) in {} ms",
                     a.seq.seq_len,
                     a.seq.block_table.len(),
+                    began.elapsed().as_millis(),
                 );
                 active.push(a);
             }

@@ -283,6 +283,7 @@ pub(super) fn spill_out_sequence(
     mut a: ActiveSeq,
     spill: &mut KvSpillManager,
 ) -> Result<SwappedSeq, (ActiveSeq, anyhow::Error)> {
+    let began = Instant::now();
     let (swap_id, mut writer) = match spill.create_file() {
         Ok(v) => v,
         Err(e) => return Err((a, e)),
@@ -294,6 +295,12 @@ pub(super) fn spill_out_sequence(
     }
     drop(writer);
     spill.record_usage(swap_id);
+    tracing::info!(
+        "Swap-out: saved slot={} ({} blocks) in {} ms",
+        a.seq.slot_idx,
+        a.seq.block_table.len(),
+        began.elapsed().as_millis(),
+    );
 
     let num_blocks = a.seq.block_table.len();
     let seq_len = a.seq.seq_len;
