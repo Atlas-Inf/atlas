@@ -76,7 +76,7 @@ pub(in crate::scheduler) fn discard_disconnected_swapped(
     spill: &mut KvSpillManager,
 ) {
     swapped.retain(|s| {
-        if !s.sink.receiver_closed() {
+        if !s.a.sink.receiver_closed() {
             return true;
         }
         if let Err(e) = spill.remove_file(s.swap_id) {

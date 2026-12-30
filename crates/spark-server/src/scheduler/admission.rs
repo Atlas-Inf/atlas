@@ -238,7 +238,7 @@ pub(super) fn gate_admissions(
     }));
     demands.extend(swapped.iter().map(|s| SeqDemand {
         current_tokens: s.seq_len + 1,
-        budget_tokens: s.remaining,
+        budget_tokens: s.a.remaining,
     }));
     demands.extend(preempted.iter().map(|p| SeqDemand {
         current_tokens: p.tokens.len() + 1,

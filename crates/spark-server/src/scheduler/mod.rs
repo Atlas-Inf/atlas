@@ -720,11 +720,9 @@ pub fn run(
                     let victim_idx = active
                         .iter()
                         .enumerate()
-                        .filter(|(_, a)| a.grammar_state.is_none())
                         .max_by_key(|(_, a)| a.seq.block_table.len())
                         .map(|(i, _)| i);
                     let Some(victim_idx) = victim_idx else {
-                        tracing::warn!("No swappable sequences (all grammar-active)");
                         break;
                     };
                     match swap_out_sequence(&*model, &mut active, victim_idx, spill) {
@@ -1388,7 +1386,7 @@ pub fn run(
                 // free — the scheduler goes idle with clients still connected.
                 if let Some(smallest) = swapped
                     .iter()
-                    .filter(|s| !s.sink.receiver_closed())
+                    .filter(|s| !s.a.sink.receiver_closed())
                     .map(|s| s.num_blocks)
                     .min()
                     && smallest > free
@@ -1420,11 +1418,10 @@ pub fn run(
                 }
                 if let Some(idx) = swapped
                     .iter()
-                    .position(|s| !s.sink.receiver_closed() && s.num_blocks <= free)
+                    .position(|s| !s.a.sink.receiver_closed() && s.num_blocks <= free)
                 {
                     let s = swapped.remove(idx);
-                    match resume_swapped_seq(think_end_token, think_start_token, &*model, s, spill)
-                    {
+                    match resume_swapped_seq(&*model, s, spill) {
                         Ok(a) => {
                             tracing::info!(
                                 "Swap-in: restored seq (seq_len={}, blocks={})",
@@ -1471,8 +1468,9 @@ pub fn run(
         finish_sequence(&*model, &mut a, sched.limits.max_seq_len);
     }
     if let Some(ref mut spill) = spill_manager {
-        for s in swapped {
+        for mut s in swapped {
             let _ = spill.remove_file(s.swap_id);
+            send_error_to_sink(&mut s.a.sink, "server shutting down before swap-in");
         }
     }
     for mut p in preempted {

@@ -127,9 +127,126 @@ fn swap_resume_restores_native_only_sequence_fence() {
         Ok(swapped) => swapped,
         Err((_active, error)) => panic!("swap out failed: {error:#}"),
     };
-    let resumed = resume_swapped_seq(None, None, &model, swapped, &mut spill).unwrap();
+    let resumed = resume_swapped_seq(&model, swapped, &mut spill).unwrap();
     assert!(resumed.disable_mtp);
     assert!(resumed.seq.disable_mtp);
+}
+
+/// A JSON grammar that has accepted `{"a"`.
+fn half_a_json_object() -> crate::grammar::GrammarState {
+    let mut engine = crate::scheduler::test_support::grammar_engine();
+    let schema = r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}"#;
+    let compiled = engine.compile_json_schema(schema).unwrap();
+    let mut state = crate::grammar::GrammarState::new(&compiled, engine.vocab_size()).unwrap();
+    for b in br#"{"a""# {
+        assert!(state.accept_token(u32::from(*b)));
+    }
+    state
+}
+
+/// When the pool runs dry and every request is a tool call, one of them is
+/// paused and the rest go on; none is failed.
+#[test]
+fn a_batch_of_tool_calls_survives_an_empty_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    for swap in [false, true] {
+        let model = PreemptStubModel::failing(1);
+        let (mut a0, _r0) = active_seq(0, 7);
+        let (mut a1, _r1) = active_seq(1, 3);
+        a0.grammar_state = Some(half_a_json_object());
+        a1.grammar_state = Some(half_a_json_object());
+        let mut active = vec![a0, a1];
+        let (mut swapped, mut preempted) = (Vec::new(), Vec::new());
+        let mut spill = KvSpillManager::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+        let spill = swap.then_some(&mut spill);
+        let logits =
+            decode_batch_with_preemption(&model, &mut active, spill, &mut swapped, &mut preempted);
+        assert!(logits.is_some(), "swap={swap}");
+        assert_eq!(active.len(), 1, "swap={swap}");
+        assert_eq!(
+            (swapped.len(), preempted.len()),
+            (swap as usize, !swap as usize)
+        );
+        let grammar = match (swapped.pop(), preempted.pop()) {
+            (Some(s), _) => s.a.grammar_state,
+            (_, Some(p)) => resume_preempted_seq(&model, p).unwrap().grammar_state,
+            _ => None,
+        };
+        assert!(grammar.unwrap().accept_token(u32::from(b':')));
+    }
+}
+
+/// A swap to disk is a pause: the request comes back with the settings and the
+/// place in its reply it left with.
+#[test]
+fn a_swapped_request_comes_back_as_it_left() {
+    let model = PreemptStubModel::default();
+    let (mut a, _rx) = active_seq(3, 6);
+    a.grammar_state = Some(half_a_json_object());
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    a.cancel_flag = Some(cancel.clone());
+    a.lz_penalty = 0.4;
+    a.repetition_penalty_window = 64;
+    a.inside_tool_body = true;
+    a.tool_body_streak_tokens = 9;
+    a.inside_parameter_body = true;
+    a.param_body_chars_emitted = 12;
+    a.content_started = true;
+    a.content_tokens = 5;
+    a.prose_tokens_since_last_tool = 5;
+    a.pending_drafts = vec![1, 2];
+    let (history, output, last) = (a.seq.tokens.clone(), a.output_tokens.clone(), a.last_token);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut spill = KvSpillManager::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    let Ok(swapped) = spill_out_sequence(&model, a, &mut spill) else {
+        panic!("swap out failed");
+    };
+    let mut b = resume_swapped_seq(&model, swapped, &mut spill).unwrap();
+
+    assert_eq!(b.seq.tokens, history);
+    assert_eq!((b.output_tokens.clone(), b.last_token), (output, last));
+    assert_eq!((b.lz_penalty, b.repetition_penalty_window), (0.4, 64));
+    assert!(b.inside_tool_body && b.inside_parameter_body && b.content_started);
+    let counts = (b.tool_body_streak_tokens, b.param_body_chars_emitted);
+    assert_eq!(counts, (9, 12));
+    assert_eq!((b.content_tokens, b.prose_tokens_since_last_tool), (5, 5));
+    // Its grammar goes on from the middle of the object.
+    let grammar = b.grammar_state.as_mut().unwrap();
+    assert!(!grammar.accept_token(u32::from(b'{')));
+    assert!(grammar.accept_token(u32::from(b':')));
+    // Cancelling the request still reaches it.
+    cancel.store(true, Ordering::SeqCst);
+    assert!(b.cancel_flag.as_ref().unwrap().load(Ordering::SeqCst));
+    // Drafts were for the step it was taken out of.
+    assert!(b.pending_drafts.is_empty());
+    let immune = b.output_tokens.len() + PREEMPT_IMMUNITY_TOKENS;
+    assert_eq!(b.preempt_immune_until_tokens, immune);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// A swap file that cannot be read back ends the request: its client is told,
+/// and the sequence allocated for it is freed.
+#[test]
+fn a_failed_swap_in_tells_the_client_and_frees_the_sequence() {
+    let model = PreemptStubModel::default();
+    let (a, mut rx) = active_seq(3, 6);
+    let dir = tempfile::tempdir().unwrap();
+    let mut spill = KvSpillManager::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    let Ok(swapped) = spill_out_sequence(&model, a, &mut spill) else {
+        panic!("swap out failed");
+    };
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        std::fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    assert!(resume_swapped_seq(&model, swapped, &mut spill).is_err());
+    let told = rx.try_recv().expect("the client is told");
+    let Err(told) = told else {
+        panic!("an error, not a reply");
+    };
+    assert!(told.to_string().contains("swap-in failed"), "{told:#}");
+    // Slot 3 at the swap out, slot 0 for the sequence that failed to restore.
+    assert_eq!(*model.freed_slots.lock().unwrap(), vec![3, 0]);
 }
 
 #[test]
