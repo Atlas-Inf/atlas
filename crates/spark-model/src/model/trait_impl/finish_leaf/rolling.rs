@@ -121,16 +121,3 @@ pub(in crate::model) fn leaf_copies(
         ),
     )
 }
-
-/// The `matched_tokens` a finishing sequence passes to the radix insert: the
-/// tokens whose nodes its prefill already inserted and ref-bumped.
-///
-/// That is the prompt's WHOLE blocks. `prompt_len` itself would also count the
-/// block the prompt end falls inside: that node is created here, so it would
-/// get the cache's reference only, the sequence's `release` would take it to
-/// zero, and a zero-ref node stops every later walk. With a prompt that does
-/// not end on a block boundary, no block of the generated output would ever
-/// be matched by the next turn.
-pub(in crate::model) fn owned_from(prompt_len: usize, bs: usize) -> usize {
-    prompt_len / bs * bs
-}

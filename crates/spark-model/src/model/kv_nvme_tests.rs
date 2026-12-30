@@ -108,7 +108,7 @@ pub(super) fn cache_request(
         fill(kv, gpu, b, 0x40 + i as u8);
     }
     let acquired = tree.insert(tokens, &blocks, &[], BS, 0, 0);
-    cache_acquires_refs(&acquired, kv);
+    cache_acquires_refs(&crate::traits::SequenceState::host_only(0), &acquired, kv);
     tree.release(tokens, BS, 0);
     kv.free_blocks(&blocks); // the sequence's own refs
     blocks.iter().map(|&b| dump(kv, gpu, b)).collect()
@@ -405,7 +405,11 @@ fn slotted_tails(path: Path) {
     }
     let want: Vec<Vec<u8>> = blocks.iter().map(|&b| dump(&kv, &gpu, b)).collect();
     let acquired = tree.insert(&t, &blocks, &[], BS, 0, 0);
-    cache_acquires_refs(&acquired, &mut kv);
+    cache_acquires_refs(
+        &crate::traits::SequenceState::host_only(0),
+        &acquired,
+        &mut kv,
+    );
     tree.release(&t, BS, 0);
     kv.free_blocks(&blocks);
 

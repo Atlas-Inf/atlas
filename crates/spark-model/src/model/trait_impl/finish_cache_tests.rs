@@ -10,7 +10,7 @@
 #[path = "prefill_stream_test_fixture.rs"]
 mod fixture;
 
-use super::{FinishCache, finish_cache, held_tokens};
+use super::{FinishCache, finish_cache};
 use crate::traits::Model;
 use fixture::*;
 use spark_runtime::prefix_cache::PrefixCache;
@@ -101,18 +101,6 @@ fn actual_multi_rank_head_does_not_cache_a_finished_sequence_alone() {
         f.model.cache_sequence(&f.seq);
         assert_eq!(f.model.prefix_cache.stats().0, nodes, "TP{tp}/EP{ep}");
     }
-}
-
-#[test]
-fn a_sequence_gives_back_the_references_it_took() {
-    // Cached when it finished: every whole block of prompt and output.
-    assert_eq!(held_tokens(FinishCache::Local, 24, 28), 28);
-    assert_eq!(held_tokens(FinishCache::Mirrored, 24, 28), 28);
-    // Not cached: its prompt, or what it got to of it.
-    assert_eq!(held_tokens(FinishCache::Skip, 24, 28), 24);
-    assert_eq!(held_tokens(FinishCache::Skip, 24, 16), 16);
-    // Resumed from a swap file without a prefill: it holds none.
-    assert_eq!(held_tokens(FinishCache::Skip, 0, 28), 0);
 }
 
 const PROMPT: usize = 1_000;
@@ -252,3 +240,6 @@ fn a_reply_stays_cached_when_the_prompt_ends_inside_a_block() {
         assert_eq!(cache.stats().0, 0, "prompt {prompt}");
     }
 }
+
+#[path = "cache_ownership_tests.rs"]
+mod ownership;

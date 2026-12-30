@@ -68,6 +68,7 @@ impl TransformerModel {
             seq.prompt_len = prompt.len();
             seq.prefix_ref_tokens.clear();
             seq.cached_prefix_tokens = 0;
+            *seq.radix_held.get_mut() = 0;
             seq.cached_prefix_blocks = 0;
             seq.marconi_skip_to = 0;
             seq.prefix_lookup_skip = false;

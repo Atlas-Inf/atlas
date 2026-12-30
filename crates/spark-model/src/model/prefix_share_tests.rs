@@ -131,8 +131,8 @@ impl World {
     }
 
     /// The cache takes its references on the blocks an insert published.
-    fn publish(&mut self, acquired: InsertAcquired) {
-        cache_acquires_refs(&acquired, &mut self.kv);
+    fn publish(&mut self, seq: &SequenceState, acquired: InsertAcquired) {
+        cache_acquires_refs(seq, &acquired, &mut self.kv);
         self.published.extend(acquired.blocks);
     }
 
@@ -183,7 +183,7 @@ impl World {
             seq.cached_prefix_tokens,
             0,
         );
-        self.publish(acquired);
+        self.publish(&seq, acquired);
         seq
     }
 
@@ -240,7 +240,7 @@ impl World {
             let acquired =
                 self.cache
                     .insert(&seq.tokens, &seq.block_table, &[], BS, seq.prompt_len, 0);
-            self.publish(acquired);
+            self.publish(&seq, acquired);
         }
         self.free(seq);
     }

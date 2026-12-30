@@ -19,7 +19,6 @@ use super::super::block_mgmt::{
 use super::super::ssm_pool::SsmStatePool;
 use super::super::ssm_snapshot::SsmSnapshotPool;
 use super::super::types::{PinnedMetaStaging, TransformerModel};
-use super::finish_leaf::owned_from;
 use crate::layer::{
     AttnMetadataDev, ForwardContext, GdnPrefillBuffers, LayerState, SsmLayerState, TransformerLayer,
 };
@@ -110,7 +109,7 @@ impl TransformerModel {
                     let prefilled = if self.config.snapshot_prefix_state() {
                         seq.prompt_len
                     } else {
-                        owned_from(seq.prompt_len, bs)
+                        seq.radix_held()
                     };
                     self.prefix_cache.insert(
                         &seq.tokens,
@@ -135,7 +134,11 @@ impl TransformerModel {
                 // evicting it decremented a ref belonging to a live sequence,
                 // returning an in-use block to the free list to be handed out
                 // again. Reporting the blocks keeps ref lifetime == node lifetime.
-                super::super::block_mgmt::cache_acquires_refs(&acquired, &mut self.kv_cache.lock());
+                super::super::block_mgmt::cache_acquires_refs(
+                    seq,
+                    &acquired,
+                    &mut self.kv_cache.lock(),
+                );
             }
         }
     }
@@ -242,6 +245,7 @@ impl TransformerModel {
             self.kv_cache.lock().block_size(),
             seq.adapter_id,
         );
+        *seq.radix_held.get_mut() = 0;
         if !seq.block_table.is_empty() {
             let mut kv = self.kv_cache.lock();
             let stream = self.gpu.default_stream();
