@@ -106,13 +106,17 @@ pub(crate) fn resolve_model_dir(args: &cli::ServeArgs) -> Result<std::path::Path
 /// (~0.27 s for Qwen3.8's 248K vocabulary), so the caller runs it off the
 /// critical path and hands the result to [`cap_vocab_size_to_tokenizer`].
 pub(crate) fn tokenizer_vocab_size(model_dir: &Path) -> Option<usize> {
-    let tok_path =
-        crate::tokenizer::ChatTokenizer::resolve_tokenizer_dir(model_dir).join("tokenizer.json");
-    if !tok_path.exists() {
-        return None;
+    let tok_dir = crate::tokenizer::ChatTokenizer::resolve_tokenizer_dir(model_dir);
+    let tok_path = tok_dir.join("tokenizer.json");
+    if tok_path.exists() {
+        let tok = tokenizers::Tokenizer::from_file(&tok_path).ok()?;
+        return Some(tok.get_vocab_size(true));
     }
-    let tok = tokenizers::Tokenizer::from_file(&tok_path).ok()?;
-    Some(tok.get_vocab_size(true))
+    let tekken_path = tok_dir.join("tekken.json");
+    if tekken_path.exists() {
+        return crate::tokenizer::tekken::tekken_vocab_size(&tekken_path);
+    }
+    None
 }
 
 /// Cap `config.vocab_size` to the tokenizer's (from

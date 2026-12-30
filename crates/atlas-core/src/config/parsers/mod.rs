@@ -20,6 +20,7 @@ mod minicpmv;
 pub use minicpmv::MINICPMV_MAX_SLICE_NUMS;
 mod minimax;
 mod mistral;
+mod nemochonk;
 mod quantization;
 mod qwen4_exp;
 mod ricursive;
@@ -46,3 +47,6 @@ pub use ricursive::RICURSIVE_FFN_CLAMP;
 pub(crate) use ricursive::parse_ricursive;
 pub(crate) use step3p7::parse_step3p7;
 pub(crate) use vision::{parse_glm5_vision_config, parse_vision_config};
+
+#[cfg(test)]
+mod nemochonk_tests;

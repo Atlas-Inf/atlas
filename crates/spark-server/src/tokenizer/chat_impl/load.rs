@@ -39,8 +39,25 @@ impl ChatTokenizer {
     ) -> Result<Self> {
         let tok_dir = Self::resolve_tokenizer_dir(model_dir);
         let tokenizer_path = tok_dir.join("tokenizer.json");
-        let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
+        let tekken_path = tok_dir.join("tekken.json");
+        let (mut tokenizer, tokenizer_source) = if tokenizer_path.exists() {
+            (
+                Tokenizer::from_file(&tokenizer_path)
+                    .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?,
+                tokenizer_path.clone(),
+            )
+        } else if tekken_path.exists() {
+            (
+                crate::tokenizer::tekken::load_tekken_tokenizer(&tekken_path)?,
+                tekken_path.clone(),
+            )
+        } else {
+            (
+                Tokenizer::from_file(&tokenizer_path)
+                    .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?,
+                tokenizer_path.clone(),
+            )
+        };
         tokenizer
             .with_truncation(None)
             .map_err(|e| anyhow::anyhow!("Failed to disable tokenizer truncation: {e}"))?;
@@ -202,7 +219,7 @@ impl ChatTokenizer {
         if model_type == "hy_v4_flash" {
             super::super::hy4::validate(&tokenizer)?;
         }
-        tracing::info!("Loaded tokenizer from {}", tokenizer_path.display());
+        tracing::info!("Loaded tokenizer from {}", tokenizer_source.display());
         Ok(Self {
             tokenizer,
             plain_tokenizer,
