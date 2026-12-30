@@ -279,10 +279,7 @@ pub(crate) fn apply_model_default_dflash_window(
 mod tests {
     use clap::Parser;
 
-    use super::{
-        NumDraftsSource, apply_model_default_dflash_gamma, apply_model_default_dflash_window,
-        resolve_num_drafts,
-    };
+    use super::{NumDraftsSource, apply_model_default_dflash_gamma, apply_model_default_dflash_window, drop_unreachable_ssm_slots, resolve_num_drafts};
     use crate::cli::{self, ServeArgs};
 
     /// The observed dgx2 bug: `--num-drafts 1` on a model with
