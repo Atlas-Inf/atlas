@@ -3,7 +3,7 @@
 # DevLab Strix check (temporary, not for merge): replies under a KV pool too small for all of them, against solo runs.
 # args: MODEL START_UTIL...
 set -uo pipefail
-m=$1; shift; U=http://127.0.0.1:18081; export MAX_SEQ_LEN=12288 ATLAS_KV_EXTERNAL_RESERVE_GB=0
+m=$1; shift; U=http://127.0.0.1:18081; export MAX_SEQ_LEN=12288 MAX_PREFILL_TOKENS=256 ATLAS_KV_EXTERNAL_RESERVE_GB=0
 OUT=${DEVLAB_OUT:-$PWD/devlab-out}; mkdir -p "$OUT"; RES="$OUT/RESULTS.txt"
 python3 -c "import huggingface_hub" 2>/dev/null || python3 -m pip install --user -q --break-system-packages huggingface_hub
 python3 -c "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])" "$m" || exit 1
@@ -26,6 +26,6 @@ run() { # label probe [serve args]: find a pool of 900..2200 blocks, then compar
 print(round((lo+hi)/2,5) if lo>0 and hi<1 else round(u+0.012 if $B<400 else u-0.012,5))")
   done; }
 START=$1
-run room-swap api_probe_room.py --max-prefill-tokens 256
-run room-rebuild api_probe_room.py --max-prefill-tokens 256 --swap-space-gb 0
+run room-swap api_probe_room.py
+run room-rebuild api_probe_room.py --swap-space-gb 0
 exit 0
