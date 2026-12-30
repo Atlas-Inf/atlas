@@ -83,6 +83,24 @@ impl TransformerModel {
                 if self.finish_cache_multi_rank(seq, bs) {
                     return;
                 }
+                // The block the prompt ends inside is created here, not by the
+                // prefill: the sequence owns it, or its release takes the node
+                // to zero references and the reply is never matched again.
+                // Models that restore snapshots leave a new one that way: it
+                // would bring decode-time snapshots into reach, which have
+                // given wrong answers (`finish_leaf`). One that another
+                // conversation already made matchable they own like any other.
+                let end = seq.prompt_len.next_multiple_of(bs).min(seq.tokens.len());
+                let prefilled = if self.config.snapshot_prefix_state()
+                    && self
+                        .prefix_cache
+                        .peek_matched_tokens(&seq.tokens[..end], bs, seq.adapter_id)
+                        < end
+                {
+                    seq.prompt_len
+                } else {
+                    seq.radix_held()
+                };
                 let finish_snap = self.finish_leaf_snapshot(seq);
                 let acquired = if let Some(snap_id) = finish_snap {
                     let (displaced, acquired) = self.prefix_cache.insert_with_snapshot(
@@ -92,7 +110,7 @@ impl TransformerModel {
                         bs,
                         snap_id,
                         seq.session_hash,
-                        seq.prompt_len,
+                        prefilled,
                         seq.adapter_id,
                     );
                     if let Some(old) = displaced {
@@ -100,17 +118,6 @@ impl TransformerModel {
                     }
                     acquired
                 } else {
-                    // The block the prompt ends inside is created here, not by
-                    // the prefill: the sequence owns it, or its release takes
-                    // the node to zero references and the reply is never
-                    // matched again. Models that also restore a snapshot keep
-                    // the old bound: it would bring decode-time snapshots into
-                    // reach, which have given wrong answers (`finish_leaf`).
-                    let prefilled = if self.config.snapshot_prefix_state() {
-                        seq.prompt_len
-                    } else {
-                        seq.radix_held()
-                    };
                     self.prefix_cache.insert(
                         &seq.tokens,
                         &seq.block_table,

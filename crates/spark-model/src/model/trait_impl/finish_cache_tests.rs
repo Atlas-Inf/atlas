@@ -241,5 +241,33 @@ fn a_reply_stays_cached_when_the_prompt_ends_inside_a_block() {
     }
 }
 
+/// On a model that restores snapshots, the block a prompt ends inside stays
+/// unmatchable after its own turn. Once a longer conversation has made it
+/// matchable, a retry of the first turn must not take it back.
+#[test]
+fn a_retry_keeps_a_hybrid_conversations_block() {
+    let tokens: Vec<u32> = (1..=24).collect();
+    for prompt in 14..=15 {
+        let mut f = Fixture::with_tail_split(1, 1, 0);
+        f.disable_capture();
+        assert!(f.model.config.snapshot_prefix_state());
+        run_turn(&f, &tokens[..20], prompt);
+        let cache = &f.model.prefix_cache;
+        let matched = || cache.peek_matched_tokens(&tokens, 4, 0);
+        assert_eq!(matched(), 12, "prompt {prompt}");
+        // The conversation's next prompt covers the reply.
+        let m = cache.lookup(&tokens, 4, 0, 0);
+        let mut table = m.matched_blocks.clone();
+        table.extend([97, 98, 99]);
+        cache.insert(&tokens, &table, &[], 4, m.matched_tokens, 0);
+        cache.release(&tokens, 4, 0);
+        assert_eq!(matched(), 24, "prompt {prompt}");
+        for _ in 0..2 {
+            run_turn(&f, &tokens[..20], prompt);
+            assert_eq!(matched(), 24, "retry, prompt {prompt}");
+        }
+    }
+}
+
 #[path = "cache_ownership_tests.rs"]
 mod ownership;
