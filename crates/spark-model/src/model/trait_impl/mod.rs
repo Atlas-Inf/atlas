@@ -1378,9 +1378,15 @@ impl Model for TransformerModel {
         self.restore_sequence_state_dispatch(seq, num_blocks, reader)
     }
     fn swap_resumable(&self) -> bool {
-        // The spill image holds no GLM semantic-index pools or tails, nor
-        // window-bounded rows.
-        self.kv_cache.lock().sparse_index_config().is_none() && !self.kv_window.is_active()
+        // The spill image holds no GLM semantic-index pools or tails, no
+        // window-bounded rows, none of the blocks `--high-speed-swap` already
+        // moved out, and not the window, compressed keys and Engram history
+        // DeepSeek-V4.1 keeps in its layers' own state.
+        let kv = self.kv_cache.lock();
+        kv.sparse_index_config().is_none()
+            && kv.config().cache_blocks_per_seq.is_none()
+            && !self.kv_window.is_active()
+            && self.config.model_type != "deepseek_v41"
     }
     fn num_free_blocks(&self) -> usize {
         self.num_free_blocks_dispatch()

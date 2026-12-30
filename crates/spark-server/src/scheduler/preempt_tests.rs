@@ -14,8 +14,9 @@
 
 use super::lifecycle::resume_swapped_seq;
 use super::preempt::{
-    PREEMPT_IMMUNITY_TOKENS, decode_batch_with_preemption, preempt_requeue, resume_preempted_seq,
-    resume_preempted_seqs, spill_out_sequence, spill_pool_enabled,
+    PREEMPT_IMMUNITY_TOKENS, RebuildPrefill, decode_batch_with_preemption, preempt_requeue,
+    resume_preempted_seq, resume_preempted_seqs, resume_swapped_seqs, spill_out_sequence,
+    spill_pool_enabled,
 };
 use super::test_support::test_seq;
 use super::types::{ActiveSeq, ResponseSink};
@@ -50,7 +51,6 @@ struct PreemptStubModel {
     decode_calls: AtomicUsize,
     freed_slots: Mutex<Vec<usize>>,
     cached_seqs: AtomicUsize,
-    prefilled: Mutex<Vec<Vec<u32>>>,
     vision_pad: Option<u32>,
     free_blocks: AtomicUsize,
     total_blocks: usize,
@@ -84,6 +84,13 @@ struct PreemptStubModel {
     slice_calls: Mutex<Vec<(usize, usize, Option<usize>)>>,
 }
 
+/// Parked requests come back in one chunk.
+const REBUILD: RebuildPrefill = RebuildPrefill {
+    max_tokens: 8192,
+    stream: 0,
+    event: 0,
+};
+
 /// A token that marks a prompt as a prefix-cache hit for the packed stub.
 const PACKED_HIT: u32 = 999_999;
 
@@ -98,7 +105,6 @@ impl PreemptStubModel {
 
 impl Model for PreemptStubModel {
     fn prefill(&self, t: &[u32], s: &mut SequenceState, _st: u64) -> Result<DevicePtr> {
-        self.prefilled.lock().unwrap().push(t.to_vec());
         // Mirror the real contract: prefill populates tokens/seq_len/prompt_len.
         s.tokens.extend_from_slice(t);
         s.seq_len = s.tokens.len();

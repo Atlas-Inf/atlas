@@ -376,138 +376,65 @@ pub fn swap_out_sequence(
     res
 }
 
-/// Resume a swapped-out sequence by restoring its state from disk.
+/// Resume a swapped-out sequence by restoring its state from disk. On error
+/// the client has been told and the sequence freed; the caller just logs.
 pub fn resume_swapped_seq(
-    _think_end_token: Option<u32>,
-    _think_start_token: Option<u32>,
     model: &dyn Model,
     s: SwappedSeq,
     spill: &mut KvSpillManager,
 ) -> Result<ActiveSeq> {
-    // Starvation guard: a just-resumed sequence must not be the next KV
-    // victim before it makes real progress (see `preempt` module docs).
-    let immune_until = s.output_tokens.len() + super::preempt::PREEMPT_IMMUNITY_TOKENS;
-    let mut seq = model.alloc_sequence()?;
-    let mut reader = spill.open_file(s.swap_id)?;
-    model.restore_sequence_state(&mut seq, s.num_blocks, &mut reader)?;
-    drop(reader);
-    spill.remove_file(s.swap_id)?;
-    // Swap restore allocates a fresh local sequence without rerunning prefill;
-    // carry the native-only fence to both this rank and the worker before the
-    // resumed decode can issue any TP2/EP2 command.
-    seq.disable_mtp = s.disable_mtp;
-    model.ep_broadcast_disable_mtp_for_seq(seq.slot_idx as u32, s.disable_mtp)?;
+    let mut a = s.a;
+    let mut seq = match model.alloc_sequence() {
+        Ok(seq) => seq,
+        Err(e) => {
+            let _ = spill.remove_file(s.swap_id);
+            send_error_to_sink(&mut a.sink, &format!("swap-in alloc failed: {e:#}"));
+            return Err(e);
+        }
+    };
+    let restored = (|| -> Result<()> {
+        let mut reader = spill.open_file(s.swap_id)?;
+        model.restore_sequence_state(&mut seq, s.num_blocks, &mut reader)?;
+        // Swap restore allocates a fresh local sequence without rerunning
+        // prefill; carry the native-only fence to both this rank and the
+        // worker before the resumed decode can issue any TP2/EP2 command.
+        seq.disable_mtp = a.disable_mtp;
+        model.ep_broadcast_disable_mtp_for_seq(seq.slot_idx as u32, a.disable_mtp)
+    })();
+    let removed = spill.remove_file(s.swap_id);
+    if let Err(e) = restored.and(removed) {
+        a.seq = seq;
+        send_error(model, &mut a, &format!("swap-in failed: {e:#}"));
+        return Err(e);
+    }
 
     // Restore CPU-side metadata.
     seq.tokens = s.tokens;
     seq.seq_len = s.seq_len;
-    seq.adapter_slot = s.adapter_slot;
-    seq.adapter_id = s.adapter_id;
+    seq.session_hash = a.session_hash;
+    seq.adapter_slot = a.seq.adapter_slot;
+    // Task #24: the STABLE adapter_id stamped at prefill, not recomputed. A
+    // `-1` (defer-to-active) sequence's KV belongs to the adapter that was
+    // active then; after a rotation it would bind to another one.
+    seq.adapter_id = a.seq.adapter_id;
     // Task #25: swap-out released this seq's slot ref (via free_sequence); a
     // resumed seq re-enters ACTIVE decode WITHOUT re-running the prefill stamp,
     // so re-acquire here to balance that release and re-protect the slot for the
     // remainder of the decode. Stores the freshly resolved index (release keys
     // off it, so the acquire/release stay balanced regardless of any rotate).
-    seq.acquired_adapter_slot = model.acquire_adapter_slot(s.adapter_slot);
+    seq.acquired_adapter_slot = model.acquire_adapter_slot(a.seq.adapter_slot);
     // The fresh sequence carries no min_tokens ban, and its drafter no floor.
-    s.eos_ban.arm(&mut seq);
-
-    Ok(ActiveSeq {
-        seq,
-        session_hash: s.session_hash,
-        last_token: s.last_token,
-        output_tokens: s.output_tokens,
-        remaining: s.remaining,
-        min_tokens: s.min_tokens,
-        eos_tokens: s.eos_tokens,
-        finished: false,
-        engine_error: None,
-        guard_stop: None,
-        param_close_pending: 0,
-        sink: s.sink,
-        // cancel_flag isn't preserved across spill/restore — the
-        // original stream is long gone by the time a swapped-out seq
-        // resumes from disk, so the live guards don't apply here.
-        cancel_flag: None,
-        temperature: s.temperature,
-        top_k: s.top_k,
-        top_p: s.top_p,
-        top_n_sigma: s.top_n_sigma,
-        min_p: s.min_p,
-        repetition_penalty: s.repetition_penalty,
-        presence_penalty: s.presence_penalty,
-        frequency_penalty: s.frequency_penalty,
-        repetition_penalty_window: 256,
-        lz_penalty: DEFAULT_LZ_PENALTY,
-        dry_multiplier: s.dry_multiplier,
-        dry_base: s.dry_base,
-        dry_allowed_length: s.dry_allowed_length,
-        dry_sequence_breakers: s.dry_sequence_breakers,
-        logit_bias: s.logit_bias,
-        inside_thinking: s.inside_thinking,
-        enable_thinking: s.enable_thinking,
-        thinking_budget: s.thinking_budget,
-        repetition_detection: s.repetition_detection,
-        spontaneous_think_budget: s.spontaneous_think_budget,
-        thinking_tokens: s.thinking_tokens,
-        force_end_thinking: s.force_end_thinking,
-        sentence_defer_count: s.sentence_defer_count,
-        consecutive_confident: s.consecutive_confident,
-        in_code_fence: s.in_code_fence,
-        think_end_token: s.think_end_token,
-        think_start_token: s.think_start_token,
-        think_ended: s.think_ended,
-        think_just_ended: s.think_just_ended,
-        post_think_emitted: s.post_think_emitted,
-        spec_adapt: Default::default(),
-        think_skip_count: s.think_skip_count,
-        require_tool_call: s.require_tool_call,
-        tool_request: s.tool_request,
-        tools_present: s.tools_present,
-        suppress_tool_call: s.suppress_tool_call,
-        disable_mtp: s.disable_mtp,
-        mtp_acct: s.mtp_acct,
-        content_started: false,
-        content_tokens: 0,
-        prose_tokens_since_last_tool: 0,
-        think_watchdog_fires: s.think_watchdog_fires,
-        loop_steers: s.loop_steers,
-        loop_steer_max: s.loop_steer_max,
-        think_force_closed: s.think_force_closed,
-        rollback_count: s.rollback_count,
-        // Decode-rollback SSM snapshots are GPU-resident and not part of
-        // the disk swap image — a resumed sequence starts with an empty
-        // ring. New boundary snapshots accrue as it decodes again; until
-        // one exists, a hybrid-model rollback declines to the hard stop
-        // (correct: there is no live snapshot to restore).
-        ssm_rollback_ring: SsmDecodeRing::new(model.decode_rollback_ring_slots()),
-        tool_call_start_token: s.tool_call_start_token,
-        tool_call_opened: s.tool_call_opened,
-        // Resumed sequences re-enter outside any tool body — even if
-        // the snapshot was mid-tool-call, the sample path needs a
-        // safe default. Cleared at next emit if we re-cross a marker.
-        inside_tool_body: false,
-        tool_call_completed: false,
-        post_completion_tool_opens: 0,
-        tool_body_streak_tokens: 0,
-        inside_parameter_body: false,
-        param_body_chars_emitted: 0,
-        tool_call_end_token: s.tool_call_end_token,
-        // Grammar state is not serializable; resumed sequences use legacy fallback.
-        grammar_state: None,
-        pending_drafts: Vec::new(),
-        pending_draft_conf: Vec::new(),
-        last_token_time: Instant::now(),
-        request_start: s.request_start,
-        decode_start: s.decode_start,
-        seed: s.seed,
-        top_logprobs: s.top_logprobs,
-        logprobs_data: s.logprobs_data,
-        timeout_at: s.timeout_at,
-        adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(s.temperature),
-        cached_prompt_tokens: s.cached_prompt_tokens,
-        preempt_immune_until_tokens: immune_until,
-    })
+    a.seq.eos_ban.arm(&mut seq);
+    a.seq = seq;
+    // Decode-rollback SSM snapshots are GPU-resident and not part of the disk
+    // swap image: start with an empty ring. Until a new boundary snapshot
+    // exists, a hybrid-model rollback declines to the hard stop.
+    a.ssm_rollback_ring = SsmDecodeRing::new(model.decode_rollback_ring_slots());
+    a.last_token_time = Instant::now();
+    // Starvation guard: a just-resumed sequence must not be the next KV
+    // victim before it makes real progress (see `preempt` module docs).
+    a.preempt_immune_until_tokens = a.output_tokens.len() + super::preempt::PREEMPT_IMMUNITY_TOKENS;
+    Ok(a)
 }
 
 // Tests live in `lifecycle_tests.rs` (sibling module registered in
