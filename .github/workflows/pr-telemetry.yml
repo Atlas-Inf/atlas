@@ -157,6 +157,12 @@ jobs:
             exit 0
           fi
 
+          # Advisory: a tracking issue that no longer exists is reported, not failed.
+          if ! gh api "repos/$REPO/issues/$ISSUE" --silent; then
+            echo "::warning::PR_TELEMETRY_ISSUE is #$ISSUE, which cannot be read. Point it at an open issue."
+            exit 0
+          fi
+
           # Find OUR previous comment by its marker rather than by a stored id,
           # so there is no state to keep in sync and a deleted comment simply
           # results in a new one.
