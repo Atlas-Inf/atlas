@@ -17,7 +17,7 @@ impl Engine<'_> {
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(if self.w.nv4.is_empty() { 1 } else { 2 });
         let fused_conv_gdp =
-            (self.seg_count > 0 || (self.wide(m) && self.accelerated)) && fuse_mode > 0;
+            self.accelerated && (self.seg_count > 0 || self.wide(m)) && fuse_mode > 0;
         let fused_qkv_ratios = if fused_conv_gdp
             && fuse_mode == 2
             && self.wide(m)
@@ -168,7 +168,7 @@ impl Engine<'_> {
                     .arg_u32(m)
                     .launch(self.gpu.default_stream())?;
             }
-        } else if self.seg_count > 0 || (self.wide(m) && self.accelerated) {
+        } else if self.accelerated && (self.seg_count > 0 || self.wide(m)) {
             let q = t(13);
             let k = q.offset(m as usize * 3072 * 2);
             let v = k.offset(m as usize * 9216 * 2);

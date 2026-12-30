@@ -82,14 +82,14 @@ pub fn build_model(
                 && lora_args.is_none()
                 && nllb_lora_dir.is_none()
                 && config.vision.is_none()
-                && config.lm_head_bf16_override.is_none()
+                && config.lm_head_bf16_override != Some(false)
                 && !config.lm_head_fp8
                 && kv_dtype == KvCacheDtype::Bf16
                 && layer_dtypes.iter().all(|d| *d == KvCacheDtype::Bf16)
                 && comm.is_none()
                 && !use_speculative
                 && !self_speculative,
-            "NemoChonk requires native text-only TP1 serving with BF16 cache and no external speculative/draft, LoRA, or head overrides"
+            "NemoChonk requires native text-only TP1 serving with BF16 cache and no external speculative/draft, LoRA, or quantized head overrides"
         );
         let model = crate::model::nemochonk::NemoChonkModel::new(
             config,

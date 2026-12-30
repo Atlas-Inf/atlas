@@ -212,8 +212,9 @@ impl Engine<'_> {
         } else {
             None
         };
-        let accelerated =
-            !w.nv4.is_empty() || screen || draft || width > 8 || capacity > 1 || dynamic;
+        let has_tc_kernels = gpu.ships_kernel("nano", "nano_moe_tc_w1_nt1");
+        let accelerated = has_tc_kernels
+            && (!w.nv4.is_empty() || screen || draft || width > 8 || capacity > 1 || dynamic);
         if accelerated {
             w.transpose_w2_inplace(gpu, &blocks, draft)?;
             w.build_sparse_bf16_w2(gpu, &blocks)?;
