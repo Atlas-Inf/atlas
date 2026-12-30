@@ -17,6 +17,10 @@ pub fn parse_mistral_params(json: &str) -> Result<ModelConfig> {
     let raw: serde_json::Value =
         serde_json::from_str(json).context("Invalid JSON in params.json")?;
 
+    if raw.get("gdp").is_some() && raw.get("hybrid_layer_pattern").is_some() {
+        return super::nemochonk::parse_nemochonk_params(&raw);
+    }
+
     let dim = raw.get("dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let n_heads = raw.get("n_heads").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let n_kv_heads = raw

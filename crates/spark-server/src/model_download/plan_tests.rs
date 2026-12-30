@@ -202,3 +202,8 @@ fn qwen4_tokenizer_compat_files_are_included() {
     assert!(!wanted("tokenizer-compat/config.json"));
     assert!(!wanted("other-dir/tokenizer.json"));
 }
+
+#[test]
+fn nemochonk_tekken_tokenizer_is_included() {
+    assert!(wanted("tekken.json"));
+}
