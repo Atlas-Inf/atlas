@@ -26,12 +26,12 @@ metal = [
 # Pulls in the host-side example deps (tokenizers, memmap2, safetensors).
 # Kept off the bare `metal` feature so a metal-feature library build
 # doesn't drag in the tokenizer crate.
-metal-example = ["metal", "dep:tokenizers", "dep:safetensors"]
+metal-example = ["metal", "dep:tokenizers"]
 # Opt-in gate for the GPU kernel microtest examples. NOT in `default`, so the
 # no-GPU CI `cargo test --workspace` skips building them (they link CUDA
 # driver symbols — cuGraph*/cuStream*/cuMem* — that aren't available on the
 # CI runner). Build on a real GPU host with `--features gpu-examples`.
-gpu-examples = ["dep:safetensors"]
+gpu-examples = []
 # The NCCL and RDMA CommBackend, for the `comm_pair_bench` example (pair or chain).
 nccl = ["cuda", "spark-comm/nccl"]
 # Decode /v1/score JPEGs with libjpeg-turbo, PIL's decoder, so a scoring
@@ -74,7 +74,7 @@ self_cell = "1.2.2"
 # below so default Linux builds don't pull these in.
 tokenizers = { version = "0.23", optional = true, default-features = false, features = ["onig"] }
 memmap2 = "0.9"
-safetensors = { version = "0.8", optional = true }
+safetensors = "0.8"
 
 # End-to-end Qwen3.5-4B-MLX-8bit decode driver. Loads weights via
 # `MlxInt8Weight`, kernel handles via `Qwen35Kernels::resolve`, and
@@ -426,3 +426,6 @@ required-features = ["cuda", "gpu-examples"]
 [[example]]
 name = "glm_fp4l_native_bench"
 required-features = ["cuda", "gpu-examples"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

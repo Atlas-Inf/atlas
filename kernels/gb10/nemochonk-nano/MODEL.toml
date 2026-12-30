@@ -1,0 +1,33 @@
+[model]
+name = "nemochonk-nano"
+hf_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+architecture = "GDP + sparse MQA + latent shortcut MoE"
+params = "95.2B"
+active_params = "6.7B"
+hidden_dim = 3072
+head_dim = 256
+q_heads = 16
+kv_heads = 1
+vocab_size = 262144
+max_position_embeddings = 1048576
+layers_total = 40
+layers_linear_attention = 32
+layers_full_attention = 8
+moe_experts = 512
+moe_topk = 10
+
+[[model_types]]
+model_type = "nemochonk_nano"
+hidden_size = 3072
+
+[sampling.non_thinking]
+temperature = 0.0
+top_p = 1.0
+top_k = 0
+presence_penalty = 0.0
+repetition_penalty = 1.0
+
+[behavior]
+default_kv_dtype = "bf16"
+thinking_default = true
+thinking_in_tools = true
