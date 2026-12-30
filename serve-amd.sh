@@ -112,6 +112,32 @@ if [ "$IS_MINICPMV" = 1 ]; then
   GPU_UTIL="${GPU_UTIL:-0.80}"
 fi
 
+# ── NemoChonk Nano defaults ──────────────────────────────────────────────────
+# Native portable BF16+MXFP4 text inference. There is no AMD MTP/drafter path:
+# speculation flags are force-disabled even if a caller exported the generic
+# recipe's knobs. BF16 KV and the exact BF16/FP32 LM head are the portable path.
+IS_NEMOCHONK=0
+case "$MODEL:${MODEL_NAME:-}" in
+  *NemoChonk*|*nemochonk*) IS_NEMOCHONK=1 ;;
+esac
+if [ "$IS_NEMOCHONK" = 1 ]; then
+  NUM_DRAFTS="${NUM_DRAFTS:-0}"
+  DFLASH="${DFLASH:-0}"
+  if [ "$NUM_DRAFTS" != 0 ]; then
+    echo "NemoChonk has no AMD MTP path; ignoring NUM_DRAFTS=$NUM_DRAFTS" >&2
+    NUM_DRAFTS=0
+  fi
+  if [ "$DFLASH" != 0 ]; then
+    echo "NemoChonk has no AMD DFlash path; ignoring DFLASH=$DFLASH" >&2
+    DFLASH=0
+  fi
+  KV_DTYPE="${KV_DTYPE:-bf16}"
+  LM_HEAD="${LM_HEAD:-bf16}"
+  MAX_SEQ_LEN="${MAX_SEQ_LEN:-32768}"
+  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-2048}"
+  GPU_UTIL="${GPU_UTIL:-0.85}"
+fi
+
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
 # Small-M FFN GEMMs (M <= 64: DFlash / MTP verify blocks) take the m128 dispatch, which on
 # gfx1151 uses the zero-spill AMD-WMMA m128 kernel (and its bit-identical m32 / m64 `_f16a`
@@ -244,7 +270,7 @@ fi
 # strict audit: empty ALLOW_FALLBACKS keeps the boot refusing a new
 # unresolved lookup. Every other model keeps the escape hatch above.
 ALLOW_FALLBACKS=(--dangerously-allow-unresolved-kernel-lookups)
-{ [ "$IS_QWEN4_35B" = 1 ] || [ "$IS_MINICPMV" = 1 ]; } && ALLOW_FALLBACKS=()
+{ [ "$IS_QWEN4_35B" = 1 ] || [ "$IS_MINICPMV" = 1 ] || [ "$IS_NEMOCHONK" = 1 ]; } && ALLOW_FALLBACKS=()
 
 # --model-name only matters when MODEL is a local snapshot path and you want the
 # API to report the canonical repo id (as the benchmark configs expect).
@@ -345,6 +371,10 @@ SSM_BATCH_ARGS=()
 case "$MODEL" in *27B*|*27b*) [ "${MAX_BATCH:-1}" -gt 1 ] && SSM_BATCH_ARGS=(--ssm-batched-recurrent) ;; esac
 OVERLAY_ARGS=()
 [ -n "${WEIGHT_OVERLAY:-}" ] && OVERLAY_ARGS=(--weight-overlay "$WEIGHT_OVERLAY")
+# NemoChonk owns its GDP recurrent state natively and does not use the generic
+# Marconi SSM snapshot pool; omit those model-family-specific knobs entirely.
+SSM_ARGS=(--ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL")
+[ "$IS_NEMOCHONK" = 1 ] && SSM_ARGS=()
 exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-8081}" \
   --max-seq-len "$MAX_SEQ_LEN" \
@@ -352,6 +382,6 @@ exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --gpu-memory-utilization "$GPU_UTIL" \
   --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
   "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" "${OVERLAY_ARGS[@]}" \
-  --ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL" \
+  "${SSM_ARGS[@]}" \
   ${ALLOW_FALLBACKS[@]+"${ALLOW_FALLBACKS[@]}"} \
   "$@"

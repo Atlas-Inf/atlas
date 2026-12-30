@@ -187,16 +187,20 @@ impl Engine<'_> {
             !self.w.nv4.is_empty() && std::env::var("NANO_FP8_INDEXER").as_deref() == Ok("1");
         for start in (0..len).step_by(window as usize) {
             let rows = (len - start).min(window);
+            let fast_idx = self.accelerated;
+            let kname = if fast_idx && fp8_idx {
+                "nano_index_tile64_fp8"
+            } else if fast_idx {
+                "nano_index_tile64"
+            } else {
+                "nano_index_tile"
+            };
             self.op(
-                if fp8_idx {
-                    "nano_index_tile64_fp8"
-                } else {
-                    "nano_index_tile64"
-                },
+                kname,
                 (pos_start + start + rows).div_ceil(64),
-                rows.div_ceil(64),
+                rows.div_ceil(if fast_idx { 64 } else { 16 }),
                 1,
-                256,
+                if fast_idx { 256 } else { 128 },
                 &[q, g, cache, self.scores, pos_ptr],
                 &[span, start, rows],
             )?;

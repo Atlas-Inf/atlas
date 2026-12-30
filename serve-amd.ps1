@@ -48,7 +48,7 @@ param(
     [string]$ModelDir,
     # Which model to serve: qwen3.8 (the dense 27B), qwen3.8-flash-next, minicpm-v-4.7, or
     # qwen4-35b-a3b (auto-detected from a Qwen4-35B weights dir).
-    [ValidateSet('qwen3.8', 'qwen3.8-flash-next', 'qwen4-35b-a3b', 'minicpm-v-4.7')]
+    [ValidateSet('qwen3.8', 'qwen3.8-flash-next', 'qwen4-35b-a3b', 'minicpm-v-4.7', 'nemochonk-nano')]
     [string]$Model = 'qwen3.8',
     # Speculation mode: mtp (default) or dflash2 (Qwen3.8 27B / Qwen4-35B).
     [ValidateSet('mtp', 'dflash2')]
@@ -75,6 +75,24 @@ if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'Qwen4[-_
 }
 if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'MiniCPM-V-4\.7') {
     $Model = 'minicpm-v-4.7'
+}
+if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'NemoChonk|nemochonk') {
+    $Model = 'nemochonk-nano'
+}
+if ($Model -eq 'nemochonk-nano') {
+    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\mistralai-NemoChonk-Nano-95B-A7B-Preview" }
+    if (-not (Test-Path $ModelDir -PathType Container)) {
+        throw "no weights at $ModelDir. Fetch with: hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir `"$ModelDir`""
+    }
+    $recipeArgs = @{ ModelDir = $ModelDir; Thinking = $Thinking }
+    if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
+    if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_MAX_PREFILL_TOKENS) { $recipeArgs.PrefillTokens = $env:ATLAS_MAX_PREFILL_TOKENS }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
+    & (Join-Path $PSScriptRoot 'scripts\strix-windows\win_serve_nemochonk.ps1') @recipeArgs
+    if (-not $?) { exit 1 }
+    exit 0
 }
 if ($Model -eq 'minicpm-v-4.7') {
     if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\openbmb-MiniCPM-V-4.7-35B-A3B-FP8" }
