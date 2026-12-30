@@ -332,8 +332,10 @@ fn send_sink_error(sink: &mut ResponseSink, event: StreamEvent, err: anyhow::Err
 
 /// Swap out an active sequence to disk, freeing its GPU blocks.
 ///
-/// Removes the sequence at `victim_idx` from `active`, saves its state
-/// to a swap file, frees GPU resources, and returns a `SwappedSeq`.
+/// Removes the sequence at `victim_idx` from `active`, saves its state to a
+/// swap file and frees its GPU resources. When it cannot be saved (swap space
+/// full) it is requeued for re-prefill, as in `preempt::park`; returns
+/// whether it was saved.
 ///
 /// ORDER: the victim is saved and freed FIRST — releasing its own SSM slot to
 /// the pool — and only then are the survivors compacted. The old order
@@ -349,31 +351,20 @@ pub fn swap_out_sequence(
     active: &mut Vec<ActiveSeq>,
     victim_idx: usize,
     spill: &mut KvSpillManager,
-) -> Result<SwappedSeq> {
+    swapped: &mut Vec<SwappedSeq>,
+    preempted: &mut Vec<PreemptedSeq>,
+) -> bool {
     let a = active.swap_remove(victim_idx);
 
-    // Save + free + build moved to `preempt::spill_out_sequence` so the
-    // decode-time preemption path (which must NOT reorder/compact the active
-    // vec mid-step) can share it — SSOT for the spill image. On error the
-    // victim is surfaced to its client and freed here rather than silently
-    // dropped (the old path leaked the GPU blocks AND the client saw only
-    // "Inference cancelled").
-    let res = match super::preempt::spill_out_sequence(model, a, spill) {
-        Ok(s) => Ok(s),
-        Err((mut a, e)) => {
-            send_error(model, &mut a, &format!("swap-out failed: {e:#}"));
-            Err(e)
-        }
-    };
+    let saved = super::preempt::park(model, a, Some(spill), swapped, preempted);
 
-    // The victim's slot is back in the pool on both arms above (`free_sequence`
-    // in the spill, or in `send_error`), which is the PRECONDITION of the
+    // The victim's slot is back in the pool whether or not it was saved, which is the PRECONDITION of the
     // shared compaction core. v2 EP keeps slots pinned (same rule as the
     // retire path).
     if !model.ep_protocol_v2() {
         super::mod_helpers::compact_survivors_into_range(model, active);
     }
-    res
+    saved
 }
 
 /// Resume a swapped-out sequence by restoring its state from disk. On error

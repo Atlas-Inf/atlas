@@ -730,19 +730,17 @@ pub fn run(
                     let Some(victim_idx) = victim_idx else {
                         break;
                     };
-                    match swap_out_sequence(&*model, &mut active, victim_idx, spill) {
-                        Ok(s) => {
-                            tracing::info!(
-                                "Swap-out: evicted seq (seq_len={}, blocks={}) to disk",
-                                s.seq_len,
-                                s.num_blocks,
-                            );
-                            swapped.push(s);
-                        }
-                        Err(e) => {
-                            tracing::error!("Swap-out failed: {e:#}");
-                            break;
-                        }
+                    // One that could not be saved is requeued; evicting more
+                    // for this request would fail the same way.
+                    if !swap_out_sequence(
+                        &*model,
+                        &mut active,
+                        victim_idx,
+                        spill,
+                        &mut swapped,
+                        &mut preempted,
+                    ) {
+                        break;
                     }
                 }
             }
