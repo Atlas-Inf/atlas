@@ -147,6 +147,15 @@ const HUM_BK: usize = 32;
 /// 2.89 at 1024, 7.55 / 5.93 at 2048, 59.3 / 44.0 at 16046.
 const HC_FAST_MIN_T: u32 = 1024;
 
+/// `hc_post_stage_inject_bf16`, NULL when the target does not ship it or
+/// `ATLAS_QWEN4EXP_PREFILL_HC_FUSE_INJ=0`.
+fn stage_inject_kernel(gpu: &dyn GpuBackend) -> KernelHandle {
+    if std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_FUSE_INJ").as_deref() == Ok("0") {
+        return KernelHandle(0);
+    }
+    crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", "hc_post_stage_inject_bf16")
+}
+
 /// The fast arm for this call, when requested and the shape fits the
 /// kernels: at least [`HC_FAST_MIN_T`] tokens, four streams, `hidden` a
 /// multiple of 32 and at most 5120 (the seam keeps five columns per thread of
@@ -181,13 +190,7 @@ pub(super) fn prefill_arm(
         "hyper_connection",
         "hc_up_mix_bf16_nt_mx",
     );
-    let post_stage_inject = if std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_FUSE_INJ").as_deref()
-        == Ok("0")
-    {
-        KernelHandle(0)
-    } else {
-        crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", "hc_post_stage_inject_bf16")
-    };
+    let post_stage_inject = stage_inject_kernel(gpu);
     // `up_mix_exact` is a cuBLASLt version check for the fused kernel; on
     // HIP the WMMA port was verified separately (and hipBLASLt isn't the
     // gated runtime), so the env check has nothing to gate there.
@@ -278,6 +281,54 @@ pub(super) fn hc_slab_fast(
     slab_fast(c, k, io, stream)
 }
 
+/// `hc_post_stage_inject_bf16` over the slab: `post` = the sublayer output and
+/// injection weights to post first, NULL for a highway already posted.
+fn launch_stage_inject(
+    c: &HcPrefillCall,
+    kernel: KernelHandle,
+    post: (DevicePtr, DevicePtr),
+    io: &HcSlabIo,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(c.gpu, kernel)
+        .grid([io.ts, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(post.0)
+        .arg_ptr(io.streams)
+        .arg_ptr(post.1)
+        .arg_ptr(c.w.norm_w)
+        .arg_ptr(c.w.inject_w)
+        .arg_ptr(c.normed)
+        .arg_ptr(io.inj)
+        .arg_u32(c.hidden)
+        .arg_u32(c.hc_mult)
+        .arg_f32(c.eps)
+        .launch(stream)
+}
+
+/// The fused seam's stage and injection for a slab whose post already ran.
+/// The seam's RMS sum order and FP32 injection dot differ in the last bits
+/// from the stage kernel + injection GEMM, and whether a site is fused depends
+/// on the pass (its width, a DFlash capture, a paused slice). So in a
+/// row-invariant pass every site that injects takes the seam's arithmetic.
+/// `Ok(false)` launched nothing.
+pub(super) fn stage_inject_rowinv(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<bool> {
+    if cfg!(atlas_hip)
+        || !super::qwen4exp_rowinv::active()
+        || !c.inject
+        || c.w.inject_w.is_null()
+        || (c.hidden, c.hc_mult) != (2048, 4)
+    {
+        return Ok(false);
+    }
+    let kernel = stage_inject_kernel(c.gpu);
+    if kernel.0 == 0 {
+        return Ok(false);
+    }
+    launch_stage_inject(c, kernel, (DevicePtr::NULL, DevicePtr::NULL), io, stream)?;
+    Ok(true)
+}
+
 fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -> Result<()> {
     let gpu = c.gpu;
     let ts = io.ts;
@@ -288,23 +339,13 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         && c.hidden == 2048
         && c.hc_mult == 4
         && !c.w.inject_w.is_null();
+    let mut injected = fused_inject;
     // 1. normed (and, folded, the previous sublayer's post into the highway,
     //    plus fused inject_w dot product into io.inj when available).
     match io.fold {
-        Some(f) if fused_inject => KernelLaunch::new(gpu, k.post_stage_inject)
-            .grid([ts, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(f.block_out)
-            .arg_ptr(io.streams)
-            .arg_ptr(f.inj)
-            .arg_ptr(c.w.norm_w)
-            .arg_ptr(c.w.inject_w)
-            .arg_ptr(c.normed)
-            .arg_ptr(io.inj)
-            .arg_u32(c.hidden)
-            .arg_u32(c.hc_mult)
-            .arg_f32(c.eps)
-            .launch(stream)?,
+        Some(f) if fused_inject => {
+            launch_stage_inject(c, k.post_stage_inject, (f.block_out, f.inj), io, stream)?
+        }
         Some(f) => KernelLaunch::new(gpu, k.post_stage)
             .grid([ts, 1, 1])
             .block([1024, 1, 1])
@@ -317,14 +358,15 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
             .arg_u32(c.hc_mult)
             .arg_f32(c.eps)
             .launch(stream)?,
+        None if stage_inject_rowinv(c, io, stream)? => injected = true,
         None => hc_stage(c, io, stream)?,
     }
     // 2. low = silu(normed x down_w^T / hc): the default's calls.
     hc_low(c, ts, stream)?;
     let Some(up_mix) = k.up_mix else {
-        return hc_slab_tail(c, io, stream);
+        return hc_slab_tail(c, io, injected, stream);
     };
-    if !fused_inject {
+    if !injected {
         hc_inject(
             c,
             gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
@@ -342,7 +384,7 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         .arg_ptr(c.low)
         .arg_ptr(if cfg!(atlas_hip) { c.w.up_w } else { c.up_wt })
         .arg_ptr(c.normed)
-        .arg_ptr(if c.inject && !fused_inject {
+        .arg_ptr(if c.inject && !injected {
             c.inj_pre
         } else {
             DevicePtr::NULL
