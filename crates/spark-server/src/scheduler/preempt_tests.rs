@@ -15,7 +15,7 @@
 use super::lifecycle::resume_swapped_seq;
 use super::preempt::{
     PREEMPT_IMMUNITY_TOKENS, decode_batch_with_preemption, preempt_requeue, resume_preempted_seq,
-    resume_preempted_seqs, spill_out_sequence, spill_pool_enabled,
+    resume_preempted_seqs, resume_swapped_seqs, spill_out_sequence, spill_pool_enabled,
 };
 use super::test_support::test_seq;
 use super::types::{ActiveSeq, ResponseSink};

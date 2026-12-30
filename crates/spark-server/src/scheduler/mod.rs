@@ -1372,71 +1372,14 @@ pub fn run(
         if let Some(ref mut spill) = spill_manager
             && !pass_paused
         {
-            preempt::discard_disconnected_swapped(&mut swapped, spill);
-            let mut resumed_any = true;
-            while resumed_any && !swapped.is_empty() && active.len() < max_batch_size {
-                resumed_any = false;
-                let mut free = model.num_free_blocks();
-                // Nothing fits: the blocks this sequence needs may be sitting in
-                // the prefix cache, which holds one ref per radix node and so
-                // never volunteers them. Prefill and decode reclaim implicitly
-                // (`try_alloc` → evict → retry); swap-in gates on free blocks
-                // BEFORE restoring, so it has to ask. Without this a swapped-out
-                // sequence waits forever on capacity that is reclaimable but not
-                // free — the scheduler goes idle with clients still connected.
-                if let Some(smallest) = swapped
-                    .iter()
-                    .filter(|s| !s.a.sink.receiver_closed())
-                    .map(|s| s.num_blocks)
-                    .min()
-                    && smallest > free
-                {
-                    // Evicting N radix nodes frees FEWER than N blocks whenever a
-                    // live sequence still holds one (eviction returns only the
-                    // cache's own ref), so a single pass sized to the shortfall
-                    // undershoots and the gate below still fails — measured as
-                    // "reclaimed 303 ... to restore a 305-block sequence" with
-                    // zero restores. Keep asking until the sequence fits or the
-                    // cache has nothing evictable left; each pass either frees at
-                    // least one block or returns 0, so this terminates.
-                    let was = free;
-                    let mut total = 0usize;
-                    while free < smallest {
-                        let got = model.reclaim_prefix_blocks(smallest - free);
-                        if got == 0 {
-                            break;
-                        }
-                        total += got;
-                        free = model.num_free_blocks();
-                    }
-                    if total > 0 {
-                        tracing::info!(
-                            "Swap-in: reclaimed {total} block(s) from the prefix cache for a \
-                             {smallest}-block sequence (free {was} -> {free})",
-                        );
-                    }
-                }
-                if let Some(idx) = swapped
-                    .iter()
-                    .position(|s| !s.a.sink.receiver_closed() && s.num_blocks <= free)
-                {
-                    let s = swapped.remove(idx);
-                    match resume_swapped_seq(&*model, s, spill) {
-                        Ok(a) => {
-                            tracing::info!(
-                                "Swap-in: restored seq (seq_len={}, blocks={})",
-                                a.seq.seq_len,
-                                a.seq.block_table.len(),
-                            );
-                            active.push(a);
-                            resumed_any = true;
-                        }
-                        Err(e) => {
-                            tracing::error!("Swap-in failed: {e:#}");
-                        }
-                    }
-                }
-            }
+            preempt::resume_swapped_seqs(
+                &*model,
+                &mut active,
+                &mut swapped,
+                spill,
+                max_batch_size,
+                block_size,
+            );
         }
         // ── Resume requeued (decode-preempted) sequences when blocks free ──
         if !pass_paused {

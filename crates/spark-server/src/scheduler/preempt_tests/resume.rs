@@ -289,6 +289,49 @@ fn resume_loop_gates_on_blocks_and_reclaims_from_prefix_cache() {
     ));
 }
 
+/// A parked request rejoins running ones only when all of them have room to
+/// go on: otherwise the pool runs dry at the next step and it goes straight
+/// back out, over and over. Alone it rejoins as soon as it fits.
+#[test]
+fn a_parked_request_waits_for_room_to_grow() {
+    // Two requests, 64 tokens each, in blocks of 16: 2 * (4 + 1).
+    let (blocks, room) = (3, 10);
+    for swap in [false, true] {
+        for (running, free, back) in [
+            (1, blocks, false),
+            (1, blocks + room - 1, false),
+            (1, blocks + room, true),
+            // The rebuild path keeps one block for a lone request.
+            (0, blocks + usize::from(!swap), true),
+        ] {
+            let model = PreemptStubModel {
+                total_blocks: 100,
+                free_blocks: AtomicUsize::new(free),
+                ..Default::default()
+            };
+            let (other, _rx0) = active_seq(1, 4);
+            let mut active: Vec<_> = Some(other).into_iter().take(running).collect();
+            let (mut a, _rx) = active_seq(0, 4);
+            a.seq.tokens = (0..32).collect();
+            if swap {
+                let dir = tempfile::tempdir().unwrap();
+                let mut spill = KvSpillManager::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+                let Ok(mut parked) = spill_out_sequence(&model, a, &mut spill) else {
+                    panic!("swap out failed");
+                };
+                parked.num_blocks = blocks;
+                let mut parked = vec![parked];
+                resume_swapped_seqs(&model, &mut active, &mut parked, &mut spill, 8, 16);
+            } else {
+                let mut parked = vec![preempt_requeue(&model, a)];
+                resume_preempted_seqs(&model, &mut active, &mut parked, 8, 16);
+            }
+            let case = (swap, running, free);
+            assert_eq!(active.len(), running + usize::from(back), "{case:?}");
+        }
+    }
+}
+
 #[test]
 fn resume_loop_errors_out_a_sequence_that_can_never_fit() {
     let model = PreemptStubModel {
