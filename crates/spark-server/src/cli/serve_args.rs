@@ -801,7 +801,8 @@ pub struct ServeArgs {
     /// Number of SSM state snapshot slots for Marconi prefix caching.
     /// Each slot stores SSM h_state + conv_state for all SSM layers,
     /// enabling full prefix skip (KV + SSM) on cache hits.
-    /// 0 = disabled. 16 = recommended for repeated-prefix and multi-turn workloads.
+    /// 0 = disabled, as without --enable-prefix-caching, which finds them.
+    /// 16 = recommended for repeated-prefix and multi-turn workloads.
     /// Intermediate checkpoints (--ssm-checkpoint-interval) require extra slots:
     /// ~(max_context / checkpoint_interval_tokens) per cached sequence.
     #[arg(long, default_value_t = 16)]
