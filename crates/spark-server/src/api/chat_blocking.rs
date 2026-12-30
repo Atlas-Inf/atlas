@@ -326,7 +326,13 @@ pub(super) fn decode_response_text(
                 .tokenizer
                 .decode(thinking_tokens)
                 .ok()
-                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    super::strip::strip_leading_think_start(
+                        &s,
+                        state.reasoning_parser.as_deref().map(|p| p.start_tag()),
+                    )
+                })
+                .filter(|s| !s.is_empty())
         } else {
             None
         };

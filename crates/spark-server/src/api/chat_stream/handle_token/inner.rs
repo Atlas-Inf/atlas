@@ -127,6 +127,15 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
                 // whitespace-adjacent in the prompt), so a plain replace
                 // is safe here.
                 cleaned = cleaned.replace("<think>", "");
+                if let Some(tag) = ctx
+                    .state
+                    .reasoning_parser
+                    .as_deref()
+                    .map(|p| p.start_tag())
+                    .filter(|tag| *tag != "<think>")
+                {
+                    cleaned = cleaned.replace(tag, "");
+                }
                 // A leaked role header can only open the reasoning; later on
                 // the word is the model's own (`"role": "assistant"`).
                 if stable_end == raw.len()

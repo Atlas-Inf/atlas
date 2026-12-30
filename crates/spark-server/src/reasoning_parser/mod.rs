@@ -48,6 +48,15 @@ pub trait ReasoningParser: Send + Sync {
     /// Closing delimiter (e.g. `"</think>"`, `"[/THINK]"`, `"<channel|>"`).
     fn end_tag(&self) -> &str;
 
+    /// Resolve the start-of-thinking token ID from the tokenizer.
+    /// Returns `None` if the start tag doesn't encode to a single token.
+    fn start_token_id(&self, tokenizer: &ChatTokenizer) -> Option<u32> {
+        match tokenizer.encode(self.start_tag()) {
+            Ok(ids) if ids.len() == 1 => Some(ids[0]),
+            _ => None,
+        }
+    }
+
     /// Resolve the end-of-thinking token ID from the tokenizer.
     /// Returns `None` if the end tag doesn't encode to a single token.
     fn end_token_id(&self, tokenizer: &ChatTokenizer) -> Option<u32> {
