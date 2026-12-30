@@ -180,6 +180,7 @@ async fn streaming_response_persists_large_conversation_turn() {
         }],
         final_usage: None,
         finish_reason: "stop".into(),
+        error: None,
         refusal_text: None,
         message_item_id: "msg_test".into(),
         output_index: 0,
@@ -237,6 +238,7 @@ async fn stream_terminal(finish_reason: &str) -> (String, Value) {
         completed_items: vec![],
         final_usage: None,
         finish_reason: finish_reason.into(),
+        error: None,
         refusal_text: None,
         message_item_id: "msg_test".into(),
         output_index: 0,
@@ -286,6 +288,7 @@ async fn conversation_tool_call_replay_stream_persistence() {
         }],
         final_usage: None,
         finish_reason: "tool_calls".into(),
+        error: None,
         refusal_text: None,
         message_item_id: "msg_test".into(),
         output_index: 1,
@@ -353,4 +356,51 @@ async fn stream_that_stops_ends_with_response_completed() {
     assert_eq!(event, "response.completed");
     assert_eq!(data["response"]["status"], "completed");
     assert!(data["response"].get("incomplete_details").is_none());
+}
+
+/// An engine error is a failed response that says why, not a completed one,
+/// and leaves nothing for the next turn to resume from.
+#[tokio::test]
+async fn a_stream_cut_by_an_engine_error_fails_and_is_not_kept() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let state = Arc::new(test_app_state::app_state(tokenizer()));
+    let id = state.conversation_store.create(vec![], Default::default());
+    let ctx = FinalizeCtx {
+        seq: 7,
+        completed_items: vec![],
+        final_usage: None,
+        finish_reason: ir::FinishReason::Error,
+        error: Some(r#"{"error":{"message":"out of memory","type":"server_error"}}"#.into()),
+        refusal_text: None,
+        message_item_id: "msg_test".into(),
+        output_index: 0,
+        resp_id: "resp_test".into(),
+        created_at: 0,
+        model: "fixture".into(),
+        metadata_for_done: None,
+        store_flag: true,
+        input_messages: vec![],
+        conversation_id: Some(id.clone()),
+        conv_new_user_items: large_turn_items(),
+    };
+    finalize_responses_stream(&tx, state.clone(), ctx).await;
+    drop(tx);
+    let sse = Sse::new(tokio_stream::iter([rx.recv().await.unwrap()])).into_response();
+    let bytes = axum::body::to_bytes(sse.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.starts_with("event: response.failed\n"), "{text}");
+    let data: Value = serde_json::from_str(text.trim().split_once("data: ").unwrap().1).unwrap();
+    assert_eq!(data["sequence_number"], 7);
+    assert_eq!(data["response"]["status"], "failed");
+    assert_eq!(data["response"]["error"]["code"], "server_error");
+    assert_eq!(data["response"]["error"]["message"], "out of memory");
+    assert!(
+        state
+            .response_store
+            .get("resp_test", crate::response_store::StoredKind::Response)
+            .is_none()
+    );
+    assert!(state.conversation_store.get(&id).unwrap().items.is_empty());
 }
