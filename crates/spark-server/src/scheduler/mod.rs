@@ -483,6 +483,7 @@ pub fn run(
         None
     };
 
+    let windowed = high_speed_swap_cfg.is_some();
     install_high_speed_swap(&*model, high_speed_swap_cfg);
 
     let mut snapshot_steps: u64 = 0;
@@ -693,57 +694,36 @@ pub fn run(
             }
         }
 
-        // ── Swap-out: evict active sequences to disk when blocks run low ──
-        if let Some(ref mut spill) = spill_manager {
-            for req in &new_reqs {
-                // Only the blocks this request will allocate: its cached prefix
-                // is handed over by the lookup (`swap_gate`).
-                let blocks_needed = swap_gate::blocks_for_admission(
-                    &*model,
-                    &req.prompt_tokens_arc(),
-                    req.adapter_slot(),
-                    block_size,
-                );
-                // Reclaim from the prefix cache BEFORE paying disk I/O for a live
-                // sequence. Cached blocks are a pure optimization; a swapped-out
-                // sequence is in-flight work that costs a write now and a read
-                // plus realloc later. This gate reads `num_free_blocks()`, which
-                // counts only UNHELD blocks — and the cache legitimately pins
-                // everything it caches, so "free" sits near zero on a warm server
-                // while thousands of blocks remain reclaimable. Measured at C=4 on
-                // a 8869-block pool: 10 swap-outs of ~40-block sequences followed
-                // by 16 swap-ins, all of it avoidable churn.
-                loop {
-                    let free = model.num_free_blocks();
-                    if free >= blocks_needed
-                        || model.reclaim_prefix_blocks(blocks_needed - free) == 0
-                    {
-                        break;
-                    }
-                }
-                while model.num_free_blocks() < blocks_needed && !active.is_empty() {
-                    let victim_idx = active
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|(_, a)| a.seq.block_table.len())
-                        .map(|(i, _)| i);
-                    let Some(victim_idx) = victim_idx else {
-                        break;
-                    };
-                    // One that could not be saved is requeued; evicting more
-                    // for this request would fail the same way.
-                    if !swap_out_sequence(
+        // ── Pause running requests the prompts leave no room for ──
+        if !(new_reqs.is_empty() && prefilling.is_empty()) {
+            // Only the blocks a new request will allocate: its cached prefix
+            // is handed over by the lookup (`swap_gate`).
+            // Windowed KV holds only part of a prompt, so without a swap pool
+            // to park in, its prompts displace nobody.
+            let new_blocks: usize = new_reqs
+                .iter()
+                .filter(|_| !windowed || spill_manager.is_some())
+                .map(|req| {
+                    swap_gate::blocks_for_admission(
                         &*model,
-                        &mut active,
-                        victim_idx,
-                        spill,
-                        &mut swapped,
-                        &mut preempted,
-                    ) {
-                        break;
-                    }
-                }
-            }
+                        &req.prompt_tokens_arc(),
+                        req.adapter_slot(),
+                        block_size,
+                    )
+                })
+                .sum();
+            let owed =
+                new_blocks + preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
+            preempt::make_room(
+                &*model,
+                &mut active,
+                owed,
+                num_drafts,
+                spill_manager.as_mut(),
+                &mut swapped,
+                &mut preempted,
+                block_size,
+            );
         }
 
         // Every finished prefill passed through `active`: its pixels (and
@@ -854,20 +834,24 @@ pub fn run(
 
         if active.is_empty() {
             phase_continue_prefills::decode_share::note_idle();
-            // Every sequence can be parked (decode-preempted/spilled) with
-            // nothing new admitted; the resume passes at the tail of the
-            // loop sit AFTER decode, which this `continue` skips — so give
-            // requeued victims their resume chance here or an otherwise
-            // idle server would strand them.
-            // Not beside a paused prefill pass: a resume prefills, on its arena.
-            if !preempted.is_empty() && !prefilling.iter().any(|p| p.paused.is_some()) {
-                preempt::resume_preempted_seqs(
+            // Every sequence can be parked with nothing new admitted; the
+            // resume pass at the tail of the loop sits AFTER decode, which
+            // this `continue` skips, so resume here or an otherwise idle
+            // server would strand them.
+            // Not beside a paused prefill pass: a resume uses its arena.
+            if !prefilling.iter().any(|p| p.paused.is_some()) {
+                let owed =
+                    preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
+                preempt::resume_parked(
                     &*model,
                     &mut active,
+                    &mut swapped,
                     &mut preempted,
+                    spill_manager.as_mut(),
                     max_batch_size,
                     block_size,
                     rebuild,
+                    owed,
                 );
             }
             if active.is_empty() {
@@ -1369,31 +1353,23 @@ pub fn run(
         retire_finished_sequences(&*model, &mut active, sched.limits.max_seq_len);
         sched.timing.record(mtp_timing::Phase::LoopRetire, t_loop);
 
-        // ── Swap-in: resume swapped sequences when blocks free up ──
+        // ── Resume parked requests when blocks free up ──
         let t_loop = std::time::Instant::now();
         // Not beside a paused prefill pass, which admits nothing either.
-        let pass_paused = prefilling.iter().any(|p| p.paused.is_some());
-        if let Some(ref mut spill) = spill_manager
-            && !pass_paused
+        if !prefilling.iter().any(|p| p.paused.is_some())
+            && !(swapped.is_empty() && preempted.is_empty())
         {
-            preempt::resume_swapped_seqs(
+            let owed = preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
+            preempt::resume_parked(
                 &*model,
                 &mut active,
                 &mut swapped,
-                spill,
-                max_batch_size,
-                block_size,
-            );
-        }
-        // ── Resume requeued (decode-preempted) sequences when blocks free ──
-        if !pass_paused {
-            preempt::resume_preempted_seqs(
-                &*model,
-                &mut active,
                 &mut preempted,
+                spill_manager.as_mut(),
                 max_batch_size,
                 block_size,
                 rebuild,
+                owed,
             );
         }
         sched.timing.record(mtp_timing::Phase::LoopSwap, t_loop);

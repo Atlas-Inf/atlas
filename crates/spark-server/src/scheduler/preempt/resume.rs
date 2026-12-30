@@ -158,7 +158,7 @@ pub(super) fn resume_headroom(running: usize, block_size: usize) -> usize {
 /// Evicting N nodes frees fewer than N blocks when a live sequence still
 /// holds one, so keep asking until `want` is met or nothing is evictable;
 /// each pass frees at least one block or returns 0, so this terminates.
-fn free_blocks_reclaiming(model: &dyn Model, want: usize) -> usize {
+pub(super) fn free_blocks_reclaiming(model: &dyn Model, want: usize) -> usize {
     let mut free = model.num_free_blocks();
     while free < want && model.reclaim_prefix_blocks(want - free) > 0 {
         free = model.num_free_blocks();
@@ -166,8 +166,45 @@ fn free_blocks_reclaiming(model: &dyn Model, want: usize) -> usize {
     free
 }
 
+/// Bring parked requests back, the saved ones first, while KV blocks and batch
+/// slots allow, leaving `owed` blocks for the prompts still loading: a request
+/// resumed into those would only be paused again.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::scheduler) fn resume_parked(
+    model: &dyn Model,
+    active: &mut Vec<ActiveSeq>,
+    swapped: &mut Vec<SwappedSeq>,
+    preempted: &mut Vec<PreemptedSeq>,
+    spill: Option<&mut KvSpillManager>,
+    max_batch_size: usize,
+    block_size: usize,
+    prefill: RebuildPrefill,
+    owed: usize,
+) {
+    if let Some(spill) = spill {
+        resume_swapped_seqs(
+            model,
+            active,
+            swapped,
+            spill,
+            max_batch_size,
+            block_size,
+            owed,
+        );
+    }
+    resume_preempted_seqs(
+        model,
+        active,
+        preempted,
+        max_batch_size,
+        block_size,
+        prefill,
+        owed,
+    );
+}
+
 /// Restore swapped requests, smallest first, while KV blocks and batch slots
-/// allow.
+/// allow, beside the `owed` blocks.
 pub(in crate::scheduler) fn resume_swapped_seqs(
     model: &dyn Model,
     active: &mut Vec<ActiveSeq>,
@@ -175,6 +212,7 @@ pub(in crate::scheduler) fn resume_swapped_seqs(
     spill: &mut KvSpillManager,
     max_batch_size: usize,
     block_size: usize,
+    owed: usize,
 ) {
     discard_disconnected_swapped(swapped, spill);
     while active.len() < max_batch_size {
@@ -187,7 +225,7 @@ pub(in crate::scheduler) fn resume_swapped_seqs(
         else {
             return;
         };
-        let want = blocks + resume_headroom(active.len(), block_size);
+        let want = blocks + owed + resume_headroom(active.len(), block_size);
         if free_blocks_reclaiming(model, want) < want {
             return;
         }
@@ -215,7 +253,8 @@ pub(in crate::scheduler) fn resume_swapped_seqs(
 /// Cheapest-first (fewest blocks to re-prefill). Gated on the history
 /// fitting with one block of growth headroom, reclaiming from the prefix
 /// cache exactly like the swap-in loop — cached blocks never volunteer
-/// themselves (see `reclaim_prefix_blocks` docs).
+/// themselves (see `reclaim_prefix_blocks` docs) — and on the `owed` blocks
+/// staying free.
 pub(in crate::scheduler) fn resume_preempted_seqs(
     model: &dyn Model,
     active: &mut Vec<ActiveSeq>,
@@ -223,6 +262,7 @@ pub(in crate::scheduler) fn resume_preempted_seqs(
     max_batch_size: usize,
     block_size: usize,
     prefill: RebuildPrefill,
+    owed: usize,
 ) {
     // GPU ownership was released at preemption. Drop disconnected callers
     // before reclaiming cache blocks or rebuilding their entire history.
@@ -238,7 +278,7 @@ pub(in crate::scheduler) fn resume_preempted_seqs(
         };
         // Alone it still gets one growth block: resuming into an exactly-full
         // pool would just re-preempt on the next decode step.
-        let want = needed + resume_headroom(active.len(), block_size).max(1);
+        let want = needed + owed + resume_headroom(active.len(), block_size).max(1);
         let total = model.num_total_blocks();
         if total > 0 && needed + 1 > total {
             // Can never fit — erroring is honest; queueing forever is not.
