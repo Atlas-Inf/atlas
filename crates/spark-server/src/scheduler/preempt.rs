@@ -176,9 +176,24 @@ fn park_victim(
         v.output_tokens.len(),
         active.len(),
     );
+    park(model, v, spill, swapped, preempted);
+}
+
+/// Save `v` to disk when there is a spill pool, else (or when the save fails)
+/// requeue it for re-prefill. Returns whether it was saved.
+pub(super) fn park(
+    model: &dyn Model,
+    v: ActiveSeq,
+    spill: Option<&mut KvSpillManager>,
+    swapped: &mut Vec<SwappedSeq>,
+    preempted: &mut Vec<PreemptedSeq>,
+) -> bool {
     match spill {
         Some(sp) => match spill_out_sequence(model, v, sp) {
-            Ok(s) => swapped.push(s),
+            Ok(s) => {
+                swapped.push(s);
+                return true;
+            }
             // Its image is not in its tokens, so it cannot be rebuilt from
             // them: say so instead of going on without the image.
             Err((mut v, spill_err)) if model.tokens_contain_vision_pad(&v.seq.tokens) => {
@@ -188,7 +203,7 @@ fn park_victim(
             }
             Err((v, spill_err)) => {
                 tracing::warn!(
-                    "decode-preempt spill failed ({spill_err:#}); \
+                    "Swap-out failed ({spill_err:#}); \
                      requeuing victim for re-prefill instead"
                 );
                 preempted.push(preempt_requeue(model, v));
@@ -196,6 +211,7 @@ fn park_victim(
         },
         None => preempted.push(preempt_requeue(model, v)),
     }
+    false
 }
 
 /// The speculative steps (MTP bootstrap, single and batched verify) record a
