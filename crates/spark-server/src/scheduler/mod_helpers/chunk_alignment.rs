@@ -16,6 +16,28 @@ fn chunk_align_for(chunk_len: usize, multiple: usize, granule: usize) -> usize {
     }
 }
 
+/// The chunk of a `total`-token prompt that starts at `offset`, at most `cap`
+/// tokens: on the model's cut grid and row multiple unless it is the last.
+/// `(rows, is_last)`.
+pub(in crate::scheduler) fn next_chunk(
+    model: &dyn spark_model::traits::Model,
+    offset: usize,
+    total: usize,
+    cap: usize,
+) -> (usize, bool) {
+    // R11 fix 5: end non-last chunks on the model's prefill cut grid.
+    let len = model.align_prefill_chunk(offset, (total - offset).min(cap), total);
+    // Align intermediate chunks to GDN WY4 boundary (4 tokens;
+    // ATLAS_QWEN4EXP_PREFILL_ROWINV: 64, the GDN chunk), and to the
+    // sequence-parallel row multiple.
+    let multiple = model.prefill_row_multiple();
+    if offset + len < total {
+        (chunk_align(len, multiple), false)
+    } else {
+        sp_final_cut(len, multiple)
+    }
+}
+
 /// The prompt's final chunk of `chunk_len` rows for a model whose long
 /// chunks run sequence-parallel over `multiple` ranks
 /// (`Model::prefill_row_multiple`): a long one not a multiple of it is cut

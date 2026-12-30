@@ -2,6 +2,63 @@
 
 use super::super::*;
 use super::PREEMPT_IMMUNITY_TOKENS;
+use spark_model::traits::ChunkStep;
+
+/// How a parked request's history is prefilled again: in chunks of at most
+/// `max_tokens`, on the prompt stream, as its prompt was.
+#[derive(Clone, Copy)]
+pub(in crate::scheduler) struct RebuildPrefill {
+    pub max_tokens: usize,
+    pub stream: u64,
+    pub event: u64,
+}
+
+impl RebuildPrefill {
+    /// The history outgrows one chunk as easily as a prompt does, so it takes
+    /// the prompt's route: the same cuts, the same commands to an EP worker
+    /// and the same normalization between chunks.
+    fn run(
+        self,
+        model: &dyn Model,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        disable_mtp: bool,
+    ) -> Result<()> {
+        // As in `run_standard`: MLA without a paged prompt kernel takes the
+        // whole prompt in one chunk.
+        let whole = self.max_tokens == 0 || (model.is_mla() && !model.supports_chunked_mla());
+        let cap = if whole { tokens.len() } else { self.max_tokens };
+        let mut offset = 0;
+        while offset < tokens.len() {
+            let (len, last) = next_chunk(model, offset, tokens.len(), cap);
+            let end = offset + len;
+            let step = prefill_preempt::send_and_run(
+                model,
+                tokens,
+                seq,
+                disable_mtp,
+                offset,
+                end,
+                last,
+                self.stream,
+                None,
+            )?;
+            anyhow::ensure!(
+                matches!(step, ChunkStep::Done(_)),
+                "an unsliced prefill chunk paused"
+            );
+            if offset == 0 {
+                prefill_normalization::initial(model, seq)?;
+            } else if model.normalize_after_chunk(seq, end) {
+                prefill_normalization::continuation(model, seq, self.stream)?;
+            }
+            offset = end;
+        }
+        // Decode runs on the default stream: order it after the last chunk.
+        model.record_event(self.event, self.stream)?;
+        model.stream_wait_event(model.default_stream(), self.event)
+    }
+}
 
 /// Resume a requeued victim by re-prefilling its token history.
 ///
@@ -14,6 +71,7 @@ use super::PREEMPT_IMMUNITY_TOKENS;
 pub(in crate::scheduler) fn resume_preempted_seq(
     model: &dyn Model,
     p: PreemptedSeq,
+    prefill: RebuildPrefill,
 ) -> Result<ActiveSeq> {
     let PreemptedSeq { mut a, tokens } = p;
     let mut seq = match model.alloc_sequence() {
@@ -33,19 +91,7 @@ pub(in crate::scheduler) fn resume_preempted_seq(
     seq.adapter_id = a.seq.adapter_id;
     seq.acquired_adapter_slot = model.acquire_adapter_slot(a.seq.adapter_slot);
 
-    // EP: mirror the non-chunked prefill preamble so the worker mirrors the
-    // re-prefill (no-ops on non-EP models).
-    let prefill_result = (|| -> Result<()> {
-        model.ep_broadcast_disable_mtp_for_seq(seq.slot_idx as u32, a.disable_mtp)?;
-        model.ep_broadcast_cmd_for_seq(seq.slot_idx as u32, 0xFFFFFFF0)?;
-        model.ep_broadcast_cmd(tokens.len() as u32)?;
-        model.ep_broadcast_cmd(0)?;
-        model.ep_broadcast_cmd(tokens.len() as u32)?;
-        model.ep_broadcast_tokens(&tokens)?;
-        model.prefill(&tokens, &mut seq, 0)?;
-        Ok(())
-    })();
-    if let Err(e) = prefill_result {
+    if let Err(e) = prefill.run(model, &tokens, &mut seq, a.disable_mtp) {
         a.seq = seq;
         send_error(
             model,
@@ -174,6 +220,7 @@ pub(in crate::scheduler) fn resume_preempted_seqs(
     preempted: &mut Vec<PreemptedSeq>,
     max_batch_size: usize,
     block_size: usize,
+    prefill: RebuildPrefill,
 ) {
     // GPU ownership was released at preemption. Drop disconnected callers
     // before reclaiming cache blocks or rebuilding their entire history.
@@ -209,7 +256,7 @@ pub(in crate::scheduler) fn resume_preempted_seqs(
         }
         let p = preempted.remove(idx);
         let n_tokens = p.tokens.len();
-        match resume_preempted_seq(model, p) {
+        match resume_preempted_seq(model, p, prefill) {
             Ok(a) => {
                 tracing::info!(
                     "Preempt-resume: re-prefilled {n_tokens} tokens \
