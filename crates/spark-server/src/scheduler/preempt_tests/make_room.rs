@@ -145,6 +145,8 @@ fn case(seed: u64) {
             (prompt, reply)
         })
         .collect();
+    // Tokens per step: one, or a whole block so that every step needs one.
+    let stride = [1, 16][r.below(2)];
     let mut rxs = Vec::new();
     let mut t = Tick::new(&model, false, false);
     let (mut swapped, mut parked): (Vec<SwappedSeq>, Vec<PreemptedSeq>) = Default::default();
@@ -233,9 +235,9 @@ fn case(seed: u64) {
         for a in &mut t.active {
             let blocks = blocks_for_tokens(a.seq.seq_len, 16);
             assert!(model.take_blocks(&mut a.seq, blocks));
-            a.seq.tokens.push(a.last_token);
-            a.seq.seq_len += 1;
-            a.output_tokens.push(7);
+            a.seq.tokens.extend(std::iter::repeat_n(7, stride));
+            a.seq.seq_len += stride;
+            a.output_tokens.extend(std::iter::repeat_n(7, stride));
         }
         t.active.retain_mut(|a| {
             let prompt = a.seq.seq_len + 1 - a.output_tokens.len();
