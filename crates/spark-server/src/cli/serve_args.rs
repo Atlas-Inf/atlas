@@ -864,7 +864,7 @@ pub struct ServeArgs {
     /// Swap space in GB for KV cache overflow to disk. When GPU blocks are
     /// exhausted, sequences are swapped to disk and resumed later. One that
     /// no longer fits is recomputed from its tokens instead. 0 = disabled.
-    /// Swap files are stored in the temp directory (atlas-swap-<pid>).
+    /// Swap files are stored in the temp directory (`atlas-swap-<pid>`).
     #[arg(long, default_value_t = 3)]
     pub swap_space_gb: usize,
 
