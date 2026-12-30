@@ -77,6 +77,7 @@ One multi-model binary auto-selects the right kernels from `config.json` at star
 | **Qwen3.8-27B** | `nvidia/Qwen3.8-27B-NVFP4` | 27B dense | GDN + attn hybrid, exact DFlash2 / QAD / MTP | `@atlas/qwen3.8-27b-nvfp4-dflash2-exact` | **38.8** DFlash2 · **23.6** MTP |
 | **Qwen3.8-Flash-Next** | `nvidia/Qwen3.8-Flash-Next-NVFP4` / `-FP4-Local` | ~180B MoE | GDN + QSA + mHC + PLE (1× NVMe or 2× TP2) | `@atlas/qwen3.8-flash-next-nvfp4` (`-tp2`) | **83.6** (2× GB10) · 1× GB10 NVMe |
 | **Inkling 2 Mini** | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | Looped MoE (3× core), vision, DFlash2 | `@atlas/inkling-2-mini-spark` | **61** prose / **83** code · **43** Strix |
+| **NemoChonk-Nano-95B-A7B** | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | 95.2B / 6.7B | GDP + sparse MQA + latent shortcut MoE (credit: Jason McCartney / Enntity) | `spark serve mistralai/NemoChonk-Nano-95B-A7B-Preview` · `./serve-amd.sh` · `.\serve-amd.ps1 -Model nemochonk-nano` | GB10 & Strix Halo |
 | **Nemotron-3.5-Super-VL** | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` | 120B / 12B | Mamba-2 + LatentMoE + C-RADIO vision, LiLiCorr γ8 | `@atlas/nemotron-3.5-super-vl-120b-a12b-nvfp4-dflash2` | **28** (GB10 & Strix) |
 | Nemotron-3.5-Lightning | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` | 30B / 3B | Mamba-2 + attn + MoE + DSpark drafter | `@atlas/nemotron-3.5-lightning-30b-a3b-nvfp4-dspark` | GB10 & Strix |
 | DeepSeek-V4 / V4.1-Flash | `nvidia/DeepSeek-V4-Flash-NVFP4` | MoE | MLA + MoE (+ Engram & 4-node switchless ring on V4.1) | `@atlas/deepseek-v4-flash-nvfp4-ep2` | EP=2 / 4-node ring |
@@ -113,6 +114,7 @@ sparkrun run @atlas/qwen3.6-35b-a3b-nvfp4-dflash2 --hosts localhost   # 121.8 to
 sparkrun run @atlas/qwen3.8-27b-nvfp4-dflash2-exact --hosts localhost # 38.8 tok/s exact DFlash2 (stock NVFP4)
 sparkrun run @atlas/qwen3.8-flash-next-nvfp4 --hosts localhost        # ~180B MoE off NVMe (~90 GB VRAM)
 sparkrun run @atlas/inkling-2-mini-spark --hosts localhost            # 61 prose / 83 code tok/s
+spark serve mistralai/NemoChonk-Nano-95B-A7B-Preview                  # NemoChonk Nano 95B-A7B (credit: Jason McCartney)
 ```
 
 ### 2. AMD Strix Halo (gfx1151) on Linux and Windows
@@ -130,6 +132,7 @@ sudo apt install rocm-hip-dev
 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # Ultra-Quality OOTB (BFCL 85.53, KL 0.00195)
 SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4  # Speed preset (BFCL 85.03, 70.5 code, +45.4% AA-AgentPerf)
 DFLASH=1 SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4 # DFlash2 γ=8 (92.0 tok/s think-on)
+./serve-amd.sh mistralai/NemoChonk-Nano-95B-A7B-Preview      # NemoChonk Nano 95B-A7B (credit: Jason McCartney)
 ```
 
 Measured head-to-head on AMD DevLab Strix Halo (`RadixArk/Qwen4-35B-A3B-NVFP4`, native HIP): **92.0 tok/s** (`94.1` peak) thinking-on decode with DFlash2 γ=8 (**2.23×** `llama.cpp`) and **70.5 / 62.4 / 54.9 tok/s** code / JSON / prose MTP (`SPEED=1`, [run `47638476480`](https://github.com/Atlas-Inf/atlas/actions/runs/47638476480)), **2,303 / 2,183 / 2,085 / 2,001 tok/s** cold prefill at 2K / 7.4K / 14.7K / 29.4K (**2.00–2.17×** `llama.cpp`), **+45.4% E2E** (`40.98` vs `28.18`, OOTB `+32.9%` / `2.20×` lower P95 TTFT) on 168-turn `AA-AgentPerf-Local` ([run `47638567502`](https://github.com/Atlas-Inf/atlas/actions/runs/47638567502)), and **85.53 / 84.56** Golden BFCL ST-995 OOTB ([run `47634131978`](https://github.com/Atlas-Inf/atlas/actions/runs/47634131978); `mean_KL=0.00195` [run `47631400726`](https://github.com/Atlas-Inf/atlas/actions/runs/47631400726); `SPEED=1` **85.03 / 85.03** DFlash2 [run `47634122616`](https://github.com/Atlas-Inf/atlas/actions/runs/47634122616), **85.03 / 83.13** MTP [run `47634113928`](https://github.com/Atlas-Inf/atlas/actions/runs/47634113928)). Same binary also serves Qwen3.8-27B (`./serve-amd.sh`) and Inkling 2 Mini (`MODE=spark scripts/serve-inkling2-strix-linux.sh`).
@@ -145,6 +148,7 @@ hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir "$env:USERPROFILE\models\Ra
 .\serve-amd.ps1 -Model qwen4-35b-a3b                         # Ultra-Quality OOTB (port 8097)
 $env:SPEED='1'; .\serve-amd.ps1 -Model qwen4-35b-a3b         # Speed preset (67.5 dec avg / 74.5 code)
 .\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2           # DFlash2 γ=8
+.\serve-amd.ps1 -Model nemochonk-nano                           # NemoChonk Nano 95B-A7B (credit: Jason McCartney)
 ```
 
 Measured natively on Windows 11 (Ryzen AI Max+ 395, ROCm 10 / TheRock, `q38_speed.py`, 0 unresolved kernels across 134 HIP modules): **2,219 tok/s** 16K / **2,033 tok/s** 8K cold prefill and **67.5 tok/s** decode avg (**74.5** code, **60.6** prose) under `SPEED=1` (**57.3** decode avg / **2,217** 16K prefill OOTB). Prebuilt zip (`spark-windows-x86_64-amd-hip`) works by setting `$env:ATLAS_BIN`; see [`STRIX_WINDOWS_HIP.md`](docs/porting/STRIX_WINDOWS_HIP.md) and [`BENCH.toml`](kernels/strix-hip/qwen3.8-27b/BENCH.toml).

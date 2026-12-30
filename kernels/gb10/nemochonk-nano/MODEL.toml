@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# NemoChonk Nano native GB10 (sm_121) MXFP4/NVFP4 target.
+# Architecture, SparkChonk, and original GB10 kernels by Jason McCartney (@data-angel / Enntity).
+
 [model]
 name = "nemochonk-nano"
 hf_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview"

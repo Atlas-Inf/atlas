@@ -93,11 +93,39 @@ def run_case(name, body):
     if m.get("tool_calls") is not None: item["tool_calls"] = m.get("tool_calls")
     receipts["checks"][name] = item
     return item
+def post_stream(body, timeout=900):
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    reasoning_parts, content_parts, finish = [], [], None
+    started = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            chunk = json.loads(data)
+            choice = (chunk.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
+            reasoning_parts.append(delta.get("reasoning_content") or "")
+            content_parts.append(delta.get("content") or "")
+            finish = choice.get("finish_reason") or finish
+    return {
+        "content": "".join(content_parts),
+        "reasoning": "".join(reasoning_parts),
+        "finish": finish,
+        "wall_s": time.time() - started,
+    }
 think_body = {"model": model, "temperature": 0, "max_tokens": 180,
     "messages": [{"role": "user", "content": "Why is the sky blue? Answer in one sentence."}]}
 a = run_case("thinking_on_a", think_body)
 b = run_case("thinking_on_b", think_body)
 think_same = (a.get("content"), a.get("reasoning"), a.get("finish")) == (b.get("content"), b.get("reasoning"), b.get("finish"))
+stream_body = dict(think_body)
+stream_body["stream"] = True
+streamed = post_stream(stream_body)
+receipts["checks"]["streaming_thinking_on"] = streamed
 off_body = {"model": model, "temperature": 0, "max_tokens": 16, "reasoning_effort": "none",
     "chat_template_kwargs": {"enable_thinking": False},
     "messages": [{"role": "user", "content": "Compute exactly: 2+2. Return only the final number."}]}
@@ -127,6 +155,8 @@ def args_of(tc):
     except Exception: return None
 summary = {
     "thinking_on_deterministic": think_same,
+    "reasoning_clean": not (a.get("reasoning") or "").startswith("[THINK]"),
+    "streaming_thinking_on": bool((streamed.get("content") or "").strip()) and "[THINK]" not in (streamed.get("reasoning") or ""),
     "thinking_off_exact_4": (off1.get("content") or "").strip() == "4" and (off2.get("content") or "").strip() == "4",
     "tool_call_exact": ((tool.get("tool_calls") or [{}])[0].get("function", {}).get("name") == "get_weather" and args_of(tool) == {"city": "Paris", "unit": "celsius"}),
     "multi_turn_red": "red" in ((multi.get("content") or "").lower()),
@@ -137,6 +167,7 @@ receipts["pass"] = all(summary.values())
 with open(out_path, "w") as f: json.dump(receipts, f, indent=2)
 print(json.dumps({"nemochonk_e2e": summary, "pass": receipts["pass"], "receipts": out_path}))
 print("  thinking_on:", repr(((a.get("reasoning") or a.get("content") or "")[-160:])), "tps=", (a.get("usage") or {}).get("decode_tps"))
+print("  streaming_thinking_on:", repr((streamed.get("reasoning") or "")[-120:]), "content=", repr(streamed.get("content")))
 print("  thinking_off:", repr(off1.get("content")), "tool=", json.dumps((tool.get("tool_calls") or [{}])[0].get("function", {}), sort_keys=True))
 print("  multi_turn:", repr(multi.get("content")), "prefill:", repr(pre.get("content")), "prefill_usage=", pre.get("usage"))
 sys.exit(0 if receipts["pass"] else 1)

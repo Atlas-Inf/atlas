@@ -70,10 +70,15 @@ pub(crate) fn resolve_tokenizer_runtime(
     let think_end_token = reasoning_parser_box
         .as_ref()
         .and_then(|p| p.end_token_id(tokenizer));
-    let think_start_token: Option<u32> = tokenizer
-        .encode("<think>")
-        .ok()
-        .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None });
+    let think_start_token: Option<u32> = reasoning_parser_box
+        .as_ref()
+        .and_then(|p| p.start_token_id(tokenizer))
+        .or_else(|| {
+            tokenizer
+                .encode("<think>")
+                .ok()
+                .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None })
+        });
     // Markdown code fence (```) as a single atomic token (Qwen3.x BPE:
     // id 71093). Resolved the same way as think_start_token; `None` if
     // the tokenizer splits it (guard fails open — see struct doc).
@@ -217,7 +222,14 @@ pub(crate) fn resolve_tokenizer_runtime(
         );
     }
     if let Some(tid) = think_start_token {
-        tracing::info!("Thinking start token: {tid} (<think>)");
+        tracing::info!(
+            "Thinking start token: {} ({})",
+            tid,
+            reasoning_parser_box
+                .as_ref()
+                .map(|p| p.start_tag())
+                .unwrap_or("<think>")
+        );
     }
 
     let im_start_id: Option<u32> = tokenizer
@@ -256,9 +268,10 @@ pub(crate) fn resolve_tokenizer_runtime(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
     });
-    let (tc_start_str, tc_end_str): (&str, &str) = match tool_call_format_name.as_deref() {
-        Some("minimax_xml") => ("<minimax:tool_call>", "</minimax:tool_call>"),
-        _ => ("<tool_call>", "</tool_call>"),
+    let (tc_start_str, tc_end_str): (&str, Option<&str>) = match tool_call_format_name.as_deref() {
+        Some("minimax_xml") => ("<minimax:tool_call>", Some("</minimax:tool_call>")),
+        Some("mistral") => ("[TOOL_CALLS]", None),
+        _ => ("<tool_call>", Some("</tool_call>")),
     };
     let tool_call_start_token = tokenizer
         .encode(tc_start_str)
@@ -272,12 +285,14 @@ pub(crate) fn resolve_tokenizer_runtime(
              require_tool_call / suppress / force-emit-after-think will be no-ops"
         );
     }
-    let tool_call_end_token = tokenizer
-        .encode(tc_end_str)
-        .ok()
-        .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None });
-    if let Some(tid) = tool_call_end_token {
-        tracing::info!("Tool call end token: {} ({})", tid, tc_end_str);
+    let tool_call_end_token = tc_end_str.and_then(|end_str| {
+        tokenizer
+            .encode(end_str)
+            .ok()
+            .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None })
+    });
+    if let (Some(tid), Some(end_str)) = (tool_call_end_token, tc_end_str) {
+        tracing::info!("Tool call end token: {} ({})", tid, end_str);
     }
     // qwen3_coder XML parameter markers for the envelope-stuck guard, from
     // THIS tokenizer (they were hard-coded to Qwen3.6 ids; Nemotron's differ).

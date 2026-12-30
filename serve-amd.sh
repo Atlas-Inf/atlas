@@ -6,6 +6,7 @@
 #   ./serve-amd.sh unsloth/Qwen3.8-27B-NVFP4        # or any local snapshot path
 #   PORT=9000 MAX_SEQ_LEN=32768 ./serve-amd.sh
 #   ./serve-amd.sh openbmb/MiniCPM-V-4.7-35B-A3B-FP8       # images + text
+#   ./serve-amd.sh mistralai/NemoChonk-Nano-95B-A7B-Preview # NemoChonk Nano 95B-A7B (credit: Jason McCartney)
 #   DFLASH=1 DRAFT_MODEL=/path/to/dflash2 ./serve-amd.sh   # DFlash2 spec decode
 #   SSM_CKPT_INTERVAL=128 ./serve-amd.sh   # coarser SSM snapshots for long ctx
 #   THINKING=off ./serve-amd.sh            # engine thinking kill switch

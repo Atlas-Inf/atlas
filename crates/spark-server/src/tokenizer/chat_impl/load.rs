@@ -94,7 +94,10 @@ impl ChatTokenizer {
         //      {model_type}.jinja otherwise
         //      (opt-in: file present AND overrides not disabled)
         //   2. tokenizer_config.json / chat_template.jinja (the MODEL's own)
-        //   3. Default ChatML fallback
+        //   3. bundled NemoChonk template when model_type == "nemochonk_nano"
+        //      (the checkpoint ships no template; keeps standalone serve
+        //      independent of the process working directory)
+        //   4. Default ChatML fallback
         let override_tmpl = if disable_template_overrides {
             None
         } else {
@@ -115,6 +118,16 @@ impl ChatTokenizer {
             override_tmpl
         } else if let Some(config_tmpl) = config_tmpl {
             config_tmpl
+        } else if model_type == "nemochonk_nano" {
+            const BUNDLED_NEMOCHONK_JINJA: &str =
+                include_str!("../../../../../jinja-templates/nemochonk_nano.jinja");
+            tracing::info!(
+                "Using bundled NemoChonk Jinja template ({} chars)",
+                BUNDLED_NEMOCHONK_JINJA.len()
+            );
+            crate::tokenizer::jinja_helpers::convert_python_jinja_to_minijinja(
+                BUNDLED_NEMOCHONK_JINJA,
+            )
         } else {
             tracing::warn!("No chat template found — using default ChatML");
             crate::tokenizer::jinja_helpers::default_chatml_template(supports_thinking)

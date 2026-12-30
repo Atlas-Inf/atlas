@@ -7,6 +7,7 @@
 #   .\serve-amd.ps1 -Model qwen4-35b-a3b         # Qwen4-35B-A3B + MTP K=2 on :8097
 #   .\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2   # Qwen4-35B-A3B + DFlash2 γ=8 on :8097
 #   .\serve-amd.ps1 -Model minicpm-v-4.7         # MiniCPM-V-4.7-35B-A3B, images + text, on :8098
+#   .\serve-amd.ps1 -Model nemochonk-nano        # NemoChonk Nano 95B-A7B on :8099 (credit: Jason McCartney)
 #   .\serve-amd.ps1 D:\models\Qwen3.8-27B-NVFP4  # a local weights snapshot
 #   $env:ATLAS_PORT=9000; .\serve-amd.ps1
 #

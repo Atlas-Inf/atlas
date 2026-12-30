@@ -1,45 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![allow(unused_imports, dead_code)]
-
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive};
-use axum::response::{IntoResponse, Json, Response, Sse};
-use futures::StreamExt;
-use std::sync::Arc;
-use tokio_stream::wrappers::ReceiverStream;
-
-use crate::AppState;
-use crate::openai::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, CompletionChunk,
-    CompletionRequest, CompletionResponse, ModelInfo, ModelListResponse, Usage,
-};
-use crate::tool_parser;
-
-// Sibling-cluster items hoisted from the original `api.rs`. These uses
-// give every sub-file access to helpers that the un-split file took for
-// granted via single-module visibility.
-use super::chat::chat_completions_inner;
-use super::compact::{compact_messages, openai_error_response, openai_error_response_with_param};
-use super::completions::not_supported;
-use super::inference_impl::{extract_thinking, strip_stop_sequences, tokenize_stop_sequences};
-use super::inference_types::{
-    GrammarSpec, InferenceRequest, InferenceResponse, StreamEvent, TokenLogprobs,
-};
-use super::sanitizer::{
-    F7_STALL_REFUSE_THRESHOLD, F7_STALL_WARN_THRESHOLD, F7StallBuckets, ToolKind, classify_tool,
-    extract_bash_final_action, primary_arg_for_tool, sanitize_content_chunk,
-};
-
-// Re-export sibling helpers via crate::api::* for short paths.
-use super::inference_types::*;
-use super::sanitizer::*;
-
 pub(crate) fn strip_thinking_tags(text: &str) -> String {
-    let default_parser = crate::reasoning_parser::ReasoningFormat::Qwen.into_parser();
-    extract_thinking(text, false, false, Some(&*default_parser)).1
+    crate::reasoning_parser::ReasoningFormat::Qwen
+        .into_parser()
+        .extract_thinking(text, false)
+        .1
 }
 
 /// Residual thinking-marker scrub for the assistant `content` channel.
@@ -60,8 +25,9 @@ pub(crate) fn strip_thinking_tags(text: &str) -> String {
 /// NOTE this only removes COMPLETE markers. Splitting reasoning from content is
 /// the caller's job; this is defense-in-depth for markers that survive it.
 pub(crate) fn scrub_think_markers(text: &str) -> String {
-    const MARKERS: [&str; 5] = [
+    const MARKERS: [&str; 6] = [
         "</think>",
+        "[/THINK]",
         "</thinking>",
         "<thinking>",
         "</analysis>",
@@ -76,9 +42,20 @@ pub(crate) fn scrub_think_markers(text: &str) -> String {
     out
 }
 
+/// Strip a leading reasoning opener from decoded thinking text.
+pub(crate) fn strip_leading_think_start(text: &str, start_tag: Option<&str>) -> String {
+    let trimmed = text.trim();
+    let tag = start_tag.unwrap_or("<think>");
+    trimmed
+        .strip_prefix(tag)
+        .unwrap_or(trimmed)
+        .trim_start()
+        .to_string()
+}
+
 #[cfg(test)]
 mod scrub_think_tests {
-    use super::scrub_think_markers;
+    use super::{scrub_think_markers, strip_leading_think_start};
 
     #[test]
     fn removes_second_close_left_by_the_split() {
@@ -112,6 +89,32 @@ mod scrub_think_tests {
             scrub_think_markers("think about </thin"),
             "think about </thin"
         );
+    }
+
+    #[test]
+    fn removes_mistral_close_marker() {
+        assert_eq!(scrub_think_markers("answer[/THINK]tail"), "answertail");
+    }
+
+    #[test]
+    fn strips_mistral_think_start() {
+        assert_eq!(
+            strip_leading_think_start("[THINK]hello", Some("[THINK]")),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn strips_qwen_think_start() {
+        assert_eq!(
+            strip_leading_think_start("<think>hello", Some("<think>")),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn leading_strip_leaves_plain_text_untouched() {
+        assert_eq!(strip_leading_think_start("hello", Some("[THINK]")), "hello");
     }
 }
 

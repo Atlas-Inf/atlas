@@ -2,6 +2,8 @@
 
 use super::super::chat_render::{RenderFlags, render_chat};
 use super::super::jinja_helpers;
+use crate::reasoning_parser::ReasoningFormat;
+use base64::Engine as _;
 use serde_json::json;
 
 fn render_nemochonk(
@@ -173,4 +175,89 @@ fn nemochonk_rejects_unknown_effort_and_images() {
     )
     .unwrap_err();
     assert!(format!("{err:#}").contains("Only text chunks"));
+}
+
+fn write_nemochonk_tekken_fixture(dir: &std::path::Path) {
+    let mut vocab = Vec::new();
+    for rank in 0u8..=u8::MAX {
+        vocab.push(json!({
+            "rank": rank,
+            "token_bytes": base64::engine::general_purpose::STANDARD.encode([rank]),
+        }));
+    }
+    for (rank, bytes) in [(256u32, b"ab".as_slice()), (257, b"abc".as_slice())] {
+        vocab.push(json!({
+            "rank": rank,
+            "token_bytes": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }));
+    }
+    let document = json!({
+        "config": {
+            "pattern": "\\S+|\\s+",
+            "default_vocab_size": 266,
+            "default_num_special_tokens": 8,
+            "version": "v15",
+        },
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<s>", "is_control": true},
+            {"rank": 1, "token_str": "</s>", "is_control": true},
+            {"rank": 2, "token_str": "[INST]", "is_control": true},
+            {"rank": 3, "token_str": "[/INST]", "is_control": true},
+            {"rank": 4, "token_str": "[THINK]", "is_control": false},
+            {"rank": 5, "token_str": "[/THINK]", "is_control": false},
+            {"rank": 6, "token_str": "[TOOL_CALLS]", "is_control": true},
+            {"rank": 7, "token_str": "[AVAILABLE_TOOLS]", "is_control": true},
+        ],
+    });
+    std::fs::write(
+        dir.join("tekken.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+}
+
+fn load_nemochonk_fixture() -> (tempfile::TempDir, super::super::ChatTokenizer) {
+    let dir = tempfile::tempdir().unwrap();
+    write_nemochonk_tekken_fixture(dir.path());
+    let tokenizer = super::super::ChatTokenizer::from_model_dir(
+        dir.path(),
+        1,
+        true,
+        "nemochonk_nano",
+        "",
+        None,
+        false,
+        false,
+    )
+    .unwrap();
+    (dir, tokenizer)
+}
+
+#[test]
+fn nemochonk_mistral_control_tokens_resolve_as_single_tokens() {
+    let (_dir, tokenizer) = load_nemochonk_fixture();
+    let parser = ReasoningFormat::Mistral.into_parser();
+    assert_eq!(parser.start_token_id(&tokenizer), Some(4));
+    assert_eq!(parser.end_token_id(&tokenizer), Some(5));
+    assert_eq!(tokenizer.encode("[TOOL_CALLS]").unwrap(), vec![6]);
+}
+
+#[test]
+fn nemochonk_repo_root_none_uses_bundled_jinja_fallback() {
+    let (_dir, tokenizer) = load_nemochonk_fixture();
+    assert!(tokenizer.chat_template.contains("[INST]"));
+    assert!(!tokenizer.chat_template.contains("<|im_start|>"));
+    let rendered = render_chat(
+        &tokenizer.jinja_env,
+        &[user("Hello")],
+        None,
+        RenderFlags {
+            enable_thinking: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rendered.contains("[INST]Hello[/INST]"));
+    assert!(!rendered.contains("<|im_start|>"));
 }

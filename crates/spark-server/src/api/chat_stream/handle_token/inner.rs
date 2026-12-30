@@ -127,6 +127,15 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
                 // whitespace-adjacent in the prompt), so a plain replace
                 // is safe here.
                 cleaned = cleaned.replace("<think>", "");
+                if let Some(tag) = ctx
+                    .state
+                    .reasoning_parser
+                    .as_deref()
+                    .map(|p| p.start_tag())
+                    .filter(|tag| *tag != "<think>")
+                {
+                    cleaned = cleaned.replace(tag, "");
+                }
                 if let Some(rest) = cleaned.strip_prefix("assistant\n") {
                     cleaned = rest.to_string();
                 } else if let Some(rest) = cleaned.strip_prefix("assistant") {
