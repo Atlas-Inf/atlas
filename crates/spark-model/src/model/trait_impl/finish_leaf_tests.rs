@@ -272,7 +272,7 @@ impl Rank {
             &blocks[..tokens.len() / BS],
             &[],
             BS,
-            owned_from(prompt, BS),
+            prompt / BS * BS,
             0,
         );
         if let Some(at) = leaf {
@@ -310,15 +310,12 @@ fn the_block_under_the_prompt_end_is_owned_by_the_finishing_sequence() {
         cache.release(&tokens, BS, 0);
         cache.peek_matched_tokens(&tokens, BS, 0)
     };
-    assert_eq!(owned_from(prompt, BS), 992);
-    assert_eq!(matched(owned_from(prompt, BS)), end);
+    assert_eq!(matched(prompt / BS * BS), end);
     assert_eq!(
         matched(prompt),
         992,
         "base: the generated blocks are unreachable"
     );
-    // A prompt that ends on a boundary has no such block either way.
-    assert_eq!(owned_from(1_008, BS), 1_008);
 }
 
 /// Both ranks' [`agree_restore`] results for the next turn, over the

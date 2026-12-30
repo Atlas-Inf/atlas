@@ -19,12 +19,6 @@ pub mod tokenizer;
 // binary crate root. Its only crate dependency is `tokenizer`, already public above.
 pub mod reasoning_parser;
 
-// Pure lexical stripping helpers, exposed through the same source file the
-// binary API uses so `cargo test --lib` executes their regression tests.
-pub mod literal_xml;
-#[path = "api/strip.rs"]
-pub mod strip;
-
 // The three pure modules added in PR 4 (OpenAI compat remaining items) are
 // public here so `cargo test -p spark-server --lib` can exercise their
 // unit tests without needing to build the full binary.

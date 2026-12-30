@@ -55,6 +55,7 @@ pub(crate) fn adopt_prefix_match(
     );
     seq.cached_prefix_tokens = prefix_match.matched_tokens;
     seq.cached_prefix_blocks = prefix_match.matched_blocks.len();
+    *seq.radix_held.get_mut() = prefix_match.matched_tokens;
     for &block in &prefix_match.matched_blocks {
         kv_cache.inc_ref(block);
         seq.block_table.push(block);

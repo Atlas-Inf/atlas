@@ -22,6 +22,8 @@ pub(crate) fn strip_thinking_tags(text: &str) -> String {
 /// occurrence and `trim_start` what follows, so `"…391.</think>17 × 23"` becomes
 /// `"…391.17 × 23"` rather than leaving a ragged gap.
 ///
+/// A marker in a tool call's arguments is what the call writes, so it stays.
+///
 /// NOTE this only removes COMPLETE markers. Splitting reasoning from content is
 /// the caller's job; this is defense-in-depth for markers that survive it.
 pub(crate) fn scrub_think_markers(text: &str) -> String {
@@ -35,7 +37,7 @@ pub(crate) fn scrub_think_markers(text: &str) -> String {
     ];
     let mut out = text.to_string();
     for tag in MARKERS {
-        while let Some(pos) = out.find(tag) {
+        while let Some(pos) = crate::reasoning_parser::find_outside_calls(&out, tag) {
             out = format!("{}{}", &out[..pos], out[pos + tag.len()..].trim_start());
         }
     }
@@ -56,6 +58,22 @@ pub(crate) fn strip_leading_think_start(text: &str, start_tag: Option<&str>) -> 
 #[cfg(test)]
 mod scrub_think_tests {
     use super::{scrub_think_markers, strip_leading_think_start};
+
+    /// The blocking path scrubs before it parses the calls.
+    #[test]
+    fn keeps_markers_in_tool_call_arguments() {
+        let call = |body: &str| {
+            format!(
+                "<tool_call>\n<function=Write>\n<parameter=content>\n{body}\n</parameter>\n</function>\n</tool_call>"
+            )
+        };
+        let body = "a </think> b <analysis>c</analysis>";
+        let scrubbed = scrub_think_markers(&format!("ok</think> {}", call(body)));
+        assert_eq!(scrubbed, format!("ok{}", call(body)));
+        let calls = crate::tool_parser::parse_tool_calls(&scrubbed).1;
+        let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args["content"], body);
+    }
 
     #[test]
     fn removes_second_close_left_by_the_split() {
