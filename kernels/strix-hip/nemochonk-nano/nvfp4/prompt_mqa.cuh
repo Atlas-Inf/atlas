@@ -81,17 +81,12 @@ static __device__ __forceinline__ void nano_fast_topk2048(
     __syncthreads();
 
     // Pass 1: 12-bit MSD histogram with 128-bit coalesced loads (when 16B-aligned) and
-    // warp-aggregated __match_any_sync + register zero-bin accumulation (100% bit-exact).
-    const int lane = tid & 31;
+    // per-thread register zero-bin accumulation (100% bit-exact under partial-warp tails).
     unsigned int zeros = 0u;
     auto hist_val = [&](float fv) {
         const unsigned int bin = qsa_rank_key_u32(fv) >> 20;
-        const unsigned long long active = 0xffffffffULL;
-        const unsigned int same = (unsigned int)__match_any_sync(active, bin);
-        if (lane == (__ffs(same) - 1)) {
-            if (bin == 0x800u) zeros += (unsigned int)__popc(same);
-            else atomicAdd(&sm.hist[bin], (unsigned int)__popc(same));
-        }
+        if (bin == 0x800u) zeros += 1u;
+        else atomicAdd(&sm.hist[bin], 1u);
     };
     if (((unsigned long long)scores & 15ull) == 0ull) {
         const int n4 = n >> 2;
@@ -106,6 +101,7 @@ static __device__ __forceinline__ void nano_fast_topk2048(
         for (int i = tid; i < n; i += 1024) hist_val(scores[i]);
     }
     if (zeros) atomicAdd(&sm.hist[0x800u], zeros);
+    if (tid == 0) { s_b0 = 0; s_need0 = 0; s_hist_b0 = 0x7fffffff; s_out = 0; s_tie = 0; }
     __syncthreads();
 
     if (tid < 32) {
