@@ -106,6 +106,27 @@ impl Rand {
     }
 }
 
+fn resume(
+    model: &PreemptStubModel,
+    t: &mut Tick,
+    swapped: &mut Vec<SwappedSeq>,
+    parked: &mut Vec<PreemptedSeq>,
+    spill: &mut Option<KvSpillManager>,
+) {
+    let owed = owed_to_prefills(model, &t.prefilling, 16, false);
+    resume_parked(
+        model,
+        &mut t.active,
+        swapped,
+        parked,
+        spill.as_mut(),
+        8,
+        16,
+        REBUILD,
+        owed,
+    );
+}
+
 /// The scheduler loop's order of phases over a pool that is too small for all
 /// requests at once, though big enough for each: prompts of several one-block
 /// chunks, prompt-only admission, swap space that is off, short or ample, and
@@ -187,6 +208,10 @@ fn case(seed: u64) {
             !gone
         });
 
+        // An idle tick resumes before it decodes.
+        if t.active.is_empty() {
+            resume(&model, &mut t, &mut swapped, &mut parked, &mut spill);
+        }
         // A decode step: a block for whoever fills one, pausing as it must.
         let need = |active: &[ActiveSeq]| -> usize {
             (active.iter())
@@ -220,20 +245,7 @@ fn case(seed: u64) {
             }
             !done
         });
-        if !(swapped.is_empty() && parked.is_empty()) {
-            let owed = owed_to_prefills(&model, &t.prefilling, 16, false);
-            resume_parked(
-                &model,
-                &mut t.active,
-                &mut swapped,
-                &mut parked,
-                spill.as_mut(),
-                8,
-                16,
-                REBUILD,
-                owed,
-            );
-        }
+        resume(&model, &mut t, &mut swapped, &mut parked, &mut spill);
     }
     assert_eq!(model.num_free_blocks(), total, "case {seed}: blocks leaked");
     for rx in rxs.iter_mut().flatten() {
