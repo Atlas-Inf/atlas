@@ -353,7 +353,10 @@ mod tests {
         for (flags, slots) in [
             (&["--ssm-cache-slots", "64"][..], 0),
             (&["--enable-prefix-caching"][..], 16),
-            (&["--enable-prefix-caching", "--ssm-cache-slots", "64"][..], 64),
+            (
+                &["--enable-prefix-caching", "--ssm-cache-slots", "64"][..],
+                64,
+            ),
         ] {
             let argv = ["spark", "org/m"].iter().chain(flags);
             let mut args = ServeArgs::parse_from(argv);
