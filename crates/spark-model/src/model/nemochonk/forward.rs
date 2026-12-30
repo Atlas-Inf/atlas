@@ -250,7 +250,7 @@ impl Engine<'_> {
         let recurrent = gpu.alloc(banks * REC)?;
         let score_count = (width * cap as usize)
             .min(32 << 20)
-            .max(capacity.clamp(4, 16) * 2 * cap as usize);
+            .max(capacity.max(4) * cap as usize);
         let scores = gpu.alloc(score_count * 4)?;
         let blk_max = if fp8_kv {
             gpu.alloc(((score_count * 2).div_ceil(64) + 1024) * 2)?

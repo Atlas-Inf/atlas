@@ -20,7 +20,10 @@ pub(crate) struct Runtime<'a> {
     pub(crate) batch_logits: P,
     pub(crate) argmax_out: P,
     pub(crate) argmax_kernel: KernelHandle,
+    pub(crate) argmax_batch_kernel: Option<KernelHandle>,
     pub(crate) fast_nv4: bool,
+    pub(crate) mx_lm_head: bool,
+    pub(crate) logits_elem_bytes: usize,
     pub(crate) width: usize,
 }
 
@@ -79,10 +82,24 @@ impl<'a> Runtime<'a> {
             draft,
             [width, owner.max_batch],
         )?;
-        let logits = gpu.alloc(VOCAB as usize * 4)?;
-        let batch_logits = gpu.alloc(owner.max_batch * VOCAB as usize * 4)?;
+        let mx_lm_head = engine.w.mx.contains_key("output.weight");
+        let logits_elem_bytes = if mx_lm_head { 2 } else { 4 };
+        let logits = gpu.alloc(VOCAB as usize * logits_elem_bytes)?;
+        let batch_logits = gpu.alloc(owner.max_batch * VOCAB as usize * logits_elem_bytes)?;
         let argmax_out = gpu.alloc((owner.max_batch + 1) * 4)?;
-        let argmax_kernel = gpu.kernel("argmax", "argmax_fp32")?;
+        let argmax_kernel = gpu.kernel(
+            "argmax",
+            if mx_lm_head {
+                "argmax_bf16"
+            } else {
+                "argmax_fp32"
+            },
+        )?;
+        let argmax_batch_kernel = if mx_lm_head {
+            gpu.kernel("argmax", "argmax_bf16_batch").ok()
+        } else {
+            None
+        };
         let mut seen = HashSet::new();
         let mut allocations = Vec::new();
         for ptr in engine
@@ -97,6 +114,7 @@ impl<'a> Runtime<'a> {
         tracing::info!(
             allocations = allocations.len(),
             fast_nv4,
+            mx_lm_head,
             "NemoChonk native weight load finished"
         );
         Ok(Runtime {
@@ -106,7 +124,10 @@ impl<'a> Runtime<'a> {
             batch_logits,
             argmax_out,
             argmax_kernel,
+            argmax_batch_kernel,
             fast_nv4,
+            mx_lm_head,
+            logits_elem_bytes,
             width,
         })
     }
@@ -183,9 +204,7 @@ impl NemoChonkModel {
         emit_logits: bool,
     ) -> Result<P> {
         ensure!(
-            !tokens.is_empty()
-                && tokens.len() <= self.with_runtime(|_, r| Ok(r.width))?
-                && tokens.iter().all(|&x| x < VOCAB),
+            !tokens.is_empty() && tokens.iter().all(|&x| x < VOCAB),
             "invalid NemoChonk token chunk"
         );
         let rows = tokens.len();
@@ -202,34 +221,32 @@ impl NemoChonkModel {
             r.engine
                 .active_slot
                 .store(slot, std::sync::atomic::Ordering::Relaxed);
-            Self::upload_tokens(gpu, tokens, r.engine.token())?;
-            Self::upload_positions(gpu, pos, rows, r.engine.pos())?;
-            r.engine.visible = (pos + rows) as u32;
-            let indexed = pos + rows > 2048;
-            r.engine.skip_last_ffn = !emit_logits && rows > 64;
-            r.engine.skip_e3_fuse = true;
-            let result = r.engine.trunk(rows as u32, indexed);
-            r.engine.skip_last_ffn = false;
-            r.engine.skip_e3_fuse = false;
-            result?;
+            let mut offset = 0usize;
+            let mut last_step = 0usize;
+            while offset < tokens.len() {
+                let left = tokens.len() - offset;
+                let step = batch::subtile_step(left, r.width);
+                ensure!(
+                    (1..=r.width).contains(&step),
+                    "invalid NemoChonk token sub-chunk"
+                );
+                Self::upload_tokens(gpu, &tokens[offset..offset + step], r.engine.token())?;
+                Self::upload_positions(gpu, pos + offset, step, r.engine.pos())?;
+                r.engine.visible = (pos + offset + step) as u32;
+                let indexed = pos + offset + step > 2048;
+                let is_last = offset + step == tokens.len();
+                r.engine.skip_last_ffn = !(emit_logits && is_last) && step > 64;
+                r.engine.skip_e3_fuse = true;
+                let result = r.engine.trunk(step as u32, indexed);
+                r.engine.skip_last_ffn = false;
+                r.engine.skip_e3_fuse = false;
+                result?;
+                offset += step;
+                last_step = step;
+            }
             if emit_logits {
-                let hidden = r.engine.slot(2).offset((rows - 1) * 6144);
-                let output = r.engine.w.at("output.weight");
-                if rows == 1 {
-                    launch(
-                        gpu,
-                        "gemv",
-                        "dense_gemv_bf16_fp32out",
-                        [VOCAB / 4, 1, 1],
-                        256,
-                        &[hidden, output, r.logits],
-                        &[VOCAB, 3072],
-                    )?;
-                } else {
-                    spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
-                        hidden.0, output.0, r.logits.0, 1, VOCAB, 3072, stream,
-                    )?;
-                }
+                let hidden = r.engine.slot(2).offset((last_step - 1) * 6144);
+                r.emit_logits(hidden, 1, r.logits)?;
                 gpu.synchronize(stream)?;
                 Ok(r.logits)
             } else {

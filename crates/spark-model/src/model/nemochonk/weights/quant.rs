@@ -277,6 +277,22 @@ pub(super) fn quantize_mxfp8(
     gpu.free(old)
 }
 
+/// Lossless-shape MXFP8 LM head for the GB10 tiled tensor-core GEMV path.
+/// Keeps `NANO_BF16_LM_HEAD=1` as a one-variable BF16 A/B escape hatch.
+pub(super) fn quantize_output_lm_head(gpu: &dyn GpuBackend, w: &mut Weights) -> Result<bool> {
+    if !gpu.ships_kernel("mxfp8_gemv", "mxfp8_gemv_tc8_tiled")
+        || std::env::var("NANO_BF16_LM_HEAD").as_deref() == Ok("1")
+    {
+        return Ok(false);
+    }
+    let key = "output.weight".to_string();
+    let (n, k) = (VOCAB as usize, 3072usize);
+    quantize_mxfp8(gpu, w, key.clone(), n, k)?;
+    w.shapes.insert(key.clone(), (n, k));
+    finalize_mx(gpu, w, &[(key, n * k)], false, true, false)?;
+    Ok(true)
+}
+
 pub(super) fn finalize_mx(
     gpu: &dyn GpuBackend,
     weights: &mut Weights,

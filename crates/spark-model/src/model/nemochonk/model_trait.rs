@@ -70,19 +70,10 @@ impl Model for NemoChonkModel {
             !tokens.is_empty() && tokens.len() == seqs.len(),
             "invalid NemoChonk decode batch"
         );
-        for (i, (&token, seq)) in tokens.iter().zip(seqs.iter_mut()).enumerate() {
-            let ptr = self.decode(token, seq, stream)?;
-            self.with_runtime(|owner, r| {
-                owner.gpu.copy_d2d_async(
-                    ptr,
-                    r.batch_logits.offset(i * VOCAB as usize * 4),
-                    VOCAB as usize * 4,
-                    owner.gpu.default_stream(),
-                )?;
-                owner.gpu.synchronize(owner.gpu.default_stream())
-            })?;
+        if tokens.len() == 1 {
+            return self.decode(tokens[0], seqs[0], stream);
         }
-        self.with_runtime(|_, r| Ok(r.batch_logits))
+        self.forward_decode_batch(tokens, seqs)
     }
 
     fn alloc_sequence(&self) -> Result<SequenceState> {
@@ -137,10 +128,10 @@ impl Model for NemoChonkModel {
         self.with_runtime(|owner, _| owner.gpu.copy_d2h(ptr, dst))
     }
     fn logits_ptr_is_fp32(&self, _ptr: P) -> bool {
-        true
+        self.with_runtime(|_, r| Ok(!r.mx_lm_head)).unwrap_or(false)
     }
     fn decode_logits_fp32(&self) -> bool {
-        true
+        self.with_runtime(|_, r| Ok(!r.mx_lm_head)).unwrap_or(false)
     }
     fn decode_logits_ptr(&self) -> P {
         self.logits_buffer_ptr()
@@ -166,8 +157,41 @@ impl Model for NemoChonkModel {
     }
 
     fn argmax_batch(&self, ptr: P, n: usize, stream: u64) -> Result<Vec<u32>> {
+        let batched = self.with_runtime(|owner, r| {
+            if r.mx_lm_head
+                && n > 1
+                && let Some(kernel) = r.argmax_batch_kernel
+            {
+                crate::layers::ops::argmax_bf16_batch(
+                    owner.gpu.as_ref(),
+                    kernel,
+                    ptr,
+                    r.argmax_out,
+                    VOCAB,
+                    n as u32,
+                    VOCAB,
+                    stream,
+                )?;
+                owner.gpu.synchronize(stream)?;
+                let mut bytes = vec![0; 4 * n];
+                owner.gpu.copy_d2h(r.argmax_out, &mut bytes)?;
+                return Ok(Some(
+                    bytes
+                        .chunks_exact(4)
+                        .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+                        .collect(),
+                ));
+            }
+            Ok(None)
+        })?;
+        if let Some(tokens) = batched {
+            return Ok(tokens);
+        }
+        let elem = self
+            .with_runtime(|_, r| Ok(r.logits_elem_bytes))
+            .unwrap_or(4);
         (0..n)
-            .map(|i| self.argmax_on_device(ptr.offset(i * VOCAB as usize * 4), stream))
+            .map(|i| self.argmax_on_device(ptr.offset(i * VOCAB as usize * elem), stream))
             .collect()
     }
 
