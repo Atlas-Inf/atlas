@@ -15,7 +15,7 @@ use std::sync::Arc;
 use axum::response::sse::Event;
 use tokio::sync::mpsc;
 
-use super::responses_translate::{build_responses_usage, emit};
+use super::responses_translate::{emit, responses_usage};
 use crate::AppState;
 
 /// Emit the opening `response.created` and `response.in_progress` SSE
@@ -82,206 +82,6 @@ pub(super) async fn emit_responses_prologue(
     seq
 }
 
-/// Mutable state of the in-flight `reasoning` output item, threaded
-/// through the stream loop.
-pub(super) struct ReasoningState {
-    pub open: bool,
-    pub item_id: String,
-    pub text: String,
-    /// `output_index` the open item owns.
-    pub output_index: usize,
-}
-
-/// Close the in-flight `reasoning` output item (if open): emit the
-/// terminal summary events, record the item in `completed_items`, and
-/// advance `output_index` past it. Returns the next free sequence number.
-pub(super) async fn close_open_reasoning(
-    tx: &mpsc::Sender<Result<Event, std::convert::Infallible>>,
-    completed_items: &mut Vec<crate::openai::ResponsesOutputItem>,
-    seq: u64,
-    reasoning: &mut ReasoningState,
-    output_index: &mut usize,
-) -> u64 {
-    if !reasoning.open {
-        return seq;
-    }
-    reasoning.open = false;
-    let mut seq = seq;
-    let ev = crate::openai::ResponsesStreamEvent::ReasoningSummaryTextDone {
-        sequence_number: seq,
-        item_id: reasoning.item_id.clone(),
-        output_index: reasoning.output_index,
-        summary_index: 0,
-        text: reasoning.text.clone(),
-    };
-    emit(tx, &ev).await;
-    seq += 1;
-    let ev = crate::openai::ResponsesStreamEvent::ReasoningSummaryPartDone {
-        sequence_number: seq,
-        item_id: reasoning.item_id.clone(),
-        output_index: reasoning.output_index,
-        summary_index: 0,
-        part: crate::openai::ResponsesSummaryPart::SummaryText {
-            text: reasoning.text.clone(),
-        },
-    };
-    emit(tx, &ev).await;
-    seq += 1;
-    let done = crate::openai::ResponsesOutputItem::Reasoning {
-        id: reasoning.item_id.clone(),
-        summary: vec![crate::openai::ResponsesSummaryPart::SummaryText {
-            text: reasoning.text.clone(),
-        }],
-    };
-    completed_items.push(done.clone());
-    let ev = crate::openai::ResponsesStreamEvent::OutputItemDone {
-        sequence_number: seq,
-        output_index: reasoning.output_index,
-        item: done,
-    };
-    emit(tx, &ev).await;
-    seq += 1;
-    *output_index += 1;
-    seq
-}
-
-/// State for any "in-flight" output item that may need closing once the
-/// upstream chat stream drains. Mirrors the locals in
-/// `responses_endpoint_stream`'s tail block 1:1.
-pub(super) struct CloseOpenCtx<'a> {
-    pub seq: u64,
-    pub message_started: bool,
-    pub message_item_id: &'a str,
-    pub content_text: &'a str,
-    pub fc_started: bool,
-    pub fc_done: bool,
-    pub fc_item_id: Option<String>,
-    pub current_tool_call_id: &'a Option<String>,
-    pub current_tool_name: &'a Option<String>,
-    pub tool_args: &'a str,
-    pub output_index: usize,
-}
-
-/// Close the in-flight message item: `output_text.done` →
-/// `output_item.done`, recorded in `completed_items`. Returns the next
-/// free sequence number. Shared by every transition that leaves an open
-/// message (content→function_call, content→reasoning re-open, stream
-/// end).
-pub(super) async fn close_open_message(
-    tx: &mpsc::Sender<Result<Event, std::convert::Infallible>>,
-    completed_items: &mut Vec<crate::openai::ResponsesOutputItem>,
-    seq: u64,
-    message_item_id: &str,
-    content_text: &str,
-    output_index: usize,
-) -> u64 {
-    let mut seq = seq;
-    let ev = crate::openai::ResponsesStreamEvent::OutputTextDone {
-        sequence_number: seq,
-        item_id: message_item_id.to_string(),
-        output_index,
-        content_index: 0,
-        text: content_text.to_string(),
-    };
-    emit(tx, &ev).await;
-    seq += 1;
-    let done = crate::openai::ResponsesOutputItem::Message {
-        id: message_item_id.to_string(),
-        status: "completed",
-        role: "assistant",
-        content: vec![crate::openai::ResponsesContentPart::OutputText {
-            text: content_text.to_string(),
-            annotations: crate::openai::merged_annotations(content_text),
-        }],
-    };
-    completed_items.push(done.clone());
-    let ev = crate::openai::ResponsesStreamEvent::OutputItemDone {
-        sequence_number: seq,
-        output_index,
-        item: done,
-    };
-    emit(tx, &ev).await;
-    seq + 1
-}
-
-/// Close the in-flight function_call item:
-/// `function_call_arguments.done` → `output_item.done`, recorded in
-/// `completed_items`. Returns the next free sequence number.
-pub(super) async fn close_open_fc(
-    tx: &mpsc::Sender<Result<Event, std::convert::Infallible>>,
-    completed_items: &mut Vec<crate::openai::ResponsesOutputItem>,
-    seq: u64,
-    fc_item_id: &str,
-    tool_call_id: &str,
-    tool_name: &str,
-    tool_args: &str,
-    output_index: usize,
-) -> u64 {
-    let mut seq = seq;
-    let ev = crate::openai::ResponsesStreamEvent::FunctionCallArgumentsDone {
-        sequence_number: seq,
-        item_id: fc_item_id.to_string(),
-        output_index,
-        arguments: tool_args.to_string(),
-    };
-    emit(tx, &ev).await;
-    seq += 1;
-    let done = crate::openai::ResponsesOutputItem::FunctionCall {
-        id: fc_item_id.to_string(),
-        call_id: tool_call_id.to_string(),
-        name: tool_name.to_string(),
-        arguments: tool_args.to_string(),
-        status: "completed",
-    };
-    completed_items.push(done.clone());
-    let ev = crate::openai::ResponsesStreamEvent::OutputItemDone {
-        sequence_number: seq,
-        output_index,
-        item: done,
-    };
-    emit(tx, &ev).await;
-    seq + 1
-}
-
-/// Close any open message- or function-call output item left behind when
-/// the inner chat stream ended. Pushes `OutputItemDone` events into
-/// `completed_items` and returns the next free sequence number.
-pub(super) async fn close_open_items(
-    tx: &mpsc::Sender<Result<Event, std::convert::Infallible>>,
-    completed_items: &mut Vec<crate::openai::ResponsesOutputItem>,
-    ctx: CloseOpenCtx<'_>,
-) -> u64 {
-    let mut seq = ctx.seq;
-    if ctx.message_started {
-        seq = close_open_message(
-            tx,
-            completed_items,
-            seq,
-            ctx.message_item_id,
-            ctx.content_text,
-            ctx.output_index,
-        )
-        .await;
-    }
-    if ctx.fc_started
-        && !ctx.fc_done
-        && let Some(fcid) = ctx.fc_item_id.clone()
-    {
-        seq = close_open_fc(
-            tx,
-            completed_items,
-            seq,
-            &fcid,
-            ctx.current_tool_call_id.as_deref().unwrap_or_default(),
-            ctx.current_tool_name.as_deref().unwrap_or_default(),
-            ctx.tool_args,
-            ctx.output_index,
-        )
-        .await;
-    }
-    seq
-}
-
 /// Inputs collected during the streaming loop that the finalize stage
 /// consumes. Bundled into a struct purely to keep the call site readable —
 /// each field corresponds 1:1 to a local in `responses_endpoint_stream`'s
@@ -289,8 +89,10 @@ pub(super) async fn close_open_items(
 pub(super) struct FinalizeCtx {
     pub seq: u64,
     pub completed_items: Vec<crate::openai::ResponsesOutputItem>,
-    pub final_usage: Option<serde_json::Value>,
-    pub finish_reason: String,
+    pub final_usage: Option<crate::ir::Usage>,
+    pub finish_reason: crate::ir::FinishReason,
+    /// Why the reply failed, when it did.
+    pub error: Option<String>,
     pub refusal_text: Option<String>,
     pub message_item_id: String,
     pub output_index: usize,
@@ -318,6 +120,7 @@ pub(super) async fn finalize_responses_stream(
         completed_items,
         final_usage,
         finish_reason,
+        error,
         refusal_text,
         message_item_id,
         output_index,
@@ -337,20 +140,9 @@ pub(super) async fn finalize_responses_stream(
     // the running `completed_items` log so multi-item streams (text→fc→text)
     // surface every emitted item, not just the last live one.
     let final_output = completed_items;
-    let usage =
-        final_usage
-            .as_ref()
-            .map(build_responses_usage)
-            .unwrap_or(crate::openai::ResponsesUsage {
-                input_tokens: 0,
-                input_tokens_details: None,
-                output_tokens: 0,
-                output_tokens_details: None,
-                total_tokens: 0,
-            });
-    let (status, incomplete_details) = crate::openai::responses_terminal_status(
-        &crate::ir::FinishReason::from(finish_reason.as_str()),
-    );
+    let usage = responses_usage(&final_usage.unwrap_or_default());
+    let (status, incomplete_details) = crate::openai::responses_terminal_status(&finish_reason);
+    let failed = status == "failed";
     let final_resp = crate::openai::ResponsesResponse {
         id: resp_id.clone(),
         object: "response",
@@ -358,7 +150,7 @@ pub(super) async fn finalize_responses_stream(
         model: model.clone(),
         status,
         incomplete_details,
-        error: None,
+        error: error.as_deref().map(crate::openai::responses_error),
         output: final_output,
         reasoning: None,
         usage,
@@ -388,8 +180,12 @@ pub(super) async fn finalize_responses_stream(
         }
     }
     // Persist for previous_response_id resume (Responses API defaults
-    // to store=true; we respect the caller's store field).
-    if store_flag && let Ok(body) = serde_json::to_value(&final_resp) {
+    // to store=true; we respect the caller's store field). A failed reply is
+    // not kept, as when it is not streamed.
+    if store_flag
+        && !failed
+        && let Ok(body) = serde_json::to_value(&final_resp)
+    {
         let mut transcript = input_messages;
         // Rebuild structured tool_calls from the accumulated
         // function-call output items so previous_response_id
@@ -450,7 +246,7 @@ pub(super) async fn finalize_responses_stream(
     // Append the new user items + assistant output to the linked
     // conversation (best-effort; silent on failure so the primary
     // SSE stream is never disrupted by conversation-store issues).
-    if let Some(cid) = conversation_id.as_ref() {
+    if let Some(cid) = conversation_id.as_ref().filter(|_| !failed) {
         let mut batch = conv_new_user_items.clone();
         if !transcript_text.is_empty() || !transcript_reasoning.is_empty() {
             let mut item = serde_json::json!({
