@@ -372,6 +372,9 @@ pub(super) fn emit_token_at_position(
     // OPENCODE FIX: see process_decode_logits — same gate. Suppress streaming
     // of spontaneous-thinking content so it doesn't pollute opencode's history.
     let suppress_stream = a.inside_thinking && !a.enable_thinking;
+    if finish_on_stop_string(a) {
+        return;
+    }
     if !suppress_stream {
         let event = if let Some(lp) = a.logprobs_data.last().cloned() {
             StreamEvent::TokenWithLogprobs(tok, lp)
@@ -404,6 +407,19 @@ pub(super) fn emit_token_at_position(
         );
         a.finished = true;
     }
+}
+
+/// Finish a buffered request when the token just recorded completes one of its
+/// stop strings (a streaming one matches its own text and cancels).
+pub(super) fn finish_on_stop_string(a: &mut ActiveSeq) -> bool {
+    let hit = match &mut a.sink {
+        ResponseSink::Blocking(Some(tx)) => tx.stop_hit(&a.output_tokens, a.inside_thinking),
+        _ => false,
+    };
+    if hit {
+        a.finished = true;
+    }
+    hit
 }
 
 /// Cap on the grammar-close byte length explored at budget end (#144). A

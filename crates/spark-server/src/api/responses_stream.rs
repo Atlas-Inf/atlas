@@ -229,7 +229,7 @@ pub(super) async fn responses_endpoint_stream(
                     emit(&tx, &ev).await;
                     seq += 1;
                 }
-                StreamDelta::Reasoning { .. } => {}
+                StreamDelta::Reasoning { .. } | StreamDelta::Logprobs(_) => {}
                 // Refusal delta (post-hoc: one delta carries the full
                 // refusal sentence).
                 StreamDelta::Refusal { text } if !text.is_empty() => {

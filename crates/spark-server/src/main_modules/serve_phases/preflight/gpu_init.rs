@@ -22,9 +22,21 @@ pub(crate) fn init_gpu_backend(
     ptx_set: &atlas_kernels::TargetPtxSet,
 ) -> Result<(Box<dyn spark_runtime::gpu::GpuBackend>, usize)> {
     spark_runtime::cuda_backend::configure_pdl(ptx_set.target.model);
-    let backend =
+    let backend = if let Some(ref dir) = args.kernel_dir {
+        let (merged, overridden) = super::apply_kernel_dir_overrides(dir, &ptx_set.modules)
+            .with_context(|| format!("invalid --kernel-dir {}", dir.display()))?;
+        tracing::info!(
+            "Overriding {} kernel module(s) from {}: {}",
+            overridden.len(),
+            dir.display(),
+            overridden.join(", ")
+        );
+        spark_runtime::cuda_backend::AtlasCudaBackend::new_with_blobs(args.gpu_ordinal, &merged)
+            .context("Failed to initialize CUDA backend")?
+    } else {
         spark_runtime::cuda_backend::AtlasCudaBackend::new(args.gpu_ordinal, &ptx_set.modules)
-            .context("Failed to initialize CUDA backend")?;
+            .context("Failed to initialize CUDA backend")?
+    };
 
     let gpu: Box<dyn spark_runtime::gpu::GpuBackend> = Box::new(backend);
     // HIP targets link a cuBLASLt stub (every call fails), which would strand

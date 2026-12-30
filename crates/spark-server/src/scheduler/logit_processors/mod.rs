@@ -356,10 +356,9 @@ pub fn process_position_logits(
 
     // 4. Penalties + bias (incl. A4) on the now-masked logits, using the
     //    seq's output-token history — the SSOT stage shared by both paths.
-    //    #192: history is scoped to the CURRENT tool-call segment so the
-    //    per-occurrence repetition penalty does not compound across completed
-    //    parallel calls and crush the next call's structural scaffold (see
-    //    `sample_step::penalty_history_scope`).
+    //    #192: history is scoped to the CURRENT tool-call segment so a
+    //    finished parallel call does not penalise the next call's structural
+    //    scaffold (see `sample_step::penalty_history_scope`).
     let t_pen = std::time::Instant::now();
     apply_penalties_and_bias(
         logits,

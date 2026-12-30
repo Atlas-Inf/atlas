@@ -26,6 +26,7 @@ async fn request(
                 let _ = response_tx.send(Ok(super::super::inference_types::InferenceResponse {
                     output_tokens: vec![1],
                     finish_reason: "length".into(),
+                    stop_matched: false,
                     time_to_first_token_ms: 0.0,
                     decode_time_ms: 0.0,
                     logprobs: vec![],

@@ -3,6 +3,7 @@
 //! Strict grammars on the serial decode path: the first token after prefill,
 //! a refusal in `process_decode_logits`, and the tool-turn content guards.
 
+use super::first_token::greedy_first;
 use super::*;
 use crate::scheduler::cancel_test_model::TestModel;
 use crate::scheduler::decode_logits_content::handle_content_token;
@@ -38,14 +39,11 @@ fn first(gs: Option<&mut GrammarState>, suppress: &[u32]) -> anyhow::Result<u32>
     sample_first_token(
         &model(),
         DevicePtr::NULL,
-        0.0,
-        0,
-        1.0,
-        0.0,
-        suppress,
+        &greedy_first(suppress),
         gs,
         &levers,
     )
+    .map(|(tok, _)| tok)
 }
 
 #[test]

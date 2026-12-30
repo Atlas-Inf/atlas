@@ -187,11 +187,13 @@ pub fn finish_sequence(model: &dyn Model, a: &mut ActiveSeq, max_seq_len: usize)
         }
         ResponseSink::Blocking(tx) => {
             if let Some(tx) = tx.take() {
+                let stop_matched = tx.stop_matched();
                 let ttft_ms = a.decode_start.duration_since(a.request_start).as_secs_f64() * 1000.0;
                 let decode_ms = a.decode_start.elapsed().as_secs_f64() * 1000.0;
                 let response = InferenceResponse {
                     output_tokens: a.output_tokens.clone(),
-                    finish_reason: reason.to_string(),
+                    finish_reason: if stop_matched { "stop" } else { reason }.to_string(),
+                    stop_matched,
                     time_to_first_token_ms: ttft_ms,
                     decode_time_ms: decode_ms,
                     logprobs: std::mem::take(&mut a.logprobs_data),

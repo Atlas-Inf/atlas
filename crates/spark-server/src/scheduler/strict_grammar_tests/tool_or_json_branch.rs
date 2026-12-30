@@ -5,6 +5,7 @@
 //! picks the branch on host logits — a masked fence counts as answering —
 //! and the token is never picked in a verify row.
 
+use super::first_token::greedy_first;
 use super::tool_or_json::union;
 use super::*;
 use crate::scheduler::cancel_test_model::{SCRIPT, Script, TestModel};
@@ -63,14 +64,11 @@ fn first(pairs: &[(u32, f32)]) -> (u32, GrammarState) {
     let tok = sample_first_token(
         &model(),
         DevicePtr::NULL,
-        0.0,
-        0,
-        1.0,
-        0.0,
-        &[],
+        &greedy_first(&[]),
         Some(&mut gs),
         &levers,
     )
+    .map(|(tok, _)| tok)
     .unwrap();
     (tok, gs)
 }

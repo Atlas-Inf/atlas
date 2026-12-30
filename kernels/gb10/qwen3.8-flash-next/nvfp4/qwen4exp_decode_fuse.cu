@@ -249,25 +249,27 @@ __device__ __forceinline__ void qdf_gated_norm(const float x,
 // h-state storage dtype: with H_BF16 the [nv, 128, 128] state is held as
 // BF16 while the register recurrence stays FP32 — decode/verify/commit move
 // half the bytes per step, at the price of one round-to-nearest on store.
+// `i` counts elements from the start of the state, value-head offset included:
+// a head offset added to a float* first would be twice too far under H_BF16.
 template <bool H_BF16>
-__device__ __forceinline__ float qdf_h_load(const float* p, unsigned long long i) {
+__device__ __forceinline__ float qdf_h_load(const void* p, unsigned long long i) {
     if constexpr (H_BF16) {
-        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p)[i]);
+        return __bfloat162float(static_cast<const __nv_bfloat16*>(p)[i]);
     }
-    return p[i];
+    return static_cast<const float*>(p)[i];
 }
 template <bool H_BF16>
-__device__ __forceinline__ void qdf_h_store(float* p, unsigned long long i, float v) {
+__device__ __forceinline__ void qdf_h_store(void* p, unsigned long long i, float v) {
     if constexpr (H_BF16) {
-        reinterpret_cast<__nv_bfloat16*>(p)[i] = __float2bfloat16_rn(v);
+        static_cast<__nv_bfloat16*>(p)[i] = __float2bfloat16_rn(v);
     } else {
-        p[i] = v;
+        static_cast<float*>(p)[i] = v;
     }
 }
 
 template <bool H_BF16>
 __device__ __forceinline__ void qdf_gdn_block(
-    float* __restrict__ h_state,               // [nv, 128, 128] FP32
+    void* __restrict__ h_state,                // [nv, 128, 128] FP32, or BF16 (H_BF16)
     float* __restrict__ conv_state,            // [conv_dim, 4] FP32
     const __nv_bfloat16* __restrict__ qkv,     // [conv_dim]: Q nk*128 | K nk*128 | V nv*128
     const __nv_bfloat16* __restrict__ conv_w,  // [conv_dim, 4]
@@ -295,14 +297,14 @@ __device__ __forceinline__ void qdf_gdn_block(
     const unsigned int vpg = num_v_heads / num_k_heads;
     const unsigned int kh = vh / vpg;
     const unsigned int key_dim = num_k_heads * QDF_D;
-    float* H_global = h_state + (unsigned long long)vh * QDF_D * QDF_D;
+    const unsigned long long head = (unsigned long long)vh * QDF_D * QDF_D;
 
     // The recurrence state is this block's alone and the bulk of its traffic:
     // issue it first so it streams while the gates and the conv run.
     float H_reg[QDF_D];
     #pragma unroll
     for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = qdf_h_load<H_BF16>(H_global, (unsigned long long)j * QDF_D + tid);
+        H_reg[j] = qdf_h_load<H_BF16>(h_state, head + (unsigned long long)j * QDF_D + tid);
     }
 
     // ── BA gates: half 0 the beta row, half 1 the alpha row of v-head vh ──
@@ -387,7 +389,7 @@ __device__ __forceinline__ void qdf_gdn_block(
 
     #pragma unroll
     for (int j = 0; j < QDF_D; j++) {
-        qdf_h_store<H_BF16>(H_global, (unsigned long long)j * QDF_D + tid, H_reg[j]);
+        qdf_h_store<H_BF16>(h_state, head + (unsigned long long)j * QDF_D + tid, H_reg[j]);
     }
 }
 

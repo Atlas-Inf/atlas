@@ -105,7 +105,7 @@ pub fn process_seq_logits(
     // pipeline.
     let sampling_temp = if greedy_gate { 0.0 } else { effective_temp };
     // Advance seed per token for deterministic but varying randomness.
-    let step_seed = a.seed.map(|s| s.wrapping_add(a.output_tokens.len() as u64));
+    let step_seed = crate::scheduler::sample_step::step_seed(a.seed, a.output_tokens.len());
 
     // ── SSOT post-processing (STEP 4 unification) ──
     // Build this position's penalty/bias params via the single
@@ -165,7 +165,7 @@ pub fn process_seq_logits(
     // penalty params (rep=1.0, empty bias, empty history) so the sampler's
     // internal `apply_penalties_and_bias` is a no-op — the penalties are not
     // double-applied. This is the same split the MTP bootstrap path uses in
-    // `sample_token_with_grammar`, and is byte-identical to the previous
+    // `sample_first_token`, and is byte-identical to the previous
     // single-shot `sample_with_params_history(.., params, history)` because
     // the buffer feeding temperature/top-k/p is identical either way.
     let f32_bytes: &[u8] =
