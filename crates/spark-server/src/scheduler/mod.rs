@@ -840,8 +840,7 @@ pub fn run(
             // server would strand them.
             // Not beside a paused prefill pass: a resume uses its arena.
             if !prefilling.iter().any(|p| p.paused.is_some()) {
-                let owed =
-                    preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
+                let owed = preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
                 preempt::resume_parked(
                     &*model,
                     &mut active,
@@ -1356,9 +1355,7 @@ pub fn run(
         // ── Resume parked requests when blocks free up ──
         let t_loop = std::time::Instant::now();
         // Not beside a paused prefill pass, which admits nothing either.
-        if !prefilling.iter().any(|p| p.paused.is_some())
-            && !(swapped.is_empty() && preempted.is_empty())
-        {
+        if !prefilling.iter().any(|p| p.paused.is_some()) {
             let owed = preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
             preempt::resume_parked(
                 &*model,

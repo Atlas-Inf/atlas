@@ -38,16 +38,7 @@ fn running(
 
 fn room(model: &PreemptStubModel, active: &mut Vec<ActiveSeq>, owed: usize) -> Vec<PreemptedSeq> {
     let (mut swapped, mut parked) = (Vec::new(), Vec::new());
-    make_room(
-        model,
-        active,
-        owed,
-        0,
-        None,
-        &mut swapped,
-        &mut parked,
-        16,
-    );
+    make_room(model, active, owed, 0, None, &mut swapped, &mut parked, 16);
     parked
 }
 
@@ -124,8 +115,8 @@ fn case(seed: u64) {
     let total = 6 + r.below(30);
     let model = pool(total);
     let dir = tempfile::tempdir().unwrap();
-    let mut spill = (r.below(3) > 0)
-        .then(|| KvSpillManager::new(dir.path().to_path_buf(), 1 << 20).unwrap());
+    let mut spill =
+        (r.below(3) > 0).then(|| KvSpillManager::new(dir.path().to_path_buf(), 1 << 20).unwrap());
     let mut waiting: Vec<_> = (0..2 + r.below(4))
         .map(|_| {
             let prompt = 1 + r.below((total - 3) * 16);
@@ -147,9 +138,9 @@ fn case(seed: u64) {
             .chain(parked.iter().map(|p| p.tokens.len() + 1))
             .map(|n| blocks_for_tokens(n, 16))
             .sum();
-        let fits = waiting.last().is_some_and(|w| {
-            held == 0 || held + blocks_for_tokens(w.0, 16) <= total
-        });
+        let fits = waiting
+            .last()
+            .is_some_and(|w| held == 0 || held + blocks_for_tokens(w.0, 16) <= total);
         let new = (fits && r.below(4) == 0).then(|| waiting.pop().unwrap());
         let nothing_runs = t.active.is_empty() && t.prefilling.is_empty();
         if new.is_none() && nothing_runs && swapped.is_empty() && parked.is_empty() {
@@ -215,7 +206,8 @@ fn case(seed: u64) {
             );
         }
         for a in &mut t.active {
-            assert!(model.take_blocks(&mut a.seq, a.seq.seq_len / 16 + 1));
+            let blocks = blocks_for_tokens(a.seq.seq_len, 16);
+            assert!(model.take_blocks(&mut a.seq, blocks));
             a.seq.tokens.push(a.last_token);
             a.seq.seq_len += 1;
             a.output_tokens.push(7);
@@ -245,7 +237,10 @@ fn case(seed: u64) {
     }
     assert_eq!(model.num_free_blocks(), total, "case {seed}: blocks leaked");
     for rx in rxs.iter_mut().flatten() {
-        assert!(!matches!(rx.try_recv(), Ok(Err(_))), "case {seed}: a request failed");
+        assert!(
+            !matches!(rx.try_recv(), Ok(Err(_))),
+            "case {seed}: a request failed"
+        );
     }
 }
 
