@@ -179,6 +179,13 @@ fn park_victim(
     match spill {
         Some(sp) => match spill_out_sequence(model, v, sp) {
             Ok(s) => swapped.push(s),
+            // Its image is not in its tokens, so it cannot be rebuilt from
+            // them: say so instead of going on without the image.
+            Err((mut v, spill_err)) if model.tokens_contain_vision_pad(&v.seq.tokens) => {
+                let msg = format!("preempted: saving an image request failed: {spill_err:#}");
+                tracing::error!("{msg}");
+                send_error(model, &mut v, &msg);
+            }
             Err((v, spill_err)) => {
                 tracing::warn!(
                     "decode-preempt spill failed ({spill_err:#}); \

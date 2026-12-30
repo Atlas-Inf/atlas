@@ -164,7 +164,8 @@ fn a_preempt_resume_keeps_the_min_tokens_ban() {
     let (mut a, _rx) = active_seq(3, 6);
     let ban = EosBan::new(4, 64, EOS);
     a.seq.eos_ban = ban;
-    let resumed = resume_preempted_seq(&model, preempt_requeue(&model, a)).expect("resumes");
+    let resumed =
+        resume_preempted_seq(&model, preempt_requeue(&model, a), REBUILD).expect("resumes");
     // The re-prefill restamps prompt_len to the whole history; the floor is
     // an absolute position and must survive it.
     assert_eq!(resumed.seq.prompt_len, resumed.seq.tokens.len());

@@ -449,6 +449,11 @@ pub fn run(
     let prefill_event = model
         .create_event()
         .expect("Failed to create prefill CUDA event");
+    let rebuild = preempt::RebuildPrefill {
+        max_tokens: max_prefill_tokens,
+        stream: prefill_stream,
+        event: prefill_event,
+    };
 
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut prefilling: Vec<PrefillInProgress> = Vec::new();
@@ -864,6 +869,7 @@ pub fn run(
                     &mut preempted,
                     max_batch_size,
                     block_size,
+                    rebuild,
                 );
             }
             if active.is_empty() {
@@ -1389,6 +1395,7 @@ pub fn run(
                 &mut preempted,
                 max_batch_size,
                 block_size,
+                rebuild,
             );
         }
         sched.timing.record(mtp_timing::Phase::LoopSwap, t_loop);
