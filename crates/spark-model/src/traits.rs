@@ -177,7 +177,7 @@ pub struct SequenceState {
     /// on every warm turn until the pool wedges. 0 when there was no cache hit.
     pub cached_prefix_blocks: usize,
     /// Leading tokens whose radix nodes this sequence holds a reference on: its
-    /// match, then whatever its inserts took ([`Self::hold_radix`]). Freeing
+    /// match, then whatever its inserts took (`hold_radix`). Freeing
     /// it releases exactly these. Atomic because the finish-time insert has
     /// the sequence by shared reference.
     pub radix_held: std::sync::atomic::AtomicUsize,
