@@ -128,6 +128,7 @@ pub(crate) fn load_model(
     // 1. Load model config (supports HF config.json and Mistral params.json)
     spark_runtime::progress::phase(2, "config");
     let (mut config, config_json) = serve_phases::load_model_config(&model_dir)?;
+    config.checkpoint_dir = Some(model_dir.clone());
     atlas_core::qwen_yarn::configure_context(&mut config, args.qwen_yarn_factor, args.max_seq_len)?;
     if config.model_type == "qwen4_exp" && config.yarn_factor > 0.0 {
         tracing::info!(
@@ -621,30 +622,45 @@ pub(crate) fn load_model(
     // MiniMax M2.7 hang on NCCL init today because the actual mismatch
     // only surfaces later inside `build_model`; this check surfaces it
     // up-front.
-    spark_model::preflight::preflight(&store, &config, args.speculative)
-        .context("Checkpoint pre-flight check failed")?;
+    if config.model_type == "nemochonk_nano" {
+        tracing::info!(
+            "NemoChonk checkpoint pre-flight deferred to its native shape-checked loader"
+        );
+    } else {
+        spark_model::preflight::preflight(&store, &config, args.speculative)
+            .context("Checkpoint pre-flight check failed")?;
+    }
 
     // Resolve and log the QuantFormat dispatch decision now so a silent
     // fallback is visible in the server log (and not just in the
     // detection code path mid-load). The returned trait object is
     // currently only consulted via `detect_nvfp4_variant`; explicit
     // use at each load site is a follow-up migration.
-    let quant_format = spark_model::quant_format::detect_quant_format(&config, &store);
+    let quant_format = if config.model_type == "nemochonk_nano" {
+        tracing::info!("Quantization format: native NemoChonk MXFP4 consolidated checkpoint");
+        None
+    } else {
+        Some(spark_model::quant_format::detect_quant_format(
+            &config, &store,
+        ))
+    };
     // EXL3 has no Nvfp4Variant at all (`base_variant` refuses to guess), so
     // only ask for it for the formats that do map onto the variant dispatch.
-    let variant = if quant_format.name() == "exl3" {
-        "n/a (exl3)".to_string()
-    } else {
-        format!("{:?}", quant_format.base_variant())
-    };
-    tracing::info!(
-        "Quantization format: {} (base variant {variant}), ignored globs = {}",
-        quant_format.name(),
-        match &config.quantization_config {
-            Some(qc) => qc.ignore_modules.len(),
-            None => 0,
-        },
-    );
+    if let Some(quant_format) = quant_format {
+        let variant = if quant_format.name() == "exl3" {
+            "n/a (exl3)".to_string()
+        } else {
+            format!("{:?}", quant_format.base_variant())
+        };
+        tracing::info!(
+            "Quantization format: {} (base variant {variant}), ignored globs = {}",
+            quant_format.name(),
+            match &config.quantization_config {
+                Some(qc) => qc.ignore_modules.len(),
+                None => 0,
+            },
+        );
+    }
 
     // MTP throughput-aware gate is applied at RUNTIME, not here. The earlier
     // static "FP8 ⇒ MTP off" weight-quant heuristic was removed: hardcoding the

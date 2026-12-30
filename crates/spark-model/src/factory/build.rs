@@ -76,6 +76,30 @@ pub fn build_model(
     // encoder-decoder checkpoint). `None` = base model.
     nllb_lora_dir: Option<std::path::PathBuf>,
 ) -> Result<Box<dyn Model>> {
+    if config.model_type == "nemochonk_nano" {
+        anyhow::ensure!(
+            dflash_args.is_none()
+                && lora_args.is_none()
+                && nllb_lora_dir.is_none()
+                && config.vision.is_none()
+                && config.lm_head_bf16_override.is_none()
+                && !config.lm_head_fp8
+                && kv_dtype == KvCacheDtype::Bf16
+                && layer_dtypes.iter().all(|d| *d == KvCacheDtype::Bf16)
+                && comm.is_none()
+                && !use_speculative
+                && !self_speculative,
+            "NemoChonk requires native text-only TP1 serving with BF16 cache and no external speculative/draft, LoRA, or head overrides"
+        );
+        let model = crate::model::nemochonk::NemoChonkModel::new(
+            config,
+            gpu,
+            max_seq_len,
+            max_batch_size,
+            use_speculative,
+        )?;
+        return Ok(Box::new(model));
+    }
     if config.model_type == "hy_v4_flash" {
         anyhow::ensure!(
             dflash_args.is_none()
