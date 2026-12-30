@@ -504,6 +504,7 @@ pub(crate) fn load_model(
     // [behavior].default_num_drafts → engine default. After this call
     // `args.num_drafts` is Some and `args.resolved_num_drafts()` is valid.
     serve_phases::apply_model_default_num_drafts(&mut args, &ptx_set);
+    serve_phases::drop_unreachable_ssm_slots(&mut args);
     // MODEL.toml [dflash].drop_bf16: only where every drafter pass fits the
     // NVFP4 batched-GEMV tiers (max_batch_size x γ <= 16 rows); wider passes
     // read the BF16 projections.
