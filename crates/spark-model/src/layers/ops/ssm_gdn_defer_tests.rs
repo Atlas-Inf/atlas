@@ -280,5 +280,12 @@ fn gdn_commit_pending_is_set_at_dispatch_not_in_the_layer() {
             tail.contains("mark_gdn_deferred_commit"),
             "`{entry}` is invoked without a preceding mark_gdn_deferred_commit              in its fn body — replays would run the deferred kernel with the              pending flag unset (stale-intermediates corruption)"
         );
+        // ...and a refused verify takes the mark back.
+        let after = mod_rs[pos..].split("fn ").next().unwrap();
+        assert!(
+            after.contains("unmark_if_refused"),
+            "`{entry}`: a KV refusal must go through unmark_if_refused, or the \
+             commit its mark took is lost"
+        );
     }
 }
