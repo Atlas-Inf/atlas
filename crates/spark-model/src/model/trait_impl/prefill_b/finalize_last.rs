@@ -347,7 +347,7 @@ impl TransformerModel {
                     seq.cached_prefix_tokens.min(cache_tokens_len),
                     seq.adapter_id,
                 );
-                super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
+                super::super::super::block_mgmt::cache_acquires_refs(seq, &acquired, kv_cache);
             }
         } else if self.ssm_snapshots.is_enabled()
             && !crate::model::mtp_carry::marconi_prefill_only()
@@ -440,7 +440,7 @@ impl TransformerModel {
                         seq.cached_prefix_tokens,
                         seq.adapter_id,
                     );
-                    super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
+                    super::super::super::block_mgmt::cache_acquires_refs(seq, &acquired, kv_cache);
                     if let Some(old) = displaced {
                         self.ssm_snapshots.free(old);
                     }
@@ -468,7 +468,7 @@ impl TransformerModel {
                     seq.cached_prefix_tokens,
                     seq.adapter_id,
                 );
-                super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
+                super::super::super::block_mgmt::cache_acquires_refs(seq, &acquired, kv_cache);
             }
         } else if let Some(key) = self.pc_key(seq, tokens)
             && !self.hss_window_slid(seq)
@@ -481,7 +481,7 @@ impl TransformerModel {
                 seq.cached_prefix_tokens,
                 seq.adapter_id,
             );
-            super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
+            super::super::super::block_mgmt::cache_acquires_refs(seq, &acquired, kv_cache);
         }
 
         // DFlash: advance ctx_len after the LAST chunk of chunked prefill.

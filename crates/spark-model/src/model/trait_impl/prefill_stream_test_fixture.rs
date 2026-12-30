@@ -326,6 +326,15 @@ impl Fixture {
     pub fn with_slots(tp: usize, ep: usize, rank: usize, slots: usize) -> Self {
         Self::build(tp, ep, rank, false, slots)
     }
+    /// A sequence of this model before its first prefill.
+    pub fn sequence() -> SequenceState {
+        let mut seq = SequenceState::host_only(0);
+        seq.prompt_len = 4;
+        seq.layer_states = vec![Box::new(EmptyLayerState)];
+        seq.disk_last_offloaded_per_layer = vec![0];
+        seq.proposer_state = Some(Box::new(State(0)));
+        seq
+    }
     fn build(tp: usize, ep: usize, rank: usize, split: bool, slots: usize) -> Self {
         let record = Arc::new(Recorder::default());
         record.peer_word.store(u32::MAX, Ordering::Relaxed); // agrees with any min
@@ -451,11 +460,7 @@ impl Fixture {
             .capture
             .store(model.mtp_prefill_hidden.0, Ordering::Relaxed);
         model.proposer = Some(Arc::new(Proposer(record.clone())));
-        let mut seq = SequenceState::host_only(0);
-        seq.prompt_len = 4;
-        seq.layer_states = vec![Box::new(EmptyLayerState)];
-        seq.disk_last_offloaded_per_layer = vec![0];
-        seq.proposer_state = Some(Box::new(State(0)));
+        let seq = Self::sequence();
         record.events.lock().clear();
         Self { model, seq, record }
     }

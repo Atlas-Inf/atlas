@@ -100,12 +100,23 @@ impl TransformerModel {
                     }
                     acquired
                 } else {
+                    // The block the prompt ends inside is created here, not by
+                    // the prefill: the sequence owns it, or its release takes
+                    // the node to zero references and the reply is never
+                    // matched again. Models that also restore a snapshot keep
+                    // the old bound: it would bring decode-time snapshots into
+                    // reach, which have given wrong answers (`finish_leaf`).
+                    let prefilled = if self.config.snapshot_prefix_state() {
+                        seq.prompt_len
+                    } else {
+                        seq.radix_held()
+                    };
                     self.prefix_cache.insert(
                         &seq.tokens,
                         &seq.block_table,
                         &seq.disk_block_ids,
                         bs,
-                        seq.prompt_len,
+                        prefilled,
                         seq.adapter_id,
                     )
                 };
@@ -123,7 +134,11 @@ impl TransformerModel {
                 // evicting it decremented a ref belonging to a live sequence,
                 // returning an in-use block to the free list to be handed out
                 // again. Reporting the blocks keeps ref lifetime == node lifetime.
-                super::super::block_mgmt::cache_acquires_refs(&acquired, &mut self.kv_cache.lock());
+                super::super::block_mgmt::cache_acquires_refs(
+                    seq,
+                    &acquired,
+                    &mut self.kv_cache.lock(),
+                );
             }
         }
     }
@@ -230,6 +245,7 @@ impl TransformerModel {
             self.kv_cache.lock().block_size(),
             seq.adapter_id,
         );
+        *seq.radix_held.get_mut() = 0;
         if !seq.block_table.is_empty() {
             let mut kv = self.kv_cache.lock();
             let stream = self.gpu.default_stream();

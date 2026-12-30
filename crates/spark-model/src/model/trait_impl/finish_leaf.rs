@@ -37,7 +37,7 @@
 //!    leaf could not serve the turn it was saved for. With sub-block matching
 //!    it would pair with a partial block whose tail holds rejected rows.
 //! 4. *Reachability.* The radix insert at finish left the block under the
-//!    prompt end without a sequence reference (see [`owned_from`]), so no
+//!    prompt end without a sequence reference (see `SequenceState::radix_held`), so no
 //!    block of the generated output was ever matched by the next turn.
 //!
 //! The prompt-end leaf is exact as saved (both ranks, end of prefill), but it
@@ -175,7 +175,7 @@ mod qwen4exp;
 mod rolling;
 pub(in crate::model) use flag::{enabled, qwen4exp_enabled, qwen4exp_requested, span_blocks};
 pub(crate) use rolling::LeafCell;
-use rolling::{FinishLeaf, leaf_copies, leaf_save, owned_from};
+use rolling::{FinishLeaf, leaf_copies, leaf_save};
 
 /// Head to worker: cache your mirror of this slot's sequence (then the usual
 /// free follows). Sent only with the flag on.
@@ -441,10 +441,10 @@ impl TransformerModel {
             &seq.block_table,
             &seq.disk_block_ids,
             bs,
-            owned_from(seq.prompt_len, bs),
+            seq.radix_held(),
             seq.adapter_id,
         );
-        super::super::block_mgmt::cache_acquires_refs(&acquired, &mut self.kv_cache.lock());
+        super::super::block_mgmt::cache_acquires_refs(seq, &acquired, &mut self.kv_cache.lock());
         let Some(leaf) = self.finish_leaf_settle_at_finish(seq, bs) else {
             return;
         };

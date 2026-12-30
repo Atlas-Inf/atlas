@@ -204,8 +204,8 @@ pub(crate) fn cache_acquires_disk_refs(newly_acquired: &[u32]) {
     }
 }
 
-/// Apply BOTH ref obligations reported by a `prefix_cache.insert*` call: the
-/// disk-side refs and the cache's own KV ref on every block whose radix node
+/// Apply every ref obligation reported by `seq`'s `prefix_cache.insert*` call:
+/// what the sequence must give back when it is freed, the disk-side refs and the cache's own KV ref on every block whose radix node
 /// this insert created.
 ///
 /// The KV half must be taken here, against the blocks the CACHE stored, rather
@@ -217,9 +217,11 @@ pub(crate) fn cache_acquires_disk_refs(newly_acquired: &[u32]) {
 /// freeing a block still in use and handing it to a second owner. See
 /// `InsertAcquired`.
 pub(crate) fn cache_acquires_refs(
+    seq: &SequenceState,
     acquired: &spark_runtime::prefix_cache::InsertAcquired,
     kv_cache: &mut PagedKvCache,
 ) {
+    seq.hold_radix(acquired.held_tokens);
     cache_acquires_disk_refs(&acquired.disk_block_ids);
     for &block in &acquired.blocks {
         kv_cache.inc_ref(block);

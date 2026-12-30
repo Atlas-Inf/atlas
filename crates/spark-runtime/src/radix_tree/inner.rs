@@ -401,6 +401,11 @@ impl RadixTreeInner {
         crate::prefix_cache::InsertAcquired {
             disk_block_ids: newly_acquired,
             blocks: newly_owned_blocks,
+            held_tokens: if num_blocks * block_size > matched_tokens {
+                num_blocks * block_size
+            } else {
+                0
+            },
         }
     }
 }
