@@ -121,9 +121,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
       # Distinct "ATLAS_*" literals across crates/**/*.rs may only go down
       # (#117). A new knob must retire an old one or become a CLI flag /
-      # MODEL.toml field. Stdlib-only; system python3.
+      # MODEL.toml field. Stdlib-only; system python3. Depth 2: the script
+      # compares with the commit this change lands on.
       - run: python3 scripts/check_env_budget.py
 
   harvest-triage:
