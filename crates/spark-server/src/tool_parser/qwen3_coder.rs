@@ -242,10 +242,9 @@ Example:\n\
                 "<function=",
                 "<tool_call>",
                 "<tool_use>",
-                // F18 (2026-04-26): extended marker list found by
-                // post-fix29 sanitiser-gap audit. fix29 cc-session
-                // line 29 emitted bare `<>` (empty tag); model
-                // also emitted `<param=` typo of `<parameter=`.
+                // F18 (2026-04-26): `<param=`, a typo of `<parameter=` the
+                // model emitted. Never `<>`: it opens a React fragment, and
+                // suppressing from it lost the rest of a streamed answer.
                 //
                 // F20 (2026-04-26): the original `<func` marker
                 // (without trailing punctuation) was REVERTED in
@@ -260,7 +259,6 @@ Example:\n\
                 // sanitiser path. The truncated-orphan case `<func`
                 // without proper completion is so rare it isn't
                 // worth the legitimate-call regression risk.
-                "<>",
                 "<param=",
                 // L3 (2026-06-02): empirically-observed hallucinated
                 // pseudo-tool-exchange openers — suppressed/recovered

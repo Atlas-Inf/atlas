@@ -36,6 +36,8 @@ mod glm_tool_args_tests;
 mod qwen_literal_xml_tests;
 #[path = "reasoning_done_tests.rs"]
 mod reasoning_done_tests;
+#[path = "stream_blocking_tests.rs"]
+mod stream_blocking_tests;
 #[path = "tool_security_tests.rs"]
 mod tool_security_tests;
 #[path = "vision_admission_refusal_tests.rs"]
@@ -98,6 +100,13 @@ fn app_for_model(model_type: &str, format: tool_parser::ToolCallFormat) -> Arc<A
         "write",
         "path",
         "/tmp/a; b",
+        "assistant",
+        "user",
+        "é",
+        " word ",
+        ": \"",
+        "\"",
+        "<>",
     ];
     let vocab = words
         .iter()

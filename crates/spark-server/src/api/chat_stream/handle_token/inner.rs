@@ -127,10 +127,12 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
                 // whitespace-adjacent in the prompt), so a plain replace
                 // is safe here.
                 cleaned = cleaned.replace("<think>", "");
-                if let Some(rest) = cleaned.strip_prefix("assistant\n") {
-                    cleaned = rest.to_string();
-                } else if let Some(rest) = cleaned.strip_prefix("assistant") {
-                    cleaned = rest.to_string();
+                // A leaked role header can only open the reasoning; later on
+                // the word is the model's own (`"role": "assistant"`).
+                if stable_end == raw.len()
+                    && let Some(rest) = cleaned.strip_prefix("assistant")
+                {
+                    cleaned = rest.strip_prefix('\n').unwrap_or(rest).to_string();
                 }
                 // Qwen4 treats tool markup as ordinary text until the
                 // explicit think-end token (Enntity/atlas 69d32d3e, AGPL).
@@ -422,7 +424,8 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
     // ChatML formats only: elsewhere `user`, `assistant` and `tool` are
     // ordinary words, and GLM streams " tool" as one token, so the strip
     // deleted it from prose ("I don't have a that can ...").
-    if ctx.role_literal_leaks {
+    // Quoted or in code (`"role": "user"`) it is what the reply says.
+    if ctx.role_literal_leaks && !state.literal_xml_state.is_literal() {
         let inside_tool_call = state
             .detector
             .as_ref()
