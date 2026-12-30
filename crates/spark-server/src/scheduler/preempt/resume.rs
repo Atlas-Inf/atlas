@@ -76,7 +76,7 @@ pub(in crate::scheduler) fn discard_disconnected_swapped(
     spill: &mut KvSpillManager,
 ) {
     swapped.retain(|s| {
-        if !s.sink.receiver_closed() {
+        if !s.a.sink.receiver_closed() {
             return true;
         }
         if let Err(e) = spill.remove_file(s.swap_id) {
@@ -92,6 +92,74 @@ pub(in crate::scheduler) fn discard_disconnected_swapped(
         }
         false
     });
+}
+
+/// Blocks to leave free when a parked request rejoins `running` others: room
+/// for each of them, and for it, to write [`PREEMPT_IMMUNITY_TOKENS`] more.
+/// With less, the next step runs dry again, the request goes straight back
+/// out, and the pool spends its time moving it instead of decoding. Alone it
+/// needs none: nothing else will free blocks, so it must not wait for them.
+pub(super) fn resume_headroom(running: usize, block_size: usize) -> usize {
+    match running {
+        0 => 0,
+        n => (n + 1) * (PREEMPT_IMMUNITY_TOKENS / block_size.max(1) + 1),
+    }
+}
+
+/// Free blocks, after asking the prefix cache for what is missing to `want`.
+///
+/// The cache holds one ref per radix node and never volunteers its blocks.
+/// Evicting N nodes frees fewer than N blocks when a live sequence still
+/// holds one, so keep asking until `want` is met or nothing is evictable;
+/// each pass frees at least one block or returns 0, so this terminates.
+fn free_blocks_reclaiming(model: &dyn Model, want: usize) -> usize {
+    let mut free = model.num_free_blocks();
+    while free < want && model.reclaim_prefix_blocks(want - free) > 0 {
+        free = model.num_free_blocks();
+    }
+    free
+}
+
+/// Restore swapped requests, smallest first, while KV blocks and batch slots
+/// allow.
+pub(in crate::scheduler) fn resume_swapped_seqs(
+    model: &dyn Model,
+    active: &mut Vec<ActiveSeq>,
+    swapped: &mut Vec<SwappedSeq>,
+    spill: &mut KvSpillManager,
+    max_batch_size: usize,
+    block_size: usize,
+) {
+    discard_disconnected_swapped(swapped, spill);
+    while active.len() < max_batch_size {
+        let Some((idx, blocks)) = swapped
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.a.sink.receiver_closed())
+            .map(|(i, s)| (i, s.num_blocks))
+            .min_by_key(|&(_, n)| n)
+        else {
+            return;
+        };
+        let want = blocks + resume_headroom(active.len(), block_size);
+        if free_blocks_reclaiming(model, want) < want {
+            return;
+        }
+        match super::super::lifecycle::resume_swapped_seq(model, swapped.remove(idx), spill) {
+            Ok(a) => {
+                tracing::info!(
+                    "Swap-in: restored seq (seq_len={}, blocks={})",
+                    a.seq.seq_len,
+                    a.seq.block_table.len(),
+                );
+                active.push(a);
+            }
+            Err(e) => {
+                tracing::error!("Swap-in failed: {e:#}");
+                return;
+            }
+        }
+    }
 }
 
 /// Resume requeued victims while KV blocks and batch slots allow.
@@ -119,31 +187,24 @@ pub(in crate::scheduler) fn resume_preempted_seqs(
         else {
             return;
         };
-        // +1 growth block of headroom: resuming into an exactly-full pool
-        // would just re-preempt on the next decode step.
-        let want = needed + 1;
+        // Alone it still gets one growth block: resuming into an exactly-full
+        // pool would just re-preempt on the next decode step.
+        let want = needed + resume_headroom(active.len(), block_size).max(1);
         let total = model.num_total_blocks();
-        if total > 0 && want > total {
+        if total > 0 && needed + 1 > total {
             // Can never fit — erroring is honest; queueing forever is not.
             let mut p = preempted.remove(idx);
             send_error_to_sink(
                 &mut p.a.sink,
                 &format!(
-                    "preempted sequence needs {want} KV blocks but the pool has {total}; \
-                     cannot resume"
+                    "preempted sequence needs {} KV blocks but the pool has {total}; \
+                     cannot resume",
+                    needed + 1,
                 ),
             );
             continue;
         }
-        let mut free = model.num_free_blocks();
-        while free < want {
-            let got = model.reclaim_prefix_blocks(want - free);
-            if got == 0 {
-                break;
-            }
-            free = model.num_free_blocks();
-        }
-        if free < want {
+        if free_blocks_reclaiming(model, want) < want {
             return;
         }
         let p = preempted.remove(idx);

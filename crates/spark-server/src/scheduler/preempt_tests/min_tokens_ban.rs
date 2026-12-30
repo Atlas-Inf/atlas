@@ -188,7 +188,7 @@ fn a_swap_resume_keeps_the_min_tokens_ban() {
         Err((_active, error)) => panic!("swap out failed: {error:#}"),
     };
     // The restore allocates a fresh sequence: the ban travels with the image.
-    let resumed = resume_swapped_seq(None, None, &model, swapped, &mut spill).unwrap();
+    let resumed = resume_swapped_seq(&model, swapped, &mut spill).unwrap();
     assert_eq!(resumed.seq.eos_ban, ban);
 }
 
