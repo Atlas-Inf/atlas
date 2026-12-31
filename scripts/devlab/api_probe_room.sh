@@ -13,11 +13,11 @@ up() { GPU_UTIL=$2 MAX_BATCH=8 ATLAS_KV_ADMIT_WATERMARK=0 ATLAS_BIN="$PWD/target
   for _ in $(seq 300); do curl -sf -m 5 $U/v1/models >/dev/null && return 0; kill -0 $P 2>/dev/null || { grep -E "No memory left|rror" "$1" | tail -2 | cut -c1-300; return 1; }; sleep 2; done; return 1; }
 run() { # label probe [serve args]: find a pool of 900..2200 blocks, then compare
   local lo=0 hi=1 u=$START l=$1 p=$2; shift 2
-  for try in 1 2 3 4 5 6 7 8; do
+  for try in $(seq 20); do
     L="$OUT/serve-$l-$u.log"; B=0
     up "$L" $u "$@" && B=$(grep -oE "KV cache: [0-9]+ blocks" "$L" | grep -oE "[0-9]+" | head -1); B=${B:-0}
     echo "$l util $u blocks $B" | tee -a "$RES"
-    if [ "$B" -ge 400 ] && [ "$B" -lt 2300 ]; then
+    if [ "$B" -ge 400 ] && [ "$B" -lt 1450 ]; then
       START=$u; timeout 900 python3 -u scripts/devlab/$p $B $U 2 -6 2>&1 | cut -c1-420 | tee -a "$RES"
       sed 's/\x1b\[[0-9;]*m//g' "$L" | grep -E "prefill failed|NULL logits|make_room|preempting|Swap-|reempt-|refused by" | cut -c1-200 | tail -9 | tee -a "$RES"; down; return
     fi
