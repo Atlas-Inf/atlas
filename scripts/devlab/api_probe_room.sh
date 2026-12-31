@@ -17,7 +17,7 @@ run() { # label probe [serve args]: find a pool of 900..2200 blocks, then compar
     L="$OUT/serve-$l-$u.log"; B=0
     up "$L" $u "$@" && B=$(grep -oE "KV cache: [0-9]+ blocks" "$L" | grep -oE "[0-9]+" | head -1); B=${B:-0}
     echo "$l util $u blocks $B" | tee -a "$RES"
-    if [ "$B" -ge 400 ] && [ "$B" -lt 1450 ]; then
+    if [ "$B" -ge 400 ] && [ "$B" -lt 750 ]; then
       START=$u; timeout 900 python3 -u scripts/devlab/$p $B $U 2 -6 2>&1 | cut -c1-420 | tee -a "$RES"
       sed 's/\x1b\[[0-9;]*m//g' "$L" | grep -E "prefill failed|NULL logits|make_room|preempting|Swap-|reempt-|refused by" | cut -c1-200 | tail -9 | tee -a "$RES"; down; return
     fi
