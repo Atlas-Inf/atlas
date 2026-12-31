@@ -24,9 +24,21 @@
     {{- '[AVAILABLE_TOOLS]' + (tools | tojson_py(sort_keys=false, separators=(", ", ": "))) + '[/AVAILABLE_TOOLS]' }}
 {%- endif %}
 
-{%- set reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'high' %}
+{%- if reasoning_effort is defined and reasoning_effort is not none %}
+    {%- set reasoning_effort = reasoning_effort %}
+{%- elif enable_thinking is defined and enable_thinking is sameas false %}
+    {%- set reasoning_effort = 'none' %}
+{%- else %}
+    {%- set reasoning_effort = 'high' %}
+{%- endif %}
+{%- if reasoning_effort == 'minimal' %}
+    {%- set reasoning_effort = 'low' %}
+{%- endif %}
 {%- if reasoning_effort == 'medium' %}
     {%- set reasoning_effort = 'high' %}
+{%- endif %}
+{%- if reasoning_effort == 'xhigh' %}
+    {%- set reasoning_effort = 'max' %}
 {%- endif %}
 {%- if reasoning_effort not in ['none', 'low', 'high', 'max'] %}
     {{- raise_exception('reasoning_effort must be one of "none", "low", "high", or "max"') }}
@@ -97,3 +109,6 @@
         {{- raise_exception('Only user, assistant and tool roles are supported, got ' + message['role'] + '.') }}
     {%- endif %}
 {%- endfor %}
+{%- if reasoning_effort == 'none' and (add_generation_prompt is not defined or add_generation_prompt) and loop_messages|length > 0 and loop_messages[-1]['role'] != 'assistant' %}
+    {{- '[THINK][/THINK]' }}
+{%- endif %}

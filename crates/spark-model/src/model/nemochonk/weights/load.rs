@@ -416,6 +416,7 @@ impl Weights {
                     mx_shapes.push((key, 3072 * 9216));
                 }
             }
+            quantize_output_lm_head(gpu, &mut weights)?;
             finalize_mx(gpu, &mut weights, &mx_shapes, true, true, false)?;
             return Ok(weights);
         }

@@ -9,7 +9,10 @@ use spark_runtime::{
 };
 use std::path::Path;
 
+mod batch;
 mod forward;
+mod graph;
+mod logits;
 mod model_trait;
 mod runtime;
 mod weights;
@@ -126,6 +129,27 @@ mod tests {
         assert_eq!(sparse, [5, 12, 21, 30, 39, 48, 57, 64]);
         assert_eq!(blocks.iter().filter(|b| b.ffn == Some(b'E')).count(), 28);
         assert_eq!(blocks.iter().filter(|b| b.ffn == Some(b'-')).count(), 4);
+    }
+
+    #[test]
+    fn forward_chunk_subtiles_keep_every_tile_within_width() {
+        assert_eq!(super::batch::subtile_step(8192, 8192), 8192);
+        assert_eq!(super::batch::subtile_step(8193, 8192), 8064);
+        let mut left = 8193usize;
+        let first = super::batch::subtile_step(left, 8192);
+        left -= first;
+        let second = super::batch::subtile_step(left, 8192);
+        assert_eq!((first, second), (8064, 129));
+        assert!(first <= 8192 && second <= 8192);
+        assert_eq!(super::batch::subtile_step(100, 8192), 100);
+    }
+
+    #[test]
+    fn decode_lane_pos_words_encode_slot_position_token_and_parity() {
+        let words = super::batch::lane_pos_words(&[(3, 42, 77), (1, 9, 88)], 8 * 32768);
+        assert_eq!(words, vec![-1, 262144, 3, 42, 77, 0, 1, 9, 88, 0]);
+        assert_eq!(super::batch::decode_lane_limit(true), 32);
+        assert_eq!(super::batch::decode_lane_limit(false), 8);
     }
 
     #[test]

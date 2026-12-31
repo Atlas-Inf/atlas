@@ -8,7 +8,10 @@ mod quant;
 mod shape;
 pub(crate) mod spectral;
 use memmap2::MmapOptions;
-use quant::{finalize_mx, pack_mx, quantize_mxfp8, quantize_nv4_dual_mx, quantize_nv4_mse};
+use quant::{
+    finalize_mx, pack_mx, quantize_mxfp8, quantize_nv4_dual_mx, quantize_nv4_mse,
+    quantize_output_lm_head,
+};
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::HashMap, fs::File, path::Path};
 pub struct Weights {

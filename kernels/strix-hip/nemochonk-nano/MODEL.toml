@@ -34,5 +34,6 @@ repetition_penalty = 1.0
 
 [behavior]
 default_kv_dtype = "bf16"
+verbatim_reasoning_effort = true
 thinking_default = true
 thinking_in_tools = true

@@ -145,13 +145,14 @@ impl Engine<'_> {
             .offset(self.active_slot.load(std::sync::atomic::Ordering::Relaxed) * REC)
     }
     pub(crate) fn kv_base(&self) -> P {
-        let rows = 8 + usize::from(!self.saved.is_null());
         self.kv.offset(
             self.active_slot.load(std::sync::atomic::Ordering::Relaxed)
-                * rows
-                * self.cap as usize
+                * self.kv_stride()
                 * self.kv_row_bytes(),
         )
+    }
+    pub(crate) fn kv_stride(&self) -> usize {
+        (8 + usize::from(!self.saved.is_null())) * self.cap as usize
     }
     pub fn kv_row_bytes(&self) -> usize {
         if self.fp8_kv { 768 } else { 1280 }
@@ -250,7 +251,7 @@ impl Engine<'_> {
         let recurrent = gpu.alloc(banks * REC)?;
         let score_count = (width * cap as usize)
             .min(32 << 20)
-            .max(capacity.clamp(4, 16) * 2 * cap as usize);
+            .max(capacity.max(4) * cap as usize);
         let scores = gpu.alloc(score_count * 4)?;
         let blk_max = if fp8_kv {
             gpu.alloc(((score_count * 2).div_ceil(64) + 1024) * 2)?
