@@ -18,7 +18,7 @@ run() { # label probe [serve args]: find a pool of 900..2200 blocks, then compar
     up "$L" $u "$@" && B=$(grep -oE "KV cache: [0-9]+ blocks" "$L" | grep -oE "[0-9]+" | head -1); B=${B:-0}
     echo "$l util $u blocks $B" | tee -a "$RES"
     if [ "$B" -ge 400 ] && [ "$B" -lt 1400 ]; then
-      START=$u; for s in -78 -68 -60 -52 -44 -34; do echo "overfill $s" | tee -a "$RES"; timeout 400 python3 -u scripts/devlab/$p $B $U 1 $s 2>&1 | cut -c1-420 | tee -a "$RES"; echo "paused so far $(grep -c preempting "$L"), rebuilt so far $(grep -c re-prefilled "$L")" | tee -a "$RES"; done
+      START=$u; for s in -2 -5 -8 -11 -14; do echo "overfill $s" | tee -a "$RES"; timeout 400 python3 -u scripts/devlab/$p $B $U 2 $s 2>&1 | cut -c1-420 | tee -a "$RES"; echo "paused so far $(grep -c preempting "$L"), rebuilt so far $(grep -c re-prefilled "$L")" | tee -a "$RES"; done
       sed 's/\x1b\[[0-9;]*m//g' "$L" | grep -E "prefill failed|NULL logits|make_room|preempting|Swap-|reempt-|refused by" | cut -c1-200 | tail -9 | tee -a "$RES"; down; return
     fi
     down; if [ "$B" -lt 400 ]; then lo=$u; else hi=$u; fi

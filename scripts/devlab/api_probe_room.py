@@ -34,7 +34,7 @@ for _ in range(ROUNDS):
     res, live = {}, {}
     ts = [threading.Thread(target=go, args=(i, texts[i], 1200, res, live)) for i in range(1, A + 1)]
     for t in ts: t.start()
-    while len(live) < A or min(live.values()) < 40: time.sleep(0.02)
+    while len(live) < A or min(live.values()) < 10: time.sleep(0.02)
     ls = [threading.Thread(target=go, args=(i, texts[i], 300, res)) for i in (7, 8)]
     for t in ls: t.start()
     for t in ts + ls: t.join()
