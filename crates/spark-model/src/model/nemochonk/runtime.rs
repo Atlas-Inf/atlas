@@ -15,6 +15,7 @@ pub(crate) struct Owner {
 
 pub(crate) struct Runtime<'a> {
     pub(crate) engine: forward::Engine<'a>,
+    pub(crate) decode_graphs: graph::DecodeGraphCache,
     pub(crate) allocations: Vec<P>,
     pub(crate) logits: P,
     pub(crate) batch_logits: P,
@@ -100,6 +101,7 @@ impl<'a> Runtime<'a> {
         } else {
             None
         };
+        let decode_graphs = graph::DecodeGraphCache::new(fast_nv4, gpu.debug_sync_kernels());
         let mut seen = HashSet::new();
         let mut allocations = Vec::new();
         for ptr in engine
@@ -115,10 +117,12 @@ impl<'a> Runtime<'a> {
             allocations = allocations.len(),
             fast_nv4,
             mx_lm_head,
+            cuda_graph = decode_graphs.is_enabled(),
             "NemoChonk native weight load finished"
         );
         Ok(Runtime {
             engine,
+            decode_graphs,
             allocations,
             logits,
             batch_logits,

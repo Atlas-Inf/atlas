@@ -11,6 +11,7 @@ use std::path::Path;
 
 mod batch;
 mod forward;
+mod graph;
 mod logits;
 mod model_trait;
 mod runtime;

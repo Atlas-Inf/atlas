@@ -17,6 +17,7 @@ impl Model for NemoChonkModel {
             cell.with_dependent_mut(|owner, r| {
                 let gpu = owner.gpu.as_ref();
                 gpu.synchronize(gpu.default_stream())?;
+                r.decode_graphs.destroy(gpu);
                 for ptr in r.allocations.iter().rev() {
                     gpu.free(*ptr)?;
                 }
@@ -53,8 +54,7 @@ impl Model for NemoChonkModel {
     }
 
     fn decode(&self, token: u32, seq: &mut SequenceState, _stream: u64) -> Result<P> {
-        ensure!(token < VOCAB, "invalid NemoChonk decode token");
-        let ptr = self.forward_chunk(&[token], seq, true)?;
+        let ptr = self.forward_decode_single(token, seq)?;
         seq.tokens.push(token);
         seq.seq_len += 1;
         Ok(ptr)
@@ -142,6 +142,11 @@ impl Model for NemoChonkModel {
 
     fn argmax_on_device(&self, ptr: P, stream: u64) -> Result<u32> {
         self.with_runtime(|owner, r| {
+            let stream = if stream == 0 {
+                owner.gpu.default_stream()
+            } else {
+                stream
+            };
             KernelLaunch::new(owner.gpu.as_ref(), r.argmax_kernel)
                 .grid([1, 1, 1])
                 .block([1024, 1, 1])
@@ -149,7 +154,9 @@ impl Model for NemoChonkModel {
                 .arg_ptr(r.argmax_out)
                 .arg_u32(VOCAB)
                 .launch(stream)?;
-            owner.gpu.synchronize(stream)?;
+            if stream != owner.gpu.default_stream() {
+                owner.gpu.synchronize(stream)?;
+            }
             let mut bytes = [0; 4];
             owner.gpu.copy_d2h(r.argmax_out, &mut bytes)?;
             Ok(u32::from_le_bytes(bytes))
@@ -158,6 +165,11 @@ impl Model for NemoChonkModel {
 
     fn argmax_batch(&self, ptr: P, n: usize, stream: u64) -> Result<Vec<u32>> {
         let batched = self.with_runtime(|owner, r| {
+            let stream = if stream == 0 {
+                owner.gpu.default_stream()
+            } else {
+                stream
+            };
             if r.mx_lm_head
                 && n > 1
                 && let Some(kernel) = r.argmax_batch_kernel
@@ -172,7 +184,9 @@ impl Model for NemoChonkModel {
                     VOCAB,
                     stream,
                 )?;
-                owner.gpu.synchronize(stream)?;
+                if stream != owner.gpu.default_stream() {
+                    owner.gpu.synchronize(stream)?;
+                }
                 let mut bytes = vec![0; 4 * n];
                 owner.gpu.copy_d2h(r.argmax_out, &mut bytes)?;
                 return Ok(Some(
