@@ -16,7 +16,7 @@ fn buffered_disconnect_drops_parked_history_without_reprefill() {
     let mut parked = vec![preempt_requeue(&model, a)];
     drop(rx);
     let mut active = vec![];
-    resume_preempted_seqs(&model, &mut active, &mut parked, 8, 16, REBUILD);
+    resume_preempted_seqs(&model, &mut active, &mut parked, 8, 16, REBUILD, 0);
     assert!(parked.is_empty());
     assert!(active.is_empty());
     assert!(chunks(&model).is_empty());
@@ -360,7 +360,7 @@ fn resume_loop_gates_on_blocks_and_reclaims_from_prefix_cache() {
     let mut active = Vec::new();
     // block_size 16 → needs 32/16+1 = 3 blocks (+1 headroom = 4): free 0,
     // but 50 reclaimable → the loop must ASK the prefix cache and resume.
-    resume_preempted_seqs(&model, &mut active, &mut preempted, 8, 16, REBUILD);
+    resume_preempted_seqs(&model, &mut active, &mut preempted, 8, 16, REBUILD, 0);
     assert_eq!(active.len(), 1);
     assert!(preempted.is_empty());
 
@@ -373,7 +373,7 @@ fn resume_loop_gates_on_blocks_and_reclaims_from_prefix_cache() {
     let p2 = preempt_requeue(&model2, a2);
     let mut preempted2 = vec![p2];
     let mut active2 = Vec::new();
-    resume_preempted_seqs(&model2, &mut active2, &mut preempted2, 8, 16, REBUILD);
+    resume_preempted_seqs(&model2, &mut active2, &mut preempted2, 8, 16, REBUILD, 0);
     assert!(active2.is_empty());
     assert_eq!(preempted2.len(), 1);
     assert!(matches!(
@@ -414,10 +414,10 @@ fn a_parked_request_waits_for_room_to_grow() {
                 };
                 parked.num_blocks = blocks;
                 let mut parked = vec![parked];
-                resume_swapped_seqs(&model, &mut active, &mut parked, &mut spill, 8, 16);
+                resume_swapped_seqs(&model, &mut active, &mut parked, &mut spill, 8, 16, 0);
             } else {
                 let mut parked = vec![preempt_requeue(&model, a)];
-                resume_preempted_seqs(&model, &mut active, &mut parked, 8, 16, REBUILD);
+                resume_preempted_seqs(&model, &mut active, &mut parked, 8, 16, REBUILD, 0);
             }
             let case = (swap, running, free);
             assert_eq!(active.len(), running + usize::from(back), "{case:?}");
@@ -439,7 +439,7 @@ fn resume_loop_errors_out_a_sequence_that_can_never_fit() {
     };
     let mut preempted = vec![p];
     let mut active = Vec::new();
-    resume_preempted_seqs(&model, &mut active, &mut preempted, 8, 16, REBUILD);
+    resume_preempted_seqs(&model, &mut active, &mut preempted, 8, 16, REBUILD, 0);
     assert!(preempted.is_empty() && active.is_empty());
     // The client is told, not left hanging forever.
     assert!(rx.try_recv().expect("error delivered").is_err());

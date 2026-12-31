@@ -180,20 +180,17 @@ fn park_victim(
 }
 
 /// Save `v` to disk when there is a spill pool, else (or when the save fails)
-/// requeue it for re-prefill. Returns whether it was saved.
+/// requeue it for re-prefill.
 pub(super) fn park(
     model: &dyn Model,
     v: ActiveSeq,
     spill: Option<&mut KvSpillManager>,
     swapped: &mut Vec<SwappedSeq>,
     preempted: &mut Vec<PreemptedSeq>,
-) -> bool {
+) {
     match spill {
         Some(sp) => match spill_out_sequence(model, v, sp) {
-            Ok(s) => {
-                swapped.push(s);
-                return true;
-            }
+            Ok(s) => swapped.push(s),
             // Its image is not in its tokens, so it cannot be rebuilt from
             // them: say so instead of going on without the image.
             Err((mut v, spill_err)) if model.tokens_contain_vision_pad(&v.seq.tokens) => {
@@ -211,7 +208,6 @@ pub(super) fn park(
         },
         None => preempted.push(preempt_requeue(model, v)),
     }
-    false
 }
 
 /// The speculative steps (MTP bootstrap, single and batched verify) record a
@@ -289,7 +285,7 @@ pub(super) fn spill_pool_enabled(model: &dyn Model, swap_space_gb: usize) -> boo
 /// Save a (already removed from `active`) sequence's KV+SSM image to the
 /// spill pool, free its GPU resources and build the [`SwappedSeq`].
 ///
-/// SSOT for the spill image — shared by admission-time `swap_out_sequence`
+/// SSOT for the spill image — shared by `make_room`
 /// and decode-time preemption. On a save error the untouched `ActiveSeq` is
 /// handed back so the caller can requeue it (decode path) or surface the
 /// error (admission path) instead of silently dropping the request.
@@ -373,6 +369,9 @@ pub(super) fn preempt_requeue(model: &dyn Model, mut a: ActiveSeq) -> PreemptedS
     PreemptedSeq { a, tokens }
 }
 
+#[path = "preempt/make_room.rs"]
+mod make_room;
+pub(super) use make_room::*;
 #[path = "preempt/resume.rs"]
 mod resume;
 pub(super) use resume::*;
