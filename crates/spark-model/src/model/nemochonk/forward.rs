@@ -145,13 +145,14 @@ impl Engine<'_> {
             .offset(self.active_slot.load(std::sync::atomic::Ordering::Relaxed) * REC)
     }
     pub(crate) fn kv_base(&self) -> P {
-        let rows = 8 + usize::from(!self.saved.is_null());
         self.kv.offset(
             self.active_slot.load(std::sync::atomic::Ordering::Relaxed)
-                * rows
-                * self.cap as usize
+                * self.kv_stride()
                 * self.kv_row_bytes(),
         )
+    }
+    pub(crate) fn kv_stride(&self) -> usize {
+        (8 + usize::from(!self.saved.is_null())) * self.cap as usize
     }
     pub fn kv_row_bytes(&self) -> usize {
         if self.fp8_kv { 768 } else { 1280 }
