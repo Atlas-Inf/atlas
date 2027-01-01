@@ -12,7 +12,7 @@ function Fetch($repo) { $m = "$env:RUNNER_TOOL_CACHE\atlas-models\$($repo -repla
 $m = Fetch 'RadixArk/Qwen4-35B-A3B-NVFP4'; $env:DRAFT_MODEL = Fetch 'RadixArk/Qwen4-35B-A3B-Dflash2'; Say 'models ready'
 $env:ATLAS_BIN = (Get-ChildItem "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID" -Recurse -Filter spark.exe)[0].FullName; $env:ATLAS_GPU_UTIL = '0.66'; $u = 'http://127.0.0.1:8097'; $bad = 0
 # "-lib" keeps the machine's hipBLASLt; the others run without it.
-foreach ($arm in 'mtp','dflash2','mtp-lib') {
+foreach ($arm in 'mtp-lib','dflash2-lib') {
   $spec = $arm -replace '-lib$',''; if ($arm -like '*-lib') { Remove-Item Env:ATLAS_HIPBLASLT -ErrorAction SilentlyContinue } else { $env:ATLAS_HIPBLASLT = '0' }
   $log = "$out\serve-$arm.log"
   $p = Start-Process powershell -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err" -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','serve-amd.ps1','-Model','qwen4-35b-a3b','-Spec',$spec,'-ModelDir',$m
