@@ -43,16 +43,20 @@ fn prefill(eos: &[u32]) -> (Option<ActiveSeq>, Vec<u32>) {
 }
 
 #[test]
-fn it_keeps_the_dry_settings_and_never_streams_an_end_token() {
-    let (active, streamed) = prefill(&[u32::MAX]);
+fn it_keeps_the_dry_settings() {
+    let (active, _) = prefill(&[u32::MAX]);
     let a = active.expect("decodes on");
-    assert_eq!(streamed, a.output_tokens);
     let dry = (a.dry_multiplier, a.dry_base, a.dry_allowed_length);
     assert_eq!(dry, (0.8, 1.5, 7));
+}
 
+#[test]
+fn it_never_streams_an_end_token() {
+    let (active, first) = prefill(&[u32::MAX]);
+    assert_eq!(first, active.expect("decodes on").output_tokens);
     // The same seeded first token, now an end token: the reply is over, and
     // the client never sees it.
-    let (active, streamed) = prefill(&streamed);
+    let (active, streamed) = prefill(&first);
     assert!(active.is_none());
     assert_eq!(streamed, Vec::<u32>::new());
 }
