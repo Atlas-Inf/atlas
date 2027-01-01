@@ -36,8 +36,7 @@ fn read(gpu: &dyn GpuBackend, ptr: DevicePtr, bytes: usize) -> Vec<u8> {
 fn embeddings_match_transformers() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/minicpmv-oracle");
     let gpu = IntelGpuBackend::new().unwrap();
-    let config =
-        parse_config(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let config = parse_config(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     let vision = config.vision.as_ref().unwrap();
     let load = |file: &str| {
         SafetensorsLoader::new()
@@ -51,7 +50,15 @@ fn embeddings_match_transformers() {
 
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
-        .filter_map(|e| Some(e.unwrap().file_name().to_str()?.strip_suffix(".png")?.to_owned()))
+        .filter_map(|e| {
+            Some(
+                e.unwrap()
+                    .file_name()
+                    .to_str()?
+                    .strip_suffix(".png")?
+                    .to_owned(),
+            )
+        })
         .collect();
     names.sort();
     assert!(!names.is_empty(), "no images in {}", dir.display());

@@ -26,7 +26,9 @@ impl PinnedBuffer {
     pub fn new(bytes: usize) -> Result<Self> {
         let ptr = unsafe { atlas_intel_malloc_host(bytes) };
         if ptr.is_null() {
-            bail!("atlas_intel_malloc_host({bytes}) returned null (is IntelGpuBackend initialized?)");
+            bail!(
+                "atlas_intel_malloc_host({bytes}) returned null (is IntelGpuBackend initialized?)"
+            );
         }
         Ok(Self { ptr, bytes })
     }

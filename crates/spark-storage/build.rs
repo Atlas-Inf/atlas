@@ -73,7 +73,9 @@ fn main() {
     // code objects is future work. The windows/amd-hip build is compile-only
     // (hosted runners have no AMD GPU), so emit the empty registry rather than
     // panicking on a missing nvcc. SCALE (`strix`) keeps nvcc — it ships one.
-    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip") || std::env::var("CARGO_FEATURE_INTEL").is_ok() {
+    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip")
+        || std::env::var("CARGO_FEATURE_INTEL").is_ok()
+    {
         emit_stub();
         println!("cargo:rerun-if-changed=build.rs");
         return;
@@ -83,7 +85,9 @@ fn main() {
     // code objects is future work. The windows/amd-hip build is compile-only
     // (hosted runners have no AMD GPU), so emit the empty registry rather than
     // panicking on a missing nvcc. SCALE (`strix`) keeps nvcc — it ships one.
-    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip") || std::env::var("CARGO_FEATURE_INTEL").is_ok() {
+    if std::env::var("ATLAS_TARGET_HW").as_deref() == Ok("strix-hip")
+        || std::env::var("CARGO_FEATURE_INTEL").is_ok()
+    {
         emit_stub();
         println!("cargo:rerun-if-changed=build.rs");
         return;

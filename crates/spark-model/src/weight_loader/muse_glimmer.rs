@@ -249,7 +249,6 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
     }
 }
 
-
 /// Free the packed NVFP4 source tensors after a projection has been
 /// dequantized to its BF16 runtime copy. The store keeps the metadata entry,
 /// but its buffer is returned immediately; on the 32 GB B70 those otherwise

@@ -97,12 +97,12 @@ pub mod bench;
 // T1 write-back cache composite (wraps any StorageBackend). cuda but not verbs.
 #[cfg(feature = "cuda")]
 pub mod cascade_backend;
-#[cfg(all(not(feature = "cuda"), feature = "intel"))]
-pub mod intel_pinned;
 #[cfg(any(feature = "cuda", feature = "intel"))]
 pub mod expert_arena;
 #[cfg(feature = "cuda")]
 pub mod expert_tier;
+#[cfg(all(not(feature = "cuda"), feature = "intel"))]
+pub mod intel_pinned;
 // NVMe-backed n-gram embedding row cache (LongCat / Qwen3.8-Flash-Next):
 // pinned GPU-addressable slots + host-side CLOCK eviction, same arena
 // primitive as the expert tier.
@@ -191,10 +191,10 @@ mod rdma_verbs_probe_tests;
 // elsewhere), so a Windows CUDA build gets the REAL tier, not this stub.
 #[cfg(not(feature = "cuda"))]
 mod stubs;
-#[cfg(not(feature = "cuda"))]
-pub use stubs::{HighSpeedSwap, install_local, local_installed, with_local};
 #[cfg(not(any(feature = "cuda", feature = "intel")))]
 pub use stubs::NgramRowCache;
+#[cfg(not(feature = "cuda"))]
+pub use stubs::{HighSpeedSwap, install_local, local_installed, with_local};
 
 #[cfg(feature = "cuda")]
 pub use predictor::{Predictor, PredictorDims};

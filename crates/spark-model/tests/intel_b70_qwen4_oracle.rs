@@ -36,7 +36,10 @@ impl Rng {
 }
 
 fn bf16_round(values: &[f32]) -> Vec<f32> {
-    values.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect()
+    values
+        .iter()
+        .map(|&v| half::bf16::from_f32(v).to_f32())
+        .collect()
 }
 
 fn transpose(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -98,7 +101,11 @@ fn metrics(got: &[f32], want: &[f32]) -> (f32, f64) {
         ng += (a as f64) * (a as f64);
         nw += (b as f64) * (b as f64);
     }
-    let cos = if ng > 0.0 && nw > 0.0 { dot / (ng.sqrt() * nw.sqrt()) } else { 1.0 };
+    let cos = if ng > 0.0 && nw > 0.0 {
+        dot / (ng.sqrt() * nw.sqrt())
+    } else {
+        1.0
+    };
     (max_abs, cos)
 }
 
@@ -116,7 +123,10 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
     let gpu = IntelGpuBackend::new().expect("Intel B70 backend");
     let g: &dyn GpuBackend = &gpu;
     let stream = g.default_stream();
-    println!("=== Intel B70 Qwen4-35B-A3B Oracle Parity Gate ({}) ===", gpu.device_name());
+    println!(
+        "=== Intel B70 Qwen4-35B-A3B Oracle Parity Gate ({}) ===",
+        gpu.device_name()
+    );
 
     // ── 1. PLE Oracle Parity (ple_gate -> ple_conv -> ple_add_highway) ──
     {
@@ -140,9 +150,24 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
             dilation,
             eps: EPS,
         };
-        let norm_key = bf16_round(&rng.vec(wide, 0.3).iter().map(|v| v - 0.1067).collect::<Vec<_>>());
-        let norm_query = bf16_round(&rng.vec(wide, 0.3).iter().map(|v| v - 0.05).collect::<Vec<_>>());
-        let norm_conv = bf16_round(&rng.vec(wide, 0.3).iter().map(|v| v - 0.05).collect::<Vec<_>>());
+        let norm_key = bf16_round(
+            &rng.vec(wide, 0.3)
+                .iter()
+                .map(|v| v - 0.1067)
+                .collect::<Vec<_>>(),
+        );
+        let norm_query = bf16_round(
+            &rng.vec(wide, 0.3)
+                .iter()
+                .map(|v| v - 0.05)
+                .collect::<Vec<_>>(),
+        );
+        let norm_conv = bf16_round(
+            &rng.vec(wide, 0.3)
+                .iter()
+                .map(|v| v - 0.05)
+                .collect::<Vec<_>>(),
+        );
         let key_proj = rng.vec(wide * embed_dim, (embed_dim as f32).sqrt().recip());
         let val_proj = rng.vec(HIDDEN * embed_dim, (embed_dim as f32).sqrt().recip());
         let conv1d = bf16_round(&rng.vec(wide * k_size, 0.5));
@@ -195,18 +220,53 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
         let d_out = g.alloc(tokens * wide * 4).unwrap();
 
         ops::ple_gate(
-            g, k_gate, d_hid, d_key, d_val, d_nq, d_nk, d_nc, d_g, d_gn,
-            tokens as u32, HIDDEN as u32, HC as u32, EPS, stream,
-        ).unwrap();
+            g,
+            k_gate,
+            d_hid,
+            d_key,
+            d_val,
+            d_nq,
+            d_nk,
+            d_nc,
+            d_g,
+            d_gn,
+            tokens as u32,
+            HIDDEN as u32,
+            HC as u32,
+            EPS,
+            stream,
+        )
+        .unwrap();
         ops::ple_conv(
-            g, k_conv, d_gn, d_g, d_cw, d_st, d_out,
-            tokens as u32, wide as u32, k_size as u32, dilation as u32, stream,
-        ).unwrap();
+            g,
+            k_conv,
+            d_gn,
+            d_g,
+            d_cw,
+            d_st,
+            d_out,
+            tokens as u32,
+            wide as u32,
+            k_size as u32,
+            dilation as u32,
+            stream,
+        )
+        .unwrap();
         ops::ple_add_highway(g, k_add, d_out, d_hid, (tokens * wide) as u32, stream).unwrap();
         g.synchronize(stream).unwrap();
 
-        check_parity("PLE ple_gate+ple_conv", &download_f32(g, d_out, tokens * wide), &want_ple, 3e-2);
-        check_parity("PLE ple_add_highway", &download_f32(g, d_hid, tokens * wide), &want_hw, 3e-2);
+        check_parity(
+            "PLE ple_gate+ple_conv",
+            &download_f32(g, d_out, tokens * wide),
+            &want_ple,
+            3e-2,
+        );
+        check_parity(
+            "PLE ple_add_highway",
+            &download_f32(g, d_hid, tokens * wide),
+            &want_hw,
+            3e-2,
+        );
     }
 
     // ── 2. QSA Indexer Oracle Parity (qsa_block_pool -> qsa_qprep -> qsa_score) ──
@@ -230,8 +290,18 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
         let blocks = 24usize;
         let seq = blocks * d.ratio;
         let raw_keys = bf16_round(&rng.vec(seq * d.head_dim, 1.0));
-        let k_norm = bf16_round(&rng.vec(d.head_dim, 0.3).iter().map(|v| v - 0.08).collect::<Vec<_>>());
-        let q_norm = bf16_round(&rng.vec(d.head_dim, 0.3).iter().map(|v| v - 0.05).collect::<Vec<_>>());
+        let k_norm = bf16_round(
+            &rng.vec(d.head_dim, 0.3)
+                .iter()
+                .map(|v| v - 0.08)
+                .collect::<Vec<_>>(),
+        );
+        let q_norm = bf16_round(
+            &rng.vec(d.head_dim, 0.3)
+                .iter()
+                .map(|v| v - 0.05)
+                .collect::<Vec<_>>(),
+        );
         let q_in = bf16_round(&rng.vec(d.n_heads * d.head_dim, 1.0));
         let pos = (seq - 1) as u32;
 
@@ -247,7 +317,13 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
         }
         let want_bk_bf16 = bf16_round(&want_bk);
         let want_sc: Vec<f32> = (0..blocks)
-            .map(|b| ref_cpu::qsa_block_score(&d, &want_q, &want_bk_bf16[b * d.head_dim..(b + 1) * d.head_dim]))
+            .map(|b| {
+                ref_cpu::qsa_block_score(
+                    &d,
+                    &want_q,
+                    &want_bk_bf16[b * d.head_dim..(b + 1) * d.head_dim],
+                )
+            })
             .collect();
 
         let d_rk = upload(g, &bf16_bytes(&raw_keys));
@@ -259,21 +335,68 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
         let d_sc = g.alloc(blocks * 4).unwrap();
 
         ops::qsa_block_pool(
-            g, k_pool, d_rk, d_kn, d_bk, 0, blocks as u32, d.ratio as u32,
-            d.head_dim as u32, d.rotary_dim as u32, d.rope_theta, d.eps, stream,
-        ).unwrap();
+            g,
+            k_pool,
+            d_rk,
+            d_kn,
+            d_bk,
+            0,
+            blocks as u32,
+            d.ratio as u32,
+            d.head_dim as u32,
+            d.rotary_dim as u32,
+            d.rope_theta,
+            d.eps,
+            stream,
+        )
+        .unwrap();
         ops::qsa_qprep(
-            g, k_qprep, d_qi, d_qn, d_qo, d.n_heads as u32, d.head_dim as u32,
-            d.rotary_dim as u32, pos, d.rope_theta, d.eps, stream,
-        ).unwrap();
+            g,
+            k_qprep,
+            d_qi,
+            d_qn,
+            d_qo,
+            d.n_heads as u32,
+            d.head_dim as u32,
+            d.rotary_dim as u32,
+            pos,
+            d.rope_theta,
+            d.eps,
+            stream,
+        )
+        .unwrap();
         ops::qsa_score(
-            g, k_score, d_qo, d_bk, d_sc, blocks as u32, d.n_heads as u32, d.head_dim as u32, stream,
-        ).unwrap();
+            g,
+            k_score,
+            d_qo,
+            d_bk,
+            d_sc,
+            blocks as u32,
+            d.n_heads as u32,
+            d.head_dim as u32,
+            stream,
+        )
+        .unwrap();
         g.synchronize(stream).unwrap();
 
-        check_parity("QSA qsa_block_pool", &download_bf16(g, d_bk, blocks * d.head_dim), &want_bk_bf16, 2e-2);
-        check_parity("QSA qsa_qprep", &download_f32(g, d_qo, d.n_heads * d.head_dim), &want_q, 1e-4);
-        check_parity("QSA qsa_score", &download_f32(g, d_sc, blocks), &want_sc, 5e-2);
+        check_parity(
+            "QSA qsa_block_pool",
+            &download_bf16(g, d_bk, blocks * d.head_dim),
+            &want_bk_bf16,
+            2e-2,
+        );
+        check_parity(
+            "QSA qsa_qprep",
+            &download_f32(g, d_qo, d.n_heads * d.head_dim),
+            &want_q,
+            1e-4,
+        );
+        check_parity(
+            "QSA qsa_score",
+            &download_f32(g, d_sc, blocks),
+            &want_sc,
+            5e-2,
+        );
     }
 
     // ── 3. mHC Oracle Parity (T=1 split decode, T=16 oneMKL XMX prefill, hc_post, hc_head) ──
@@ -322,14 +445,29 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
             let x_bf16 = bf16_round(&rng.vec(tokens * HIDDEN, 0.8));
             let d_x = upload(g, &bf16_bytes(&x_bf16));
             let d_streams = g.alloc(tokens * wide * 4).unwrap();
-            ops::hc_expand(g, k_expand, d_x, d_streams, tokens as u32, HIDDEN as u32, HC as u32, stream).unwrap();
+            ops::hc_expand(
+                g,
+                k_expand,
+                d_x,
+                d_streams,
+                tokens as u32,
+                HIDDEN as u32,
+                HC as u32,
+                stream,
+            )
+            .unwrap();
             g.synchronize(stream).unwrap();
             let streams = download_f32(g, d_streams, tokens * wide);
 
             let mut want_y = Vec::with_capacity(tokens * HIDDEN);
             let mut want_inj = Vec::with_capacity(tokens * HC);
             for t in 0..tokens {
-                let o = ref_cpu::hyper_connection_forward(&dims, &hc_w, RANK, &streams[t * wide..(t + 1) * wide]);
+                let o = ref_cpu::hyper_connection_forward(
+                    &dims,
+                    &hc_w,
+                    RANK,
+                    &streams[t * wide..(t + 1) * wide],
+                );
                 want_y.extend(o.mixed);
                 want_inj.extend(o.injection);
             }
@@ -339,41 +477,107 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
             let scratch = g.alloc(64 * 1024 * 1024).unwrap();
 
             ops::hc_pre_lowrank(
-                g, k_pre, d_streams, &site, d_y, d_inj, scratch,
-                tokens as u32, HIDDEN as u32, HC as u32, EPS, stream,
-            ).unwrap();
+                g,
+                k_pre,
+                d_streams,
+                &site,
+                d_y,
+                d_inj,
+                scratch,
+                tokens as u32,
+                HIDDEN as u32,
+                HC as u32,
+                EPS,
+                stream,
+            )
+            .unwrap();
             g.synchronize(stream).unwrap();
 
-            let tag = if tokens == 1 { "mHC T=1 split decode" } else { "mHC T=16 oneMKL XMX prefill" };
-            check_parity(&format!("{tag} y"), &download_bf16(g, d_y, tokens * HIDDEN), &want_y, 2e-2);
-            check_parity(&format!("{tag} inj"), &download_f32(g, d_inj, tokens * HC), &want_inj, 1e-2);
+            let tag = if tokens == 1 {
+                "mHC T=1 split decode"
+            } else {
+                "mHC T=16 oneMKL XMX prefill"
+            };
+            check_parity(
+                &format!("{tag} y"),
+                &download_bf16(g, d_y, tokens * HIDDEN),
+                &want_y,
+                2e-2,
+            );
+            check_parity(
+                &format!("{tag} inj"),
+                &download_f32(g, d_inj, tokens * HC),
+                &want_inj,
+                1e-2,
+            );
 
             let blk = bf16_round(&rng.vec(tokens * HIDDEN, 0.5));
             let d_blk = upload(g, &bf16_bytes(&blk));
             let d_post = g.alloc(tokens * wide * 4).unwrap();
-            ops::hc_post_lowrank(g, k_post, d_blk, d_streams, d_inj, d_post, tokens as u32, HIDDEN as u32, HC as u32, stream).unwrap();
+            ops::hc_post_lowrank(
+                g,
+                k_post,
+                d_blk,
+                d_streams,
+                d_inj,
+                d_post,
+                tokens as u32,
+                HIDDEN as u32,
+                HC as u32,
+                stream,
+            )
+            .unwrap();
             g.synchronize(stream).unwrap();
             let mut want_post = vec![0.0f32; tokens * wide];
             for t in 0..tokens {
                 for s in 0..HC {
                     for d in 0..HIDDEN {
-                        want_post[t * wide + s * HIDDEN + d] =
-                            streams[t * wide + s * HIDDEN + d] + blk[t * HIDDEN + d] * want_inj[t * HC + s];
+                        want_post[t * wide + s * HIDDEN + d] = streams[t * wide + s * HIDDEN + d]
+                            + blk[t * HIDDEN + d] * want_inj[t * HC + s];
                     }
                 }
             }
-            check_parity(&format!("{tag} hc_post"), &download_f32(g, d_post, tokens * wide), &want_post, 2e-2);
+            check_parity(
+                &format!("{tag} hc_post"),
+                &download_f32(g, d_post, tokens * wide),
+                &want_post,
+                2e-2,
+            );
         }
 
         let streams1 = rng.vec(wide, 0.8);
         let d_s1 = upload(g, &f32_bytes(&streams1));
         let d_y1 = g.alloc(HIDDEN * 2).unwrap();
-        let site_head = HcLowRank { inject_w: DevicePtr::NULL, ..site };
-        let hc_w_head = ref_cpu::HyperConnectionWeights { block_inject: None, ..hc_w };
+        let site_head = HcLowRank {
+            inject_w: DevicePtr::NULL,
+            ..site
+        };
+        let hc_w_head = ref_cpu::HyperConnectionWeights {
+            block_inject: None,
+            ..hc_w
+        };
         let want_head = ref_cpu::hyper_connection_forward(&dims, &hc_w_head, RANK, &streams1).mixed;
-        ops::hc_head_lowrank(g, k_head, d_s1, &site_head, d_y1, DevicePtr::NULL, 1, HIDDEN as u32, HC as u32, EPS, stream).unwrap();
+        ops::hc_head_lowrank(
+            g,
+            k_head,
+            d_s1,
+            &site_head,
+            d_y1,
+            DevicePtr::NULL,
+            1,
+            HIDDEN as u32,
+            HC as u32,
+            EPS,
+            stream,
+        )
+        .unwrap();
         g.synchronize(stream).unwrap();
-        check_parity("mHC hc_head (final norm)", &download_bf16(g, d_y1, HIDDEN), &want_head, 2e-2);
+        check_parity(
+            "mHC hc_head (final norm)",
+            &download_bf16(g, d_y1, HIDDEN),
+            &want_head,
+            2e-2,
+        );
     }
 
     println!("=== ALL INTEL B70 QWEN4-35B-A3B ORACLE PARITY GATES PASSED! ===");
