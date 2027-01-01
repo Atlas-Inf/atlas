@@ -82,7 +82,7 @@ async fn check_resume(stream: bool, conversation: bool) {
                 | InferenceRequest::Streaming { prompt_tokens, .. }) = &request;
                 assert_eq!(
                     prompt_tokens.iter().filter(|&&t| t == 1).count(),
-                    usize::from(turn == 0 && !conversation),
+                    usize::from(turn == 0),
                     "X in turn {turn}"
                 );
                 assert_eq!(
@@ -92,7 +92,7 @@ async fn check_resume(stream: bool, conversation: bool) {
                 );
                 assert_eq!(
                     prompt_tokens.contains(&3),
-                    conversation && (turn == 0 || instructions.is_none()),
+                    conversation,
                     "explicit system message lost"
                 );
                 match request {
