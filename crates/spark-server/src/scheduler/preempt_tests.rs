@@ -41,6 +41,7 @@ mod queue_first_single_gpu;
 mod resume;
 mod shared_prefix_admit;
 mod single_shot_prefill;
+mod start_failure;
 mod victim_policy;
 
 /// Scripted stub: `decode_batch` fails with the KV-exhausted error for the
@@ -94,6 +95,8 @@ struct PreemptStubModel {
     clamped_at: Mutex<Vec<usize>>,
     /// An MLA model whose prompt kernel attends only over the chunk it runs.
     one_chunk_mla: bool,
+    /// Every recurrent-state slot is taken.
+    no_free_slot: bool,
 }
 
 /// Parked requests come back in one chunk.
@@ -303,6 +306,7 @@ impl Model for PreemptStubModel {
         Ok(())
     }
     fn alloc_sequence(&self) -> Result<SequenceState> {
+        anyhow::ensure!(!self.no_free_slot, "SSM state pool exhausted");
         Ok(SequenceState::host_only(0))
     }
     fn copy_logits_to_host(&self, _p: DevicePtr, _d: &mut [u8]) -> Result<()> {
