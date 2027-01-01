@@ -141,7 +141,12 @@ impl IncomingMessage {
             .map(|s| s.to_string());
         Some(Self {
             role: role.to_string(),
-            content: ParsedContent::text_only(text),
+            content: ParsedContent {
+                text,
+                media: content
+                    .map(|c| ParsedContent::from_responses_content(c).media)
+                    .unwrap_or_default(),
+            },
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -319,6 +324,26 @@ impl ParsedContent {
             _ => {}
         }
         ParsedContent { text, media }
+    }
+
+    /// The inverse of [`Self::from_responses_content`]: one text part (left
+    /// out when there is only media), then the media in the order sent.
+    pub(crate) fn to_responses_parts(&self) -> Vec<serde_json::Value> {
+        let mut parts = Vec::new();
+        if !self.text.is_empty() || self.media.is_empty() {
+            parts.push(serde_json::json!({ "type": "input_text", "text": self.text }));
+        }
+        for item in &self.media {
+            parts.push(match item.kind {
+                MediaKind::Image => {
+                    serde_json::json!({ "type": "input_image", "image_url": item.uri })
+                }
+                MediaKind::Video => {
+                    serde_json::json!({ "type": "input_video", "video_url": item.uri })
+                }
+            });
+        }
+        parts
     }
 }
 

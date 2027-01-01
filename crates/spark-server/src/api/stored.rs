@@ -191,26 +191,11 @@ pub async fn list_response_input_items(
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let content = if !m.content.has_images() {
-                serde_json::json!([{ "type": "input_text", "text": m.content.text }])
-            } else {
-                let mut parts: Vec<serde_json::Value> = Vec::new();
-                if !m.content.text.is_empty() {
-                    parts.push(serde_json::json!({ "type": "input_text", "text": m.content.text }));
-                }
-                for img in m.content.images() {
-                    parts.push(serde_json::json!({
-                        "type": "input_image",
-                        "image_url": img,
-                    }));
-                }
-                serde_json::Value::Array(parts)
-            };
             serde_json::json!({
                 "id": format!("item_{id}_{i}"),
                 "type": "message",
                 "role": m.role,
-                "content": content,
+                "content": m.content.to_responses_parts(),
             })
         })
         .collect();
