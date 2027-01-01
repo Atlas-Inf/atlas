@@ -66,9 +66,14 @@ impl TransformerModel {
             if !effective_arena {
                 return s.chunk_len;
             }
-            let matched =
+            // Later chunks skip what the chunk-0 lookup decided, whatever
+            // others have cached since.
+            let matched = if s.seq.prefix_lookup_applied {
+                s.seq.marconi_skip_to
+            } else {
                 self.prefix_cache
-                    .peek_matched_tokens(s.prompt_tokens, bs, s.seq.adapter_id);
+                    .peek_matched_tokens(s.prompt_tokens, bs, s.seq.adapter_id)
+            };
             let skip = matched.saturating_sub(s.chunk_start).min(s.chunk_len);
             // A fully-cached LAST chunk still stages one token so the LM head
             // has a row to read (`proc_range` re-embeds it). A fully-cached

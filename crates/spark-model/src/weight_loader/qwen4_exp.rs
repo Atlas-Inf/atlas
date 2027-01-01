@@ -229,7 +229,7 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
                 if n < ple_floor {
                     tracing::warn!(
                         "ATLAS_PLE_MAX_TOKENS={n} is below the {ple_floor}-token forward \
-                         width — clamped UP; lower --max-num-batched-tokens instead."
+                         width — clamped UP; lower --max-prefill-tokens instead."
                     );
                 }
                 n.max(ple_floor)

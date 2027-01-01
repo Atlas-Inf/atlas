@@ -574,6 +574,8 @@ pub(super) struct SwappedSeq {
     pub seq_len: usize,
     pub num_blocks: usize,
     pub swap_id: u64,
+    /// An image request's grids, which freeing the sequence clears.
+    pub vision: spark_model::traits::SeqVision,
 }
 
 /// A sequence preempted out of decode when the KV pool ran dry, awaiting a

@@ -192,13 +192,20 @@ pub(super) fn run_batched_prefill_step(
         // Advance offsets and sample first token where the chunk just
         // completed — BEFORE the next wave dispatches, because every wave
         // reuses the same logits rows.
-        for (k, &i) in wave.iter().enumerate() {
+        for (&i, logits) in wave.iter().zip(logits_per_stream) {
             let p = &mut prefilling[i];
+            let logits = match logits {
+                Ok(logits) => logits,
+                Err(e) => {
+                    tracing::error!("Batched prefill[{i}/{n}] failed alone: {e:#}");
+                    completed_indices.push((i, None));
+                    continue;
+                }
+            };
             p.chunk_offset += chunk_lens[i];
             if !is_last_flags[i] {
                 continue;
             }
-            let logits = logits_per_stream[k];
             if logits == DevicePtr::NULL {
                 tracing::error!(
                     "Batched prefill: stream {i} marked is_last but model returned NULL logits",

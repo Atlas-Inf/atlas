@@ -17,8 +17,9 @@ pub struct MixedForwardResult {
     /// NULL if no decode sequences.
     pub decode_logits: DevicePtr,
     /// Logits for the prefill sequence's last token: [1, vocab_size] BF16.
-    /// NULL if `is_last_chunk` was false (intermediate chunk, no logits).
-    pub prefill_logits: DevicePtr,
+    /// NULL if `is_last_chunk` was false (intermediate chunk, no logits);
+    /// `Err` when only the prefill failed and the decode rows advanced.
+    pub prefill_logits: anyhow::Result<DevicePtr>,
 }
 
 /// Per-stream input slice for batched prefill.
@@ -43,15 +44,18 @@ pub struct PrefillSlice<'a> {
     pub is_last_chunk: bool,
 }
 
+/// What each stream's chunk gave, in the order of the input slice: its last
+/// token's logits (`[1, vocab]` BF16) when the chunk was `is_last_chunk`, NULL
+/// when it was not, or why that stream alone failed.
+pub type StreamLogits = Vec<anyhow::Result<DevicePtr>>;
+
 /// Result of a fully-batched mixed forward pass: M decode tokens + N prefill
 /// chunks in one pass.
 pub struct MixedBatchResult {
     /// Logits for decode lanes: [M, vocab] BF16. NULL if no decode lanes.
     pub decode_logits: DevicePtr,
-    /// Logits per prefill stream — one DevicePtr per stream in the input
-    /// slice, in the same order. Each entry is `[1, vocab]` BF16 when that
-    /// stream's chunk was `is_last_chunk`, or NULL otherwise.
-    pub prefill_logits: Vec<DevicePtr>,
+    /// One result per prefill stream, as [`StreamLogits`] describes.
+    pub prefill_logits: StreamLogits,
 }
 
 /// A prefill pass stopped between layers ([`Model::prefill_chunk_slice`];
