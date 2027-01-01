@@ -143,6 +143,10 @@ unsafe extern "C" {
     pub(crate) fn atlas_intel_w4a16_gemm(
         ctx: *mut c_void, a: u64, bp: u64, bs: u64, s2: f32, c: u64, m: u32, n: u32, k: u32,
     ) -> i32;
+    pub(crate) fn atlas_intel_w4a16_gemv_silu_input(
+        ctx: *mut c_void, gate: u64, up: u64, bp: u64, bs: u64, scale2: f32, c: u64,
+        n: u32, k: u32,
+    ) -> i32;
     pub(crate) fn atlas_intel_w4a16_gemv_dual(
         ctx: *mut c_void, a: u64, bp1: u64, bs1: u64, s2_1: f32, c1: u64,
         bp2: u64, bs2: u64, s2_2: f32, c2: u64, m: u32, n: u32, k: u32,

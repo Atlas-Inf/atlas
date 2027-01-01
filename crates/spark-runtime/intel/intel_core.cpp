@@ -353,6 +353,96 @@ int atlas_intel_w4a16_gemv(
     } catch (...) { return -3; }
 }
 
+// W4A16 decode GEMV whose activation is silu(gate) * up, fused inline.
+// Same NVFP4 layout and reduction shape as atlas_intel_w4a16_gemv above.
+int atlas_intel_w4a16_gemv_silu_input(
+    void *raw, uint64_t gate_ptr, uint64_t up_ptr, uint64_t bp_ptr, uint64_t bs_ptr,
+    float scale2, uint64_t c_ptr, uint32_t N, uint32_t K
+) {
+    auto *h = reinterpret_cast<AtlasIntelCtx *>(raw);
+    if (!h) return -1;
+    const auto *gate = reinterpret_cast<const bf16_t *>(gate_ptr);
+    const auto *up = reinterpret_cast<const bf16_t *>(up_ptr);
+    const auto *Bp = reinterpret_cast<const uint8_t *>(bp_ptr);
+    const auto *Bs = reinterpret_cast<const uint8_t *>(bs_ptr);
+    auto *C = reinterpret_cast<bf16_t *>(c_ptr);
+    constexpr int SG = 16;
+    constexpr int SGS = 16;
+    constexpr int R = 2;
+    constexpr int WG = SG * SGS;
+    constexpr int ROWS_PER_WG = SGS * R;
+    const uint32_t num_wgs = (N + ROWS_PER_WG - 1) / ROWS_PER_WG;
+    const uint32_t k_packed = K >> 1;
+    const uint32_t k_groups = K >> 4;
+    try {
+        h->q.submit([&](sycl::handler &cgh) {
+            sycl::local_accessor<float, 1> s_A(sycl::range<1>(K), cgh);
+            sycl::local_accessor<float, 1> s_lut(sycl::range<1>(16), cgh);
+            sycl::local_accessor<float, 1> s_fp8(sycl::range<1>(256), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(num_wgs * WG), sycl::range<1>(WG)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                    auto sg = it.get_sub_group();
+                    uint32_t lid = it.get_local_id(0);
+                    uint32_t sg_id = sg.get_group_linear_id();
+                    uint32_t lane = sg.get_local_linear_id();
+                    uint32_t base_row = it.get_group(0) * ROWS_PER_WG + sg_id * R;
+                    if (lid < 16) s_lut[lid] = ATLAS_E2M1_LUT[lid];
+                    for (uint32_t fi = lid; fi < 256; fi += WG) s_fp8[fi] = e4m3_to_f32(static_cast<uint8_t>(fi));
+                    for (uint32_t k = lid; k < K; k += WG) {
+                        float g = bf16_to_f32(gate[k]);
+                        s_A[k] = fast_silu(g) * bf16_to_f32(up[k]);
+                    }
+                    sycl::group_barrier(it.get_group());
+
+                    float acc[R];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+
+                    for (uint32_t g = lane * 2; g < k_groups; g += SG * 2) {
+                        uint32_t k0 = g * 16;
+                        float a_lo[16], a_hi[16];
+                        #pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            a_lo[j] = s_A[k0 + j];
+                            a_hi[j] = s_A[k0 + 16 + j];
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            uint32_t row = base_row + r;
+                            if (row >= N) continue;
+                            const uint8_t *rp = Bp + (size_t)row * k_packed + (size_t)g * 8;
+                            const uint8_t *rs = Bs + (size_t)row * k_groups + g;
+                            sycl::ulong2 packed = *reinterpret_cast<const sycl::ulong2 *>(rp);
+                            uint64_t p0 = packed.x();
+                            uint64_t p1 = packed.y();
+                            float sc0 = s_fp8[rs[0]];
+                            float sc1 = s_fp8[rs[1]];
+                            float d0 = 0.0f, d1 = 0.0f;
+                            #pragma unroll
+                            for (int b = 0; b < 8; ++b) {
+                                uint32_t byte0 = (p0 >> (b * 8)) & 0xFFu;
+                                uint32_t byte1 = (p1 >> (b * 8)) & 0xFFu;
+                                d0 += s_lut[byte0 & 0xFu] * a_lo[b * 2]
+                                    + s_lut[(byte0 >> 4) & 0xFu] * a_lo[b * 2 + 1];
+                                d1 += s_lut[byte1 & 0xFu] * a_hi[b * 2]
+                                    + s_lut[(byte1 >> 4) & 0xFu] * a_hi[b * 2 + 1];
+                            }
+                            acc[r] += d0 * sc0 + d1 * sc1;
+                        }
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        uint32_t row = base_row + r;
+                        float sum = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                        if (lane == 0 && row < N) C[row] = f32_to_bf16(sum * scale2);
+                    }
+                });
+        });
+        return 0;
+    } catch (...) { return -3; }
+}
+
 // oneMKL BF16 XMX GEMM: C[M, N] = A[M, K] * B[N, K]^T (row-major)
 int atlas_intel_gemm_bf16(
     void *raw, uint64_t a_ptr, uint64_t b_ptr, uint64_t c_ptr,

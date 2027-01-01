@@ -115,6 +115,7 @@ pub(crate) fn resolve_kernel(module: &str, func_name: &str) -> Result<KernelHand
             "w4a16_gemv_batch4" | "w4a16_gemv_batch8" | "w4a16_gemv_batch16" | "w4a16_gemv_batch32",
         ) => KernelId::W4a16GemvBatchM,
         ("w4a16_gemv_fused", "w4a16_gemv_dual") => KernelId::W4a16GemvDual,
+        ("w4a16_gemv_fused", "w4a16_gemv_silu_input") => KernelId::W4a16GemvSiluInput,
         ("w4a16_gemv", "w4a16_gemv_dual_batch2") => KernelId::W4a16GemvDualBatch2,
         ("w4a16_gemv", "w4a16_gemv_dual_batch3") => KernelId::W4a16GemvDualBatch3,
         ("w4a16_gemv", "w4a16_gemv_qkvz") => KernelId::W4a16GemvQkvz,
