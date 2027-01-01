@@ -187,11 +187,13 @@ fn owner_step(
         }
         return;
     }
-    let fail_all = |group: &mut [&mut ActiveSeq]| group.iter_mut().for_each(|a| a.finished = true);
+    let fail_all = |group: &mut [&mut ActiveSeq], e: &anyhow::Error| {
+        group.iter_mut().for_each(|a| a.abort_on_engine_error(e));
+    };
     let t_step = Instant::now();
     if let Err(e) = model.sync_secondary() {
         tracing::error!("sync_secondary: {e:#}");
-        fail_all(group);
+        fail_all(group, &e);
         return;
     }
     let sync_ms = t_step.elapsed().as_secs_f64() * 1000.0;
@@ -221,7 +223,7 @@ fn owner_step(
         Ok(v) => v,
         Err(e) => {
             tracing::error!("GLM owner traversal (n={} rows={rows}): {e:#}", group.len());
-            fail_all(group);
+            fail_all(group, &e);
             return;
         }
     };
@@ -255,7 +257,7 @@ fn owner_step(
         && let Err(e) = model.preserve_dflash_save_front(rows, 0)
     {
         tracing::error!("preserve_dflash_save_front: {e:#}");
-        fail_all(group);
+        fail_all(group, &e);
         return;
     }
     let mut deferred: Vec<(usize, usize)> = Vec::new();
@@ -269,7 +271,7 @@ fn owner_step(
         if let Err(e) = begun {
             tracing::error!("begin_glm_long_owner_tail (owner={owner}): {e:#}");
             for &o in &order[done..] {
-                group[o].finished = true;
+                group[o].abort_on_engine_error(&e);
             }
             return;
         }
@@ -374,7 +376,7 @@ fn propose_owner_batch(
     let fail = |a: &mut ActiveSeq, outcome| {
         crate::scheduler::helpers::handle_dspark_repropose_failure(model, a, outcome);
         if spark_model::speculative::glm_repair_policy::enabled() {
-            a.finished = true;
+            a.abort_on_engine_error("re-propose returned no drafts or failed");
         }
     };
     match batched {
