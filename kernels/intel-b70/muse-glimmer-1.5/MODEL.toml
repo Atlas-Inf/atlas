@@ -124,6 +124,7 @@ w8a16_gemv_silu_input = "SiLU-input twin; same dtype gate."
 w8a16_gemm_pipelined = "Pipelined W8A16 GEMM alternate probed at qwen3_ssm/init.rs:432; dtype-gated, resolved w8a16_gemm/w4a16 arms cover the shapes it would take."
 
 [expected_absent.w8a16_gemm_t]
+w8a16_gemm_t = "Transposed FP8 attention/projection GEMM; Muse runs BF16 attention projections on Intel, so this dtype-gated handle is never dispatchable."
 w8a16_gemm_t_pipelined = "Pipelined transposed W8A16 GEMM alternate (attn init.rs:178); dtype-gated; resolved w8a16_gemm_t serves."
 
 # ── dense FFN: w4a16/nvfp4 alternative instantiations ──────────────────────
@@ -272,6 +273,7 @@ rope_forward_yarn_interleaved = "Interleaved YaRN variant for other families; un
 rope_forward_yarn_interleaved_inv = "Inverse-frequency interleaved YaRN twin; unused by Muse."
 
 [expected_absent.rope_mrope_interleaved]
+rope_forward_mrope_interleaved = "Full MRoPE interleaved variant; Muse is text-only standard RoPE/NoPE."
 rope_forward_mrope_interleaved_k_only = "MRoPE K-only variant; Muse is text-only standard RoPE/NoPE."
 
 [expected_absent.ssm_preprocess]
@@ -279,6 +281,9 @@ deinterleave_qg_split_qnorm_mrope = "MRoPE q/gate deinterleave variant; Muse use
 
 [expected_absent.w4a16_gemv]
 w4a16_gemv_qg_batch4 = "Optional batch4 output-gated GEMV variant; the resolved batch2/batch3/generic qg GEMV paths cover Muse verify rows."
+w4a16_gemv_batch5 = "Optional specialized batch5 verify GEMV; absent falls back through the resolved batch2/batch3/generic W4A16 paths."
+w4a16_gemv_batch6 = "Optional specialized batch6 verify GEMV; same fallback."
+w4a16_gemv_batch7 = "Optional specialized batch7 verify GEMV; same fallback."
 w4a16_gemv_sw = "CUDA single-warp decode GEMV twin; Intel uses the resolved subgroup-16 W4A16 GEMV."
 w4a16_gemv_batch4_os = "Optional outsum batch4 variant; the resolved generic batched W4A16 path covers verify rows."
 w4a16_gemv_batch8_os = "Optional outsum batch8 variant; same fallback."
@@ -289,3 +294,14 @@ w4a16_gemv_silu_input_sw = "CUDA single-warp fused SiLU-input twin; Intel resolv
 
 [expected_absent.w8a16_gemm_t_m128]
 w8a16_gemm_t_m128 = "Optional transposed FP8 GEMM tile; no FP8 attention weights are installed for this NVFP4/BF16 recipe."
+
+
+[expected_absent.dense_gemv_fp8w_batch2]
+dense_gemv_fp8w_batch2 = "FP8-weight two-row lm-head decode variant; this recipe uses the resolved NVFP4 lm-head path."
+
+[expected_absent.fp8_gemm_t_blockscaled]
+fp8_gemm_t_blockscaled = "Block-scaled FP8 transposed attention GEMM; no FP8 attention weights are installed in this NVFP4/BF16 recipe."
+
+[expected_absent.ssm_state_norm]
+ssm_state_clamp_norm_fused = "SSM state clamp/norm probe; Muse has zero SSM layers, so the handle is dead."
+ssm_state_clamp_norm_fused_f16 = "FP16 SSM-state twin; same dead handle."
