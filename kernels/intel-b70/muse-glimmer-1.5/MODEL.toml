@@ -226,3 +226,65 @@ embed_rowdiff_bf16 = "Routed-token overlay feature; every hook guards kernel.0==
 embed_overlay_routed_bf16 = "Same feature."
 lmhead_overlay_routed_bf16 = "Same feature."
 lmhead_overlay_routed_f32 = "Same feature."
+
+# Additional optional fast-path probes issued by the shared Qwen3 attention
+# constructor. Muse's bf16-KV batch-1 Intel recipe uses the resolved generic
+# BF16/NVFP4 paths; these alternatives are either dtype-, multi-sequence-, or
+# model-family-specific and have correct unfused/generic fallbacks.
+[expected_absent.gemm_splitk]
+dense_gemm_splitk_partial = "Optional split-K BF16 GEMM acceleration; dense_gemm_bf16 fallback is resolved."
+dense_gemm_splitk_reduce = "Split-K reducer twin; only used with the optional partial kernel above."
+
+[expected_absent.gemm_tc]
+dense_gemm_tc = "Optional tensor-core BF16 GEMM twin; dense_gemm_bf16 fallback is resolved."
+
+[expected_absent.inferspark_prefill_paged_batched]
+inferspark_prefill_paged_batched = "Optional multi-sequence batched prefill fast path; this recipe is max-batch-size 1 and uses the resolved per-sequence paged prefill kernel."
+inferspark_prefill_paged_batched_64 = "Same family, 64-token tile."
+
+[expected_absent.inferspark_prefill_paged_fp8_batched]
+inferspark_prefill_paged_fp8_batched = "FP8-KV batched prefill; Muse is served with BF16 KV and max-batch-size 1."
+inferspark_prefill_paged_fp8_batched_64 = "Same family, 64-token tile."
+
+[expected_absent.inferspark_prefill_paged_nvfp4_batched]
+inferspark_prefill_paged_nvfp4_batched = "NVFP4-KV batched prefill; Muse is served with BF16 KV and max-batch-size 1."
+inferspark_prefill_paged_nvfp4_batched_64 = "Same family, 64-token tile."
+
+[expected_absent.norm]
+residual_add_rms_norm_gatef32 = "GLM-family fused residual/norm variant; Muse uses the resolved vanilla residual/RMS-norm pair."
+rms_norm_strided = "Optional strided QK-norm fast path; the constructor falls back to the per-row resolved RMS norm path when absent."
+
+[expected_absent.per_token_group_quant_fp8]
+per_token_group_quant_fp8 = "FP8 activation quantizer for FP8 attention projection arms; Muse's Intel recipe uses BF16 attention projections."
+
+[expected_absent.reshape_and_cache]
+reshape_and_cache_flash_v_only = "Optional V-only cache-write fast path for compressed-KV layouts; BF16 KV uses the resolved reshape_and_cache_flash."
+
+[expected_absent.residual_add]
+sigmoid_gate_mul_head_broadcast = "Optional per-head broadcast gate variant; Muse's output gate uses the resolved per-channel sigmoid_gate_mul."
+softplus_gate_mul_head_broadcast = "Softplus twin for other model families; unused by Muse."
+
+[expected_absent.rope]
+rope_forward_strided = "Optional strided RoPE layout fast path; standard rope_forward is resolved for Muse."
+rope_forward_proportional = "Model-specific proportional RoPE variant; Muse uses standard theta RoPE on sliding layers."
+rope_forward_yarn_scaled = "YaRN scaling variant; Muse does not enable YaRN."
+rope_forward_yarn_interleaved = "Interleaved YaRN variant for other families; unused by Muse."
+rope_forward_yarn_interleaved_inv = "Inverse-frequency interleaved YaRN twin; unused by Muse."
+
+[expected_absent.rope_mrope_interleaved]
+rope_forward_mrope_interleaved_k_only = "MRoPE K-only variant; Muse is text-only standard RoPE/NoPE."
+
+[expected_absent.ssm_preprocess]
+deinterleave_qg_split_qnorm_mrope = "MRoPE q/gate deinterleave variant; Muse uses the resolved deinterleave_qg path."
+
+[expected_absent.w4a16_gemv]
+w4a16_gemv_sw = "CUDA single-warp decode GEMV twin; Intel uses the resolved subgroup-16 W4A16 GEMV."
+w4a16_gemv_batch4_os = "Optional outsum batch4 variant; the resolved generic batched W4A16 path covers verify rows."
+w4a16_gemv_batch8_os = "Optional outsum batch8 variant; same fallback."
+
+[expected_absent.w4a16_gemv_fused]
+w4a16_gemv_dual_sw = "CUDA single-warp fused gate/up twin; Intel uses the resolved fused dual GEMV."
+w4a16_gemv_silu_input_sw = "CUDA single-warp fused SiLU-input twin; Intel resolves the non-SW fused kernel and normally uses the split-SiLU path."
+
+[expected_absent.w8a16_gemm_t_m128]
+w8a16_gemm_t_m128 = "Optional transposed FP8 GEMM tile; no FP8 attention weights are installed for this NVFP4/BF16 recipe."
