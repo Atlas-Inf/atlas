@@ -19,7 +19,8 @@
 #     scripts/strix-windows/vgmctl/), util 0.75 leaves ~58 GiB pre-KV +
 #     ~14 GiB KV = ~72 GiB committed. ATLAS_UMA_COMMIT_LIMIT_GB=96 matches
 #     what VGM 32 exposes to the HIP shim; it is a REPORTED ceiling, not a
-#     budget - the wall stays the real constraint. It stays HERE: the shim
+#     budget - the wall stays the real constraint. At any other VGM this
+#     script leaves it unset and uses util 0.95. It stays HERE: the shim
 #     reads it through the C runtime's getenv, which only sees the
 #     environment the process started with.
 #   * SSM: the engine's interval 2048 (blocks) means 32768-token blocks,
@@ -117,7 +118,19 @@ if ((Test-Path $ModelDir) -and ($Spec -ne 'dflash2' -or ($DraftDir -and (Test-Pa
 }
 if (-not $env:RUST_LOG) { $env:RUST_LOG = 'info' }
 # Read by the HIP shim via the CRT getenv: must be in the env at process start.
-if (-not $env:ATLAS_UMA_COMMIT_LIMIT_GB) { $env:ATLAS_UMA_COMMIT_LIMIT_GB = '96' }
+# The 96 GB ceiling only exists with VGM at 32 GB. At the stock setting Windows
+# gives the GPU about 63 GB, which the shim works out itself; the model then
+# needs nearly all of it.
+if (-not $env:ATLAS_UMA_COMMIT_LIMIT_GB) {
+    $vgm = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.'HardwareInformation.qwMemorySize' } | Measure-Object -Maximum).Maximum / 1GB
+    if ($vgm -ge 24 -and $vgm -le 40) { $env:ATLAS_UMA_COMMIT_LIMIT_GB = '96' }
+    else {
+        if (-not $env:ATLAS_TRACKED_MEMINFO) { $env:ATLAS_TRACKED_MEMINFO = '1' }
+        if (-not $Util) { $Util = '0.95' }
+        Write-Host ("VGM is {0:n1} GB: serving within the GPU memory of that setting. Set VGM to 32 GB (scripts/strix-windows/vgmctl) for more context memory." -f $vgm)
+    }
+}
 # MTP acceptance telemetry in the log: a debug aid, not an engine default.
 if (-not $env:ATLAS_MTP_ACCEPT_DEBUG) { $env:ATLAS_MTP_ACCEPT_DEBUG = '1' }
 # 64 GB hosts: the memory-neutral UNIFIED MoE layout (the engine does the
