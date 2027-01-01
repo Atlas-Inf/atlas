@@ -177,11 +177,6 @@ pub(super) fn emit_token_at_position(
         a.grammar_state = None;
     }
 
-    // Accumulate logprobs data for blocking responses.
-    if let Some(lp) = logprobs {
-        a.logprobs_data.push(lp);
-    }
-
     let prior = a.output_tokens.len();
     a.output_tokens.push(tok);
 
@@ -351,6 +346,7 @@ pub(super) fn emit_token_at_position(
     // text excludes the stop sequence).
     match end_token(a, tok, prior, position, native_glm_eos, &env) {
         EndToken::Stop => {
+            a.logprobs_data.extend(logprobs);
             a.finished = true;
             return;
         }
@@ -367,7 +363,7 @@ pub(super) fn emit_token_at_position(
             }
             return;
         }
-        EndToken::No => {}
+        EndToken::No => a.logprobs_data.extend(logprobs.clone()),
     }
     // OPENCODE FIX: see process_decode_logits — same gate. Suppress streaming
     // of spontaneous-thinking content so it doesn't pollute opencode's history.
@@ -376,11 +372,7 @@ pub(super) fn emit_token_at_position(
         return;
     }
     if !suppress_stream {
-        let event = if let Some(lp) = a.logprobs_data.last().cloned() {
-            StreamEvent::TokenWithLogprobs(tok, lp)
-        } else {
-            StreamEvent::Token(tok)
-        };
+        let event = first_token_event(tok, logprobs.as_ref());
         if !send_stream_event(a, event) {
             a.finished = true;
             return;
