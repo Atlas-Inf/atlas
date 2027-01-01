@@ -540,6 +540,11 @@ pub fn run(
         };
         // ── Depth-aware admission: queue what cannot fit its decode depth ──
         // (admit-then-preempt was the C=128 thrash; see `admission` docs).
+        let new_reqs = if windowed {
+            new_reqs
+        } else {
+            admission::refuse_prompts_over_pool(new_reqs, model.num_total_blocks(), block_size)
+        };
         let new_reqs = admission::gate_admissions(
             &*model,
             &pending,
