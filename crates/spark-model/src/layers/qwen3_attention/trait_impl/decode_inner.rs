@@ -136,7 +136,7 @@ impl Qwen3AttentionLayer {
                 attn_out,
                 1,
                 h as u32,
-                eps,
+                self.post_norm_eps_or(eps),
                 stream,
             )?;
             if gemma4_diag {
@@ -195,7 +195,7 @@ impl Qwen3AttentionLayer {
                     moe_out,
                     1,
                     h as u32,
-                    eps,
+                    self.post_norm_eps_or(eps),
                     stream,
                 )?;
             }
@@ -319,7 +319,7 @@ impl Qwen3AttentionLayer {
                     dense_out,
                     1,
                     h as u32,
-                    eps,
+                    self.post_norm_eps_or(eps),
                     stream,
                 )?;
             }
@@ -375,7 +375,7 @@ impl Qwen3AttentionLayer {
                     dense_out,
                     1,
                     h as u32,
-                    eps,
+                    self.post_norm_eps_or(eps),
                     stream,
                 )?;
                 if gemma4_diag {
@@ -606,7 +606,7 @@ impl Qwen3AttentionLayer {
                 attn_out,
                 1,
                 h as u32,
-                eps,
+                self.post_norm_eps_or(eps),
                 stream,
             )?;
         }
@@ -791,7 +791,7 @@ impl Qwen3AttentionLayer {
                 ffn_out,
                 1,
                 h as u32,
-                eps,
+                self.post_norm_eps_or(eps),
                 stream,
             )?;
         }

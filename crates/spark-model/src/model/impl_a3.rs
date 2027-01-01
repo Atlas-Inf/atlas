@@ -544,7 +544,9 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<()> {
         use spark_runtime::kernel_args::KernelLaunch;
-        let inv_cap = 1.0f32 / cap;
+        // Muse Glimmer pre-scales logits by `output_multiplier` before the
+        // Gemma-style tanh softcap: cap * tanh(logits * mult / cap).
+        let inv_cap = self.config.output_multiplier / cap;
         KernelLaunch::new(self.gpu.as_ref(), self.logit_softcap_kernel)
             .grid([num_elements.div_ceil(256), 1, 1])
             .block([256, 1, 1])
@@ -576,7 +578,7 @@ impl TransformerModel {
         if kernel.0 == 0 {
             return Ok(());
         }
-        let inv_cap = 1.0f32 / cap;
+        let inv_cap = self.config.output_multiplier / cap;
         KernelLaunch::new(self.gpu.as_ref(), kernel)
             .grid([num_elements.div_ceil(256), 1, 1])
             .block([256, 1, 1])
