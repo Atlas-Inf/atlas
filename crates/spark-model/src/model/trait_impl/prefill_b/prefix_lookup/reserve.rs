@@ -99,7 +99,8 @@ impl TransformerModel {
     /// Evict until the whole group's chunks fit. Setting the streams up
     /// allocates one by one, and an `Err` from an admitted batch fails every
     /// request in it, so the room is settled first; `false` sends the group to
-    /// the per-stream path, where a request that runs out fails alone. `reserved` is pinned, so this cannot evict it.
+    /// the per-stream path, where a request that runs out fails alone.
+    /// `reserved` is pinned, so this cannot evict it.
     pub(in crate::model) fn prefill_b_make_group_room(
         &self,
         streams: &[PrefillSlice<'_>],
