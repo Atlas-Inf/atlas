@@ -28,6 +28,7 @@ mod glm_tool_boundary_tests;
 mod handle_done;
 mod handle_error;
 mod handle_token;
+pub(super) use handle_error::error_json;
 pub(super) use handle_token::apply_stop_string_holdback;
 mod state;
 mod strip;

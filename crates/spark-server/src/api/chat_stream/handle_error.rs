@@ -28,12 +28,16 @@ fn error_frame(ctx: &StreamCtx, msg: String, kind: &str, code: u16) -> DeltaVec 
             .rate_limiter
             .refund_tokens(&rctx.identity, rctx.reserved_tokens);
     }
-    // Wire-ready OpenAI error envelope; the encoder forwards it
-    // verbatim as SSE data.
-    let err = serde_json::json!({
-        "error": {"message": msg, "type": kind, "code": code}
-    });
     vec![StreamDelta::Error {
-        message: err.to_string(),
+        message: error_json(&msg, kind, code),
     }]
+}
+
+/// A streamed error as OpenAI clients read it, sent as-is as SSE data. They
+/// take `error.message`; an `error` that is a plain string loses the reason.
+pub(crate) fn error_json(msg: &str, kind: &str, code: u16) -> String {
+    serde_json::json!({
+        "error": {"message": msg, "type": kind, "code": code}
+    })
+    .to_string()
 }

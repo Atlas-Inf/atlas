@@ -43,18 +43,25 @@ async fn stream_payloads(event: StreamEvent) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn stream_error_text_with_json_metacharacters_is_escaped() {
+async fn stream_errors_are_openai_errors_whatever_their_text() {
     let msg = "CUDA error: \"illegal address\"\nat C:\\kernels\\moe.cu";
     let events = [
-        StreamEvent::Error(msg.into()),
-        StreamEvent::InvalidRequest(msg.into()),
+        (StreamEvent::Error(msg.into()), "server_error", 500),
+        (
+            StreamEvent::InvalidRequest(msg.into()),
+            "invalid_request_error",
+            400,
+        ),
     ];
-    for event in events {
+    for (event, kind, code) in events {
         let payloads = stream_payloads(event).await;
         assert_eq!(payloads.len(), 1, "{payloads:?}");
         let frame: Value = serde_json::from_str(&payloads[0])
             .unwrap_or_else(|e| panic!("malformed error frame {:?}: {e}", payloads[0]));
-        assert_eq!(frame, json!({ "error": msg }));
+        assert_eq!(
+            frame,
+            json!({"error": {"message": msg, "type": kind, "code": code}})
+        );
     }
 }
 

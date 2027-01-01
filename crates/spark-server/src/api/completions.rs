@@ -544,10 +544,13 @@ pub(super) async fn completions_stream(
                 }
                 out
             }
-            StreamEvent::Error(msg) | StreamEvent::InvalidRequest(msg) => {
-                vec![Ok(
-                    Event::default().data(serde_json::json!({ "error": msg }).to_string())
-                )]
+            StreamEvent::Error(msg) => {
+                let error = super::chat_stream::error_json(&msg, "server_error", 500);
+                vec![Ok(Event::default().data(error))]
+            }
+            StreamEvent::InvalidRequest(msg) => {
+                let error = super::chat_stream::error_json(&msg, "invalid_request_error", 400);
+                vec![Ok(Event::default().data(error))]
             }
         };
         futures::stream::iter(events)
