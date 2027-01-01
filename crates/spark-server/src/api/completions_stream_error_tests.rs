@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Streaming `/v1/completions` error frames must be valid JSON whatever the
-//! scheduler's error text contains.
+//! `/v1/completions` errors: streaming frames must be valid JSON whatever the
+//! scheduler's error text contains, and the blocking status must be right.
 
 use super::*;
 use crate::api::inference_types::{InferenceRequest, StreamEvent};
@@ -55,5 +55,37 @@ async fn stream_error_text_with_json_metacharacters_is_escaped() {
         let frame: Value = serde_json::from_str(&payloads[0])
             .unwrap_or_else(|e| panic!("malformed error frame {:?}: {e}", payloads[0]));
         assert_eq!(frame, json!({ "error": msg }));
+    }
+}
+
+/// A 500 is retried by SDKs; a request that can never be served must not be.
+#[tokio::test]
+async fn a_request_that_cannot_be_served_is_400_not_500() {
+    for (error, status) in [
+        (
+            anyhow::Error::from(crate::api::InvalidRequestError("too long".into())),
+            StatusCode::BAD_REQUEST,
+        ),
+        (anyhow::anyhow!("gpu"), StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let state = Arc::new(AppState {
+            request_tx: tx,
+            ..crate::api::test_app_state::app_state(super::spec_policy_tests::tokenizer())
+        });
+        let req: CompletionRequest = serde_json::from_value(json!({
+            "model": "fixture", "prompt": [1], "max_tokens": 1
+        }))
+        .unwrap();
+        let scheduler = tokio::spawn(async move {
+            let Some(InferenceRequest::Blocking { response_tx, .. }) = rx.recv().await else {
+                panic!("expected a blocking request");
+            };
+            assert!(response_tx.send(Err(error)).is_ok());
+        });
+        let response =
+            crate::api::completions::completions(CurrentModel(state), Ok(axum::Json(req))).await;
+        scheduler.await.unwrap();
+        assert_eq!(response.status(), status);
     }
 }
