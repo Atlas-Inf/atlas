@@ -27,6 +27,7 @@ jobs:
           # Leftovers of this workflow's own earlier runs on a reused machine.
           Get-Process spark -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:RUNNER_TEMP\spark*" } | ForEach-Object { "leftover $($_.Id) $($_.Path) since $($_.StartTime)"; Stop-Process -Id $_.Id -Force -ErrorAction Continue }; Start-Sleep 10
           Get-Process spark -ErrorAction SilentlyContinue | ForEach-Object { "still there: $($_.Id) $($_.Path)" }
+          if (Get-Process spark -ErrorAction SilentlyContinue) { "STUCK MACHINE $env:COMPUTERNAME"; exit 1 }
           Remove-Item "$env:RUNNER_TEMP\out" -Recurse -Force -ErrorAction SilentlyContinue
           $t = "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID"
           $h = @{Authorization="Bearer $env:GH_TOKEN"}; $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/53115810561/artifacts").artifacts | Where-Object name -eq 'spark-windows-x86_64-amd-hip'
