@@ -35,7 +35,7 @@ foreach ($arm in 'mtp','dflash2') {
       $b = @{model='x';temperature=0;max_tokens=1500;messages=@(@{role='user';content=$q[0]})} | ConvertTo-Json -Depth 5 -Compress; $s = Get-Date
       $r = Invoke-RestMethod "$u/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 300; $d = ((Get-Date)-$s).TotalSeconds; $ok = $r.choices[0].message.content -match [regex]::Escape($q[1]); if (-not $ok) { $bad++ }
       Say ("{0} tokens in {1:n1}s = {2:n1} tok/s, right {3}" -f $r.usage.completion_tokens,$d,($r.usage.completion_tokens/$d),$ok) }
-    $bad += (Extra)
+    $bad += $(try { Extra } catch { Say "extra checks failed: $_"; 1 })
   }
   Get-Process spark -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:ATLAS_BIN } | Stop-Process -Force; Start-Sleep 15
   Get-Content $log | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m",'' } | Select-String 'defaults applied|CLI defaults|KV cache:|prefix cach|snapshot|max_batch|drafter' | Select-Object -First 14 | ForEach-Object { Say $_.Line.Substring(0,[math]::Min(600,$_.Line.Length)) }
