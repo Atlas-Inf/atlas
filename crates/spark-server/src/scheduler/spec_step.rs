@@ -183,6 +183,9 @@ pub fn step_self_spec(
 // `step_ngram` and by nothing else.
 #[path = "spec_step/ngram.rs"]
 mod ngram;
+#[cfg(test)]
+#[path = "spec_step/self_spec_tests.rs"]
+mod self_spec_tests;
 pub use ngram::step_ngram;
 
 /// Fill the XGrammar bitmask for the current matcher position and clone it

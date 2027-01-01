@@ -35,6 +35,11 @@ pub(super) struct VerifyScript {
     /// The row masks the last masked owner batch carried.
     pub masks: std::sync::Mutex<Vec<u32>>,
     pub log: std::sync::Mutex<Vec<String>>,
+    /// Fail the n-th EP broadcast or owner-batch call of the step.
+    pub fail_call: Option<usize>,
+    pub calls: std::sync::atomic::AtomicUsize,
+    /// Serve the self-speculative step, whose rollback then fails.
+    pub self_spec_bad_rollback: bool,
 }
 
 thread_local! {
@@ -110,14 +115,33 @@ impl TestModel {
             v.log.lock().unwrap().push(entry);
         }
     }
+    /// One call that `fail_call` can hit.
+    fn call(&self, entry: String) -> Result<()> {
+        self.log(entry);
+        let Some(v) = &self.verify else { return Ok(()) };
+        let n = v.calls.fetch_add(1, Ordering::Relaxed);
+        anyhow::ensure!(v.fail_call != Some(n), "injected failure of call {n}");
+        Ok(())
+    }
+    fn self_spec(&self, tokens: &[u32], seq: &mut SequenceState) -> Result<DevicePtr> {
+        anyhow::ensure!(
+            self.verify
+                .as_ref()
+                .is_some_and(|v| v.self_spec_bad_rollback),
+            "unexpected compute in cancellation test"
+        );
+        seq.tokens.extend_from_slice(tokens);
+        seq.seq_len += tokens.len();
+        Ok(DevicePtr::NULL)
+    }
 }
 
 impl Model for TestModel {
     fn prefill(&self, _: &[u32], _: &mut SequenceState, _: u64) -> Result<DevicePtr> {
         anyhow::bail!("unexpected compute in cancellation test")
     }
-    fn decode(&self, _: u32, _: &mut SequenceState, _: u64) -> Result<DevicePtr> {
-        anyhow::bail!("unexpected compute in cancellation test")
+    fn decode(&self, t: u32, seq: &mut SequenceState, _: u64) -> Result<DevicePtr> {
+        self.self_spec(&[t], seq)
     }
     fn prefill_chunk(
         &self,
@@ -133,8 +157,9 @@ impl Model for TestModel {
     fn decode_batch(&self, _: &[u32], _: &mut [&mut SequenceState], _: u64) -> Result<DevicePtr> {
         anyhow::bail!("unexpected compute in cancellation test")
     }
-    fn decode_verify(&self, _: &[u32], _: &mut SequenceState, _: u64) -> Result<Vec<u32>> {
-        anyhow::bail!("unexpected compute in cancellation test")
+    fn decode_verify(&self, t: &[u32], seq: &mut SequenceState, _: u64) -> Result<Vec<u32>> {
+        let rows = self.self_spec(t, seq)?;
+        self.argmax_batch(rows, t.len(), 0)
     }
     fn generate_speculative(
         &self,
@@ -257,6 +282,13 @@ impl Model for TestModel {
         Ok(())
     }
     fn rollback_ssm_states(&self, _: &mut SequenceState, _: usize) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .verify
+                .as_ref()
+                .is_some_and(|v| v.self_spec_bad_rollback),
+            "injected rollback failure"
+        );
         Ok(())
     }
     fn has_proposer(&self) -> bool {
@@ -265,8 +297,8 @@ impl Model for TestModel {
     fn has_self_speculative(&self) -> bool {
         false
     }
-    fn decode_draft(&self, _: u32, _: &mut SequenceState, _: u64) -> Result<DevicePtr> {
-        anyhow::bail!("unexpected compute in cancellation test")
+    fn decode_draft(&self, t: u32, seq: &mut SequenceState, _: u64) -> Result<DevicePtr> {
+        self.self_spec(&[t], seq)
     }
     fn cache_sequence(&self, _: &SequenceState) {}
     fn free_sequence(&self, _: &mut SequenceState) -> Result<()> {
@@ -294,7 +326,7 @@ impl Model for TestModel {
         let Some(v) = self.verify.as_ref().filter(|v| v.owner_batch) else {
             anyhow::bail!("unexpected compute in cancellation test")
         };
-        self.log(format!("owners {}x{rows} {tokens:?}", seqs.len()));
+        self.call(format!("owners {}x{rows} {tokens:?}", seqs.len()))?;
         for (seq, t) in seqs.iter_mut().zip(tokens.chunks_exact(rows)) {
             seq.tokens.extend_from_slice(t);
             seq.seq_len += rows;
@@ -317,8 +349,7 @@ impl Model for TestModel {
     }
     fn begin_glm_long_owner_tail(&self, _: u32, owner: usize, _: &[u32]) -> Result<()> {
         anyhow::ensure!(self.verify.is_some(), "no scripted owner tail");
-        self.log(format!("owner {owner}"));
-        Ok(())
+        self.call(format!("owner {owner}"))
     }
     fn verify_bit_exact(&self) -> bool {
         EXACT_VERIFY.with(|e| e.get())
@@ -358,15 +389,13 @@ impl Model for TestModel {
         self.copy_logits_to_host(DevicePtr::NULL, out)
     }
     fn ep_broadcast_cmd_for_seq(&self, _: u32, cmd: u32) -> Result<()> {
-        self.log(format!("seq_cmd {cmd:#x}"));
-        Ok(())
+        self.call(format!("seq_cmd {cmd:#x}"))
     }
     fn ep_broadcast_cmd(&self, cmd: u32) -> Result<()> {
-        self.log(format!("cmd {cmd:#x}"));
-        Ok(())
+        self.call(format!("cmd {cmd:#x}"))
     }
     fn ep_broadcast_tokens(&self, tokens: &[u32]) -> Result<Vec<u32>> {
-        self.log(format!("tokens {tokens:?}"));
+        self.call(format!("tokens {tokens:?}"))?;
         Ok(Vec::new())
     }
     fn prepare_verify_row_masks(&self, rows: usize, masks: &[u32]) -> Result<()> {

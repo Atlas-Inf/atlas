@@ -681,4 +681,6 @@ pub(super) fn exact_picks(raw_lane: bool, verify_bit_exact: bool) -> bool {
 #[cfg(test)]
 mod exact_pick_tests;
 #[cfg(test)]
+mod failed_call_tests;
+#[cfg(test)]
 mod masked_path_tests;
