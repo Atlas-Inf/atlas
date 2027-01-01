@@ -30,6 +30,7 @@
 use anyhow::Result;
 use spark_runtime::gpu::DevicePtr;
 use spark_runtime::kv_cache::PagedKvCache;
+use spark_runtime::prefix_cache::PrefixMatch;
 
 use super::super::super::types::TransformerModel;
 use super::proc_range::ProcRange;
@@ -67,12 +68,48 @@ impl TransformerModel {
     ///
     /// `row_base` shifts each stream's logits row clear of the decode lanes
     /// in a mixed step; the caller bounds-checks it against the arena.
+    ///
+    /// Admission happens while every sequence is untouched, so a decline may
+    /// take the per-stream path. The matches are held BEFORE room is made for
+    /// the rest, or making room could evict the blocks it counts on reusing.
+    /// Whatever the streams did not take over is given back, on errors too.
     pub(in crate::model) fn prefill_batch_chunk_kernel_batched(
         &self,
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
         row_base: usize,
     ) -> Result<KernelBatchResult> {
+        let mut kv_cache = self.kv_cache.lock();
+        let bs = kv_cache.block_size();
+        let Some(mut reserved) = self.prefill_b_reserve_batched_prefix_matches(streams, bs) else {
+            return Ok(KernelBatchResult::NotAdmitted);
+        };
+        let result = if self.prefill_b_make_group_room(streams, &reserved, &mut kv_cache) {
+            self.prefill_batch_chunk_admitted(
+                streams,
+                &mut reserved,
+                &mut kv_cache,
+                stream,
+                row_base,
+            )
+            .map(KernelBatchResult::Completed)
+        } else {
+            Ok(KernelBatchResult::NotAdmitted)
+        };
+        self.release_batched_prefix_reservations(streams, &reserved, bs);
+        result
+    }
+
+    /// The admitted batch. Each stream takes its match out of `reserved`
+    /// (empty when there was nothing to look up) as it is set up.
+    fn prefill_batch_chunk_admitted(
+        &self,
+        streams: &mut [PrefillSlice<'_>],
+        reserved: &mut [PrefixMatch],
+        kv_cache: &mut PagedKvCache,
+        stream: u64,
+        row_base: usize,
+    ) -> Result<Vec<DevicePtr>> {
         let n = streams.len();
         let chunk_len = streams[0].chunk_len;
         let is_last_chunk = streams[0].is_last_chunk;
@@ -106,79 +143,6 @@ impl TransformerModel {
         } else {
             stream
         };
-
-        // Lock KV cache once.
-        let mut kv_cache = self.kv_cache.lock();
-
-        // ── Allocation pre-flight (PURE) ──────────────────────────────────
-        // Phase A allocates blocks per stream as it walks
-        // (`ensure_blocks_through_prefill`), so a stream that runs out of KV
-        // midway returns Err — and an Err from an ADMITTED batch fails ALL N
-        // requests (batch.rs: the scheduler pushes `(i, None)` for every
-        // stream). One request's exhaustion would take its whole cohort down,
-        // and KV exhaustion is a live failure mode under concurrency: the
-        // single-stream path handles it by preempting and retrying, this path
-        // has 4-8x the blast radius and no such recovery.
-        //
-        // So establish capacity for the WHOLE cohort before touching anything,
-        // mirroring the scratch pre-flight's rule (eligible.rs): "runs before
-        // any stream mutation, so a false routes to the per-stream path from a
-        // clean state". Declining here costs a per-stream fallback, where each
-        // request gets the single-stream preempt-and-retry it deserves.
-        //
-        // Runs BEFORE the cache reservation deliberately: nothing has been
-        // acquired yet, so a decline needs no unwinding. Block counts use the
-        // read-only `peek_matched_tokens` probe rather than the reservation.
-        {
-            let bs = kv_cache.block_size();
-            let mut needed = 0usize;
-            for s in streams.iter() {
-                let through = (s.chunk_start + s.chunk_len).div_ceil(bs);
-                // Blocks this stream already has, plus the ones its prefix match
-                // will hand it (reused, never allocated).
-                let matched_blocks =
-                    self.prefix_cache
-                        .peek_matched_tokens(s.prompt_tokens, bs, s.seq.adapter_id)
-                        / bs;
-                let have = s.seq.block_table.len() + matched_blocks;
-                needed += through.saturating_sub(have);
-            }
-            // Evicting cached blocks is always safe (the cache is an
-            // optimization) and mutates no sequence, so it is fair game inside a
-            // "pure" pre-flight. Loop because one eviction can free zero blocks
-            // when a live sequence still holds the evicted node's block.
-            while kv_cache.num_free_blocks() < needed {
-                let short = needed - kv_cache.num_free_blocks();
-                let evicted = self.prefix_cache.evict(short);
-                if evicted.is_empty() {
-                    break;
-                }
-                self.apply_evicted(evicted, &mut kv_cache);
-            }
-            let free = kv_cache.num_free_blocks();
-            if free < needed {
-                tracing::debug!(
-                    target: "atlas::q12",
-                    n = streams.len(),
-                    needed,
-                    free,
-                    "Q12 kernel-batched declined: cohort needs more KV than is \
-                     reclaimable — falling back to per-stream so one exhaustion \
-                     cannot fail the whole batch"
-                );
-                return Ok(KernelBatchResult::NotAdmitted);
-            }
-        }
-
-        // Cache admission happens while every sequence is pristine. A rejected
-        // plan has released its exact radix references and may safely take the
-        // established per-stream path. Once admitted, Phase A consumes these
-        // reservations instead of walking the cache again.
-        let reserved_prefix_matches =
-            match self.prefill_b_reserve_batched_prefix_matches(streams, kv_cache.block_size()) {
-                Some(matches) => matches,
-                None => return Ok(KernelBatchResult::NotAdmitted),
-            };
 
         // Zero shared buffers once (instead of N times in per-stream).
         if self.comm.is_some() {
@@ -272,9 +236,10 @@ impl TransformerModel {
             // the suffix-only embed the footprint is Σ proc_count, which is what
             // the packed cu_seqlens layout actually consumes.
             let embed_skip = if super::batch_kernel::eligible::effective_arena_charge_enabled() {
-                let bs_probe = self.kv_cache.lock().block_size();
-                self.prefix_cache
-                    .peek_matched_tokens(tokens, bs_probe, seq.adapter_id)
+                // What the lookup below will skip (or skipped, at chunk 0).
+                reserved
+                    .get(b)
+                    .map_or(seq.marconi_skip_to, |m| m.matched_tokens)
                     .saturating_sub(chunk_start)
                     .min(cl)
             } else {
@@ -295,20 +260,18 @@ impl TransformerModel {
                 )?;
             }
 
-            // Prefix-cache lookup, EP-sync, Marconi restore. Cache-admitted
-            // batches consume their preflight reservation exactly once.
-            let reserved_match = if self.prefix_cache.is_active() && chunk_start == 0 {
-                Some(reserved_prefix_matches[b].clone())
-            } else {
-                None
-            };
+            // Prefix-cache lookup, EP-sync, Marconi restore: the sequence takes
+            // over its reservation.
+            let reserved_match = reserved
+                .get_mut(b)
+                .map(|m| std::mem::replace(m, PrefixMatch::empty()));
             let (kv_write_start, marconi_skip) = self.prefill_b_prefix_lookup(
                 tokens,
                 seq,
                 chunk_start,
                 cl,
                 total,
-                &mut kv_cache,
+                kv_cache,
                 stream,
                 reserved_match,
             )?;
@@ -316,7 +279,7 @@ impl TransformerModel {
             // Block allocation through end of chunk.
             let bs = kv_cache.block_size();
             let end_pos = chunk_start + cl;
-            self.ensure_prefill_blocks(seq, (end_pos - 1) / bs, &mut kv_cache, stream)?;
+            self.ensure_prefill_blocks(seq, (end_pos - 1) / bs, kv_cache, stream)?;
 
             // Effective processing range. DEFECT 1 fix: pass this stream's
             // proc_off hidden slot so any cache-hit re-embed lands in THIS
@@ -382,7 +345,7 @@ impl TransformerModel {
                 proc_start,
                 proc_count,
                 effective_seq_len_start,
-                &kv_cache,
+                kv_cache,
                 meta_base,
                 meta_region_bytes,
                 stream,
@@ -395,7 +358,7 @@ impl TransformerModel {
                     proc_count,
                     meta_base,
                     layout.slot_offset,
-                    &kv_cache,
+                    kv_cache,
                     stream,
                 )?;
             }
@@ -479,7 +442,7 @@ impl TransformerModel {
 
         let meta = self.stage_batched_attn_metadata(
             &streams_info,
-            &kv_cache,
+            kv_cache,
             use_mrope,
             scratch_cursor,
             stream,
@@ -574,7 +537,7 @@ impl TransformerModel {
                     hidden_base,
                     _residual_base,
                     &mut seqs_vec,
-                    &mut kv_cache,
+                    kv_cache,
                     &proc_starts,
                     &meta,
                     &gdn_bufs,
@@ -589,7 +552,7 @@ impl TransformerModel {
                     hidden_base,
                     _residual_base,
                     &mut seqs_vec,
-                    &mut kv_cache,
+                    kv_cache,
                     &kv_write_starts,
                     seq_lens_start,
                     &meta,
@@ -617,13 +580,13 @@ impl TransformerModel {
                 .extend_from_slice(&tokens[chunk_start..chunk_start + cl]);
             seq.seq_len = chunk_start + cl;
             self.kv_window
-                .trim(seq, &mut kv_cache, self.gpu.as_ref(), stream)?;
+                .trim(seq, kv_cache, self.gpu.as_ref(), stream)?;
 
             let logits = if is_last_chunk {
                 self.prefill_b_finalize_last_at(
                     tokens,
                     seq,
-                    &mut kv_cache,
+                    kv_cache,
                     chunk_start,
                     cl,
                     m.proc_count,
@@ -638,20 +601,13 @@ impl TransformerModel {
                     stream,
                 )?
             } else {
-                self.prefill_b_save_checkpoint(
-                    tokens,
-                    seq,
-                    &mut kv_cache,
-                    chunk_start,
-                    cl,
-                    stream,
-                )?;
+                self.prefill_b_save_checkpoint(tokens, seq, kv_cache, chunk_start, cl, stream)?;
                 DevicePtr::NULL
             };
             logits_out.push(logits);
         }
 
-        Ok(KernelBatchResult::Completed(logits_out))
+        Ok(logits_out)
     }
 }
 

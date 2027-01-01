@@ -57,3 +57,36 @@ fn two_decoders_on_a_single_sequence_lane_still_mix() {
     assert_eq!(model.decode_calls.load(Ordering::SeqCst), 1);
     assert_eq!(chunks(&model), vec![(0, 16), (16, 16)]);
 }
+
+/// The decoders' token ran before the chunk failed: only the prompt fails, and
+/// the tick reports its decode step, or the same token would run again.
+#[test]
+fn a_failed_chunk_does_not_repeat_the_decoders_step() {
+    let model = PreemptStubModel::default();
+    let (mut t, _rxs) = mid_prefill(&model, 2);
+    model.refuse_chunks.store(1, Ordering::SeqCst);
+    assert!(t.step(), "the decode step was taken");
+    assert_eq!(model.decode_calls.load(Ordering::SeqCst), 1);
+    assert!(t.queue().is_empty(), "the prompt failed");
+}
+
+/// The same with two prompts loading, where the one that did not fail goes on.
+#[test]
+fn a_failed_prompt_of_a_group_fails_alone_and_repeats_no_step() {
+    let model = PreemptStubModel::default();
+    let mut t = Tick::new(&model, false, false);
+    let ((first, _rx1), (second, _rx2)) = (request(40), request(39));
+    t.admit(vec![first, second]);
+    assert_eq!(t.queue(), vec![(40, 16, None), (39, 16, None)]);
+    let (a, _rx3) = active_seq(2, 3);
+    t.active.push(a);
+    model.refuse_chunks.store(1, Ordering::SeqCst);
+    assert!(t.step(), "the decode step was taken");
+    assert_eq!(model.decode_calls.load(Ordering::SeqCst), 1);
+    let left = t.queue();
+    assert_eq!(left.len(), 1, "one prompt failed: {left:?}");
+    assert!(
+        left[0].0 == 39 && left[0].1 > 16,
+        "the other went on: {left:?}"
+    );
+}

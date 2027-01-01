@@ -11,7 +11,7 @@ use crate::traits::{Model, SequenceState};
 use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype, PagedKvCache};
 use std::collections::BTreeSet;
 
-const BS: usize = 4;
+pub(super) const BS: usize = 4;
 /// The fixture's prefill arena.
 const MAX_CHUNK: usize = 8;
 
@@ -51,7 +51,7 @@ fn publish(published: &mut BTreeSet<Vec<u32>>, tokens: &[u32]) {
     }
 }
 
-fn fixture(blocks: usize) -> Fixture {
+pub(super) fn fixture(blocks: usize) -> Fixture {
     let mut f = Fixture::with_tail_split(1, 1, 0);
     f.disable_capture();
     f.model.config.layer_types = vec![atlas_core::config::LayerType::FullAttention];

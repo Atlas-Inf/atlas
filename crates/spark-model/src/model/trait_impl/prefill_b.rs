@@ -22,7 +22,7 @@ use anyhow::Result;
 use spark_runtime::gpu::DevicePtr;
 
 mod batch;
-mod batch_kernel;
+pub(in crate::model) mod batch_kernel;
 #[cfg(test)]
 mod batch_kernel_tests;
 mod batched_layer;

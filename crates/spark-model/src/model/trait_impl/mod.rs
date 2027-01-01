@@ -327,7 +327,7 @@ impl Model for TransformerModel {
         &self,
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<crate::traits::StreamLogits> {
         self.prefill_batch_chunk_rows(streams, stream, 0)
     }
     fn score_requests(
@@ -390,7 +390,7 @@ impl Model for TransformerModel {
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
         row_base: usize,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<crate::traits::StreamLogits> {
         self.gdn_fuse_flush_all()?;
         self.prefill_batch_chunk_dispatch(streams, stream, row_base)
     }

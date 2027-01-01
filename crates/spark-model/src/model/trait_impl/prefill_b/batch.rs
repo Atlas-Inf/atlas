@@ -64,14 +64,12 @@ use super::super::super::types::TransformerModel;
 use super::batch_kernel::KernelBatchResult;
 use super::proc_range::ProcRange;
 use super::upload_meta::MetaLayout;
-use crate::traits::{Model, PrefillSlice, SequenceState};
+use crate::traits::{Model, PrefillSlice, SequenceState, StreamLogits};
 
 impl TransformerModel {
     /// Batched-prefill dispatch for N concurrent streams. See module docs.
     ///
-    /// Returns `Vec<DevicePtr>` parallel to `streams`: each entry is the
-    /// last-token logits pointer for that stream when its chunk is the last,
-    /// or `DevicePtr::NULL` otherwise. Order matches `streams`.
+    /// Returns one result per stream, in order ([`StreamLogits`]).
     ///
     /// `row_base` shifts each finishing stream's logits row to `row_base +
     /// stream_idx`. It is 0 for a prefill-only step and `n_decode` inside a
@@ -83,7 +81,7 @@ impl TransformerModel {
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
         row_base: usize,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<StreamLogits> {
         // qwen4_exp BF16 h-state: widen any BF16-flagged slot back to FP32
         // before the FP32 prefill kernels run (decode -> prefill edge).
         for it in streams.iter_mut() {
@@ -139,7 +137,7 @@ impl TransformerModel {
                 s.is_last_chunk,
                 stream,
             )?;
-            return Ok(vec![logits]);
+            return Ok(vec![Ok(logits)]);
         }
 
         // Buffer-arena fit check (per-stream sequential layout still respects
@@ -193,7 +191,7 @@ impl TransformerModel {
                         total_tokens = total,
                         "Q12 kernel-batched prefill dispatched (fused large-M)"
                     );
-                    return Ok(v);
+                    return Ok(v.into_iter().map(Ok).collect());
                 }
                 Ok(KernelBatchResult::NotAdmitted) => {
                     tracing::info!(
@@ -258,14 +256,13 @@ impl TransformerModel {
         // Lock KV cache once for the whole batched dispatch.
         let mut kv_cache = self.kv_cache.lock();
 
-        let mut logits_out: Vec<DevicePtr> = Vec::with_capacity(n);
+        let mut logits_out: StreamLogits = Vec::with_capacity(n);
 
         for (stream_idx, slice) in streams.iter_mut().enumerate() {
             // Fault isolation (scheduler-hardening): a single stream's prefill
             // error must fail ONLY that stream, not the whole co-dispatched
-            // batch. Wrap the per-stream body so an Err pushes NULL logits (the
-            // caller marks just that stream failed in `completed_indices`) and
-            // the loop continues with the others. Each stream is independent
+            // batch: its Err is its own result, and the loop continues with the
+            // others. Each stream is independent
             // here — own seq, own KV/SSM-pool slot; the shared hidden buffer at
             // offset 0 is re-embedded fresh by the next stream — so a mid-stream
             // failure cannot corrupt its peers.
@@ -476,16 +473,7 @@ impl TransformerModel {
                 };
                 Ok(logits)
             })();
-            match stream_res {
-                Ok(l) => logits_out.push(l),
-                Err(e) => {
-                    tracing::error!(
-                        "Batched prefill fallback: stream {stream_idx} failed: {e:#} \
-                         — isolating (NULL logits; only this stream fails, batch continues)"
-                    );
-                    logits_out.push(DevicePtr::NULL);
-                }
-            }
+            logits_out.push(stream_res);
         }
 
         Ok(logits_out)
