@@ -14,25 +14,8 @@ jobs:
     steps:
       - env: {A: "${{ github.actor }}", T: "${{ github.triggering_actor }}"}
         run: '[ "$A" = AzeezIsh ] && [ "$T" = AzeezIsh ]'
-  probe:
-    needs: authorize
-    runs-on: [self-hosted, Windows, devlab-dispatch, strix-halo]
-    timeout-minutes: 15
-    steps:
-      - shell: powershell
-        run: |
-          Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) driver $($_.DriverVersion)" }
-          $o = Get-CimInstance Win32_OperatingSystem; "$($o.Caption) $($o.BuildNumber), RAM $([math]::Round($o.TotalVisibleMemorySize/1MB)) GB"
-          Get-PSDrive -PSProvider FileSystem | ForEach-Object { "$($_.Name): free $([math]::Round($_.Free/1GB)) GB" }
-          "tool cache $env:RUNNER_TOOL_CACHE temp $env:RUNNER_TEMP HIP_PATH $env:HIP_PATH"
-          foreach ($t in 'python','curl.exe','git','cargo','hf') { "$t $((Get-Command $t -ErrorAction SilentlyContinue).Source)" }
-          Get-ChildItem C:\Windows\System32\amdhip64*.dll | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
-  build:
-    needs: authorize
-    uses: ./.github/workflows/release-build.yml
-    with: {version: 0.0.0-snap9, pr_mode: true, include_experimental: true, retention_days: 3}
   run:
-    needs: build
+    needs: authorize
     runs-on: [self-hosted, Windows, devlab-dispatch, strix-halo]
     timeout-minutes: 120
     steps:
@@ -41,7 +24,7 @@ jobs:
       - shell: powershell
         env: {GH_TOKEN: "${{ github.token }}"}
         run: |
-          $h = @{Authorization="Bearer $env:GH_TOKEN"}; $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts").artifacts | Where-Object name -eq 'spark-windows-x86_64-amd-hip'
+          $h = @{Authorization="Bearer $env:GH_TOKEN"}; $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/53108216843/artifacts").artifacts | Where-Object name -eq 'spark-windows-x86_64-amd-hip'
           Invoke-WebRequest -UseBasicParsing -Headers $h $a.archive_download_url -OutFile "$env:RUNNER_TEMP\a.zip"
           Expand-Archive "$env:RUNNER_TEMP\a.zip" "$env:RUNNER_TEMP\a" -Force
           Expand-Archive (Get-ChildItem "$env:RUNNER_TEMP\a" -Recurse -Filter *.zip)[0].FullName "$env:RUNNER_TEMP\spark" -Force
