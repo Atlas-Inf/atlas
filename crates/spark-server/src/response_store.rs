@@ -359,7 +359,7 @@ impl StoreBackend for FilesystemBackend {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("response_store: read_dir {}: {e}", self.dir.display());
-                return out;
+                return Vec::new();
             }
         };
         let now = now_unix();
