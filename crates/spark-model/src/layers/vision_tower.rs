@@ -2,13 +2,15 @@
 
 //! `VisionTower` — the model-side handle on a vision encoder family:
 //! the Qwen-VL tower (`VisionEncoder`), the omni RADIO tower
-//! (`RadioVisionTower`) or Inkling 2's (`Inkling2VisionTower`). The prefill splice sites stay one-liners via
+//! (`RadioVisionTower`), Inkling 2's (`Inkling2VisionTower`) or MiniCPM-V's
+//! (`MiniCpmVisionTower`). The prefill splice sites stay one-liners via
 //! `forward_batched` / `out_row` / `out_hidden_size` on the enum.
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use crate::inkling2_vision::Inkling2VisionTower;
+use crate::minicpmv_vision::MiniCpmVisionTower;
 use crate::radio_tower::RadioVisionTower;
 
 use super::{LingVisionTower, VisionEncoder};
@@ -18,6 +20,7 @@ pub enum VisionTower {
     Ling(Box<LingVisionTower>),
     Radio(Box<RadioVisionTower>),
     Inkling2(Box<Inkling2VisionTower>),
+    MiniCpmV(Box<MiniCpmVisionTower>),
 }
 
 impl VisionTower {
@@ -28,6 +31,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.out_row(),
             VisionTower::Radio(r) => r.buf_out,
             VisionTower::Inkling2(t) => t.buf_out,
+            VisionTower::MiniCpmV(t) => t.buf_out,
         }
     }
 
@@ -35,7 +39,10 @@ impl VisionTower {
     pub fn lent_scratch_bytes(&self) -> usize {
         match self {
             VisionTower::Qwen(v) => v.lent_scratch_bytes(),
-            VisionTower::Ling(_) | VisionTower::Radio(_) | VisionTower::Inkling2(_) => 0,
+            VisionTower::Ling(_)
+            | VisionTower::Radio(_)
+            | VisionTower::Inkling2(_)
+            | VisionTower::MiniCpmV(_) => 0,
         }
     }
 
@@ -43,7 +50,10 @@ impl VisionTower {
     pub fn attach_lent_scratch(&mut self, base: DevicePtr, borrowed: bool) -> Result<()> {
         match self {
             VisionTower::Qwen(v) => v.attach_lent_scratch(base, borrowed),
-            VisionTower::Ling(_) | VisionTower::Radio(_) | VisionTower::Inkling2(_) => {
+            VisionTower::Ling(_)
+            | VisionTower::Radio(_)
+            | VisionTower::Inkling2(_)
+            | VisionTower::MiniCpmV(_) => {
                 anyhow::bail!("this vision tower takes no lent scratch")
             }
         }
@@ -65,6 +75,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.out_hidden_size(),
             VisionTower::Radio(r) => r.out_hidden_size,
             VisionTower::Inkling2(t) => t.out_hidden_size,
+            VisionTower::MiniCpmV(t) => t.out_hidden_size,
         }
     }
 
@@ -80,7 +91,7 @@ impl VisionTower {
         match self {
             VisionTower::Qwen(v) => v.forward_items(items, gpu, stream),
             VisionTower::Ling(v) => v.forward_items(items, gpu, stream),
-            VisionTower::Radio(_) | VisionTower::Inkling2(_) => {
+            VisionTower::Radio(_) | VisionTower::Inkling2(_) | VisionTower::MiniCpmV(_) => {
                 let mut images = Vec::new();
                 for item in items {
                     for group in item.groups.iter() {
@@ -101,6 +112,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.output_rows(),
             VisionTower::Radio(r) => r.p_max / 4,
             VisionTower::Inkling2(t) => t.output_rows(),
+            VisionTower::MiniCpmV(t) => t.output_rows(),
         }
     }
 
@@ -117,6 +129,7 @@ impl VisionTower {
             VisionTower::Ling(v) => v.forward_batched(images, gpu, stream),
             VisionTower::Radio(r) => r.forward_batched(images, gpu, stream),
             VisionTower::Inkling2(t) => t.forward_batched(images, gpu, stream),
+            VisionTower::MiniCpmV(t) => t.forward_batched(images, gpu, stream),
         }
     }
 }

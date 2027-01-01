@@ -206,4 +206,8 @@ if ($DraftDir -and (Test-Path $DraftDir)) { $HashFiles += (Join-Path $DraftDir '
 $HashFiles += @(Get-ChildItem $ReleaseDir -File | Where-Object { $_.Name -match '^(amdhip64_|amd_comgr|hiprtc)' } | ForEach-Object FullName)
 $HashFiles | Where-Object { Test-Path $_ } | ForEach-Object { Get-FileHash -Algorithm SHA256 $_ } |
     Format-Table -AutoSize | Out-File $Fingerprint -Append -Encoding utf8
+# cargo/spark progress and [meminfo] diagnostics are stderr lines, not errors.
+# Windows PowerShell 5.1 otherwise promotes them into NativeCommandError under
+# the script-wide Stop preference and kills the serve pipeline on startup.
+$ErrorActionPreference = 'Continue'
 & $Bin @ServeArgs 2>&1 | Tee-Object -FilePath $Log

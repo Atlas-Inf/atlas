@@ -55,11 +55,12 @@ pub fn parse_tool_calls_promoting_bare_names(text: &str) -> (Option<String>, Vec
 fn parse_tool_calls_impl(text: &str, promote_bare_names: bool) -> (Option<String>, Vec<ToolCall>) {
     // Strip <think>...</think> before parsing tool calls (matches vLLM behavior).
     // Tool calls inside thinking blocks are model deliberation, not real invocations.
-    let text = if let Some(think_end) = text.find("</think>") {
-        &text[think_end + 8..]
-    } else {
-        text
-    };
+    let text =
+        if let Some(think_end) = crate::reasoning_parser::find_outside_calls(text, "</think>") {
+            &text[think_end + 8..]
+        } else {
+            text
+        };
     if DSML_DIALECTS.iter().any(|dsml| text.contains(dsml.open)) {
         let parsed = parse_dsml_tool_calls(text);
         if !parsed.1.is_empty() {
@@ -110,7 +111,10 @@ fn parse_tool_calls_impl(text: &str, promote_bare_names: bool) -> (Option<String
     // parameter-depth counter and only accept a close at depth 0.
     fn find_unescaped_tool_call_close(buf: &str) -> Option<usize> {
         let bytes = buf.as_bytes();
-        let mut i = 0;
+        // In a JSON call, markup is argument text: only what follows the
+        // object can close the envelope.
+        let json_at = buf.len() - buf.trim_start().len();
+        let mut i = find_balanced_json_end(&buf[json_at..]).map_or(0, |end| json_at + end);
         let mut depth: i32 = 0;
         while i < bytes.len() {
             // Look at a candidate position: try to match `</tool_call>`,
@@ -287,28 +291,6 @@ fn parse_tool_calls_impl(text: &str, promote_bare_names: bool) -> (Option<String
         }
     }
 
-    // Fallback 0b: bare Mistral-style `fn_name{json}` without [TOOL_CALLS]/[ARGS].
-    // Pass-8 regression: Mistral-Small-4 NVFP4 emits e.g.
-    //   `I'll check the current weather in Paris for you.get_weather{"city": "Paris"}`
-    // The model dropped the [TOOL_CALLS] prefix in its quantized form but still
-    // produces identifier-{json}. Scan for identifier patterns followed by a
-    // balanced JSON object and promote them to tool calls.
-    //
-    // Do not hijack bare XML tool calls (`<function=write_file>...`) whose
-    // parameter bodies contain Go/Rust struct literals such as `Result{ID: ...}`
-    // or `Receipt{}` before Fallback 2b/2c can parse the XML call.
-    if calls.is_empty()
-        && !text.contains("<function=")
-        && !text.contains("<|function=")
-        && !text.contains("<function>")
-        && !text.contains("<invoke name=")
-    {
-        let (bc_content, bc_calls) = parse_bare_identifier_json_calls(text);
-        if !bc_calls.is_empty() {
-            return (bc_content, bc_calls);
-        }
-    }
-
     // Fallback 0: Gemma-4 native format `<|tool_call>call:fn{...}<tool_call|>`
     if calls.is_empty() {
         let mut g4_rest = text;
@@ -348,6 +330,28 @@ fn parse_tool_calls_impl(text: &str, promote_bare_names: bool) -> (Option<String
                 Some(g4_content.join("\n"))
             };
             return (content, calls);
+        }
+    }
+
+    // Fallback 0b: bare Mistral-style `fn_name{json}` without [TOOL_CALLS]/[ARGS].
+    // Pass-8 regression: Mistral-Small-4 NVFP4 emits e.g.
+    //   `I'll check the current weather in Paris for you.get_weather{"city": "Paris"}`
+    // The model dropped the [TOOL_CALLS] prefix in its quantized form but still
+    // produces identifier-{json}. Scan for identifier patterns followed by a
+    // balanced JSON object and promote them to tool calls.
+    //
+    // Do not hijack bare XML tool calls (`<function=write_file>...`) whose
+    // parameter bodies contain Go/Rust struct literals such as `Result{ID: ...}`
+    // or `Receipt{}` before Fallback 2b/2c can parse the XML call.
+    if calls.is_empty()
+        && !text.contains("<function=")
+        && !text.contains("<|function=")
+        && !text.contains("<function>")
+        && !text.contains("<invoke name=")
+    {
+        let (bc_content, bc_calls) = parse_bare_identifier_json_calls(text);
+        if !bc_calls.is_empty() {
+            return (bc_content, bc_calls);
         }
     }
 

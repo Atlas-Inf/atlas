@@ -400,6 +400,7 @@ impl TransformerModel {
             chunked_prefill_meta: None,
             cached_prefix_tokens: 0,
             cached_prefix_blocks: 0,
+            radix_held: Default::default(),
             prefix_ref_tokens: Vec::new(),
             vision_cache_key: Vec::new(),
             vision: Default::default(),

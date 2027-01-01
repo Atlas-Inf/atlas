@@ -9,7 +9,7 @@ use super::super::super::super::ssm_batched_copy::run_ssm_state_copies;
 use super::super::super::super::ssm_pool::SsmStatePool;
 use super::super::super::super::ssm_snapshot::SsmSnapshotPool;
 use super::super::super::prefill_b::pc_policy::{Agreed, agree_restore, tail_cut};
-use super::super::rolling::{leaf_copies, owned_from};
+use super::super::rolling::leaf_copies;
 use super::*;
 use crate::ssm_reserve::SsmRollbackMode;
 use atlas_core::config::ModelConfig;
@@ -161,7 +161,7 @@ fn turn(rank: usize, tokens: &[u32], prompt: usize, ckpt: usize, leaf: Option<us
         0,
     );
     let whole = &blocks[..tokens.len() / BS];
-    cache.insert(tokens, whole, &[], BS, owned_from(prompt, BS), 0);
+    cache.insert(tokens, whole, &[], BS, prompt / BS * BS, 0);
     if let Some(at) = leaf {
         assert_eq!(
             cache.insert_leaf_snapshot(&tokens[..at], 200 + rank, 0, 0),

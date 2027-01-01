@@ -133,6 +133,16 @@ pub struct ResponsesIncompleteDetails {
     pub reason: &'static str,
 }
 
+/// The `error` of a failed response, from the pipeline's error payload.
+pub fn responses_error(payload: &str) -> serde_json::Value {
+    let parsed: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+    let error = &parsed["error"];
+    serde_json::json!({
+        "code": error["type"].as_str().unwrap_or("server_error"),
+        "message": error["message"].as_str().unwrap_or(payload),
+    })
+}
+
 /// THE mapping from a finish reason to the Responses `status` and
 /// `incomplete_details`, shared by the blocking and streaming encoders.
 pub fn responses_terminal_status(
@@ -371,17 +381,21 @@ pub enum ResponsesStreamEvent {
     #[serde(rename = "response.failed")]
     Failed {
         sequence_number: u64,
-        response: ResponsesStreamEnvelope,
-        error: serde_json::Value,
+        response: ResponsesResponse,
     },
 }
 
 impl ResponsesStreamEvent {
     /// The terminal event carrying the final `response`:
-    /// `response.incomplete` when it stopped short, else
-    /// `response.completed`.
+    /// `response.failed` on an engine error, `response.incomplete` when it
+    /// stopped short, else `response.completed`.
     pub fn terminal(sequence_number: u64, response: ResponsesResponse) -> Self {
-        if response.incomplete_details.is_some() {
+        if response.status == "failed" {
+            Self::Failed {
+                sequence_number,
+                response,
+            }
+        } else if response.incomplete_details.is_some() {
             Self::Incomplete {
                 sequence_number,
                 response,
@@ -395,9 +409,8 @@ impl ResponsesStreamEvent {
     }
 }
 
-/// Envelope shape used by the `created`, `in_progress`, and `failed`
-/// events — a trimmed subset of `ResponsesResponse` (no output items yet
-/// / no final usage).
+/// Envelope shape used by the `created` and `in_progress` events — a trimmed
+/// subset of `ResponsesResponse` (no output items yet / no final usage).
 #[derive(Debug, Serialize)]
 pub struct ResponsesStreamEnvelope {
     pub id: String,

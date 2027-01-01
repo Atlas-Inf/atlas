@@ -120,7 +120,13 @@ fn constructor_scopes_glm_only_optional_lookups() {
         let _ = construct(&gpu, "glm5_next", ep_world_size);
         assert_eq!(lookups(&gpu), requests);
     }
-    for model_type in ["holo3_1_moe", "qwen3_5", "qwen3_6_moe", "qwen4_exp"] {
+    for model_type in [
+        "holo3_1_moe",
+        "minicpmv4_7",
+        "qwen3_5",
+        "qwen3_6_moe",
+        "qwen4_exp",
+    ] {
         let gpu = Gpu::new();
         let _ = construct(&gpu, model_type, 1);
         assert!(

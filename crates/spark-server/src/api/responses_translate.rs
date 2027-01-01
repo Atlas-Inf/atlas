@@ -59,20 +59,21 @@ pub(super) async fn emit(
     }
 }
 
-pub(super) fn build_responses_usage(u: &serde_json::Value) -> crate::openai::ResponsesUsage {
+pub(super) fn responses_usage(u: &crate::ir::Usage) -> crate::openai::ResponsesUsage {
     crate::openai::ResponsesUsage {
-        input_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-        input_tokens_details: u
-            .get("prompt_tokens_details")
-            .and_then(|v| serde_json::from_value(v.clone()).ok()),
-        output_tokens: u
-            .get("completion_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
-        output_tokens_details: u
-            .get("completion_tokens_details")
-            .and_then(|v| serde_json::from_value(v.clone()).ok()),
-        total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        input_tokens: u.prompt_tokens,
+        input_tokens_details: Some(crate::openai::PromptTokensDetails {
+            cached_tokens: u.cached_prompt_tokens,
+            audio_tokens: 0,
+        }),
+        output_tokens: u.completion_tokens,
+        output_tokens_details: Some(crate::openai::CompletionTokensDetails {
+            reasoning_tokens: u.reasoning_tokens,
+            audio_tokens: 0,
+            accepted_prediction_tokens: u.accepted_prediction_tokens,
+            rejected_prediction_tokens: 0,
+        }),
+        total_tokens: u.prompt_tokens + u.completion_tokens,
     }
 }
 
@@ -147,21 +148,7 @@ pub(super) async fn translate_chat_response_to_responses(
             });
         }
     }
-    let usage = crate::openai::ResponsesUsage {
-        input_tokens: chat.usage.prompt_tokens,
-        input_tokens_details: Some(crate::openai::PromptTokensDetails {
-            cached_tokens: chat.usage.cached_prompt_tokens,
-            audio_tokens: 0,
-        }),
-        output_tokens: chat.usage.completion_tokens,
-        output_tokens_details: Some(crate::openai::CompletionTokensDetails {
-            reasoning_tokens: chat.usage.reasoning_tokens,
-            audio_tokens: 0,
-            accepted_prediction_tokens: chat.usage.accepted_prediction_tokens,
-            rejected_prediction_tokens: 0,
-        }),
-        total_tokens: chat.usage.prompt_tokens + chat.usage.completion_tokens,
-    };
+    let usage = responses_usage(&chat.usage);
     let (status, incomplete_details) = chat.choices.first().map_or(("completed", None), |c| {
         crate::openai::responses_terminal_status(&c.finish_reason)
     });

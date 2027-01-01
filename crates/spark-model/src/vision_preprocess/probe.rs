@@ -57,17 +57,18 @@ impl ProbedImage {
     }
 }
 
-/// Read `data_uri`'s header and fix the geometry its decode will have.
-/// Allocates only the compressed bytes. The EXIF orientation is read too: the
-/// decode turns the image upright before sizing it, and GLM's sizing is not
-/// symmetric in its sides.
-pub fn probe_image(
-    data_uri: &str,
-    vcfg: &VisionConfig,
-    max_pixels: Option<usize>,
-) -> Result<ProbedImage> {
-    // Before anything divides by them.
-    validate_geometry(vcfg)?;
+/// An encoded image and what its header declares.
+pub(super) struct Header {
+    pub(super) bytes: Vec<u8>,
+    pub(super) fmt: image::ImageFormat,
+    /// The decoded buffer's bytes (native color type).
+    pub(super) decoded_bytes: u64,
+    /// Sides of the oriented (EXIF) image.
+    pub(super) height: u32,
+    pub(super) width: u32,
+}
+
+pub(super) fn read_header(data_uri: &str) -> Result<Header> {
     let (_mime, bytes) = decode_data_uri_bytes(data_uri)?;
     let fmt = sniff_format(&bytes)?;
     let mut decoder = limited_reader(&bytes, fmt)
@@ -89,6 +90,37 @@ pub fn probe_image(
     } else {
         (w, h)
     };
+    Ok(Header {
+        bytes,
+        fmt,
+        decoded_bytes,
+        height: h,
+        width: w,
+    })
+}
+
+/// Read `data_uri`'s header and fix the geometry its decode will have.
+/// Allocates only the compressed bytes. The EXIF orientation is read too: the
+/// decode turns the image upright before sizing it, and GLM's sizing is not
+/// symmetric in its sides.
+pub fn probe_image(
+    data_uri: &str,
+    vcfg: &VisionConfig,
+    max_pixels: Option<usize>,
+) -> Result<ProbedImage> {
+    // Before anything divides by them.
+    validate_geometry(vcfg)?;
+    ensure!(
+        vcfg.minicpmv.is_none(),
+        "this model slices its images; a single-crop image is not its input"
+    );
+    let Header {
+        bytes,
+        fmt,
+        decoded_bytes,
+        height: h,
+        width: w,
+    } = read_header(data_uri)?;
     let (th, tw) = still_target(vcfg, h, w, max_pixels)?;
     Ok(ProbedImage {
         bytes,

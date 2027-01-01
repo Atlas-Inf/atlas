@@ -17,6 +17,7 @@ mod tokenizer_runtime;
 mod topology;
 mod weight_sidecar;
 mod weights;
+mod weights_policy;
 
 pub(super) use build::{
     build_high_speed_swap_config, build_model, build_prefix_cache, checked_dflash_num_drafts,

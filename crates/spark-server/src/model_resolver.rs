@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Resolves a model specifier (HuggingFace ID or local path) to a
-//! validated directory containing `config.json` and weight files.
+//! validated directory containing `config.json`/`params.json` and weight files.
 
 use std::path::{Path, PathBuf};
 
@@ -32,10 +32,11 @@ fn download_hint(id: &str) -> String {
 /// 2. Otherwise, treat it as a HuggingFace model ID and look up the local cache.
 pub fn resolve_model_dir(model: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     let as_path = Path::new(model);
-    // Accept a local dir that has a config.json OR a bare .gguf (served via the
+    // Accept a local dir that has config.json, Mistral params.json, OR a bare .gguf (served via the
     // GGUF loader + config-from-metadata path).
     if as_path.is_dir()
         && (as_path.join("config.json").exists()
+            || as_path.join("params.json").exists()
             || spark_runtime::weights::find_gguf(as_path).is_some())
     {
         tracing::info!("Model path: {} (local directory)", as_path.display());

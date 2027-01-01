@@ -21,7 +21,7 @@ use spark_model::traits::Model;
 use spark_runtime::gpu::DevicePtr;
 
 use super::super::prefill_preempt::prefill_chunk_with_preemption;
-use super::super::sample_first_token;
+use super::super::sample_prefill_token;
 use super::super::types::{ActiveSeq, PrefillInProgress, ResponseSink};
 
 /// Run `p`'s queued first chunk, if it has one; `completed` gets `(idx,
@@ -95,17 +95,7 @@ pub(super) fn run(
         tracing::warn!("Queued prefill stream_wait_event: {e:#}");
     }
     if is_last {
-        match sample_first_token(
-            model,
-            logits,
-            p.temperature,
-            p.top_k,
-            p.top_p,
-            p.min_p,
-            &crate::scheduler::min_tokens_ban::first_token_suppress(&p.eos_tokens, p.min_tokens),
-            p.grammar_state.as_mut(),
-            &sched.levers.sampling(),
-        ) {
+        match sample_prefill_token(model, logits, p, &sched.levers.sampling()) {
             Ok(first) => {
                 tracing::info!("Prefill first token: {first}");
                 completed_indices.push((idx, Some(first)));

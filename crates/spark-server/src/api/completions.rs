@@ -323,6 +323,7 @@ pub(super) async fn completions_stream(
     };
 
     let session_hash = crate::session_manager::compute_session_hash(&prompt_tokens);
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let request = InferenceRequest::Streaming {
         prompt_tokens: std::sync::Arc::new(prompt_tokens),
         session_hash,
@@ -369,10 +370,8 @@ pub(super) async fn completions_stream(
             .request_deadline(req.timeout)
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))?,
         token_tx,
-        // /v1/completions has no guard pipeline yet — the flag is
-        // created so the scheduler's emit_step type-checks cleanly,
-        // but never flipped.
-        cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        // Set when a client stop string matches.
+        cancel_flag: cancel_flag.clone(),
     };
 
     state.request_tx.send(request).await.map_err(|_| {
@@ -396,6 +395,10 @@ pub(super) async fn completions_stream(
     let mut detok_prefix_offset: usize = 0;
     let mut detok_read_offset: usize = 0;
     let mut logprobs_offset = 0;
+    // Client stop strings, held back and cut as on the chat stream.
+    let stops: Vec<String> = req.stop.into_iter().filter(|s| !s.is_empty()).collect();
+    let hold = stops.iter().map(String::len).max().unwrap_or(1) - 1;
+    let (mut stop_text, mut stop_emitted, mut stopped) = (String::new(), 0usize, false);
     let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
         let events: Vec<Result<Event, std::convert::Infallible>> = match event {
             // Echo + logprobs: prompt text and its logprobs, before any
@@ -418,6 +421,7 @@ pub(super) async fn completions_stream(
                     Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
                 )]
             }
+            StreamEvent::Token(_) | StreamEvent::TokenWithLogprobs(..) if stopped => vec![],
             event @ (StreamEvent::Token(tok) | StreamEvent::TokenWithLogprobs(tok, _)) => {
                 let logprobs = logprobs_k.map(|_| {
                     let lps = match &event {
@@ -455,6 +459,21 @@ pub(super) async fn completions_stream(
                     emitted = stable_end;
                     d
                 };
+                let delta = if stops.is_empty() {
+                    delta
+                } else {
+                    super::chat_stream::apply_stop_string_holdback(
+                        &delta,
+                        &stops,
+                        hold,
+                        &mut stop_text,
+                        &mut stop_emitted,
+                        &mut stopped,
+                    )
+                };
+                if stopped {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 let chunk = CompletionChunk::text_chunk(&model, &id, delta, logprobs);
                 vec![Ok(
                     Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
@@ -471,6 +490,13 @@ pub(super) async fn completions_stream(
                 accepted_prediction_tokens,
                 guard_stop: _,
             } => {
+                // A step may have committed tokens past the match.
+                let (finish_reason, completion_tokens) = if stopped {
+                    ("stop".to_string(), all_toks.len())
+                } else {
+                    (finish_reason, completion_tokens)
+                };
+                let held = std::mem::take(&mut stop_text).split_off(stop_emitted);
                 let tps = if decode_time_ms > 0.0 {
                     completion_tokens.saturating_sub(1) as f64 / (decode_time_ms / 1000.0)
                 } else {
@@ -493,22 +519,30 @@ pub(super) async fn completions_stream(
                     time_to_first_token_ms,
                     response_tokens_per_second: tps,
                 };
+                let mut out = Vec::new();
+                if !held.is_empty() {
+                    let chunk = CompletionChunk::text_chunk(&model, &id, held, None);
+                    out.push(Ok(
+                        Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
+                    ));
+                }
                 if include_usage {
                     // Chat parity: finish chunk without usage, then a
                     // choices:[] usage-only chunk.
                     let fin = CompletionChunk::finish_chunk_no_usage(&model, &id, &finish_reason);
                     let usage_chunk = CompletionChunk::usage_only_chunk(&model, &id, usage);
-                    vec![
+                    out.extend([
                         Ok(Event::default().data(serde_json::to_string(&fin).unwrap_or_default())),
                         Ok(Event::default()
                             .data(serde_json::to_string(&usage_chunk).unwrap_or_default())),
-                    ]
+                    ]);
                 } else {
                     let chunk = CompletionChunk::done_chunk(&model, &id, &finish_reason, usage);
-                    vec![Ok(
+                    out.push(Ok(
                         Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
-                    )]
+                    ));
                 }
+                out
             }
             StreamEvent::Error(msg) | StreamEvent::InvalidRequest(msg) => {
                 vec![Ok(

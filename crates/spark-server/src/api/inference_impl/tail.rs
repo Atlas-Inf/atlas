@@ -26,7 +26,19 @@ pub(crate) fn tokenize_stop_sequences(
     tokens
 }
 
-/// Strip any matching stop sequence from the end of the output text.
+/// The stop watch of a buffered request, `None` without stop strings.
+pub(crate) fn stop_watch(
+    state: &std::sync::Arc<crate::AppState>,
+    stops: &[String],
+) -> Option<crate::api::blocking_tx::StopWatch> {
+    let state = state.clone();
+    crate::api::blocking_tx::StopWatch::new(
+        stops,
+        Box::new(move |toks, prefix, read| state.tokenizer.incremental_decode(toks, prefix, read)),
+    )
+}
+
+/// Cut the output text at its first stop sequence.
 /// Per OpenAI spec, returned text must not contain the stop sequence.
 pub(crate) fn strip_stop_sequences(text: String, stops: &[String]) -> String {
     strip_stop_sequences_matched(text, stops).0
@@ -39,17 +51,16 @@ pub(crate) fn strip_stop_sequences_matched(
     mut text: String,
     stops: &[String],
 ) -> (String, Option<String>) {
-    // Try longest-first so overlapping prefixes (`["</answer", "</answer>"]`)
-    // don't truncate at the shorter (wrong) match boundary. strip_suffix
-    // is end-anchored, so usually only one of the two end-matches at a
-    // time, but defensive ordering handles the cases where it doesn't.
-    let mut sorted: Vec<&String> = stops.iter().filter(|s| !s.is_empty()).collect();
-    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for s in sorted {
-        if let Some(stripped) = text.strip_suffix(s.as_str()) {
-            text.truncate(stripped.len());
-            return (text, Some(s.clone()));
-        }
+    // The earliest match ends the text, as on the streaming path; of several at
+    // one position (`["</answer", "</answer>"]`) the longest is reported.
+    let first = stops
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| Some((text.find(s.as_str())?, s)))
+        .min_by_key(|(at, s)| (*at, std::cmp::Reverse(s.len())));
+    if let Some((at, s)) = first {
+        text.truncate(at);
+        return (text, Some(s.clone()));
     }
     (text, None)
 }
@@ -96,6 +107,9 @@ mod tests {
             ("helloSTOP", vec!["STOP", ""], "hello", Some("STOP")),
             ("helloSTOP", vec!["", "TOP", "STOP"], "hello", Some("STOP")),
             ("hello", vec![], "hello", None),
+            ("a STOP b STOP", vec!["STOP"], "a ", Some("STOP")),
+            ("x two one", vec!["one", "two"], "x ", Some("two")),
+            ("x </a> y", vec!["</a", "</a>"], "x ", Some("</a>")),
         ] {
             let stops: Vec<String> = stops.into_iter().map(String::from).collect();
             assert_eq!(

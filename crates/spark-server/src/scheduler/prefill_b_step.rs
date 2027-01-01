@@ -266,7 +266,7 @@ pub fn prefill_request(
     // Guard: free SSM slot on any error after allocation (Bug #16).
     let mut image_pixels = image_pixels;
     let has_images = !image_pixels.is_empty();
-    let prefill_result = (|| -> Result<u32> {
+    let prefill_result = (|| -> Result<(u32, Option<crate::api::TokenLogprobs>)> {
         // Vision: encode images and store embeddings for prefill token overwrite.
         if has_images {
             model.prepare_vision_embed(&mut seq, std::mem::take(&mut image_pixels))?;
@@ -290,29 +290,31 @@ pub fn prefill_request(
         model.ep_broadcast_tokens(&prompt_tokens)?;
 
         let logits = model.prefill(&prompt_tokens, &mut seq, 0)?;
-        // #131: constrain the FIRST token with the grammar too (and advance
-        // the matcher). The plain decode loop only masks/accepts tokens 2..N,
-        // so without this a leading prose token escapes before the grammar's
-        // opening `{`. No-op vs `sample_token` when no grammar is active.
-        // P1-4 (2026-07-09): thread the resolved `min_p` (request +
-        // MODEL.toml floor via sampling_setup) — the first-token sample
-        // previously ran with a hardcoded 0.0 min_p, bypassing the FP8
-        // argmax-flip safety net. Kill-switch: ATLAS_NO_MTP_MINP=1.
         sample_first_token(
             model,
             logits,
-            temperature,
-            top_k,
-            top_p,
-            min_p,
-            &crate::scheduler::min_tokens_ban::first_token_suppress(eos_tokens, req_min_tokens),
+            &FirstTokenParams {
+                temperature,
+                top_k,
+                top_p,
+                top_n_sigma,
+                min_p,
+                suppress_ids: &crate::scheduler::min_tokens_ban::first_token_suppress(
+                    eos_tokens,
+                    req_min_tokens,
+                ),
+                logit_bias: &logit_bias,
+                tools_present: req_tools_present,
+                seed: req_seed,
+                top_logprobs: req_top_logprobs,
+            },
             grammar_state.as_mut(),
             &sched.levers.sampling(),
         )
     })();
 
-    let first = match prefill_result {
-        Ok(token) => token,
+    let (first, first_logprobs) = match prefill_result {
+        Ok(sampled) => sampled,
         Err(e) => {
             let msg = format!("prefill failed: {e:#}");
             send_prefill_error_to_sink(&mut sink, &msg, &e);
@@ -375,17 +377,17 @@ pub fn prefill_request(
         && let ResponseSink::Streaming(ref tx) = sink
         && !super::mod_helpers::bounded_stream_send(
             tx,
-            StreamEvent::Token(first),
+            first_token_event(first, first_logprobs.as_ref()),
             "prefill_b first token",
         )
     {
         tracing::warn!("prefill_b_step: first-token send failed (receiver dropped)");
     }
 
-    let output_tokens = if spontaneous_think || max_tokens == 0 {
-        vec![]
+    let (output_tokens, logprobs_data) = if spontaneous_think || max_tokens == 0 {
+        (vec![], vec![])
     } else {
-        vec![first]
+        (vec![first], first_logprobs.into_iter().collect())
     };
 
     // When grammar is active, disable legacy require_tool_call (grammar handles EOS).
@@ -479,7 +481,7 @@ pub fn prefill_request(
             decode_start: now,
             seed: req_seed,
             top_logprobs: req_top_logprobs,
-            logprobs_data: Vec::new(),
+            logprobs_data,
             timeout_at: req_timeout_at,
             adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
         };
@@ -574,7 +576,7 @@ pub fn prefill_request(
         decode_start: now,
         seed: req_seed,
         top_logprobs: req_top_logprobs,
-        logprobs_data: Vec::new(),
+        logprobs_data,
         timeout_at: req_timeout_at,
         adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
     }))

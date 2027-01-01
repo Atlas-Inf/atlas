@@ -13,6 +13,9 @@ pub enum StreamDelta {
     /// Assistant text fragment. `token_ids` are the exact sampled ids
     /// for this fragment (empty unless the client opted in).
     Content { text: String, token_ids: Vec<u32> },
+    /// Logprobs of one generated token, sent ahead of the deltas its text
+    /// lands in (that text can be held back, split or suppressed).
+    Logprobs(super::ChoiceLogprobs),
     /// Reasoning/thinking fragment.
     Reasoning { text: String, token_ids: Vec<u32> },
     /// A tool call opens: OpenAI-slot `index`, call id, tool name.

@@ -40,6 +40,8 @@ mod mxfp8_load;
 mod nemotron;
 #[path = "weight_map/nvfp4_detect.rs"]
 mod nvfp4_detect;
+#[path = "weight_map/per_row_experts.rs"]
+mod per_row_experts;
 #[path = "weight_map/quant_helpers.rs"]
 mod quant_helpers;
 #[path = "weight_map/quantize_fns.rs"]

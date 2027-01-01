@@ -119,7 +119,8 @@ const VENDOR_META = {
   DeepSeek: { order: 6, icon: 'deepseek' },
   Ricursive: { order: 7, icon: 'ricursive' },
   'Thinking Machines': { order: 8, icon: 'thinkingmachines' },
-  inclusionAI: { order: 9, icon: 'inclusionai' }
+  inclusionAI: { order: 9, icon: 'inclusionai' },
+  OpenBMB: { order: 10, icon: 'openbmb' }
 };
 
 const FAMILY_DISPLAY = {
@@ -141,7 +142,8 @@ const FAMILY_DISPLAY = {
   'deepseek-v4': 'DeepSeek-V4',
   'ricursive': 'Ripple',
   'inkling2': 'Inkling 2',
-  'ling': 'Ling'
+  'ling': 'Ling',
+  'minicpm-v': 'MiniCPM-V'
 };
 
 const VENDOR_OF_FAMILY = {
@@ -163,7 +165,8 @@ const VENDOR_OF_FAMILY = {
   'deepseek-v4': 'DeepSeek',
   'ricursive': 'Ricursive',
   'inkling2': 'Thinking Machines',
-  'ling': 'inclusionAI'
+  'ling': 'inclusionAI',
+  'minicpm-v': 'OpenBMB'
 };
 
 function vendorOf(fam) {
@@ -215,6 +218,7 @@ function recipeDisplay(stem) {
     if (lp === 'dspark') return 'DSpark';
     if (lp === 'dflash2') return 'DFlash2';
     if (lp === 'flash') return 'Flash';
+    if (lp === 'minicpm') return 'MiniCPM';
     if (lp === 'dense' || lp === 'single') return p[0].toUpperCase() + p.slice(1);
     // param-style tokens: 80b, a3b, a10b, a12b, 0.8b, 122b -> uppercase
     if (/^a?\d+(\.\d+)?b$/.test(lp)) return p.toUpperCase();

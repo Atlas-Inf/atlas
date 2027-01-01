@@ -143,6 +143,14 @@ pub struct ServeArgs {
     #[arg(long, value_name = "TARGET")]
     pub kernel_target: Option<String>,
 
+    /// Overlay compiled `.fatbin`/`.co`/`.ptx` kernel modules from this
+    /// directory onto the embedded kernel set for fast kernel iteration.
+    /// File stems must match embedded module names, optionally with a
+    /// `t<digits>__` target prefix; unknown, empty, duplicate, or missing
+    /// kernel files fail startup closed.
+    #[arg(long, value_name = "DIR")]
+    pub kernel_dir: Option<PathBuf>,
+
     /// Override HuggingFace cache directory
     /// (default: $HF_HUB_CACHE, $HF_HOME/hub, or ~/.cache/huggingface/hub).
     #[arg(long, value_name = "DIR")]
@@ -863,8 +871,9 @@ pub struct ServeArgs {
     pub default_min_p: f32,
 
     /// Swap space in GB for KV cache overflow to disk. When GPU blocks are
-    /// exhausted, sequences are swapped to disk and resumed later.
-    /// 0 = disabled. Swap files stored in /tmp/atlas-swap/.
+    /// exhausted, sequences are swapped to disk and resumed later. One that
+    /// no longer fits is recomputed from its tokens instead. 0 = disabled.
+    /// Swap files are stored in the temp directory (`atlas-swap-<pid>`).
     #[arg(long, default_value_t = 3)]
     pub swap_space_gb: usize,
 

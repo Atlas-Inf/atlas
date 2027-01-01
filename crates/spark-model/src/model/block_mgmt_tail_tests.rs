@@ -138,7 +138,11 @@ fn prefill_bulk_reclaims_exact_shortfall_from_real_prefix_cache() {
         let tokens: Vec<u32> = (base..base + BS as u32).collect();
         let block = cache.alloc_block().unwrap();
         let acquired = tree.insert(&tokens, &[block], &[], BS, 0, 0);
-        super::super::cache_acquires_refs(&acquired, &mut cache);
+        super::super::cache_acquires_refs(
+            &crate::traits::SequenceState::host_only(0),
+            &acquired,
+            &mut cache,
+        );
         cache.free_block(block);
         // `insert(..., matched_tokens=0)` also records the inserting
         // sequence's temporary tree reference. Finalization releases that

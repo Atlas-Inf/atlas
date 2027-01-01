@@ -15,9 +15,9 @@ use crate::weight_loader::LongcatWeightLoader;
 use crate::weight_loader::{
     BailingMoeV3WeightLoader, DeepSeekV4WeightLoader, DeepSeekV41WeightLoader, DflashConfig,
     Gemma4WeightLoader, Glm5WeightLoader, Inkling2WeightLoader, LagunaWeightLoader,
-    MinimaxM2WeightLoader, ModelWeightLoader, NemotronHWeightLoader, NllbWeightLoader,
-    Qwen3VLWeightLoader, Qwen3WeightLoader, Qwen4ExpWeightLoader, Qwen35DenseWeightLoader,
-    Qwen35WeightLoader, RicursiveWeightLoader, Step3p7WeightLoader,
+    MinimaxM2WeightLoader, ModelWeightLoader, NemoChonkWeightLoader, NemotronHWeightLoader,
+    NllbWeightLoader, Qwen3VLWeightLoader, Qwen3WeightLoader, Qwen4ExpWeightLoader,
+    Qwen35DenseWeightLoader, Qwen35WeightLoader, RicursiveWeightLoader, Step3p7WeightLoader,
 };
 
 mod dspark_admission;
@@ -106,7 +106,7 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
         // Only difference is MRoPE-interleaved layout + attn_output_gate on
         // full-attention layers — both handled at forward-pass layer time,
         // not during weight loading.
-        "qwen3_6_moe" | "holo3_1_moe" => Ok(Box::new(Qwen35WeightLoader)),
+        "qwen3_6_moe" | "holo3_1_moe" | "minicpmv4_7" => Ok(Box::new(Qwen35WeightLoader)),
         // Nemotron-H family (Mamba-2 + MoE + Attention), including Puzzle
         // (heterogeneous per-block MoE intermediate / top-k) and the 3.5
         // Super VL omni wrapper (same backbone under `language_model.`).
@@ -140,6 +140,7 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
         // DeepSeek-V4.1: its own attention cache, Engram and carried mHC mix.
         "deepseek_v41" => Ok(Box::new(DeepSeekV41WeightLoader)),
         "hy_v4_flash" => Ok(Box::new(crate::weight_loader::hy4::Hy4WeightLoader)),
+        "nemochonk_nano" => Ok(Box::new(NemoChonkWeightLoader)),
         "glm5_next" => Ok(Box::new(Glm5WeightLoader)),
         // Ling 3.2 air: parse and layout-check only until its native forward
         // kernels land. Never alias this to a Qwen/DeepSeek loader.

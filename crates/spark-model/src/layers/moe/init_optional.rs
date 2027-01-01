@@ -83,7 +83,7 @@ pub(super) fn gateup_m128_series(model_type: &str) -> bool {
 pub(super) fn gateup_fp4_series(model_type: &str) -> bool {
     matches!(
         model_type,
-        "holo3_1_moe" | "qwen3_5" | "qwen3_6_moe" | "qwen4_exp"
+        "holo3_1_moe" | "minicpmv4_7" | "qwen3_5" | "qwen3_6_moe" | "qwen4_exp"
     )
 }
 

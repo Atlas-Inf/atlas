@@ -134,6 +134,7 @@ fn compat_self_pair() {
 #[test]
 fn compat_nvfp4_handles_fp8_and_bf16() {
     assert!(quant_pair_compatible("nvfp4", "fp8"));
+    assert!(quant_pair_compatible("nvfp4", "mxfp4"));
     assert!(quant_pair_compatible("nvfp4", "bf16"));
 }
 

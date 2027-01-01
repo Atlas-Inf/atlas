@@ -6,6 +6,8 @@
 #   .\serve-amd.ps1 -Model qwen3.8-flash-next    # Flash-Next + MTP on :8095 (needs VGM 32 GB)
 #   .\serve-amd.ps1 -Model qwen4-35b-a3b         # Qwen4-35B-A3B + MTP K=2 on :8097
 #   .\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2   # Qwen4-35B-A3B + DFlash2 γ=8 on :8097
+#   .\serve-amd.ps1 -Model minicpm-v-4.7         # MiniCPM-V-4.7-35B-A3B, images + text, on :8098
+#   .\serve-amd.ps1 -Model nemochonk-nano        # NemoChonk Nano 95B-A7B on :8099 (credit: Jason McCartney)
 #   .\serve-amd.ps1 D:\models\Qwen3.8-27B-NVFP4  # a local weights snapshot
 #   $env:ATLAS_PORT=9000; .\serve-amd.ps1
 #
@@ -45,9 +47,9 @@ param(
     # weights by path, not HF cache) -- equivalent to setting ATLAS_MODEL_DIR.
     [Parameter(Position = 0)]
     [string]$ModelDir,
-    # Which model to serve: qwen3.8 (the dense 27B), qwen3.8-flash-next, or
+    # Which model to serve: qwen3.8 (the dense 27B), qwen3.8-flash-next, minicpm-v-4.7, or
     # qwen4-35b-a3b (auto-detected from a Qwen4-35B weights dir).
-    [ValidateSet('qwen3.8', 'qwen3.8-flash-next', 'qwen4-35b-a3b')]
+    [ValidateSet('qwen3.8', 'qwen3.8-flash-next', 'qwen4-35b-a3b', 'minicpm-v-4.7', 'nemochonk-nano')]
     [string]$Model = 'qwen3.8',
     # Speculation mode: mtp (default) or dflash2 (Qwen3.8 27B / Qwen4-35B).
     [ValidateSet('mtp', 'dflash2')]
@@ -71,6 +73,41 @@ if ($env:DFLASH -eq '1' -and -not $PSBoundParameters.ContainsKey('Spec')) { $Spe
 # A Qwen4-35B weights path implies the 35B recipe when -Model wasn't given.
 if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'Qwen4[-_]35B|qwen4[-_]35b') {
     $Model = 'qwen4-35b-a3b'
+}
+if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'MiniCPM-V-4\.7') {
+    $Model = 'minicpm-v-4.7'
+}
+if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'NemoChonk|nemochonk') {
+    $Model = 'nemochonk-nano'
+}
+if ($Model -eq 'nemochonk-nano') {
+    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\mistralai-NemoChonk-Nano-95B-A7B-Preview" }
+    if (-not (Test-Path $ModelDir -PathType Container)) {
+        throw "no weights at $ModelDir. Fetch with: hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir `"$ModelDir`""
+    }
+    $recipeArgs = @{ ModelDir = $ModelDir; Thinking = $Thinking }
+    if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
+    if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_MAX_PREFILL_TOKENS) { $recipeArgs.PrefillTokens = $env:ATLAS_MAX_PREFILL_TOKENS }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
+    & (Join-Path $PSScriptRoot 'scripts\strix-windows\win_serve_nemochonk.ps1') @recipeArgs
+    if (-not $?) { exit 1 }
+    exit 0
+}
+if ($Model -eq 'minicpm-v-4.7') {
+    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\openbmb-MiniCPM-V-4.7-35B-A3B-FP8" }
+    if (-not (Test-Path $ModelDir -PathType Container)) {
+        throw "no weights at $ModelDir. Fetch with: hf download openbmb/MiniCPM-V-4.7-35B-A3B-FP8 --local-dir `"$ModelDir`""
+    }
+    $recipeArgs = @{ ModelDir = $ModelDir; Thinking = $Thinking }
+    if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
+    if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
+    & (Join-Path $PSScriptRoot 'scripts\strix-windows\win_serve_minicpmv47.ps1') @recipeArgs
+    if (-not $?) { exit 1 }
+    exit 0
 }
 if ($Model -eq 'qwen4-35b-a3b') {
     if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4" }

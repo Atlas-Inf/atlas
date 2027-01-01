@@ -11,11 +11,10 @@
 
 use std::time::Instant;
 
-use anyhow::Result;
 use spark_model::traits::SequenceState;
 
 use crate::api::inference_types::RepetitionDetectionParams;
-use crate::api::{InferenceRequest, InferenceResponse, StreamEvent};
+use crate::api::{InferenceRequest, StreamEvent};
 use crate::grammar::GrammarState;
 
 /// Shared queue between receiver thread and scheduler.
@@ -50,7 +49,7 @@ pub(super) struct VisionSlice {
 
 /// How to deliver results for an active sequence.
 pub(super) enum ResponseSink {
-    Blocking(Option<tokio::sync::oneshot::Sender<Result<InferenceResponse>>>),
+    Blocking(Option<crate::api::BlockingTx>),
     Streaming(tokio::sync::mpsc::Sender<StreamEvent>),
 }
 
@@ -137,6 +136,8 @@ pub(super) struct PrefillInProgress {
     pub grammar_state: Option<GrammarState>,
     pub seed: Option<u64>,
     pub top_logprobs: Option<u8>,
+    /// The first token's logprobs, from its sampling to the promotion.
+    pub first_logprobs: Option<crate::api::TokenLogprobs>,
     pub timeout_at: Option<Instant>,
 }
 
@@ -564,96 +565,14 @@ pub(super) fn consume_budget(remaining: &mut usize) -> bool {
 }
 
 /// A sequence that has been swapped out to disk (KV + SSM state saved to file).
+/// Everything else about the request stays here, as in [`PreemptedSeq`]: a
+/// field copied over by hand is one that can be forgotten.
 pub(super) struct SwappedSeq {
+    /// Retained request state. `a.seq` holds NO GPU resources.
+    pub a: ActiveSeq,
     pub tokens: Vec<u32>,
-    pub session_hash: u64,
-    /// M2 per-request LoRA routing: preserved across spill/restore so a
-    /// swapped-then-resumed sequence keeps its adapter (unlike `cancel_flag`,
-    /// which is intentionally dropped). CPU metadata, restored like `tokens`.
-    pub adapter_slot: i32,
-    /// Task #24: STABLE adapter_id preserved across spill/restore. Stored (not
-    /// recomputed) because a swapped `-1` (defer-to-active) seq's KV was computed
-    /// under the adapter that was active AT PREFILL — recomputing from
-    /// `adapter_slot == -1` after a rotation would re-bind it to a different
-    /// active id and mis-key its own already-written blocks.
-    pub adapter_id: u64,
     pub seq_len: usize,
     pub num_blocks: usize,
-    pub last_token: u32,
-    pub output_tokens: Vec<u32>,
-    pub remaining: usize,
-    pub min_tokens: usize,
-    /// The min_tokens end-token ban; the restored sequence is a fresh one.
-    pub eos_ban: spark_model::traits::EosBan,
-    pub eos_tokens: Vec<u32>,
-    pub sink: ResponseSink,
-    pub temperature: f32,
-    pub top_k: u32,
-    pub top_p: f32,
-    pub top_n_sigma: f32,
-    pub min_p: f32,
-    pub repetition_penalty: f32,
-    pub repetition_penalty_window: u32,
-    pub presence_penalty: f32,
-    pub frequency_penalty: f32,
-    pub lz_penalty: f32,
-    pub dry_multiplier: f32,
-    pub dry_base: f32,
-    pub dry_allowed_length: u32,
-    pub dry_sequence_breakers: Vec<u32>,
-    pub logit_bias: Vec<(u32, f32)>,
-    pub inside_thinking: bool,
-    pub enable_thinking: bool,
-    pub thinking_budget: Option<u32>,
-    /// Per-request override for the vLLM-anchored token-loop detector,
-    /// preserved across snapshot/restore.
-    pub repetition_detection: Option<RepetitionDetectionParams>,
-    pub spontaneous_think_budget: u32,
-    pub thinking_tokens: u32,
-    pub force_end_thinking: bool,
-    pub think_force_closed: bool,
-    pub sentence_defer_count: u32,
-    pub consecutive_confident: u32,
-    pub in_code_fence: bool,
-    pub think_end_token: Option<u32>,
-    pub think_start_token: Option<u32>,
-    pub think_ended: bool,
-    pub think_just_ended: bool,
-    pub post_think_emitted: u32,
-    pub think_skip_count: u32,
-    pub require_tool_call: bool,
-    /// F4 (2026-06-02): sticky tool-request flag, preserved across
-    /// snapshot/restore (the grammar state itself is not serializable, so
-    /// this is the only signal that a resumed sequence was tool-active).
-    pub tool_request: bool,
-    /// #192: request declared tools, preserved across snapshot/restore so a
-    /// resumed multi-call turn keeps continuing past `</tool_call>`.
-    pub tools_present: bool,
-    pub suppress_tool_call: bool,
-    /// F60 (2026-04-27): MTP-disable flag preserved across snapshot/restore.
-    pub disable_mtp: bool,
-    /// Per-request MTP accept counters, preserved across spill/restore.
-    pub mtp_acct: super::mtp_accept_debug::RequestAccept,
-    pub content_started: bool,
-    pub content_tokens: u32,
-    pub prose_tokens_since_last_tool: u32,
-    pub think_watchdog_fires: u32,
-    pub loop_steers: u32,
-    pub loop_steer_max: u32,
-    /// Phase-C: watchdog rollback counter, preserved across snapshot/restore.
-    pub rollback_count: u32,
-    pub tool_call_start_token: Option<u32>,
-    pub tool_call_opened: bool,
-    pub tool_call_end_token: Option<u32>,
-    pub last_token_time: Instant,
-    pub request_start: Instant,
-    pub decode_start: Instant,
-    pub seed: Option<u64>,
-    pub top_logprobs: Option<u8>,
-    pub logprobs_data: Vec<crate::api::TokenLogprobs>,
-    /// Number of prompt tokens served by the prefix cache (no prefill cost).
-    pub cached_prompt_tokens: u32,
-    pub timeout_at: Option<Instant>,
     pub swap_id: u64,
 }
 
@@ -669,8 +588,7 @@ pub(super) struct SwappedSeq {
 /// where it paused: nothing already streamed is invalidated or re-emitted.
 pub(super) struct PreemptedSeq {
     /// Retained request state. `a.seq` holds NO GPU resources (freed at
-    /// preemption); everything CPU-side stays live, including `cancel_flag`
-    /// (requeue is same-process and short-lived, unlike a disk swap).
+    /// preemption); everything CPU-side stays live, including `cancel_flag`.
     pub a: ActiveSeq,
     /// Token history to re-prefill on resume: prompt + every PROCESSED
     /// output token. Excludes `a.last_token`, which is the pending decode

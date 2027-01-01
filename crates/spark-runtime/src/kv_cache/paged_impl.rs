@@ -4,7 +4,7 @@
 // keeps the public types small enough to read at a glance. The struct
 // definition lives in the parent.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use super::block_trace::BlockTrace;
 use super::free_blocks::FreeBlocks;
@@ -426,6 +426,73 @@ impl PagedKvCache {
     /// Number of attention layers.
     pub fn num_layers(&self) -> usize {
         self.config.num_layers
+    }
+
+    /// Bytes of one block in a swap image: K and V of every layer.
+    pub fn block_image_bytes(&self) -> usize {
+        let one = |l: &LayerPool| l.k_block_stride + l.v_block_stride;
+        self.layers.iter().map(one).sum()
+    }
+
+    /// `(device pointer, bytes)` of each piece of `blocks`, block by block:
+    /// K then V of every layer. The order of a swap image.
+    fn block_pieces<'a>(
+        &'a self,
+        blocks: &'a [u32],
+    ) -> impl Iterator<Item = (DevicePtr, usize)> + 'a {
+        blocks.iter().flat_map(move |&block| {
+            (0..self.num_layers()).flat_map(move |i| {
+                let l = &self.layers[i];
+                [
+                    (self.k_cache_ptr(i, block), l.k_block_stride),
+                    (self.v_cache_ptr(i, block), l.v_block_stride),
+                ]
+            })
+        })
+    }
+
+    /// Queue copies of `blocks`, all layers, into `image`
+    /// (`blocks.len() * block_image_bytes()`). The caller synchronizes
+    /// `stream` before it reads or drops `image`, also after an error.
+    pub fn queue_blocks_to_host(
+        &self,
+        blocks: &[u32],
+        mut image: &mut [u8],
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        self.ensure_unsharded("queue_blocks_to_host")?;
+        for (ptr, bytes) in self.block_pieces(blocks) {
+            let (piece, rest) = image
+                .split_at_mut_checked(bytes)
+                .context("KV image too small")?;
+            gpu.copy_d2h_async(ptr, piece, stream)?;
+            image = rest;
+        }
+        anyhow::ensure!(image.is_empty(), "KV image too large");
+        Ok(())
+    }
+
+    /// Queue copies of `image` ([`Self::queue_blocks_to_host`]) into `blocks`.
+    /// The caller synchronizes `stream` before it drops `image`, also after an
+    /// error.
+    pub fn queue_blocks_from_host(
+        &self,
+        blocks: &[u32],
+        mut image: &[u8],
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        self.ensure_unsharded("queue_blocks_from_host")?;
+        for (ptr, bytes) in self.block_pieces(blocks) {
+            let (piece, rest) = image
+                .split_at_checked(bytes)
+                .context("KV image too small")?;
+            gpu.copy_h2d_async_retained(piece, ptr, stream)?;
+            image = rest;
+        }
+        anyhow::ensure!(image.is_empty(), "KV image too large");
+        Ok(())
     }
 
     /// Read K and V data for one block at one layer from GPU to host.

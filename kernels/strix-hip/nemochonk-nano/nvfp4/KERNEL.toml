@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# NemoChonk Nano portable BF16+MXFP4 kernel target for AMD strix-hip
+# (gfx1151). Original GB10 kernels and architecture by Jason McCartney
+# (@data-angel / Enntity).
+
+[build]
+# build_target.rs translates nvcc's --fmad=false to clang -ffp-contract=off.
+extra_nvcc_flags = ["--fmad=false"]
+
+[modules]
+dense_gemv_bf16 = "gemv"

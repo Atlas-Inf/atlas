@@ -112,3 +112,16 @@ doc_overindented_list_items = "allow"
 type_complexity = "allow"
 ptr_arg = "allow"
 if_same_then_else = "allow"
+
+# Fast iterative release profile for local Rust edits (`cargo build --profile fast-rel`):
+# keeps third-party dependencies at full opt-level 3 while enabling incremental
+# compilation and parallel codegen for workspace crates. Production `[profile.release]`
+# is untouched.
+[profile.fast-rel]
+inherits = "release"
+incremental = true
+codegen-units = 256
+opt-level = 2
+
+[profile.fast-rel.package."*"]
+opt-level = 3

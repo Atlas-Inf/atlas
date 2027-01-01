@@ -73,6 +73,7 @@ mod large_encode;
 mod message_preprocess;
 mod py_tojson;
 pub(crate) mod qwen4;
+pub(crate) mod tekken;
 
 pub(crate) use message_preprocess::{
     autoclose_assistant_think, remap_developer_role, resolve_think_control,
@@ -164,6 +165,21 @@ pub(crate) struct QwenVisionPlaceholder {
     pub(crate) pad_count: usize,
     pub(crate) per_frame_pad_count: usize,
     pub(crate) timestamps: Vec<f32>,
+}
+
+/// One MiniCPM-V image after CPU preprocessing: the pads of its overview crop
+/// and of each slice, `slice_cols` slices to a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MiniCpmVisionPlaceholder {
+    pub(crate) overview_pads: usize,
+    pub(crate) slice_pads: Vec<usize>,
+    pub(crate) slice_cols: usize,
+}
+
+impl MiniCpmVisionPlaceholder {
+    pub(crate) fn pad_count(&self) -> usize {
+        self.overview_pads + self.slice_pads.iter().sum::<usize>()
+    }
 }
 
 /// Wrapper around tokenizers::DecodeStream that hides the generic parameters.

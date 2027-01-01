@@ -232,6 +232,34 @@ pub fn fp8_gemm_mx_pinned_prepare(_n: u32, _k: u32, _ref_m: u32, _stream: u64) -
     unreachable!("cublaslt::fp8_gemm_mx_pinned_prepare is cuda-only (not built for metal)")
 }
 
+pub fn nvfp4_gemm_pinned_prepare(_n: u32, _k: u32, _ref_m: u32, _stream: u64) -> Result<()> {
+    unreachable!("cublaslt::nvfp4_gemm_pinned_prepare is cuda-only (not built for metal)")
+}
+
+pub fn nvfp4_gemm_act_weight_t_pinned(
+    _activation: [u64; 2],
+    _weight: [u64; 2],
+    _out: u64,
+    _shape: [u32; 3],
+    _alpha: f32,
+    _stream: u64,
+) -> Result<()> {
+    unreachable!("cublaslt::nvfp4_gemm_act_weight_t_pinned is cuda-only (not built for metal)")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_gemm_act_weight_t_pinned_beta(
+    _activation: [u64; 2],
+    _weight: [u64; 2],
+    _out: u64,
+    _shape: [u32; 3],
+    _alpha: f32,
+    _beta: f32,
+    _stream: u64,
+) -> Result<()> {
+    unreachable!("cublaslt::nvfp4_gemm_act_weight_t_pinned_beta is cuda-only (not built for metal)")
+}
+
 pub fn fp8_gemm_mx_prepare(_n: u32, _k: u32, _m_max: u32, _stream: u64) -> Result<()> {
     unreachable!("cublaslt::fp8_gemm_mx_prepare is cuda-only (not built for metal)")
 }
