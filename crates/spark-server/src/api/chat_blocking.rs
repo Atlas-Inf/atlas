@@ -225,7 +225,7 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
             force_nonempty_content,
         );
         let (reasoning_content_i, output_text_i, matched_stop) = cut_to_client(
-            &response.finish_reason,
+            &response,
             &req.stop,
             tools_active && state.tool_guard.enabled,
             reasoning_content_i,
@@ -270,14 +270,21 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
 /// matched. With `guard_calls`, a call the reply was cut off in goes too: as
 /// in the stream, a call is sent with all its arguments or not at all.
 pub(super) fn cut_to_client(
-    finish_reason: &str,
+    response: &super::inference_types::InferenceResponse,
     stops: &[String],
     guard_calls: bool,
     reasoning: Option<String>,
     text: String,
 ) -> (Option<String>, String, Option<String>) {
-    let (mut text, matched) = super::inference_impl::strip_stop_sequences_matched(text, stops);
-    let cut_short = ir::is_cut_short(finish_reason);
+    let (mut text, mut matched) = super::inference_impl::strip_stop_sequences_matched(text, stops);
+    if matched.is_none()
+        && response.stop_matched
+        && let Some((at, stop)) = trimmed_stop(&text, stops)
+    {
+        text.truncate(at);
+        matched = Some(stop.to_string());
+    }
+    let cut_short = ir::is_cut_short(&response.finish_reason);
     if !guard_calls || !(cut_short || matched.is_some()) {
         return (reasoning, text, matched);
     }
@@ -285,6 +292,21 @@ pub(super) fn cut_to_client(
     text.truncate(whole(&text).len());
     let reasoning = reasoning.map(|r| if cut_short { whole(&r).to_string() } else { r });
     (reasoning, text, matched)
+}
+
+/// The stop string that ended the reply when decoding trimmed its whitespace
+/// off the text (`".\n"` at the end, `"\nUser:"` at the start), and where the
+/// rest of it starts.
+fn trimmed_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    let stops = || stops.iter().map(String::as_str).filter(|s| !s.is_empty());
+    stops()
+        .filter_map(|s| Some((text.strip_suffix(s.trim_end())?.len(), s)))
+        .min_by_key(|&(at, _)| at)
+        .or_else(|| {
+            stops()
+                .find(|s| text.starts_with(s.trim_start()))
+                .map(|s| (0, s))
+        })
 }
 
 /// Decode `(reasoning_content, output_text)` from the scheduler's
@@ -486,6 +508,26 @@ pub(super) fn stop_match_corrected(fr: ir::FinishReason, stop_matched: bool) -> 
         ir::FinishReason::Stop
     } else {
         fr
+    }
+}
+
+#[cfg(test)]
+mod trimmed_stop_tests {
+    use super::trimmed_stop;
+
+    #[test]
+    fn a_stop_string_is_found_without_its_trimmed_whitespace() {
+        for (text, stops, found) in [
+            ("It is blue.", vec![".\n"], Some((10, ".\n"))),
+            ("It is blue.", vec!["\n", ".\n"], Some((10, ".\n"))),
+            ("It is blue.", vec!["\n"], Some((11, "\n"))),
+            ("User:", vec!["\nUser:"], Some((0, "\nUser:"))),
+            ("", vec!["\n"], Some((0, "\n"))),
+            ("It is blue.", vec!["", "\nUser:"], None),
+        ] {
+            let stops: Vec<String> = stops.into_iter().map(String::from).collect();
+            assert_eq!(trimmed_stop(text, &stops), found, "{text:?} {stops:?}");
+        }
     }
 }
 

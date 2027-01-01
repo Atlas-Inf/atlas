@@ -7,6 +7,7 @@ use super::*;
 use crate::api::chat_blocking::{cut_to_client, decode_response_text, stop_match_corrected};
 use crate::api::chat_blocking_choice::build_choice_message;
 use crate::api::chat_stream::handle_done::handle_done;
+use crate::api::inference_impl::stop_watch;
 
 const LESS_THAN: u32 = 30;
 const BASIC: u32 = 54;
@@ -78,14 +79,18 @@ fn streamed(app: &Arc<AppState>, tokens: &[u32], stop: &str, end: &str) -> Reply
 
 fn blocking(app: &Arc<AppState>, tokens: &[u32], stop: &str, end: &str) -> Reply {
     let request = stopping_at(stop);
-    let mut response = response(tokens.to_vec());
-    if end == "stop" {
-        // The scheduler keeps the end token; the stream never sees it.
+    let mut watch = stop_watch(app, &request.stop).unwrap();
+    // The scheduler ends the reply on the token that completes the stop.
+    let hit = (1..=tokens.len()).find(|&n| watch.hit(&tokens[..n], !tokens[..n].contains(&END)));
+    let mut response = response(tokens[..hit.unwrap_or(tokens.len())].to_vec());
+    response.stop_matched = hit.is_some();
+    response.finish_reason = if hit.is_some() { "stop" } else { end }.into();
+    if hit.is_none() && end == "stop" {
+        // It keeps the end token too; the stream never sees that one.
         response.output_tokens.push(END_OF_TURN);
     }
-    response.finish_reason = end.into();
     let (reasoning, text) = decode_response_text(app, &response, true, true, false);
-    let (reasoning, text, matched) = cut_to_client(end, &request.stop, true, reasoning, text);
+    let (reasoning, text, matched) = cut_to_client(&response, &request.stop, true, reasoning, text);
     let choice = build_choice_message(app, &request, &response, reasoning, text, true, None, 0);
     Reply {
         text: squeezed(&choice.content.unwrap_or_default()),
