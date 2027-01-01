@@ -19,6 +19,7 @@ pub use request::{
 };
 pub use response::{
     ChatResponse, Choice, ChoiceLogprobs, FINISH_REASON_TIMEOUT, FinishReason, TokenLogprob, Usage,
+    is_cut_short,
 };
 pub use stream::{DeltaStream, StreamDelta};
 
