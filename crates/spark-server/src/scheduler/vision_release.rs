@@ -5,7 +5,7 @@
 //! A request's preprocessed pixels (`SeqVision::items`, which carry its
 //! in-flight vision permits, `spark_model::vision_budget`) are needed only
 //! until its prefill ends, but a sequence keeps decoding for minutes. Every
-//! prefill path (chunked, non-chunked, two-phase, fused with decode) ends with
+//! prefill path (chunked, non-chunked, fused with decode) ends with
 //! the sequence in `active`, so the scheduler drops the pixels there, once a
 //! tick, instead of each model entry point remembering to.
 

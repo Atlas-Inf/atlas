@@ -95,7 +95,7 @@ struct WarmShared {
     /// Next prompt position not yet consumed — the worker may warm up to
     /// `cursor + ahead`. The per-chunk hook `fetch_max`es it to each chunk's
     /// proc_start (jumping mid-prompt cache hits); each gather span
-    /// `fetch_add`s its width, which keeps the monolithic twophase forward
+    /// `fetch_add`s its width, which keeps a whole-prompt forward
     /// warming a rolling window ahead of itself.
     cursor: AtomicUsize,
     /// Set when the session is dropped/aborted; the worker exits at the next

@@ -208,7 +208,7 @@ fn a_newcomer_waits_for_the_tail_of_the_prefill_in_flight() {
         t.step();
     }
     // The tail first, then the newcomer's chunks from 0 — never its whole
-    // prompt at once (the two-phase prefill sends the worker nothing).
+    // prompt at once.
     assert_eq!(
         chunks(&model),
         vec![(0, 16), (16, 16), (32, 8), (0, 16), (16, 16), (32, 4)]

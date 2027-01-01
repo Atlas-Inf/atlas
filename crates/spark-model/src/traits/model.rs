@@ -593,21 +593,6 @@ pub trait Model: Send + Sync {
         Ok(())
     }
 
-    /// Per-layer chunked prefill: SSM layers use three phases (proj →
-    /// single-launch GDN → post) so the recurrence sees the full sequence
-    /// in one launch; attention layers use standard chunked prefill.
-    /// Returns last-token logits. Default: single-chunk prefill (no SSM).
-    fn prefill_twophase(
-        &self,
-        tokens: &[u32],
-        seq: &mut SequenceState,
-        _chunk_size: usize,
-        stream: u64,
-    ) -> Result<DevicePtr> {
-        // Default: single-chunk prefill (no two-phase benefit without SSM)
-        self.prefill_chunk(tokens, seq, 0, tokens.len(), true, stream)
-    }
-
     /// Vocab size (for sampler allocation).
     fn vocab_size(&self) -> usize;
 
