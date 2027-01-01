@@ -53,6 +53,11 @@ thread_local! {
     pub(super) static EXACT_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// What [`Model::has_ssm_layers`] answers on this test thread.
+    pub(super) static HAS_SSM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) struct Script {
     pub rows: Vec<Vec<f32>>,
     pub cursor: usize,
@@ -113,6 +118,9 @@ impl TestModel {
 }
 
 impl Model for TestModel {
+    fn has_ssm_layers(&self) -> bool {
+        HAS_SSM.get()
+    }
     fn prefill(&self, _: &[u32], _: &mut SequenceState, _: u64) -> Result<DevicePtr> {
         anyhow::bail!("unexpected compute in cancellation test")
     }
