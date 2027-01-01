@@ -138,7 +138,7 @@ pub(crate) fn resolve_kernel(module: &str, func_name: &str) -> Result<KernelHand
             | "gated_delta_rule_prefill_split"
             | "gated_delta_rule_prefill_split4",
         ) => KernelId::GdnPrefill,
-        ("rope", "rope_forward") => KernelId::RopeForward,
+        ("rope", "rope_forward" | "rope_forward_rows") => KernelId::RopeForward,
         (
             "inferspark_prefill" | "inferspark_prefill_h128",
             "inferspark_prefill" | "inferspark_prefill_64" | "inferspark_prefill_h128",
