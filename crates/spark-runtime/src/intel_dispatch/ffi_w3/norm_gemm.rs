@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::ffi::c_void;
+
+unsafe extern "C" {
+    // ── Norms & Elementwise ──
+    pub(crate) fn atlas_intel_rms_norm_f32(
+        ctx: *mut c_void,
+        inp: u64,
+        w: u64,
+        out: u64,
+        rows: u32,
+        hidden: u32,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_rms_norm_vanilla(
+        ctx: *mut c_void,
+        inp: u64,
+        w: u64,
+        out: u64,
+        rows: u32,
+        hidden: u32,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_rms_norm_grouped(
+        ctx: *mut c_void,
+        inp: u64,
+        w: u64,
+        out: u64,
+        total_groups: u32,
+        group_size: u32,
+        num_groups: u32,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_rms_norm_residual(
+        ctx: *mut c_void,
+        inp: u64,
+        w: u64,
+        out: u64,
+        res: u64,
+        rows: u32,
+        hidden: u32,
+        eps: f32,
+        vanilla: i32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_residual_add_rms_norm(
+        ctx: *mut c_void,
+        hid: u64,
+        src: u64,
+        w: u64,
+        out: u64,
+        res: u64,
+        rows: u32,
+        hidden: u32,
+        eps: f32,
+        vanilla: i32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_gated_rms_norm(
+        ctx: *mut c_void,
+        inp: u64,
+        gate: u64,
+        w: u64,
+        out: u64,
+        rows: u32,
+        hidden: u32,
+        eps: f32,
+        gate_stride: u32,
+        group_size: u32,
+        use_sigmoid: i32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_gated_rms_norm_prefill(
+        ctx: *mut c_void,
+        inp: u64,
+        gate: u64,
+        w: u64,
+        out: u64,
+        num_heads: u32,
+        num_tokens: u32,
+        head_dim: u32,
+        eps: f32,
+        in_tok_stride: u32,
+        gate_tok_stride: u32,
+        use_sigmoid: i32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_l2_norm_bf16(
+        ctx: *mut c_void,
+        data: u64,
+        num_heads: u32,
+        num_tokens: u32,
+        head_dim: u32,
+        eps: f32,
+        stride: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_f32_residual_add(ctx: *mut c_void, res: u64, src: u64, n: u32)
+    -> i32;
+    pub(crate) fn atlas_intel_bf16_scaled_add(
+        ctx: *mut c_void,
+        out: u64,
+        src: u64,
+        scale: f32,
+        n: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_bf16_scale_inplace(
+        ctx: *mut c_void,
+        data: u64,
+        scale: f32,
+        n: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_sigmoid_gate_mul(
+        ctx: *mut c_void,
+        inp: u64,
+        gate: u64,
+        out: u64,
+        n: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_sigmoid_gate_mul_batched(
+        ctx: *mut c_void,
+        inp: u64,
+        gate: u64,
+        out: u64,
+        dim: u32,
+        gate_stride: u32,
+        total: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_moe_silu_mul(ctx: *mut c_void, g: u64, u: u64, o: u64, n: u32)
+    -> i32;
+    pub(crate) fn atlas_intel_fill_slots_from_block_table(
+        ctx: *mut c_void,
+        slots: u64,
+        bt: u64,
+        start_pos: u32,
+        count: u32,
+        block_size: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_batched_embed_fp8(
+        ctx: *mut c_void,
+        ids: u64,
+        table: u64,
+        rscale: u64,
+        out: u64,
+        num_tokens: u32,
+        hidden_size: u32,
+    ) -> i32;
+
+    // ── SSM Preprocess & Conv1D ──
+    pub(crate) fn atlas_intel_deinterleave_qkvz(
+        ctx: *mut c_void,
+        inp: u64,
+        out: u64,
+        num_tokens: u32,
+        num_groups: u32,
+        head_k_dim: u32,
+        vheads_per_group: u32,
+        head_v_dim: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_deinterleave_qg(
+        ctx: *mut c_void,
+        data: u64,
+        num_tokens: u32,
+        num_heads: u32,
+        head_dim: u32,
+        stride: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_deinterleave_qg_split(
+        ctx: *mut c_void,
+        data: u64,
+        q_out: u64,
+        q_norm_w: u64,
+        num_tokens: u32,
+        num_heads: u32,
+        head_dim: u32,
+        stride: u32,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_compute_gdn_gates(
+        ctx: *mut c_void,
+        ba: u64,
+        alog: u64,
+        dt: u64,
+        go: u64,
+        bo: u64,
+        num_tokens: u32,
+        num_v_heads: u32,
+        num_groups: u32,
+        vheads_per_group: u32,
+        ba_stride: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_dense_gemv_ba_gates(
+        ctx: *mut c_void,
+        a: u64,
+        b: u64,
+        alog: u64,
+        dt: u64,
+        go: u64,
+        bo: u64,
+        n: u32,
+        k: u32,
+        vheads_per_group: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_dense_gemm_ba_gates_prefill(
+        ctx: *mut c_void,
+        a: u64,
+        b: u64,
+        alog: u64,
+        dt: u64,
+        go: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        k_stride: u32,
+        gate_stride: u32,
+        nv: u32,
+        vheads_per_group: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_gdn_compute_gate(
+        ctx: *mut c_void,
+        a: u64,
+        alog: u64,
+        dt: u64,
+        out: u64,
+        n: u32,
+        nv: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_sigmoid_bf16_to_f32(
+        ctx: *mut c_void,
+        inp: u64,
+        out: u64,
+        n: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_causal_conv1d_update_l2norm(
+        ctx: *mut c_void,
+        state: u64,
+        inp: u64,
+        w: u64,
+        b: u64,
+        out: u64,
+        batch: u32,
+        dim: u32,
+        d_conv: u32,
+        qk_channels: u32,
+        head_dim: u32,
+        l2_eps: f32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_causal_conv1d_update_prefill(
+        ctx: *mut c_void,
+        state: u64,
+        inp: u64,
+        w: u64,
+        b: u64,
+        out: u64,
+        dim: u32,
+        d_conv: u32,
+        seq_len: u32,
+        in_stride: u32,
+        out_stride: u32,
+    ) -> i32;
+
+    // ── Quantize / Dequant ──
+    pub(crate) fn atlas_intel_nvfp4_global_absmax(
+        ctx: *mut c_void,
+        inp: u64,
+        out: u64,
+        n: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_quantize_bf16_to_nvfp4(
+        ctx: *mut c_void,
+        inp: u64,
+        packed: u64,
+        scale: u64,
+        scale2: f32,
+        n: u32,
+        k: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_dequant_nvfp4_to_bf16(
+        ctx: *mut c_void,
+        packed: u64,
+        scale: u64,
+        out: u64,
+        scale2: f32,
+        n: u32,
+        k: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_f32_to_bf16_trunc(
+        ctx: *mut c_void,
+        inp: u64,
+        out: u64,
+        n: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_quantize_bf16_to_fp8(
+        ctx: *mut c_void,
+        inp: u64,
+        out: u64,
+        inv_scale: f32,
+        n: u32,
+    ) -> i32;
+
+    // ── Roofline BF16 GEMV / W4A16 GEMM / MoE / GDN Prefill / RoPE / FlashAttn / QSA ──
+    pub(crate) fn atlas_intel_dense_gemv_bf16(
+        ctx: *mut c_void,
+        a: u64,
+        b: u64,
+        c: u64,
+        n: u32,
+        k: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_dense_gemv_bf16_fp32out(
+        ctx: *mut c_void,
+        a: u64,
+        b: u64,
+        c: u64,
+        n: u32,
+        k: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_dense_gemv_bf16_batchm(
+        ctx: *mut c_void,
+        a: u64,
+        b: u64,
+        c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        out_stride: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_gemm_bf16_f32out(
+        ctx: *mut c_void,
+        a: u64,
+        b: u64,
+        c: u64,
+        m: i64,
+        n: i64,
+        k: i64,
+    ) -> i32;
+    pub(crate) fn atlas_intel_w4a16_gemm(
+        ctx: *mut c_void,
+        a: u64,
+        bp: u64,
+        bs: u64,
+        s2: f32,
+        c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_w4a16_gemv_dual(
+        ctx: *mut c_void,
+        a: u64,
+        bp1: u64,
+        bs1: u64,
+        s2_1: f32,
+        c1: u64,
+        bp2: u64,
+        bs2: u64,
+        s2_2: f32,
+        c2: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_w4a16_gemv_qkvz(
+        ctx: *mut c_void,
+        a: u64,
+        bp: u64,
+        bs: u64,
+        s2: f32,
+        c: u64,
+        n: u32,
+        k: u32,
+        ng: u32,
+        hkd: u32,
+        vpg: u32,
+        hvd: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_w4a16_gemv_qg(
+        ctx: *mut c_void,
+        a: u64,
+        bp: u64,
+        bs: u64,
+        s2: f32,
+        c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        nh: u32,
+        hd: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_moe_weighted_sum_blend(
+        ctx: *mut c_void,
+        out: u64,
+        eout: u64,
+        ewts: u64,
+        sout: u64,
+        inp: u64,
+        gw: u64,
+        hidden: u32,
+        top_k: u32,
+        k: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_moe_batched_blend(
+        ctx: *mut c_void,
+        out: u64,
+        sout: u64,
+        normed: u64,
+        gw: u64,
+        hidden: u32,
+        num_tokens: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_moe_sort_by_expert(
+        ctx: *mut c_void,
+        topk_ids: u64,
+        sorted_tok: u64,
+        sorted_exp: u64,
+        exp_off: u64,
+        tok_to_perm: u64,
+        total_expanded: u32,
+        num_experts: u32,
+        topk: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_moe_unpermute_reduce_indexed(
+        ctx: *mut c_void,
+        eout: u64,
+        out: u64,
+        t2p: u64,
+        wts: u64,
+        hidden: u32,
+        num_tokens: u32,
+        topk: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_moe_w4a16_grouped_gemm_ptrtable(
+        ctx: *mut c_void,
+        a: u64,
+        bp: u64,
+        bs: u64,
+        s2: u64,
+        c: u64,
+        exp_off: u64,
+        sorted_tok: u64,
+        num_experts: u32,
+        n: u32,
+        k: u32,
+        total_expanded: u32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_gdn_prefill(
+        ctx: *mut c_void,
+        h: u64,
+        q: u64,
+        k: u64,
+        v: u64,
+        g: u64,
+        b: u64,
+        o: u64,
+        bs: u32,
+        seq_len: u32,
+        nkh: u32,
+        nvh: u32,
+        kd: u32,
+        vd: u32,
+        qk_stride: u32,
+        v_stride: u32,
+        gb_stride: u32,
+    ) -> i32;
+}
