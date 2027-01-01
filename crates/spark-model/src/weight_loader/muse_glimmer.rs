@@ -77,10 +77,15 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
 
             let p = format!("{lp}.self_attn");
             let q = dequant_nvfp4_to_bf16(store, &format!("{p}.q_proj"), nq * hd, h, gpu)?;
+            reclaim_nvfp4_source(store, gpu, &format!("{p}.q_proj"))?;
             let g = dequant_nvfp4_to_bf16(store, &format!("{p}.gate_proj"), nq * hd, h, gpu)?;
+            reclaim_nvfp4_source(store, gpu, &format!("{p}.gate_proj"))?;
             let k = dequant_nvfp4_to_bf16(store, &format!("{p}.k_proj"), nkv * hd, h, gpu)?;
+            reclaim_nvfp4_source(store, gpu, &format!("{p}.k_proj"))?;
             let v = dequant_nvfp4_to_bf16(store, &format!("{p}.v_proj"), nkv * hd, h, gpu)?;
+            reclaim_nvfp4_source(store, gpu, &format!("{p}.v_proj"))?;
             let o = dequant_nvfp4_to_bf16(store, &format!("{p}.o_proj"), h, nq * hd, gpu)?;
+            reclaim_nvfp4_source(store, gpu, &format!("{p}.o_proj"))?;
             let qg = interleave_q_gate(gpu, q.weight, g.weight, nq, hd, h)?;
             gpu.free(q.weight)?;
             gpu.free(g.weight)?;
@@ -212,6 +217,7 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
         )?;
         gpu.synchronize(stream)?;
         gpu.free(zero)?;
+        reclaim_nvfp4_source(store, gpu, &prefix)?;
         Ok(emb)
     }
 
@@ -241,6 +247,29 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
     ) -> Result<Option<MtpWeights>> {
         Ok(None)
     }
+}
+
+
+/// Free the packed NVFP4 source tensors after a projection has been
+/// dequantized to its BF16 runtime copy. The store keeps the metadata entry,
+/// but its buffer is returned immediately; on the 32 GB B70 those otherwise
+/// dead attention/embedding sources decide whether the model leaves room for
+/// KV cache.
+fn reclaim_nvfp4_source(store: &WeightStore, gpu: &dyn GpuBackend, prefix: &str) -> Result<()> {
+    for suffix in [
+        "weight",
+        "weight_scale",
+        "weight_scale_2",
+        "input_scale",
+        "weight_packed",
+        "weight_global_scale",
+    ] {
+        let name = format!("{prefix}.{suffix}");
+        if store.contains(&name) {
+            store.reclaim(gpu, &name)?;
+        }
+    }
+    Ok(())
 }
 
 /// `[Q_0 | G_0 | Q_1 | G_1 | ...]` per head, the layout Atlas's gated
