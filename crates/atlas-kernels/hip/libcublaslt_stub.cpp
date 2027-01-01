@@ -158,6 +158,38 @@ void* sym(void* lib, const char* name) {
 #endif
 }
 
+#ifdef _WIN32
+// Load hipBLASLt only if it was built for the HIP runtime this process already
+// uses. One from another ROCm brings its own `amdhip64_N.dll`, where our
+// streams mean nothing: every multiply fails ("context is destroyed") and only
+// then falls back. Its import table says which runtime it needs; the file is
+// mapped to read that, so the second runtime is never loaded.
+HMODULE load_for_our_runtime(const char* name) {
+    HMODULE file = LoadLibraryExA(name, nullptr,
+                                  LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (!file) return nullptr;
+    // The low bits of such a handle are flags.
+    const auto* base = reinterpret_cast<const char*>(reinterpret_cast<uintptr_t>(file) & ~uintptr_t{3});
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    bool ours = true;
+    if (dir.VirtualAddress) {
+        const auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+        for (; imp->Name; imp++) {
+            const char* dll = base + imp->Name;
+            if (_strnicmp(dll, "amdhip64", 8) == 0 && !GetModuleHandleA(dll)) {
+                std::fprintf(stderr, "%s not used: it needs %s, not the HIP runtime of this build\n",
+                             name, dll);
+                ours = false;
+            }
+        }
+    }
+    FreeLibrary(file);
+    return ours ? LoadLibraryA(name) : nullptr;
+}
+#endif
+
 void load_hipblaslt() {
     int expected = 0;
     if (!g_state.compare_exchange_strong(expected, -1)) {
@@ -172,8 +204,8 @@ void load_hipblaslt() {
         GetEnvironmentVariableA("ATLAS_HIPBLASLT", v, sizeof(v));
         if (v[0] == '0') { g_state.store(2); return; }
     }
-    void* lib = reinterpret_cast<void*>(LoadLibraryA("libhipblaslt.dll"));
-    if (!lib) lib = reinterpret_cast<void*>(LoadLibraryA("hipblaslt.dll"));
+    void* lib = reinterpret_cast<void*>(load_for_our_runtime("libhipblaslt.dll"));
+    if (!lib) lib = reinterpret_cast<void*>(load_for_our_runtime("hipblaslt.dll"));
 #else
     const char* off = getenv("ATLAS_HIPBLASLT");
     if (off && off[0] == '0' && off[1] == '\0') { g_state.store(2); return; }
