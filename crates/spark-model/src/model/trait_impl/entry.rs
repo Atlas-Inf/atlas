@@ -9,7 +9,7 @@ use anyhow::Result;
 use spark_runtime::gpu::DevicePtr;
 
 use super::super::types::TransformerModel;
-use crate::traits::SequenceState;
+use crate::traits::{Model, SequenceState};
 
 #[cfg(test)]
 #[path = "prefill_stream_tests.rs"]
