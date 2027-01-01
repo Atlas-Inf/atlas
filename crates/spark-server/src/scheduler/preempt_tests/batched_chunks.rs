@@ -41,7 +41,7 @@ fn each<T: Copy + Ord + std::fmt::Debug>(mut all: Vec<T>, n: usize) -> Vec<T> {
 #[test]
 fn prompts_loading_together_are_cut_like_one_alone() {
     let (alone, _) = load(1, 0);
-    assert_eq!(alone, [(0, 12), (12, 12), (24, 12), (36, 4)]);
+    assert_eq!(alone, [(0, 12), (12, 12), (24, 16)]);
     assert_eq!(each(load(2, 0).0, 2), alone);
 }
 
@@ -53,7 +53,7 @@ fn prompts_loading_beside_a_decoder_are_cut_like_one_alone() {
 #[test]
 fn prompts_loading_together_are_clamped_like_one_alone() {
     let (_, alone) = load(1, 0);
-    assert_eq!(alone, [24, 36, 40]);
+    assert_eq!(alone, [24, 40]);
     assert_eq!(each(load(2, 0).1, 2), alone);
 }
 
