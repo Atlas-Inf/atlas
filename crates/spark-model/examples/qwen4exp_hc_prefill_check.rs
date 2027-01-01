@@ -85,6 +85,10 @@ fn site(g: &dyn GpuBackend, rng: &mut Lcg, inject: bool) -> Result<HcSiteWeights
             },
             rank: RANK,
             fp8: None,
+            down_fp8_w: DevicePtr::NULL,
+            down_fp8_scale: DevicePtr::NULL,
+            up_fp8_w: DevicePtr::NULL,
+            up_fp8_scale: DevicePtr::NULL,
         }),
     })
 }
