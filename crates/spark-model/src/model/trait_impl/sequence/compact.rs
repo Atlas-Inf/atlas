@@ -115,6 +115,7 @@ impl TransformerModel {
         }
 
         seq.slot_idx = new_slot;
+        self.ssm_snapshots.move_decode_ring(old_slot, new_slot);
         // BUG FIX: synchronize before releasing the old slot. copy_slot is async
         // (queued D2D), so without this barrier, claim_slot() in the next request
         // could hand the old_slot back to a new sequence while the copy's source

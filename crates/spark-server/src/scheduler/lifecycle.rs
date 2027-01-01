@@ -387,6 +387,12 @@ pub fn resume_swapped_seq(
     // Restore CPU-side metadata.
     seq.tokens = s.tokens;
     seq.seq_len = s.seq_len;
+    // Decode positions after an image follow from its grid and the prompt's end.
+    // Text leaves `prompt_len` at 0: the cache lent this sequence no blocks.
+    if !s.vision.grids.is_empty() {
+        seq.prompt_len = a.seq.prompt_len;
+        seq.vision = s.vision;
+    }
     seq.session_hash = a.session_hash;
     seq.adapter_slot = a.seq.adapter_slot;
     // Task #24: the STABLE adapter_id stamped at prefill, not recomputed. A

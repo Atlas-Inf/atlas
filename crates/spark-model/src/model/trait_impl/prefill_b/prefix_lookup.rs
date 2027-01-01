@@ -116,10 +116,10 @@ impl TransformerModel {
                     );
                 }
             }
-            // An aux-state model's exact replay of a block-aligned prompt would
-            // anchor on the leaf at its end, which is declined as an exact hit:
-            // look up one block short so the tail checkpoint anchors it.
-            if self.config.aux_prefix_state()
+            // An exact replay of a block-aligned prompt would anchor on the
+            // leaf at its end, which is declined as an exact hit: look up one
+            // block short so the tail checkpoint anchors it.
+            if self.config.snapshot_prefix_state()
                 && !reserved
                 && let Some(cap) = super::pc_policy::exact_replay_cap(
                     prefix_match.matched_tokens,

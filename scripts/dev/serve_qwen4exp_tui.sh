@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Serve Qwen3.8-Flash-Next (model_type qwen4_exp) — port tracked in Avarok #753.
+# Serve Qwen3.8-Flash-Next (qwen4_exp architecture), not Qwen4-35B-A3B.
+# The two share the qwen4_exp model code, but this script serves the ~180B
+# Flash-Next checkpoint with --kernel-target qwen3.8-flash-next. For
+# Qwen4-35B-A3B run `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` (README,
+# "Qwen4-35B-A3B"): the engine applies that model's recipe itself.
 #
 # This serves: mHC highway on all 48 layers, PLE at model layer 1, QSA decode
 # and prefill selection, vision, CUDA graphs, prefix caching, C>1.
 #
 # PLE SCRATCH IS SIZED FROM THE SERVE CONFIG, NOT AN ENV VAR. The engine
-# derives its floor from --max-num-batched-tokens (floor 2048), so a
+# derives its floor from the per-step token budget (--max-prefill-tokens,
+# capped at --max-seq-len; floor 2048), so a
 # 2191-token prompt no longer fails layer 1 by default. ATLAS_PLE_MAX_TOKENS
 # is now only an override to trade PLE headroom for KV memory; setting it
 # below the derived floor logs a warning and risks refused prefills. This
@@ -19,8 +24,8 @@
 # against 126 GB, but its RESIDENT footprint is smaller (74.9 vs 78.2 GB)
 # because its MTP experts are quantized.
 #
-#   ./scripts/dev/serve_qwen4exp_tui.sh                       # Inferact, port 8889
-#   QWEN4EXP_PATH=/path/to/radixark ./scripts/dev/serve_qwen4exp_tui.sh
+#   ./scripts/dev/serve_qwen4exp_tui.sh                       # Flash-Next (Inferact), port 8889
+#   QWEN4EXP_PATH=/path/to/radixark-flash-next ./scripts/dev/serve_qwen4exp_tui.sh
 #
 # ONE Atlas instance at a time: --gpu-memory-utilization RESERVES its whole
 # fraction up front, so a second server fails its OOM pre-flight.
@@ -47,14 +52,14 @@ else
   export ATLAS_PLE_MAX_TOKENS="${ATLAS_PLE_MAX_TOKENS:-$MAX_SEQ_LEN}"
 fi
 
-# BF16 KV, matching the vendored recipe
-# (`tests/fixtures/recipes/qwen3.8-flash-next/qwen3.8-flash-next-nvfp4.yaml`,
-# `kv_cache_dtype: bf16`). Left unset, the server picks FP8 and then warns
-# that this checkpoint ships NO k_scale/v_scale, so the scales default to 1.0
-# and silently clip BF16 into E4M3's [-448, 448] — which costs coherence on an
-# NVFP4 model exactly where it is hardest to notice, at long context. The
-# recipe already said bf16; this script simply was not passing it.
-echo "Qwen3.8-Flash-Next  ->  port ${PORT:-8889}"
+# KV is BF16 without a flag: the qwen3.8-flash-next MODEL.toml sets
+# `default_kv_dtype = "bf16"`, which the engine applies when
+# --kv-cache-dtype is not passed (serve_phases/kv_cache.rs), matching the
+# vendored recipe (`tests/fixtures/recipes/qwen3.8-flash-next/
+# qwen3.8-flash-next-nvfp4.yaml`). Do not pass `--kv-cache-dtype fp8`: this
+# checkpoint ships NO k_scale/v_scale, so the scales default to 1.0 and clip
+# into E4M3's [-448, 448], which costs coherence at long context.
+echo "Qwen3.8-Flash-Next (qwen4_exp; not Qwen4-35B-A3B)  ->  port ${PORT:-8889}"
 echo "  mHC highway + PLE n-gram LIVE (NFS shard prefetch on: /tank is NFS-mounted)"
 echo "  checkpoint: $SNAP"
 exec target/release/spark serve \

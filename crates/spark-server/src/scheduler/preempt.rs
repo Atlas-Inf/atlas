@@ -317,6 +317,7 @@ pub(super) fn spill_out_sequence(
     let num_blocks = a.seq.block_table.len();
     let seq_len = a.seq.seq_len;
     let tokens = a.seq.tokens.clone();
+    let vision = std::mem::take(&mut a.seq.vision);
 
     // Free GPU resources (KV blocks + SSM slot). A free failure after a
     // SUCCESSFUL save is logged, not fatal: the request's state is safely
@@ -335,6 +336,7 @@ pub(super) fn spill_out_sequence(
         seq_len,
         num_blocks,
         swap_id,
+        vision,
     })
 }
 

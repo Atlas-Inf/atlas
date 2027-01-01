@@ -318,6 +318,26 @@ fn a_swapped_request_comes_back_as_it_left() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+/// Decode positions after an image follow from the image's grid and where the
+/// prompt ended, so both come back. Text keeps neither: its prompt length says
+/// which blocks the prefix cache lent it, and it comes back owning all of them.
+#[test]
+fn a_swapped_image_request_keeps_its_positions() {
+    let model = PreemptStubModel::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut spill = KvSpillManager::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    for (grids, prompt_len) in [(vec![(1, 4, 6)], 4), (vec![], 0)] {
+        let (mut a, _rx) = active_seq(3, 6);
+        a.seq.prompt_len = 4;
+        a.seq.vision.grids = grids.clone();
+        let Ok(swapped) = spill_out_sequence(&model, a, &mut spill) else {
+            panic!("swap out failed");
+        };
+        let b = resume_swapped_seq(&model, swapped, &mut spill).unwrap();
+        assert_eq!((b.seq.vision.grids, b.seq.prompt_len), (grids, prompt_len));
+    }
+}
+
 /// A swap file that cannot be read back ends the request: its client is told,
 /// and the sequence allocated for it is freed.
 #[test]

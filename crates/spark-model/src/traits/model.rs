@@ -34,7 +34,9 @@
 use anyhow::{Result, bail};
 use spark_runtime::gpu::DevicePtr;
 
-use super::{ChunkStep, MixedBatchResult, MixedForwardResult, PrefillSlice, SequenceState};
+use super::{
+    ChunkStep, MixedBatchResult, MixedForwardResult, PrefillSlice, SequenceState, StreamLogits,
+};
 
 /// One beam-search request for a translation model (NLLB). Carries the resolved
 /// per-request parameters the scheduler stamps onto the sequence; the model runs
@@ -332,6 +334,7 @@ pub trait Model: Send + Sync {
     /// Process N decode tokens + an M-token prefill chunk in one pass through
     /// the same weight loads. Returns decode logits `[N, vocab]` and prefill
     /// logits `[1, vocab]` (when `is_last`). Default: serial decode + prefill.
+    /// `Err` means no decode sequence advanced.
     fn mixed_forward(
         &self,
         decode_tokens: &[u32],
@@ -356,7 +359,7 @@ pub trait Model: Send + Sync {
             prefill_chunk_len,
             prefill_is_last,
             stream,
-        )?;
+        );
         Ok(MixedForwardResult {
             decode_logits,
             prefill_logits,
@@ -386,9 +389,8 @@ pub trait Model: Send + Sync {
     /// back to a per-stream loop calling `prefill_chunk` — implementors that
     /// support kernel-level batched prefill should override this.
     ///
-    /// Returns a `Vec<DevicePtr>` parallel to `streams`: each entry is the
-    /// last-token logits pointer for that stream when its chunk is
-    /// `is_last_chunk`, or `DevicePtr::NULL` otherwise.
+    /// Returns one result per stream ([`StreamLogits`]), so a failed chunk is
+    /// never mistaken for one without logits. `Err` fails them all.
     ///
     /// Tracks issue Q12 in
     /// `/workspace/atlas-internal/qwen-refactor/notes.md`.
@@ -396,23 +398,23 @@ pub trait Model: Send + Sync {
         &self,
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<StreamLogits> {
         // Default: serialized per-stream prefill_chunk. This preserves
         // current behavior for any model that doesn't override; only the
         // weight-streaming amortisation is lost vs a true batched path.
-        let mut out = Vec::with_capacity(streams.len());
-        for slice in streams.iter_mut() {
-            let logits = self.prefill_chunk(
-                slice.prompt_tokens,
-                slice.seq,
-                slice.chunk_start,
-                slice.chunk_len,
-                slice.is_last_chunk,
-                stream,
-            )?;
-            out.push(logits);
-        }
-        Ok(out)
+        Ok(streams
+            .iter_mut()
+            .map(|slice| {
+                self.prefill_chunk(
+                    slice.prompt_tokens,
+                    slice.seq,
+                    slice.chunk_start,
+                    slice.chunk_len,
+                    slice.is_last_chunk,
+                    stream,
+                )
+            })
+            .collect())
     }
 
     /// Prefill-only scoring: for each request, run `prefix` once and each
@@ -517,14 +519,15 @@ pub trait Model: Send + Sync {
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
         _row_base: usize,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<StreamLogits> {
         self.prefill_batch_chunk(streams, stream)
     }
 
     /// Generalised mixed forward: M decode tokens + N concurrent prefill
     /// chunks fused into one forward pass. Default: delegates to
     /// `decode_batch` + `prefill_batch_chunk` serially. Models that
-    /// implement true mixed batching should override.
+    /// implement true mixed batching should override. `Err` means no decode
+    /// sequence advanced.
     fn mixed_forward_batch(
         &self,
         decode_tokens: &[u32],
@@ -556,8 +559,14 @@ pub trait Model: Send + Sync {
         // 0..decode_tokens.len(), so a finishing prefill stream can no longer
         // overwrite a lane whose logits the caller has not sampled yet. See
         // `prefill_batch_chunk_rows`.
-        let prefill_logits =
-            self.prefill_batch_chunk_rows(prefill_streams, stream, decode_tokens.len())?;
+        // The decode rows have taken their token: from here only the prompts can
+        // fail, or the caller would decode that token a second time.
+        let prefill_logits = self
+            .prefill_batch_chunk_rows(prefill_streams, stream, decode_tokens.len())
+            .unwrap_or_else(|e| {
+                let failed = |_| Err(anyhow::anyhow!("{e:#}"));
+                prefill_streams.iter().map(failed).collect()
+            });
         Ok(MixedBatchResult {
             decode_logits,
             prefill_logits,
