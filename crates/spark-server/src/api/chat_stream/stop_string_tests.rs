@@ -12,6 +12,7 @@ const LESS_THAN: u32 = 30;
 const BASIC: u32 = 54;
 const PERIOD_NEWLINE: u32 = 55;
 const BARE_CALL: [u32; 2] = [56, 57];
+const END_OF_TURN: u32 = 22;
 const NO_STOP: &str = "never there";
 
 #[derive(Debug, PartialEq)]
@@ -78,6 +79,10 @@ fn streamed(app: &Arc<AppState>, tokens: &[u32], stop: &str, end: &str) -> Reply
 fn blocking(app: &Arc<AppState>, tokens: &[u32], stop: &str, end: &str) -> Reply {
     let request = stopping_at(stop);
     let mut response = response(tokens.to_vec());
+    if end == "stop" {
+        // The scheduler keeps the end token; the stream never sees it.
+        response.output_tokens.push(END_OF_TURN);
+    }
     response.finish_reason = end.into();
     let (reasoning, text) = decode_response_text(app, &response, true, true, false);
     let (reasoning, text, matched) = cut_to_client(end, &request.stop, true, reasoning, text);
