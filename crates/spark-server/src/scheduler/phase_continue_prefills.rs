@@ -358,56 +358,56 @@ pub(super) fn continue_in_progress_prefills(
     // sequences, run all remaining chunks in a tight loop to minimize
     // TTFT. Otherwise, run 1 chunk and yield to decode.
     let idx = layer_yield::next(prefilling);
-    if let Some(p) = prefilling.get_mut(idx) {
-        if p.chunk_offset < p.prompt_tokens.len() {
-            cached_run::run(|| {
-                // Cached chunks can repeat within one tick. Recheck before
-                // every chunk, then let the next sweep free this prefill.
-                if p.sink.receiver_closed() {
-                    return false;
-                }
-                let queued = queued_first::run(
+    if let Some(p) = prefilling.get_mut(idx)
+        && p.chunk_offset < p.prompt_tokens.len()
+    {
+        cached_run::run(|| {
+            // Cached chunks can repeat within one tick. Recheck before
+            // every chunk, then let the next sweep free this prefill.
+            if p.sink.receiver_closed() {
+                return false;
+            }
+            let queued = queued_first::run(
+                model,
+                p,
+                idx,
+                active,
+                prefill_stream,
+                prefill_event,
+                sched,
+                &mut completed_indices,
+            );
+            if !queued {
+                run_standard_chunk_loop(
                     model,
                     p,
                     idx,
                     active,
+                    max_prefill_tokens,
+                    slice_budget,
                     prefill_stream,
                     prefill_event,
+                    use_mtp,
+                    use_self_speculative,
+                    use_ngram_speculative,
+                    think_end_token,
+                    think_start_token,
+                    tool_call_start_token,
+                    tool_call_end_token,
+                    adaptive_sampling,
                     sched,
                     &mut completed_indices,
+                    &mut did_mixed_step,
+                    max_batch_tokens,
+                    spec,
+                    rode,
                 );
-                if !queued {
-                    run_standard_chunk_loop(
-                        model,
-                        p,
-                        idx,
-                        active,
-                        max_prefill_tokens,
-                        slice_budget,
-                        prefill_stream,
-                        prefill_event,
-                        use_mtp,
-                        use_self_speculative,
-                        use_ngram_speculative,
-                        think_end_token,
-                        think_start_token,
-                        tool_call_start_token,
-                        tool_call_end_token,
-                        adaptive_sampling,
-                        sched,
-                        &mut completed_indices,
-                        &mut did_mixed_step,
-                        max_batch_tokens,
-                        spec,
-                        rode,
-                    );
-                }
-                // A chunk that failed, finished the prompt or carried a
-                // decode step ends the tick like one that computed.
-                let plain = completed_indices.is_empty() && !did_mixed_step && rode.is_empty();
-                plain && cached_run::chunk_was_cached(p)
-            });
-        }
+            }
+            // A chunk that failed, finished the prompt or carried a
+            // decode step ends the tick like one that computed.
+            let plain = completed_indices.is_empty() && !did_mixed_step && rode.is_empty();
+            plain && cached_run::chunk_was_cached(p)
+        });
     }
 
     // Move completed prefills to active (or free on error).
