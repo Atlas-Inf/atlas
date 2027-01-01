@@ -109,6 +109,7 @@ pub struct IntelGpuBackend {
     total_mem: usize,
     xe_cores: u32,
     allocated: AtomicUsize,
+    alloc_sizes: std::sync::Mutex<std::collections::HashMap<u64, usize>>,
     op_cache: OpCache,
 }
 
@@ -157,6 +158,7 @@ impl IntelGpuBackend {
             total_mem: total_mem as usize,
             xe_cores: sm_count,
             allocated: AtomicUsize::new(0),
+            alloc_sizes: std::sync::Mutex::new(std::collections::HashMap::new()),
             op_cache: OpCache::new(),
         })
     }
@@ -232,6 +234,7 @@ impl GpuBackend for IntelGpuBackend {
             bail!("atlas_intel_alloc({bytes}) returned null");
         }
         self.allocated.fetch_add(bytes, Ordering::Relaxed);
+        if let Ok(mut sizes) = self.alloc_sizes.lock() { sizes.insert(p, bytes); }
         Ok(DevicePtr(p))
     }
 
@@ -240,8 +243,10 @@ impl GpuBackend for IntelGpuBackend {
     }
 
     fn free(&self, ptr: DevicePtr) -> Result<()> {
+        let bytes = self.alloc_sizes.lock().ok().and_then(|mut s| s.remove(&ptr.0)).unwrap_or(0);
         // SAFETY: Valid pointer allocated by this backend.
         unsafe { atlas_intel_free(self.ctx, ptr.0) };
+        self.allocated.fetch_sub(bytes, Ordering::Relaxed);
         Ok(())
     }
 
