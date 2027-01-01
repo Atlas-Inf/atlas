@@ -46,6 +46,8 @@ pub enum StreamDelta {
         /// this response, when one did. Extension field on the final
         /// wire chunk; additive, ignored by every SDK.
         guard_stop: Option<&'static str>,
+        /// The client `stop` sequence that ended the reply, if one did.
+        matched_stop: Option<String>,
     },
     /// Stream-level error payload, sent verbatim as SSE data.
     Error { message: String },

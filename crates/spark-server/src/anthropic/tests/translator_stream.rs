@@ -48,6 +48,7 @@ fn text_stream_framing() {
             usage: usage(3, 1),
             token_ids: Vec::new(),
             guard_stop: None,
+            matched_stop: None,
         },
     ]);
     assert_eq!(
@@ -87,6 +88,7 @@ fn final_usage_excludes_cache_reads_from_input_tokens() {
         },
         token_ids: Vec::new(),
         guard_stop: None,
+        matched_stop: None,
     }]);
     let delta = evs.iter().find(|e| e.event == "message_delta").unwrap();
     assert_eq!(delta.data["usage"]["input_tokens"], 7);
@@ -109,6 +111,7 @@ fn thinking_then_text_framing() {
             usage: usage(0, 0),
             token_ids: Vec::new(),
             guard_stop: None,
+            matched_stop: None,
         },
     ]);
     assert_eq!(
@@ -150,6 +153,7 @@ fn tool_call_stream_framing() {
             usage: usage(0, 0),
             token_ids: Vec::new(),
             guard_stop: None,
+            matched_stop: None,
         },
     ]);
     assert_eq!(
@@ -220,6 +224,7 @@ fn stream_error_interrupts_an_open_block() {
             usage: usage(3, 1),
             token_ids: Vec::new(),
             guard_stop: None,
+            matched_stop: None,
         },
     ]);
     assert_eq!(
@@ -286,6 +291,7 @@ fn stream_refusal_sets_stop_reason_without_repeating_text() {
             usage: usage(3, 12),
             token_ids: Vec::new(),
             guard_stop: None,
+            matched_stop: None,
         },
     ]);
     assert_eq!(
@@ -335,6 +341,7 @@ fn multi_tool_calls_close_and_reopen_blocks() {
             usage: usage(0, 2),
             token_ids: Vec::new(),
             guard_stop: None,
+            matched_stop: None,
         },
     ]);
     assert_eq!(
@@ -358,9 +365,9 @@ fn multi_tool_calls_close_and_reopen_blocks() {
 }
 
 #[test]
-fn finalize_without_finish_emits_end_turn() {
-    // Upstream died before the Finish delta: finalize must still close
-    // the block and end the message coherently.
+fn finalize_without_finish_is_an_error() {
+    // Upstream died before the Finish delta. `end_turn` would tell the
+    // client that the cut reply is complete.
     let mut t = AnthropicTranslator::new("m".to_string());
     let mut out = Vec::new();
     t.on_delta(
@@ -377,10 +384,33 @@ fn finalize_without_finish_emits_end_turn() {
             "message_start",
             "content_block_start",
             "content_block_delta",
-            "content_block_stop",
-            "message_delta",
-            "message_stop",
+            "error",
         ]
     );
-    assert_eq!(out[4].data["delta"]["stop_reason"], "end_turn");
+    assert_eq!(out[3].data["error"]["type"], "api_error");
+}
+
+#[test]
+fn a_matched_stop_sequence_is_named() {
+    for (reason, matched, expected) in [
+        (FinishReason::Stop, Some("END"), "stop_sequence"),
+        (FinishReason::Stop, None, "end_turn"),
+        (FinishReason::ToolCalls, Some("END"), "tool_use"),
+    ] {
+        let evs = drive(vec![StreamDelta::Finish {
+            reason,
+            usage: usage(1, 1),
+            token_ids: Vec::new(),
+            guard_stop: None,
+            matched_stop: matched.map(str::to_string),
+        }]);
+        let delta = &evs
+            .iter()
+            .find(|e| e.event == "message_delta")
+            .unwrap()
+            .data["delta"];
+        assert_eq!(delta["stop_reason"], expected);
+        let named = (expected == "stop_sequence").then_some("END");
+        assert_eq!(delta["stop_sequence"].as_str(), named);
+    }
 }
