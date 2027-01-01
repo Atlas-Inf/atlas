@@ -170,12 +170,7 @@ pub(super) async fn run_blocking(
             }
             let mut response = match rx.await {
                 Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    return openai_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Inference error: {e}"),
-                    );
-                }
+                Ok(Err(e)) => return super::inference_types::inference_error_response(&e),
                 Err(_) => {
                     return openai_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
