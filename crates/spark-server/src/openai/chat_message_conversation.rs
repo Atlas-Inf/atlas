@@ -146,6 +146,30 @@ mod tests {
     }
 
     #[test]
+    fn conversation_keeps_images_and_videos() {
+        let media = json!([
+            {"type":"input_text", "text":"compare"},
+            {"type":"input_video", "video_url":"v1"},
+            {"type":"input_image", "image_url":"i1"},
+        ]);
+        for item in [
+            json!({"type":"message", "role":"user", "content":media}),
+            json!({"type":"message", "role":"user", "content":[media[2]]}),
+            json!({"type":"function_call_output", "call_id":"call_1", "output":media}),
+        ] {
+            let sent = IncomingMessage::from_responses_input_item(&item)
+                .unwrap()
+                .unwrap();
+            assert!(!sent.content.media.is_empty());
+            // The client's own item (Conversations API) and the one Atlas saves.
+            for saved in [vec![item], sent.to_conversation_items()] {
+                let replay = IncomingMessage::from_conversation_items(&saved);
+                assert_eq!(format!("{replay:?}"), format!("{:?}", vec![sent.clone()]));
+            }
+        }
+    }
+
+    #[test]
     fn conversation_tool_call_replay_invalid_items() {
         for item in [
             json!({"type":"function_call"}),
