@@ -42,7 +42,7 @@ foreach ($arm in @(@('off','first_run.ps1'), @('on','first_run_cache.ps1'))) {
       if ($n -eq 'on' -and $b.Cached -eq 0) { $bad++ }
       Say "$($a.N) tokens (mod 16 = $($a.N % 16)) first $($a.Ms) ms, repeat $($b.Ms) ms, $($b.Cached) cached, right answer $ok | $(($a.Text -replace '\s+',' ')) || $(if ($a.Text -eq $b.Text) { 'repeat same' } else { $b.Text -replace '\s+',' ' })" }
     $c = Ask 'Name the capital of France and one river that runs through it.'; Say "plain question: $($c.Text)"; if ($c.Text -notmatch 'Paris') { $bad++ }
-    $bad += (Extra) }
+    $bad += $(try { Extra } catch { Say "extra checks failed: $_"; 1 }) }
   Get-Process spark -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:ATLAS_BIN } | Stop-Process -Force; Start-Sleep 15
   Get-Content $log | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m",'' } | Select-String 'snapshot slot|SSM snapshot|KV cache:|blocks|MB for' | Select-Object -First 8 | ForEach-Object { Say $_.Line.Substring(0,[math]::Min(260,$_.Line.Length)) }
   Say "errors in log: $((Select-String -Path $log,"$log.err" -Pattern ' ERROR |panicked').Count)" }
