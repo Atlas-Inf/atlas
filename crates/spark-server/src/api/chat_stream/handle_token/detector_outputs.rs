@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Drain a token's detector-output events into delta events (extracted;
-//! identical content). Returns `true` when the caller must return `deltas`
-//! immediately (a guard cancelled the response or a stop string fired).
+//! identical content). Stops early when a guard cancelled the response.
 
 use super::*;
 
@@ -10,7 +9,7 @@ pub(super) fn drain_detector_outputs(
     ctx: &StreamCtx,
     outputs: Vec<tool_parser::DetectorOutput>,
     deltas: &mut DeltaVec,
-) -> bool {
+) {
     for output in outputs {
         match output {
             tool_parser::DetectorOutput::Content(text) => {
@@ -20,7 +19,7 @@ pub(super) fn drain_detector_outputs(
                     // literal marker (Enntity/atlas fbda04d1); drain every
                     // event unless a guard actually cancelled this response.
                     if state.stop_string_triggered {
-                        return true;
+                        return;
                     }
                 }
             }
@@ -46,43 +45,7 @@ pub(super) fn drain_detector_outputs(
         }
         if state.guard_stop == Some(atlas_tool_guard::GUARD_STOP) {
             deltas.clear();
-            return true;
+            return;
         }
     }
-    false
-}
-
-/// Emit the pre-stop prefix once on a genuine client stop match, then end
-/// the token (identical content; extracted). Returns `true` when the
-/// caller must return `deltas` immediately.
-pub(super) fn finish_on_stop_string(
-    state: &mut StreamState,
-    ctx: &StreamCtx,
-    delta: &str,
-    deltas: &mut DeltaVec,
-) -> bool {
-    if !state.stop_string_triggered {
-        return false;
-    }
-    // Only the current token's genuine client stop match can reach this
-    // branch. Emit its pre-stop prefix once, preserving markup sanitization.
-    // Tokens queued AFTER a guard or stop match are rejected at handle_token
-    // entry, before detokenization, content accumulation or token-ID tracking.
-    if !delta.is_empty() {
-        let cleaned = sanitize_content_chunk_with_literal_state(
-            delta,
-            &mut state.tag_scan_buf,
-            &mut state.suppressing_param_leak,
-            &mut state.inside_envelope,
-            &mut state.literal_xml_state,
-            &ctx.leak_markers,
-        );
-        if !cleaned.is_empty() {
-            deltas.push(StreamDelta::Content {
-                text: cleaned,
-                token_ids: state.take_ids_if(ctx.req_return_token_ids),
-            });
-        }
-    }
-    true
 }
