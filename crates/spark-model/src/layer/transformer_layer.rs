@@ -563,52 +563,6 @@ pub trait TransformerLayer: Send + Sync {
         )
     }
 
-    /// Two-phase SSM prefill — Phase 1: projections and GDN input staging.
-    ///
-    /// Runs RMS norm, QKVZ projection, BA+gates, conv1d, and L2 norm for a
-    /// chunk of `num_tokens` tokens, then copies the GDN inputs (packed QKV,
-    /// gate/beta, Z) into the full-sequence `gdn_bufs` at `token_offset`.
-    ///
-    /// Does NOT run the GDN recurrence — that happens in `prefill_gdn_full`
-    /// after all chunks have staged their inputs.
-    ///
-    /// Attention layers: default falls back to full `prefill` (no phasing).
-    #[allow(clippy::too_many_arguments)]
-    fn prefill_phase1(
-        &self,
-        hidden: DevicePtr,
-        residual: DevicePtr,
-        num_tokens: usize,
-        state: &mut dyn LayerState,
-        kv_cache: &mut PagedKvCache,
-        seq_len_start: usize,
-        block_table: &mut Vec<u32>,
-        disk_block_ids: &mut Vec<u32>,
-        disk_last_offloaded_per_layer: &mut Vec<u32>,
-        kv_write_start: usize,
-        gdn_bufs: &GdnPrefillBuffers,
-        token_offset: usize,
-        ctx: &ForwardContext,
-        stream: u64,
-    ) -> Result<()> {
-        // Default: fall back to full prefill (attention layers, non-SSM layers)
-        let _ = (gdn_bufs, token_offset);
-        self.prefill(
-            hidden,
-            residual,
-            num_tokens,
-            state,
-            kv_cache,
-            seq_len_start,
-            block_table,
-            disk_block_ids,
-            disk_last_offloaded_per_layer,
-            kv_write_start,
-            ctx,
-            stream,
-        )
-    }
-
     /// M1 large-M batched Phase-1: token-parallel projections (RMS/QKVZ/BA-gates)
     /// over ALL stacked tokens in one large-M GEMM each. SSM-only; the caller
     /// runs `prefill_phase1_conv1d_one` per request then `prefill_phase1_l2_batched`.
@@ -660,7 +614,7 @@ pub trait TransformerLayer: Send + Sync {
         anyhow::bail!("prefill_phase1_l2_batched: only implemented for SSM layers")
     }
 
-    /// Two-phase SSM prefill — Phase 2: GDN recurrence on the full sequence.
+    /// Phased SSM prefill — Phase 2: GDN recurrence on the full sequence.
     ///
     /// Runs the WY4-persistent GDN kernel over all `total_len` tokens in
     /// `gdn_bufs` in a single launch. The kernel reads packed QKV and
@@ -798,7 +752,7 @@ pub trait TransformerLayer: Send + Sync {
         Ok(false)
     }
 
-    /// Two-phase SSM prefill — Phase 3: post-GDN processing.
+    /// Phased SSM prefill — Phase 3: post-GDN processing.
     ///
     /// Reads GDN output and Z gate from `gdn_bufs` at `token_offset`,
     /// then runs gated RMS norm, output projection, residual add, and MoE
@@ -819,7 +773,7 @@ pub trait TransformerLayer: Send + Sync {
         Ok(()) // No-op for attention layers
     }
 
-    /// Returns true if this layer is an SSM layer (supports two-phase prefill).
+    /// Returns true if this layer is an SSM layer (supports phased prefill).
     ///
     /// When true, the model loop can use `prefill_phase1` / `prefill_gdn_full` /
     /// `prefill_phase3` instead of the monolithic `prefill`.

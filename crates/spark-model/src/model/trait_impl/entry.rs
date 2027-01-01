@@ -56,6 +56,27 @@ impl TransformerModel {
         })()
     }
 
+    /// `tokens` as consecutive prefill chunks of at most `chunk_size`, as the
+    /// scheduler's chunked path runs them; the last chunk's logits.
+    pub(super) fn prefill_by_chunks(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        chunk_size: usize,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let mut offset = 0;
+        loop {
+            let chunk_len = (tokens.len() - offset).min(chunk_size);
+            let is_last = offset + chunk_len >= tokens.len();
+            let logits = self.prefill_chunk(tokens, seq, offset, chunk_len, is_last, stream)?;
+            offset += chunk_len;
+            if is_last {
+                return Ok(logits);
+            }
+        }
+    }
+
     pub(super) fn prefill_chunk_entry(
         &self,
         tokens: &[u32],
@@ -94,28 +115,6 @@ impl TransformerModel {
             if is_last_chunk {
                 seq.vision.items = Vec::new();
             }
-            Ok(logits)
-        })()
-    }
-
-    pub(super) fn prefill_twophase_entry(
-        &self,
-        tokens: &[u32],
-        seq: &mut SequenceState,
-        chunk_size: usize,
-        stream: u64,
-    ) -> Result<DevicePtr> {
-        let stream = if self.multi_rank_protocol_active() {
-            self.gpu.default_stream()
-        } else {
-            stream
-        };
-        self.stamp_overlay_route(seq.adapter_slot);
-
-        (|| {
-            let logits = self.prefill_twophase_dispatch(tokens, seq, chunk_size, stream)?;
-            self.try_mtp_prompt_absorb(seq, tokens, stream);
-            self.try_eager_drafter_prefill(seq, true, stream)?;
             Ok(logits)
         })()
     }

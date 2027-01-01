@@ -15,7 +15,6 @@
 //! request. Then the first-chunk normalization. Its setup reached the worker
 //! at admission; this sends the chunk command right before the head runs
 //! the chunk, so the worker runs the prompts' chunks in the head's order.
-//! Never the two-phase prefill, which sends the worker nothing.
 
 use spark_model::traits::Model;
 use spark_runtime::gpu::DevicePtr;

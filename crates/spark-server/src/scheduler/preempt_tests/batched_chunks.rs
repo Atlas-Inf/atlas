@@ -82,3 +82,26 @@ fn a_model_that_cannot_chunk_gets_the_whole_prompt_at_once() {
         assert_eq!(chunks, vec![(0, 40); prompts]);
     }
 }
+
+/// Prompts of different lengths that arrive together are held back whole, and
+/// each used to load at the raw chunk limit instead of on the cut grid.
+#[test]
+fn a_prompt_held_back_whole_is_cut_like_one_alone() {
+    let model = PreemptStubModel {
+        cut_grid: 12,
+        ..Default::default()
+    };
+    let mut t = Tick::new(&model, true, true);
+    let (first, _rx1) = request(20);
+    let (held, _rx2) = request(40);
+    t.admit(vec![first, held]);
+    let held = t.prefilling.iter_mut().find(|p| p.chunk_offset == 0);
+    held.expect("the second prompt waits").queued_first_chunk = None;
+    for _ in 0..8 {
+        t.step();
+    }
+    assert!(t.prefilling.is_empty(), "every prompt finished loading");
+    let chunks = model.chunk_calls.lock().unwrap().clone();
+    let held = &chunks[chunks.len() - 3..];
+    assert_eq!(held, load(1, 0).0);
+}

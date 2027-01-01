@@ -7,12 +7,11 @@
 //! resident Marconi slot and treat it as resident for the restore — converting
 //! a full-prefix SSM recompute into a tier restore.
 //!
-//! Extracted so all three prefill paths share one implementation
-//! (`prefill_b_prefix_lookup`, `prefill_a`/`prefill_dispatch`, and
-//! `prefill_c`/`prefill_twophase_dispatch`). Before this the logic lived inline
-//! in `prefill_b/prefix_lookup.rs` only, so `prefill_a`/`prefill_c` ignored the
+//! Extracted so the prefill paths share one implementation
+//! (`prefill_b_prefix_lookup` and `prefill_a`/`prefill_dispatch`). Before this the logic lived inline
+//! in `prefill_b/prefix_lookup.rs` only, so `prefill_a` ignored the
 //! tier key and always recomputed (handoff task #6). The cost-aware depth gate
-//! (task #5) lives here too, so it applies uniformly across the three paths.
+//! (task #5) lives here too, so it applies uniformly across the paths.
 
 #![allow(dead_code)]
 
@@ -62,8 +61,8 @@ fn should_skip_fault_for_depth(depth: usize, min_depth: usize) -> bool {
 
 impl TransformerModel {
     /// Resolve the **effective** SSM snapshot for a prefix match, folding a
-    /// resident hit with a spill-tier fault-in. Shared by all three prefill
-    /// paths (`prefill_a`/`prefill_b`/`prefill_c`).
+    /// resident hit with a spill-tier fault-in. Shared by the prefill
+    /// paths (`prefill_a`/`prefill_b`).
     ///
     /// When the anchor was SPILLED (`ssm_snapshot` is `None` but a tier key is
     /// present), [`try_fault_in_ssm_snapshot`](Self::try_fault_in_ssm_snapshot)

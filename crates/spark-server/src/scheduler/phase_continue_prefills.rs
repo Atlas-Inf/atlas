@@ -360,60 +360,6 @@ pub(super) fn continue_in_progress_prefills(
     // TTFT. Otherwise, run 1 chunk and yield to decode.
     let idx = layer_yield::next(prefilling);
     if let Some(p) = prefilling.get_mut(idx) {
-        // Two-phase SSM prefill: when the full sequence hasn't started
-        // chunking yet (chunk_offset == 0) and is longer than one chunk,
-        // use the two-phase path for better SSM state quality.
-        //
-        // Step 1 (spec blocker B3): ONLY when no decode is active. The
-        // two-phase path runs the ENTIRE prompt as one monolithic forward
-        // with no decode fused and ignoring the slice budget — on tick 1
-        // of a long prefill that starves every active decode for the whole
-        // prompt. With decodes active, force the chunked mixed path below
-        // so tick 1 also fuses decode and respects the slice budget.
-        // B3 fix is gated behind always_mixed so the flag-OFF path stays
-        // byte-identical to today (the `active.is_empty()` guard only applies
-        // when always-mixed is enabled; otherwise the original two-phase
-        // condition is preserved exactly).
-        // A queued first chunk is the inline one, run late (`queued_first`).
-        let use_twophase = p.queued_first_chunk.is_none()
-            && (!always_mixed || active.is_empty())
-            && p.chunk_offset == 0
-            && p.prompt_tokens.len() > max_prefill_tokens;
-        if use_twophase {
-            tracing::info!(
-                "Two-phase prefill: {} tokens, chunk_size={}",
-                p.prompt_tokens.len(),
-                max_prefill_tokens,
-            );
-            match model.prefill_twophase(
-                &p.prompt_tokens,
-                &mut p.seq,
-                max_prefill_tokens,
-                prefill_stream,
-            ) {
-                Ok(logits) => {
-                    p.chunk_offset = p.prompt_tokens.len();
-                    let _ = model.record_event(prefill_event, prefill_stream);
-                    let _ = model.stream_wait_event(model.default_stream(), prefill_event);
-                    match sample_prefill_token(model, logits, p, &sched.levers.sampling()) {
-                        Ok(first) => {
-                            tracing::info!("Two-phase prefill first token: {first}");
-                            completed_indices.push((idx, Some(first)));
-                        }
-                        Err(e) => {
-                            tracing::error!("Two-phase prefill sampling: {e:#}");
-                            completed_indices.push((idx, None));
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Two-phase prefill failed, falling back to chunked: {e:#}");
-                    // Fall through to the standard chunk loop below
-                }
-            }
-        }
-
-        // Standard chunked prefill (also used as fallback if two-phase fails)
         if p.chunk_offset < p.prompt_tokens.len() {
             cached_run::run(|| {
                 // Cached chunks can repeat within one tick. Recheck before
