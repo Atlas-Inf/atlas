@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::ir::MediaKind;
 use crate::openai::IncomingMessage;
 
 /// What kind of object is stored.
@@ -271,15 +272,15 @@ fn messages_to_disk_json(msgs: &[IncomingMessage]) -> serde_json::Value {
             .map(|m| {
                 let mut obj = serde_json::Map::new();
                 obj.insert("role".into(), serde_json::Value::String(m.role.clone()));
-                if !m.content.has_images() {
+                if m.content.media.is_empty() {
                     obj.insert(
                         "content".into(),
                         serde_json::Value::String(m.content.text.clone()),
                     );
                 } else {
-                    // Multi-part content: text + images as data-uri
-                    // image_url parts. Mirrors the OpenAI chat content
-                    // array shape so replay deserializes cleanly.
+                    // Multi-part content: text, then images and videos in
+                    // the order sent. Mirrors the OpenAI chat content array
+                    // shape so replay deserializes cleanly.
                     let mut parts: Vec<serde_json::Value> = Vec::new();
                     if !m.content.text.is_empty() {
                         parts.push(serde_json::json!({
@@ -287,10 +288,14 @@ fn messages_to_disk_json(msgs: &[IncomingMessage]) -> serde_json::Value {
                             "text": m.content.text,
                         }));
                     }
-                    for img in m.content.images() {
+                    for item in &m.content.media {
+                        let key = match item.kind {
+                            MediaKind::Image => "image_url",
+                            MediaKind::Video => "video_url",
+                        };
                         parts.push(serde_json::json!({
-                            "type": "image_url",
-                            "image_url": { "url": img },
+                            "type": key,
+                            key: { "url": item.uri },
                         }));
                     }
                     obj.insert("content".into(), serde_json::Value::Array(parts));
@@ -305,6 +310,12 @@ fn messages_to_disk_json(msgs: &[IncomingMessage]) -> serde_json::Value {
                 }
                 if let Some(n) = &m.name {
                     obj.insert("name".into(), serde_json::Value::String(n.clone()));
+                }
+                if let Some(r) = &m.reasoning_content {
+                    obj.insert(
+                        "reasoning_content".into(),
+                        serde_json::Value::String(r.clone()),
+                    );
                 }
                 serde_json::Value::Object(obj)
             })
@@ -388,7 +399,7 @@ impl StoreBackend for FilesystemBackend {
                     continue;
                 }
             };
-            out.push(StoredEntry {
+            let entry = StoredEntry {
                 id: disk.id,
                 kind: disk.kind,
                 model: disk.model,
@@ -396,9 +407,12 @@ impl StoreBackend for FilesystemBackend {
                 messages,
                 body: disk.body,
                 last_access: Instant::now(),
-            });
+            };
+            out.push((disk.persisted_at_unix, entry));
         }
-        out
+        // `read_dir` has no order; the caller evicts from the front.
+        out.sort_by_key(|(persisted_at, _)| *persisted_at);
+        out.into_iter().map(|(_, entry)| entry).collect()
     }
 }
 

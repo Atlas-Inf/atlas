@@ -67,9 +67,7 @@ impl ParsedContent {
         }
     }
 
-    /// The image URIs, in order. The stored-conversation writers replay
-    /// images only (videos are not persisted), so they read this view
-    /// rather than filtering `media` themselves.
+    /// The image URIs, in order.
     pub fn images(&self) -> impl Iterator<Item = &String> {
         self.media
             .iter()
