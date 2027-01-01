@@ -53,6 +53,7 @@ pub struct Engine<'a> {
     pub cert_scale: P,
     pub cert_err: P,
     pub cert_q4: bool,
+    pub cert_dp: bool,
     pub q2_greedy: bool,
     pub skip_last_ffn: bool,
     pub cert_i8_q: P,
@@ -157,9 +158,6 @@ impl Engine<'_> {
             w.transpose_w2_inplace(gpu, &blocks, draft)?;
             w.build_sparse_bf16_w2(gpu, &blocks)?;
         }
-        let has_df2_env = std::env::var("NANO_DFLASH2")
-            .ok()
-            .is_some_and(|s| !s.trim().is_empty());
         // Use 0-ULP certified LM head in Spark mode too (unless NANO_CERT_HEAD=0).
         // Default greedy verification to block-64 affine Q4 (433 MiB, -1.36 ms/rd faster across
         // C1/C2/C4/C8) and also build a companion INT8 sidecar (805 MiB) for sampled verification
@@ -168,12 +166,12 @@ impl Engine<'_> {
             && (w.nv4.is_empty() || std::env::var("NANO_CERT_HEAD").as_deref() != Ok("0"));
         let q2_greedy = screen
             && !w.nv4.is_empty()
-            && std::env::var("NANO_Q2_GREEDY").as_deref() != Ok("0");
+            && std::env::var("NANO_Q2_GREEDY").as_deref() == Ok("1");
         let cert_q4 = cert_mode && std::env::var("NANO_CERT_Q4").as_deref() != Ok("0");
+        let cert_dp = cert_q4 && std::env::var("NANO_CERT_DP").as_deref() == Ok("1");
         let cert_dual = cert_mode
             && cert_q4
-            && std::env::var("NANO_CERT_DUAL").as_deref() != Ok("0")
-            && (has_df2_env || capacity > 1);
+            && std::env::var("NANO_CERT_DUAL").as_deref() != Ok("0");
         let cap = if dynamic {
             pages::rounded(cap as usize) as u32
         } else if fp8_kv {
@@ -259,6 +257,7 @@ impl Engine<'_> {
                 draft,
                 cert_mode,
                 cert_q4,
+                cert_dp,
                 cert_dual,
                 q2_greedy,
             )?;
@@ -348,6 +347,7 @@ impl Engine<'_> {
             cert_scale,
             cert_err,
             cert_q4,
+            cert_dp,
             q2_greedy,
             skip_last_ffn: false,
             cert_i8_q,
@@ -819,7 +819,11 @@ impl Engine<'_> {
                     && self.e3_taps.is_null();
                 if res_i8 {
                     self.op(
-                        "nano_transition_nvfp4_i8",
+                        if self.w.nv4_wht {
+                            "nano_transition_nvfp4_i8_wht"
+                        } else {
+                            "nano_transition_nvfp4_i8"
+                        },
                         m_pad,
                         1,
                         1,
@@ -846,7 +850,11 @@ impl Engine<'_> {
                     )?;
                 } else {
                     self.op(
-                        "nano_transition_nvfp4",
+                        if self.w.nv4_wht {
+                            "nano_transition_nvfp4_wht"
+                        } else {
+                            "nano_transition_nvfp4"
+                        },
                         m_pad,
                         1,
                         1,
@@ -1038,7 +1046,11 @@ impl Engine<'_> {
                     let [extra, wr, keep] = pending.unwrap();
                     if res_i8 {
                         self.op(
-                            "nano_transition_nvfp4_i8",
+                            if self.w.nv4_wht {
+                                "nano_transition_nvfp4_i8_wht"
+                            } else {
+                                "nano_transition_nvfp4_i8"
+                            },
                             m_pad,
                             1,
                             1,
@@ -1065,7 +1077,11 @@ impl Engine<'_> {
                         )?;
                     } else {
                         self.op(
-                            "nano_transition_nvfp4",
+                            if self.w.nv4_wht {
+                                "nano_transition_nvfp4_wht"
+                            } else {
+                                "nano_transition_nvfp4"
+                            },
                             m_pad,
                             1,
                             1,

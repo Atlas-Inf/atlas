@@ -1085,15 +1085,13 @@ fn device_sparse_w2_transpose_and_col_kernels() -> Result<()> {
     // 4b. Shared/dense FFN sparse NVFP4 w2 (nano_nvfp4_transpose_col + nano_nvfp4_sparse_w2_m{1,4,8,16})
     //     vs tiled FP16-MMA nano_w4a16_gemv_tc{8,16}_tiled on M = 1, 3, 7, 13!
     let (nv_p, nv_sf) = (g.alloc(FN * (FK / 2))?, g.alloc(FN * (FK / 16))?);
-    let nv_norm = g.alloc(8)?;
-    g.memset(nv_norm, 0, 8)?;
     KernelLaunch::new(&g, g.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
         .grid([FN as u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(wf_bf)
         .arg_ptr(nv_p)
         .arg_ptr(nv_sf)
-        .arg_ptr(nv_norm)
+        .arg_ptr(P::NULL)
         .arg_f32(1.0 / 256.0)
         .arg_u32(FN as u32)
         .arg_u32(FK as u32)
@@ -3120,5 +3118,224 @@ fn device_v080_mqa_mxfp8_and_down_red_parity() -> Result<()> {
     g.copy_d2h(d_mx0, &mut mx0)?;
     g.copy_d2h(d_mx1, &mut mx1)?;
     assert_eq!(mx0, mx1, "nano_route_bf16 mix mismatch");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_moe_w1_st_and_fused_red() -> Result<()> {
+    let g = backend()?;
+    let st = g.default_stream();
+    let n_exp = 4usize;
+    let w1_raw: Vec<u8> = (0..n_exp * 4096 * 384)
+        .map(|i| (((i * 37 + 11) % 16) as u8) | ((((i * 53 + 7) % 16) as u8) << 4))
+        .collect();
+    let s1_raw: Vec<u8> = (0..n_exp * 4096 * 24)
+        .map(|i| 117u8 + ((i * 19 + 3) % 9) as u8)
+        .collect();
+    let w2_raw: Vec<u8> = (0..n_exp * 768 * 2048)
+        .map(|i| (((i * 29 + 5) % 16) as u8) | ((((i * 41 + 13) % 16) as u8) << 4))
+        .collect();
+    let s2_raw: Vec<u8> = (0..n_exp * 768 * 128)
+        .map(|i| 117u8 + ((i * 23 + 7) % 9) as u8)
+        .collect();
+
+    let (d_w1, d_s1) = (put(&g, &w1_raw)?, put(&g, &s1_raw)?);
+    let d_s1_st = g.alloc(s1_raw.len())?;
+    launch(&g, "nano", "nano_w1_tile_s", [64, 1, n_exp as u32], 256, &[d_s1, d_s1_st], &[])?;
+    let (d_w2, d_s2) = (put(&g, &w2_raw)?, put(&g, &s2_raw)?);
+    let (d_w2_col, d_s2_col) = (g.alloc(w2_raw.len())?, g.alloc(s2_raw.len())?);
+    launch(&g, "nano", "nano_w2_transpose_w", [64, 6, n_exp as u32], 256, &[d_w2, d_w2_col], &[])?;
+    launch(&g, "nano", "nano_w2_transpose_s", [4, 12, n_exp as u32], 256, &[d_s2, d_s2_col], &[])?;
+
+    // 1. Decode bit-exact parity: nano_moe_tc_w1_nt1_st & nano_moe_tc_heavy_st vs untiled.
+    let m_dec = 16u32;
+    let x_dec_v: Vec<f32> = (0..m_dec as usize * 768)
+        .map(|i| ((i * 17 % 199) as f32 - 99.) / 256.)
+        .collect();
+    let d_x_dec = bf(&g, &x_dec_v)?;
+    let ids_dec: Vec<u8> = (0..m_dec * 10)
+        .flat_map(|i| ((if i < 100 { 0u32 } else { 1 + (i % 3) })).to_le_bytes())
+        .collect();
+    let d_ids_dec = put(&g, &ids_dec)?;
+    let d_plan = g.alloc(4 * 4096)?;
+    let (d_o0, d_o1) = (
+        g.alloc(m_dec as usize * 10 * 4096 * 2)?,
+        g.alloc(m_dec as usize * 10 * 4096 * 2)?,
+    );
+    launch(&g, "nano", "nano_moe_plan", [1, 1, 1], 512, &[d_ids_dec, d_plan], &[m_dec * 10])?;
+    launch(&g, "nano", "nano_moe_tc_w1_nt1", [192, 1, 1], 256, &[d_x_dec, d_w1, d_s1, d_plan, d_o0], &[])?;
+    launch(&g, "nano", "nano_moe_tc_heavy", [192, 1, 1], 256, &[d_x_dec, d_w1, d_s1, d_plan, d_o0], &[0])?;
+    launch(&g, "nano", "nano_moe_plan", [1, 1, 1], 512, &[d_ids_dec, d_plan], &[m_dec * 10])?;
+    launch(&g, "nano", "nano_moe_tc_w1_nt1_st", [192, 1, 1], 256, &[d_x_dec, d_w1, d_s1_st, d_plan, d_o1], &[])?;
+    launch(&g, "nano", "nano_moe_tc_heavy_st", [192, 1, 1], 256, &[d_x_dec, d_w1, d_s1_st, d_plan, d_o1], &[0])?;
+    g.synchronize(st)?;
+    let (mut h0, mut h1) = (
+        vec![0u8; m_dec as usize * 10 * 4096 * 2],
+        vec![0u8; m_dec as usize * 10 * 4096 * 2],
+    );
+    g.copy_d2h(d_o0, &mut h0)?;
+    g.copy_d2h(d_o1, &mut h1)?;
+    assert_eq!(h0, h1, "w1_nt1_st / heavy_st must be bit-identical to untiled");
+
+    // 2. Prefill parity: fused in-SMEM BM=32 and BM=64 (tiled & untiled) vs up_bm128_bn256 + down_col_bn256_red.
+    let m_pre = 53u32; // 530 slots across 4 experts -> mixes full 128-row and partial sub-tiles!
+    let slots = m_pre as usize * 10;
+    let x_pre_v: Vec<f32> = (0..m_pre as usize * 768)
+        .map(|i| ((i * 23 % 211) as f32 - 105.) / 256.)
+        .collect();
+    let d_x_pre = bf(&g, &x_pre_v)?;
+    let ids_pre: Vec<u8> = (0..slots)
+        .flat_map(|i| (((i * 7 + i / 10) % n_exp) as u32).to_le_bytes())
+        .collect();
+    let r_mix: Vec<f32> = (0..slots).map(|i| 0.05 + 0.02 * ((i % 7) as f32)).collect();
+    let d_ids_pre = put(&g, &ids_pre)?;
+    let d_rmix = put(&g, &r_mix.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let tiles = (m_pre * 10).div_ceil(64) + 512;
+    let d_meta = g.alloc((516 + 3 * tiles as usize + slots + 64) * 4)?;
+    forward::group(&g, d_ids_pre, d_meta, m_pre, 128)?;
+
+    let (d_xc, d_xs) = (g.alloc(m_pre as usize * 384)?, g.alloc(m_pre as usize * 48)?);
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_quant_nvfp4_rowmajor")?)
+        .grid([(m_pre * 48).div_ceil(256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(d_x_pre)
+        .arg_ptr(d_xc)
+        .arg_ptr(d_xs)
+        .arg_f32(8.0)
+        .arg_u32(m_pre)
+        .arg_u32(768)
+        .launch(st)?;
+
+    let d_mid0 = g.alloc(slots * (2048 + 256))?;
+    let d_mid1 = g.alloc(slots * (2048 + 256))?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_up_bm128_bn256")?)
+        .grid([1, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(92672)
+        .arg_ptr(d_xc).arg_ptr(d_xs).arg_ptr(d_w1).arg_ptr(d_s1).arg_ptr(d_meta).arg_ptr(d_mid0)
+        .arg_u32(m_pre).arg_u32(4096).arg_u32(768)
+        .launch(st)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_up_bm128_bn256_st")?)
+        .grid([1, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(92672)
+        .arg_ptr(d_xc).arg_ptr(d_xs).arg_ptr(d_w1).arg_ptr(d_s1_st).arg_ptr(d_meta).arg_ptr(d_mid1)
+        .arg_u32(m_pre).arg_u32(4096).arg_u32(768)
+        .launch(st)?;
+    g.synchronize(st)?;
+    let (mut m0, mut m1) = (vec![0u8; slots * (2048 + 256)], vec![0u8; slots * (2048 + 256)]);
+    g.copy_d2h(d_mid0, &mut m0)?;
+    g.copy_d2h(d_mid1, &mut m1)?;
+    assert_eq!(m0, m1, "up_bm128_bn256_st must be bit-identical to untiled");
+
+    let d_y_ref = g.alloc(m_pre as usize * 768 * 2)?;
+    g.memset_async(d_y_ref, 0, m_pre as usize * 768 * 2, st)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_down_col_bn256_red")?)
+        .grid([3, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(86016)
+        .arg_ptr(d_mid0)
+        .arg_ptr(d_mid0.offset(slots * 2048))
+        .arg_ptr(d_w2_col)
+        .arg_ptr(d_s2_col)
+        .arg_ptr(d_meta)
+        .arg_ptr(d_rmix)
+        .arg_ptr(d_y_ref)
+        .arg_u32(768)
+        .arg_u32(4096)
+        .launch(st)?;
+    g.synchronize(st)?;
+    let mut y_ref_h = vec![0u8; m_pre as usize * 768 * 2];
+    g.copy_d2h(d_y_ref, &mut y_ref_h)?;
+
+    let d_y_got = g.alloc(m_pre as usize * 768 * 2)?;
+    for (kname, gx, smem, s_ptr) in [
+        ("nano_w4a4_moe_fused_red_bm32", 4u32, 67584u32, d_s1),
+        ("nano_w4a4_moe_fused_red_bm32_st", 4u32, 67584u32, d_s1_st),
+        ("nano_w4a4_moe_fused_red_bm64", 2u32, 83968u32, d_s1),
+        ("nano_w4a4_moe_fused_red_bm64_st", 2u32, 83968u32, d_s1_st),
+    ] {
+        g.memset_async(d_y_got, 0, m_pre as usize * 768 * 2, st)?;
+        KernelLaunch::new(&g, g.kernel("nano_w4", kname)?)
+            .grid([gx, tiles, 1])
+            .block([512, 1, 1])
+            .shared_mem(smem)
+            .arg_ptr(d_xc)
+            .arg_ptr(d_xs)
+            .arg_ptr(d_w1)
+            .arg_ptr(s_ptr)
+            .arg_ptr(d_w2_col)
+            .arg_ptr(d_s2_col)
+            .arg_ptr(d_meta)
+            .arg_ptr(d_rmix)
+            .arg_ptr(d_y_got)
+            .launch(st)?;
+        g.synchronize(st)?;
+        let mut y_got_h = vec![0u8; m_pre as usize * 768 * 2];
+        g.copy_d2h(d_y_got, &mut y_got_h)?;
+        let (mut e2, mut r2) = (0.0f64, 0.0f64);
+        for (a, b) in y_ref_h.chunks_exact(2).zip(y_got_h.chunks_exact(2)) {
+            let u = half::bf16::from_le_bytes(a.try_into()?).to_f32() as f64;
+            let v = half::bf16::from_le_bytes(b.try_into()?).to_f32() as f64;
+            e2 += (u - v) * (u - v);
+            r2 += u * u;
+        }
+        let rel = (e2 / r2.max(1e-12)).sqrt();
+        eprintln!("{kname} rel_rms={rel:.6}");
+        assert!(rel < 0.02, "{kname} rel_rms={rel}");
+    }
+    // 3. Bit-exactness check when only 1 expert contributes per token (eliminating BF16 atomicAdd order noise).
+    let r_mix_one: Vec<f32> = (0..slots)
+        .map(|i| if i % 10 == 0 { 0.5 } else { 0.0 })
+        .collect();
+    let d_rmix1 = put(&g, &r_mix_one.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    g.memset_async(d_y_ref, 0, m_pre as usize * 768 * 2, st)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_down_col_bn256_red")?)
+        .grid([3, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(86016)
+        .arg_ptr(d_mid0)
+        .arg_ptr(d_mid0.offset(slots * 2048))
+        .arg_ptr(d_w2_col)
+        .arg_ptr(d_s2_col)
+        .arg_ptr(d_meta)
+        .arg_ptr(d_rmix1)
+        .arg_ptr(d_y_ref)
+        .arg_u32(768)
+        .arg_u32(4096)
+        .launch(st)?;
+    g.synchronize(st)?;
+    g.copy_d2h(d_y_ref, &mut y_ref_h)?;
+    for (kname, gx, smem, s_ptr) in [
+        ("nano_w4a4_moe_fused_red_bm32_st", 4u32, 67584u32, d_s1_st),
+        ("nano_w4a4_moe_fused_red_bm64_st", 2u32, 83968u32, d_s1_st),
+    ] {
+        g.memset_async(d_y_got, 0, m_pre as usize * 768 * 2, st)?;
+        KernelLaunch::new(&g, g.kernel("nano_w4", kname)?)
+            .grid([gx, tiles, 1])
+            .block([512, 1, 1])
+            .shared_mem(smem)
+            .arg_ptr(d_xc)
+            .arg_ptr(d_xs)
+            .arg_ptr(d_w1)
+            .arg_ptr(s_ptr)
+            .arg_ptr(d_w2_col)
+            .arg_ptr(d_s2_col)
+            .arg_ptr(d_meta)
+            .arg_ptr(d_rmix1)
+            .arg_ptr(d_y_got)
+            .launch(st)?;
+        g.synchronize(st)?;
+        let mut y_got_h = vec![0u8; m_pre as usize * 768 * 2];
+        g.copy_d2h(d_y_got, &mut y_got_h)?;
+        let diffs = y_ref_h
+            .chunks_exact(2)
+            .zip(y_got_h.chunks_exact(2))
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!("{kname} single-expert exact diffs={diffs}/{}", m_pre as usize * 768);
+        assert_eq!(diffs, 0, "{kname} must be 100% bit-exact vs unfused up+down_red!");
+    }
     Ok(())
 }

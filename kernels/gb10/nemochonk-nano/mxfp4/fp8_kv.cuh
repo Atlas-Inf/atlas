@@ -118,6 +118,7 @@ extern "C" __global__ void nano_cache_fp8(
     const B* __restrict__ k, const B* __restrict__ v, const B* __restrict__ ik,
     unsigned char* __restrict__ cache, const int* __restrict__ pos
 ) {
+    atlas_pdl_enter();
     using namespace nano_fp8_kv;
     const int r = blockIdx.x;
     const int tp = nano_pos(pos, r);
@@ -145,6 +146,7 @@ extern "C" __global__ void nano_cache_tree_fp8(
     const B* __restrict__ k, const B* __restrict__ v, const B* __restrict__ ik,
     unsigned char* __restrict__ tree_sb, int row_off
 ) {
+    atlas_pdl_enter();
     using namespace nano_fp8_kv;
     const int r = blockIdx.x;
     store_fp8_row(k + (size_t)r * 256u, v + (size_t)r * 256u, ik + (size_t)r * 128u, tree_sb, row_off + r);
@@ -1760,21 +1762,36 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_mxfp8_s
 // Merges 4 adjacent queries' sorted top-2048 lists on-the-fly in SMEM (~75-85% key overlap),
 // cutting K/V L2/DRAM traffic ~2.8x AND unpacking s_v ONCE across all 4 queries (4x less s_v work!).
 // Requires contiguous single-bank pos[0] >= 0 (both single-stream prefill & per-segment launch).
-// Grid: (1, ceil(m / 4), 1), Block: (256, 1, 1). Static SMEM = 44,224 B <= 48 KB (2 blocks/SM).
-extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_q4(
+// Grid: (1, ceil(m / 4), 1) [or ceil_128(m) / 4 when OUT_MXFP8], Block: (256, 1, 1).
+// Static SMEM = 44,224 B <= 48 KB (2 blocks/SM).
+template <bool OUT_MXFP8, bool STRIDED_Q>
+__device__ __forceinline__ void nano_online_mqa_fp8_q4_impl(
     const B* __restrict__ q,
     const unsigned char* __restrict__ cache,
     const int* __restrict__ ids,
     const int* __restrict__ pos,
     B* __restrict__ out,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_out,
     int m
 ) {
     using namespace nano_fp8_kv;
     const int t0 = blockIdx.y * 4;
+    const int tid = threadIdx.x;
+    if (t0 >= m) {
+        if constexpr (OUT_MXFP8) {
+            if (tid < 128) {
+                #pragma unroll
+                for (int qi = 0; qi < 4; ++qi) {
+                    sf_out[mx_sf_offset((unsigned int)(t0 + qi), (unsigned int)tid, 128u)] = 0u;
+                }
+            }
+        }
+        return;
+    }
     const int nq = min(4, m - t0);
-    if (nq <= 0) return;
     const int p0 = pos[0];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c = lane & 3, g = lane >> 2;
+    const int warp = tid >> 5, lane = tid & 31, c = lane & 3, g = lane >> 2;
     const int wg = warp >> 2, kw = warp & 3;
 
     __shared__ __align__(16) unsigned char s_q[4][16][272]; // 17,408 B
@@ -1815,11 +1832,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_q4(
     // Quantize Q[nq][16][256] once per CTA (16 threads per head, 16 elements per thread).
     {
         const int h = tid >> 4, q16 = tid & 15;
+        const size_t q_stride = STRIDED_Q ? 4608u : 4096u;
         #pragma unroll
         for (int qi = 0; qi < 4; ++qi) {
             if (qi >= nq) break;
             const uint4* qp = reinterpret_cast<const uint4*>(
-                q + (size_t)((t0 + qi) * 16 + h) * 256u + q16 * 16);
+                q + (size_t)(t0 + qi) * q_stride + (size_t)h * 256u + q16 * 16);
             float vals[16];
             float amax = 0.f;
             #pragma unroll
@@ -2073,19 +2091,96 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_q4(
         cur = nxt;
     }
 
-    #pragma unroll
-    for (int qi = 0; qi < 4; ++qi) {
-        if (qi >= nq) break;
+    if constexpr (OUT_MXFP8) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int qi = 0; qi < 4; ++qi) {
+            if (qi < nq) {
+                __syncthreads();
+                #pragma unroll
+                for (int hi = 0; hi < 2; ++hi) {
+                    const int h = g + hi * 8;
+                    const float inv_d = 1.f / (448.f * den[qi][h]);
+                    float v[8], amax = 0.f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float v0 = float(B(result[qi][j][hi * 2 + 0] * inv_d));
+                        const float v1 = float(B(result[qi][j][hi * 2 + 1] * inv_d));
+                        v[j * 2 + 0] = v0;
+                        v[j * 2 + 1] = v1;
+                        amax = fmaxf(amax, fmaxf(mx_abs_clamped(v0), mx_abs_clamped(v1)));
+                    }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    const int e = mx_e8m0_exponent(amax);
+                    const float inv_s = mx_inv_scale(e);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int col = warp * 32 + j * 8 + 2 * c;
+                        s_k[h][col + 0] = mx_e4m3(v[j * 2 + 0], inv_s);
+                        s_k[h][col + 1] = mx_e4m3(v[j * 2 + 1], inv_s);
+                    }
+                    if (c == 0) {
+                        sf_out[mx_sf_offset((unsigned int)(t0 + qi), (unsigned int)(h * 8 + warp), 128u)] =
+                            (unsigned char)(e + 127);
+                    }
+                }
+                __syncthreads();
+                const uint4 qv = *reinterpret_cast<const uint4*>(&s_k[tid >> 4][(tid & 15) * 16]);
+                st_cs_u4(reinterpret_cast<uint4*>(q_out + (size_t)(t0 + qi) * 4096u + (size_t)tid * 16u), qv);
+            } else if (tid < 128) {
+                sf_out[mx_sf_offset((unsigned int)(t0 + qi), (unsigned int)tid, 128u)] = 0u;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int qi = 0; qi < 4; ++qi) {
+            if (qi >= nq) break;
             #pragma unroll
-            for (int z = 0; z < 4; ++z) {
-                const int h = g + 8 * (z >> 1);
-                out[(size_t)((t0 + qi) * 16 + h) * 256u + warp * 32 + j * 8 + 2 * c + (z & 1)] =
-                    B(result[qi][j][z] / (448.f * den[qi][h]));
+            for (int j = 0; j < 4; ++j) {
+                #pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    const int h = g + 8 * (z >> 1);
+                    out[(size_t)((t0 + qi) * 16 + h) * 256u + warp * 32 + j * 8 + 2 * c + (z & 1)] =
+                        B(result[qi][j][z] / (448.f * den[qi][h]));
+                }
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_q4(
+    const B* __restrict__ q,
+    const unsigned char* __restrict__ cache,
+    const int* __restrict__ ids,
+    const int* __restrict__ pos,
+    B* __restrict__ out,
+    int m
+) {
+    nano_online_mqa_fp8_q4_impl<false, false>(q, cache, ids, pos, out, nullptr, nullptr, m);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_q4_mxfp8(
+    const B* __restrict__ q,
+    const unsigned char* __restrict__ cache,
+    const int* __restrict__ ids,
+    const int* __restrict__ pos,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_out,
+    int m
+) {
+    nano_online_mqa_fp8_q4_impl<true, false>(q, cache, ids, pos, nullptr, q_out, sf_out, m);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_q4_mxfp8_strided(
+    const B* __restrict__ q,
+    const unsigned char* __restrict__ cache,
+    const int* __restrict__ ids,
+    const int* __restrict__ pos,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_out,
+    int m
+) {
+    nano_online_mqa_fp8_q4_impl<true, true>(q, cache, ids, pos, nullptr, q_out, sf_out, m);
 }
 
 // Grouped-slot decode/verify FP8 indexer scorer: reads contiguous 8 KiB IK_fp8 super-blocks
@@ -2101,6 +2196,7 @@ extern "C" __global__ void nano_scores_fp8_grouped(
     int step,
     int total_rows
 ) {
+    atlas_pdl_enter();
     using namespace nano_fp8_kv;
     const int l = blockIdx.y;
     const int r0 = l * step;
@@ -2252,6 +2348,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_mqa_fp8_kv_tc(
     const int* __restrict__ pos,
     float* __restrict__ p
 ) {
+    atlas_pdl_enter();
     using namespace nano_fp8_kv;
     const int part = blockIdx.x;
     const int r = blockIdx.y;
@@ -2634,6 +2731,7 @@ extern "C" __global__ void nano_scores_tree_fp8_grouped(
     int cap,
     int m
 ) {
+    atlas_pdl_enter();
     using namespace nano_fp8_kv;
     const int base_pos = pos[3];
     const int n_rows = min(m, 16);
@@ -2744,6 +2842,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_mqa_tree_fp8_tc(
     const int* __restrict__ tree_meta,
     float* __restrict__ p
 ) {
+    atlas_pdl_enter();
     using namespace nano_fp8_kv;
     const int part = blockIdx.x;
     const int r = blockIdx.y;

@@ -37,9 +37,13 @@ pub(super) fn quantize_nv4_mse(
     let old = w.at(&key);
     let inner = k / 16;
     let (packed, sf) = (gpu.alloc(n * k / 2)?, gpu.alloc(2 * n * inner)?);
-    let norm_buf = gpu.alloc(8)?;
-    gpu.memset_async(norm_buf, 0, 8, gpu.default_stream())?;
-    KernelLaunch::new(gpu, gpu.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
+    let norm_buf = gpu.alloc(n * 8)?;
+    let q_kern = if w.nv4_wht {
+        "nano_quant_nvfp4_mse_wht"
+    } else {
+        "nano_quant_nvfp4_mse"
+    };
+    KernelLaunch::new(gpu, gpu.kernel("nano_w4", q_kern)?)
         .grid([n as u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(old)
@@ -73,7 +77,8 @@ pub(super) fn quantize_nv4_mse(
         )?;
         w.nv4_tiled.insert(key.clone(), (wt, st));
     }
-    if (key.ends_with(".shared_experts.w2.weight") || key.ends_with(".ffn.ffn.w2.weight"))
+    if !w.nv4_wht
+        && (key.ends_with(".shared_experts.w2.weight") || key.ends_with(".ffn.ffn.w2.weight"))
         && std::env::var("NANO_SPARSE_NV4_W2").as_deref() != Ok("0")
         && n.is_multiple_of(128)
         && k.is_multiple_of(64)
@@ -101,17 +106,20 @@ pub(super) fn quantize_nv4_mse(
         w.nv4_col.insert(key.clone(), (wc, sc));
     }
     gpu.synchronize(gpu.default_stream())?;
-    let mut norm_bytes = [0u8; 8];
+    let mut norm_bytes = vec![0u8; n * 8];
     gpu.copy_d2h(norm_buf, &mut norm_bytes)?;
     gpu.free(norm_buf)?;
-    let orig_ss = f32::from_le_bytes(norm_bytes[0..4].try_into().unwrap());
-    let quant_ss = f32::from_le_bytes(norm_bytes[4..8].try_into().unwrap());
-    let norm_pow: f32 = std::env::var("NANO_NV4_NORM_POW")
+    let (mut orig_ss, mut quant_ss) = (0.0f64, 0.0f64);
+    for row in norm_bytes.chunks_exact(8) {
+        orig_ss += f32::from_le_bytes(row[0..4].try_into().unwrap()) as f64;
+        quant_ss += f32::from_le_bytes(row[4..8].try_into().unwrap()) as f64;
+    }
+    let norm_pow: f64 = std::env::var("NANO_NV4_NORM_POW")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.5);
     let comp = if norm_pow != 0. && orig_ss > 0. && quant_ss > 0. {
-        (orig_ss / quant_ss).powf(norm_pow)
+        (orig_ss / quant_ss).powf(norm_pow) as f32
     } else {
         1.0
     };
@@ -140,9 +148,13 @@ pub(super) fn quantize_nv4_dual_mx(
         "dual-resident shape must be 128-aligned: {key} ({n}x{k})"
     );
     let (packed, sf) = (gpu.alloc(n * k / 2)?, gpu.alloc(n * inner)?);
-    let norm_buf = gpu.alloc(8)?;
-    gpu.memset_async(norm_buf, 0, 8, gpu.default_stream())?;
-    KernelLaunch::new(gpu, gpu.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
+    let norm_buf = gpu.alloc(n * 8)?;
+    let q_kern = if w.nv4_wht {
+        "nano_quant_nvfp4_mse_wht"
+    } else {
+        "nano_quant_nvfp4_mse"
+    };
+    KernelLaunch::new(gpu, gpu.kernel("nano_w4", q_kern)?)
         .grid([n as u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(old)
@@ -164,7 +176,8 @@ pub(super) fn quantize_nv4_dual_mx(
         &[packed, sf, wt, st],
         &[n as u32, k as u32],
     )?;
-    if (key.ends_with(".shared_experts.w2.weight") || key.ends_with(".ffn.ffn.w2.weight"))
+    if !w.nv4_wht
+        && (key.ends_with(".shared_experts.w2.weight") || key.ends_with(".ffn.ffn.w2.weight"))
         && std::env::var("NANO_SPARSE_NV4_W2").as_deref() != Ok("0")
         && n.is_multiple_of(128)
         && k.is_multiple_of(64)
@@ -227,7 +240,7 @@ pub(super) fn quantize_nv4_dual_mx(
     )?;
     gpu.synchronize(gpu.default_stream())?;
 
-    let mut norm_bytes = [0u8; 8];
+    let mut norm_bytes = vec![0u8; n * 8];
     gpu.copy_d2h(norm_buf, &mut norm_bytes)?;
     gpu.free(norm_buf)?;
     gpu.free(packed)?;
@@ -235,14 +248,17 @@ pub(super) fn quantize_nv4_dual_mx(
     gpu.free(e_mx)?;
     gpu.free(old)?;
 
-    let orig_ss = f32::from_le_bytes(norm_bytes[0..4].try_into().unwrap());
-    let quant_ss = f32::from_le_bytes(norm_bytes[4..8].try_into().unwrap());
-    let norm_pow: f32 = std::env::var("NANO_NV4_NORM_POW")
+    let (mut orig_ss, mut quant_ss) = (0.0f64, 0.0f64);
+    for row in norm_bytes.chunks_exact(8) {
+        orig_ss += f32::from_le_bytes(row[0..4].try_into().unwrap()) as f64;
+        quant_ss += f32::from_le_bytes(row[4..8].try_into().unwrap()) as f64;
+    }
+    let norm_pow: f64 = std::env::var("NANO_NV4_NORM_POW")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.5);
     let comp = if norm_pow != 0. && orig_ss > 0. && quant_ss > 0. {
-        (orig_ss / quant_ss).powf(norm_pow)
+        (orig_ss / quant_ss).powf(norm_pow) as f32
     } else {
         1.0
     };

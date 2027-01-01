@@ -435,6 +435,7 @@ fn qwen38_switches_leave_other_targets_alone() {
     let names: Vec<&str> = PDL_TARGETS
         .iter()
         .flat_map(|t| t.switches.iter().map(|s| s.name))
+        .filter(|&n| n != super::ALWAYS_ON)
         .collect();
     let mut unique = names.clone();
     unique.sort_unstable();

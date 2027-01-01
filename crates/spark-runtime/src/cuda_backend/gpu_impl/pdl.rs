@@ -110,6 +110,13 @@ pub(super) const PDL_TARGETS: &[PdlTarget] = &[
             kernels: INKLING2_PDL_KERNELS,
         }],
     },
+    PdlTarget {
+        model: "nemochonk-nano",
+        switches: &[PdlSwitch {
+            name: "ATLAS_NEMOCHONK_PDL",
+            kernels: NEMOCHONK_PDL_KERNELS,
+        }],
+    },
 ];
 
 /// The name of a switch that is always on for its target: no environment
@@ -345,3 +352,7 @@ use inkling2::INKLING2_PDL_KERNELS;
 #[path = "pdl_qwen4_35b.rs"]
 mod qwen4_35b;
 use qwen4_35b::QWEN4_35B_PDL_TARGET;
+
+#[path = "pdl_nemochonk.rs"]
+mod nemochonk;
+use nemochonk::NEMOCHONK_PDL_KERNELS;

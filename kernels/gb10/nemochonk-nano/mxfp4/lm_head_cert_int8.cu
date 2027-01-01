@@ -12,6 +12,7 @@
 // all N rows in exact BF16 -> FP32 so argmax is guaranteed 0-ULP bit-exact.
 
 #include <cuda_bf16.h>
+#include "../../common/atlas_pdl.cuh"
 #include <stdint.h>
 
 static constexpr unsigned CERT_CAND_STRIDE = 2048u;
@@ -185,6 +186,7 @@ extern "C" __global__ void lm_head_cert_init(
     unsigned* __restrict__ cand_count,
     const unsigned K
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const unsigned tid = threadIdx.x;
     const __nv_bfloat16* xrow = X + (size_t)r * K;
@@ -360,6 +362,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) lm_head_cert_screen_8(
     const unsigned N,
     const unsigned K
 ) {
+    atlas_pdl_enter();
     lm_head_cert_screen_tc<1>(X, q_packed, row_scale, out_f32, row_best, rows, N, K);
 }
 
@@ -373,6 +376,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) lm_head_cert_screen_16(
     const unsigned N,
     const unsigned K
 ) {
+    atlas_pdl_enter();
     lm_head_cert_screen_tc<2>(X, q_packed, row_scale, out_f32, row_best, rows, N, K);
 }
 
@@ -386,6 +390,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) lm_head_cert_screen_32(
     const unsigned N,
     const unsigned K
 ) {
+    atlas_pdl_enter();
     if (rows <= 24u) {
         lm_head_cert_screen_tc<3>(X, q_packed, row_scale, out_f32, row_best, rows, N, K);
     } else {
@@ -402,6 +407,7 @@ extern "C" __global__ void lm_head_cert_exact_top(
     float* __restrict__ exact_top,
     const unsigned K
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const unsigned lane = threadIdx.x;
     const unsigned token = cert_unpack_id(row_best[r]);

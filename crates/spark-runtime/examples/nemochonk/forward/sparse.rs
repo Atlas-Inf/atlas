@@ -324,7 +324,57 @@ impl Engine<'_> {
         }
         if self.accelerated && (self.wide(m) || (self.seg_count > 0 && m >= 16)) {
             let use_q4 = self.fp8_kv && std::env::var("NANO_MQA_Q4").as_deref() == Ok("1");
-            if use_q4 && self.seg_count > 0 {
+            let wo_key = format!("{a}.wo.weight");
+            if self.fp8_kv
+                && self.wide(m)
+                && self.seg_count <= 1
+                && self.w.fp8.contains_key(&wo_key)
+                && !self.gpu.debug_sync_kernels()
+            {
+                let (q4_cache, q4_pos) = if self.seg_count == 1 {
+                    let slot = self.seg_meta[0][0];
+                    (
+                        cache.offset(slot * 9 * self.cap as usize * row_b),
+                        self.segs_dev.offset(64 * 16),
+                    )
+                } else {
+                    (cache, self.pos())
+                };
+                if use_q4 {
+                    let mqa_k = if fused_qkv_mx {
+                        "nano_online_mqa_fp8_q4_mxfp8_strided"
+                    } else {
+                        "nano_online_mqa_fp8_q4_mxfp8"
+                    };
+                    self.op(
+                        mqa_k,
+                        1,
+                        m.next_multiple_of(128) / 4,
+                        1,
+                        256,
+                        &[t(5), q4_cache, t(12), q4_pos, t(14), t(15)],
+                        &[m],
+                    )?;
+                } else {
+                    let mqa_k = if fused_qkv_mx {
+                        "nano_online_mqa_fp8_mxfp8_strided"
+                    } else {
+                        "nano_online_mqa_fp8_mxfp8"
+                    };
+                    self.op(
+                        mqa_k,
+                        1,
+                        m.next_multiple_of(128),
+                        1,
+                        256,
+                        &[t(5), cache, t(12), self.pos(), t(14), t(15)],
+                        &[m],
+                    )?;
+                }
+                profile::mark("mx_proj")?;
+                return self.mx_product(self.w.fp8[&wo_key], t(4), [m, 3072, 4096]);
+            }
+            if use_q4 && self.seg_count > 0 && !fused_qkv_mx {
                 for (seg_idx, &[slot, _pos_start, tok0, len]) in self.seg_meta.iter().enumerate() {
                     let bank = cache.offset(slot * 9 * self.cap as usize * row_b);
                     let pos_ptr = self.segs_dev.offset(64 * 16 + seg_idx * 4);
@@ -344,7 +394,7 @@ impl Engine<'_> {
                         &[len as u32],
                     )?;
                 }
-            } else if use_q4 {
+            } else if use_q4 && self.seg_count == 0 && !fused_qkv_mx {
                 self.op(
                     "nano_online_mqa_fp8_q4",
                     1,
@@ -355,7 +405,6 @@ impl Engine<'_> {
                     &[m],
                 )?;
             } else {
-                let wo_key = format!("{a}.wo.weight");
                 if self.fp8_kv
                     && self.wide(m)
                     && self.w.fp8.contains_key(&wo_key)

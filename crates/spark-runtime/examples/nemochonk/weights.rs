@@ -25,8 +25,10 @@ pub struct Weights {
     pub w4a4_gdp_min_layer: usize,
     pub w4a4_ffn: u8,
     pub w4a4_2term: u8,
+    pub nv4_wht: bool,
     pub tiled: bool,
     pub w2_col: bool,
+    pub w1_s_tiled: bool,
     pub spectral_w1: HashMap<String, (P, P)>,
     pub spectral_c: f32,
     pub spectral_tau_z: f32,
@@ -335,8 +337,10 @@ impl Weights {
                 } else {
                     0
                 },
+                nv4_wht: options.nv4 && std::env::var("NANO_NV4_WHT").as_deref() == Ok("1"),
                 tiled: options.tiled || options.nv4,
                 w2_col: false,
+                w1_s_tiled: false,
                 spectral_w1: HashMap::new(),
                 spectral_c: 0.0,
                 spectral_tau_z: 0.0,
@@ -788,9 +792,12 @@ impl Weights {
         if draft {
             prefixes.push("mtp_layers.0".to_string());
         }
+        let tile_w1_s =
+            self.spectral_c == 0.0 && std::env::var("NANO_W1_S_TILED").as_deref() == Ok("1");
         for f in &prefixes {
             let w_base = self.at(&format!("{f}.experts.w2.weight"));
             let s_base = self.at(&format!("{f}.experts.w2.weight_scale"));
+            let w1_s_base = self.at(&format!("{f}.experts.w1.weight_scale"));
             for chunk in (0..512).step_by(BATCH_E) {
                 let w_off = w_base.offset(chunk * W_E_BYTES);
                 let s_off = s_base.offset(chunk * S_E_BYTES);
@@ -814,12 +821,26 @@ impl Weights {
                     &[],
                 )?;
                 gpu.copy_d2d_async(s_tmp, s_off, BATCH_E * S_E_BYTES, stream)?;
+                if tile_w1_s {
+                    let w1_s_off = w1_s_base.offset(chunk * S_E_BYTES);
+                    launch(
+                        gpu,
+                        "nano",
+                        "nano_w1_tile_s",
+                        [64, 1, BATCH_E as u32],
+                        256,
+                        &[w1_s_off, s_tmp],
+                        &[],
+                    )?;
+                    gpu.copy_d2d_async(s_tmp, w1_s_off, BATCH_E * S_E_BYTES, stream)?;
+                }
             }
         }
         gpu.synchronize(stream)?;
         gpu.free(w_tmp)?;
         gpu.free(s_tmp)?;
         self.w2_col = true;
+        self.w1_s_tiled = tile_w1_s;
         Ok(())
     }
 

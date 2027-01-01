@@ -154,6 +154,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_bf16_tc(
     const B* __restrict__ A, const B* __restrict__ W, B* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     nano_bf16_tc_dispatch<false>(A, W, C, M, N, K);
 }
 
@@ -162,6 +163,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_router_tc8(
     const B* __restrict__ A, const B* __restrict__ W, float* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     nano_bf16_tc_sweep<1, true>(A, W, C, M, N, K);
 }
 
@@ -171,6 +173,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_router_tc8_sk2(
     const B* __restrict__ A, const B* __restrict__ W, float* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     constexpr unsigned int K_TILE = 128u;
     constexpr unsigned int S_STRIDE = 136u;
     constexpr unsigned int STAGES = 3u;
@@ -262,6 +265,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_router_tc16(
     const B* __restrict__ A, const B* __restrict__ W, float* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     nano_bf16_tc_sweep<2, true>(A, W, C, M, N, K);
 }
 
@@ -269,6 +273,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_router_tc32(
     const B* __restrict__ A, const B* __restrict__ W, float* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     if (M <= 24u) nano_bf16_tc_sweep<3, true>(A, W, C, M, N, K);
     else nano_bf16_tc_sweep<4, true>(A, W, C, M, N, K);
 }
@@ -387,6 +392,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_bf16_small_n(
     const B* __restrict__ A, const B* __restrict__ W, B* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     if (blockIdx.x < N) bf16_small_n_row(A, W, C, M, N, K, blockIdx.x);
 }
 
@@ -397,6 +403,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_bf16_small_n_pair(
     const B* __restrict__ W0, B* __restrict__ C0, unsigned int N0,
     const B* __restrict__ W1, B* __restrict__ C1, unsigned int N1
 ) {
+    atlas_pdl_enter();
     const unsigned int b = blockIdx.x;
     if (b < N0) bf16_small_n_row(A, W0, C0, M, N0, K, b);
     else if (b - N0 < N1) bf16_small_n_row(A, W1, C1, M, N1, K, b - N0);
@@ -408,6 +415,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_bf16_tc8(
     const B* __restrict__ A, const B* __restrict__ W, B* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     nano_bf16_tc_sweep<1, false>(A, W, C, M, N, K);
 }
 
@@ -415,6 +423,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_bf16_tc16(
     const B* __restrict__ A, const B* __restrict__ W, B* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     nano_bf16_tc_sweep<2, false>(A, W, C, M, N, K);
 }
 
@@ -422,6 +431,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_bf16_tc32(
     const B* __restrict__ A, const B* __restrict__ W, B* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K
 ) {
+    atlas_pdl_enter();
     if (M <= 24u) nano_bf16_tc_sweep<3, false>(A, W, C, M, N, K);
     else nano_bf16_tc_sweep<4, false>(A, W, C, M, N, K);
 }

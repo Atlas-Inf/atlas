@@ -450,6 +450,206 @@ fn device_cert_q4_head_exact_greedy_and_stochastic() -> Result<()> {
     let mut got_stoch = vec![0u8; rows as usize * 4];
     g.copy_d2h(got_tok, &mut got_stoch)?;
     assert_eq!(got_stoch, want_stoch, "certified Q4 head stochastic mismatch");
+
+    // 3. 8-segment Cauchy-Schwarz AffQ4 greedy + stochastic 0-ULP exactness check.
+    let ce8 = g.alloc(n as usize * 8 * 2)?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_pack_seg8",
+        [n / 16, 1, 1],
+        256,
+        &[w_dev, cq, cm, ce8],
+        &[n, k],
+    )?;
+    let exact_top8 = meta.offset(2048);
+    let row_best8 = meta.offset(2560);
+    for (sp_ptr, want, label) in [
+        (P::NULL, &want_greedy, "seg8 greedy"),
+        (sp_dev, &want_stoch, "seg8 stoch"),
+    ] {
+        launch(
+            &g,
+            "lm_head_cert_q4",
+            "lm_head_cert_q4_init_seg8",
+            [rows, 1, 1],
+            256,
+            &[x_dev, x_norms, row_best8, count],
+            &[k],
+        )?;
+        launch(
+            &g,
+            "lm_head_cert_q4",
+            "lm_head_cert_q4_screen_8",
+            [n / 128, 1, 1],
+            256,
+            &[x_dev, cq, cm, out, row_best8],
+            &[rows, n, k],
+        )?;
+        launch(
+            &g,
+            "lm_head_cert_int8",
+            "lm_head_cert_exact_top",
+            [rows, 1, 1],
+            64,
+            &[x_dev, w_dev, row_best8, exact_top8],
+            &[k],
+        )?;
+        launch(
+            &g,
+            "lm_head_cert_q4",
+            "lm_head_cert_q4_filter_seg8",
+            [n / 2048, rows, 1],
+            256,
+            &[out, x_norms, ce8, exact_top8, row_best8, sp_ptr, count, ids],
+            &[n],
+        )?;
+        launch(
+            &g,
+            "lm_head_cert_q4",
+            "lm_head_cert_q4_overflow_8",
+            [n / 128, 1, 1],
+            256,
+            &[x_dev, w_dev, out, count],
+            &[rows, n, k],
+        )?;
+        launch(
+            &g,
+            "nano",
+            "nano_refine",
+            [512, rows, 1],
+            256,
+            &[x_dev, w_dev, refined, count, ids],
+            &[],
+        )?;
+        if sp_ptr.is_null() {
+            launch(
+                &g,
+                "nano",
+                "nano_best_batch",
+                [rows, 1, 1],
+                1024,
+                &[out, refined, count, ids, got_tok],
+                &[0],
+            )?;
+        } else {
+            launch(
+                &g,
+                "lm_head_cert_q4",
+                "lm_head_cert_q4_sample",
+                [rows, 1, 1],
+                512,
+                &[out, refined, count, ids, sp_dev, got_tok],
+                &[n],
+            )?;
+        }
+        let mut got = vec![0u8; rows as usize * 4];
+        g.copy_d2h(got_tok, &mut got)?;
+        assert_eq!(&got, want, "certified Q4 head {label} mismatch");
+    }
+
+    // 4. Verify 3-Tier Dual-Plane 0-ULP Certified AffQ4 (shortlist near-tie, tail hits, and overflow).
+    let plane_bytes = n as usize * k as usize / 4;
+    let err_bytes = n as usize * 8 * 2;
+    let dp_q = g.alloc(plane_bytes * 2)?;
+    let dp_s = g.alloc(n as usize * (k as usize / 64) * 4)?;
+    let dp_e = g.alloc(err_bytes * 2)?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_pack_dp_seg8",
+        [n / 16, 1, 1],
+        256,
+        &[w_dev, dp_q, dp_q.offset(plane_bytes), dp_s, dp_e, dp_e.offset(err_bytes)],
+        &[n, k],
+    )?;
+    let n_short = 32768u32;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_init_seg8",
+        [rows, 1, 1],
+        256,
+        &[x_dev, x_norms, row_best8, count],
+        &[k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_dp_short_8",
+        [n_short / 128, 1, 1],
+        256,
+        &[x_dev, dp_q, dp_q.offset(plane_bytes), dp_s, out, row_best8],
+        &[rows, n_short, k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_int8",
+        "lm_head_cert_exact_top",
+        [rows, 1, 1],
+        64,
+        &[x_dev, w_dev, row_best8, exact_top8],
+        &[k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_filter_seg8_batch",
+        [n_short / 2048, 1, 1],
+        256,
+        &[out, x_norms, dp_e, exact_top8, row_best8, P::NULL, count, ids],
+        &[rows, n_short],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_dp_tail_8",
+        [(n - n_short) / 128, 1, 1],
+        256,
+        &[
+            x_dev,
+            dp_q,
+            dp_q.offset(plane_bytes),
+            dp_s,
+            x_norms,
+            dp_e,
+            dp_e.offset(err_bytes),
+            exact_top8,
+            count,
+            ids,
+        ],
+        &[rows, n_short, n, k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_overflow_8",
+        [n / 128, 1, 1],
+        256,
+        &[x_dev, w_dev, out, count],
+        &[rows, n, k],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_refine",
+        [512, rows, 1],
+        256,
+        &[x_dev, w_dev, refined, count, ids],
+        &[],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_best_batch",
+        [rows, 1, 1],
+        1024,
+        &[out, refined, count, ids, got_tok],
+        &[0],
+    )?;
+    let mut got_dp = vec![0u8; rows as usize * 4];
+    g.copy_d2h(got_tok, &mut got_dp)?;
+    assert_eq!(got_dp, want_greedy, "certified Dual-Plane Q4 head mismatch");
     Ok(())
 }
 

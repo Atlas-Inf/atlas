@@ -2,6 +2,7 @@
 // TP1, row-major. One stream owns the persistent state for a conversation.
 // See Mistral's Mistral5-NemoChonk-Preview wide_residual, gdp and moe.
 #include <cuda_bf16.h>
+#include "../../common/atlas_pdl.cuh"
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include "../../common/mxfp8_act_quant.cuh"
@@ -140,6 +141,7 @@ __device__ __forceinline__ void unpack_i8_blk32(uint2 q, float sc, float out[8])
     }
 }
 extern "C" __global__ void nano_embed(const B *table,const int *ids,B *res) {
+    atlas_pdl_enter();
     int t=blockIdx.x;
     for(int i=threadIdx.x;i<D;i+=256) {
         B x=table[(size_t)ids[t]*D+i];
@@ -290,6 +292,7 @@ extern "C" __global__ void nano_res_i8_to_bf16(
 // Block: (192, 1, 1) -> 6 warps x 2 uint4 (128-bit) = 3072 BF16s, 100% contiguous 512B warp bursts.
 extern "C" __global__ void nano_read(const B *res,const B *read,const B *w,B *out,
                                     const B *r2,const B *w2,B *o2) {
+    atlas_pdl_enter();
     const int t = blockIdx.x;
     if (blockIdx.y) { read = r2; w = w2; out = o2; }
     const unsigned int tid = threadIdx.x;
@@ -334,6 +337,7 @@ extern "C" __global__ void nano_read(const B *res,const B *read,const B *w,B *ou
 extern "C" __global__ void nano_transition(B *res,const B *a,const B *b,
     const B *write,const B *retain,const B *read,const B *w,B *out,
     const B *r2,const B *w2,B *o2) {
+    atlas_pdl_enter();
     const unsigned int t = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5, lane = tid & 31u;
@@ -529,7 +533,37 @@ extern "C" __global__ void nano_transition_mxfp8(
 // Fused wide-residual transition + bit-exact cuBLASLt 1-term NVFP4 quantization (for GDP & FFN).
 // Block: (192, 1, 1), Grid: (ceil_128(m), 1, 1). 128-bit uint4 burst residual loads/stores,
 // 1-shuffle 16-elem NVFP4 quantization, 32-bit coalesced q4 stores, and 32-bit packed sf4 stores.
-extern "C" __global__ void nano_transition_nvfp4(
+__device__ __forceinline__ void nano_wht16_pair_f32(float (&fv)[8], unsigned int lane) {
+    // 8-pt FWHT locally (* 0.25f at stage 1), then stage 4 across (lane, lane ^ 1).
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const float a = fv[i], b = fv[i + 1];
+        fv[i] = (a + b) * 0.25f;
+        fv[i + 1] = (a - b) * 0.25f;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; i += 4) {
+        const float a0 = fv[i], b0 = fv[i + 2];
+        const float a1 = fv[i + 1], b1 = fv[i + 3];
+        fv[i] = a0 + b0; fv[i + 2] = a0 - b0;
+        fv[i + 1] = a1 + b1; fv[i + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = fv[i], b = fv[i + 4];
+        fv[i] = a + b;
+        fv[i + 4] = a - b;
+    }
+    const bool hi = (lane & 1u) != 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float other = __shfl_xor_sync(0xffffffffu, fv[i], 1);
+        fv[i] = hi ? (other - fv[i]) : (fv[i] + other);
+    }
+}
+
+template <bool WHT>
+__device__ __forceinline__ void nano_transition_nvfp4_body(
     B *res, const B *a, const B *b,
     const B *write, const B *retain, const B *read, const B *w,
     B *out, unsigned char *q4_out, unsigned char *sf4_out,
@@ -607,16 +641,19 @@ extern "C" __global__ void nano_transition_nvfp4(
         const B *wb = reinterpret_cast<const B*>(&ww);
         B *ob = reinterpret_cast<B*>(&oo);
         float fv[8];
-        float amax = 0.f;
         #pragma unroll
         for (int k = 0; k < 8; k++) {
             const B bv_o = B(x[8 * z + k] * inv * float(wb[k]));
             ob[k] = bv_o;
-            const float val = float(bv_o);
-            fv[k] = val;
-            amax = fmaxf(amax, fabsf(val));
+            fv[k] = float(bv_o);
         }
         if (ov) ov[vi] = oo;
+        if constexpr (WHT) {
+            nano_wht16_pair_f32(fv, lane);
+        }
+        float amax = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) amax = fmaxf(amax, fabsf(fv[k]));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         unsigned int packed4 = 0u;
         unsigned int sb0 = 0u;
@@ -657,7 +694,25 @@ extern "C" __global__ void nano_transition_nvfp4(
         }
     }
 }
-template <int MODE>
+extern "C" __global__ void nano_transition_nvfp4(
+    B *res, const B *a, const B *b,
+    const B *write, const B *retain, const B *read, const B *w,
+    B *out, unsigned char *q4_out, unsigned char *sf4_out,
+    const B *r2, const B *w2, B *o2,
+    int m
+) {
+    nano_transition_nvfp4_body<false>(res, a, b, write, retain, read, w, out, q4_out, sf4_out, r2, w2, o2, m);
+}
+extern "C" __global__ void nano_transition_nvfp4_wht(
+    B *res, const B *a, const B *b,
+    const B *write, const B *retain, const B *read, const B *w,
+    B *out, unsigned char *q4_out, unsigned char *sf4_out,
+    const B *r2, const B *w2, B *o2,
+    int m
+) {
+    nano_transition_nvfp4_body<true>(res, a, b, write, retain, read, w, out, q4_out, sf4_out, r2, w2, o2, m);
+}
+template <int MODE, bool WHT = false>
 __device__ __forceinline__ void nano_transition_i8_body(
     unsigned char *res_q, __half *res_s,
     const B *a, const B *b,
@@ -800,16 +855,20 @@ __device__ __forceinline__ void nano_transition_i8_body(
         } else {
             uint4 oo;
             B *ob = reinterpret_cast<B*>(&oo);
-            float fv[8], amax = 0.f;
+            float fv[8];
             #pragma unroll
             for (int k = 0; k < 8; k++) {
                 const B bv_o = B(x[8 * z + k] * inv * float(wb[k]));
                 ob[k] = bv_o;
-                const float val = float(bv_o);
-                fv[k] = val;
-                amax = fmaxf(amax, fabsf(val));
+                fv[k] = float(bv_o);
             }
             if (out) st_cs_u4(reinterpret_cast<uint4*>(out + (size_t)t * D) + vi, oo);
+            if constexpr (WHT) {
+                nano_wht16_pair_f32(fv, lane);
+            }
+            float amax = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) amax = fmaxf(amax, fabsf(fv[k]));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
             unsigned int packed4 = 0u, sb0 = 0u;
             if (amax > 0.f) {
@@ -905,9 +964,18 @@ extern "C" __global__ void nano_transition_nvfp4_i8(
     B *out, unsigned char *q4_out, unsigned char *sf4_out,
     const B *r2, const B *w2, B *o2, unsigned char *o2_q, unsigned char *o2_sf, int m
 ) {
-    nano_transition_i8_body<2>(res_q, res_s, a, b, write, retain, read, w, out, q4_out, sf4_out, r2, w2, o2, o2_q, o2_sf, m);
+    nano_transition_i8_body<2, false>(res_q, res_s, a, b, write, retain, read, w, out, q4_out, sf4_out, r2, w2, o2, o2_q, o2_sf, m);
+}
+extern "C" __global__ void nano_transition_nvfp4_i8_wht(
+    unsigned char *res_q, __half *res_s, const B *a, const B *b,
+    const B *write, const B *retain, const B *read, const B *w,
+    B *out, unsigned char *q4_out, unsigned char *sf4_out,
+    const B *r2, const B *w2, B *o2, unsigned char *o2_q, unsigned char *o2_sf, int m
+) {
+    nano_transition_i8_body<2, true>(res_q, res_s, a, b, write, retain, read, w, out, q4_out, sf4_out, r2, w2, o2, o2_q, o2_sf, m);
 }
 extern "C" __global__ void nano_write(B *res,const B *a,const B *b,const B *write,const B *retain) {
+    atlas_pdl_enter();
     int i=blockIdx.x*256+threadIdx.x, j=(i/D*3)*D+i%D;
     float v=float(a[i])+(b?float(b[i]):0.f);
     #pragma unroll
@@ -917,6 +985,7 @@ extern "C" __global__ void nano_write(B *res,const B *a,const B *b,const B *writ
     }
 }
 extern "C" __global__ void nano_relu(B *x) {
+    atlas_pdl_enter();
     int i=blockIdx.x*256+threadIdx.x;
     x[i]=B(act(float(x[i])));
 }
@@ -1036,6 +1105,7 @@ extern "C" __global__ void nano_conv_qkv(
     B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
     B *hist, B *saved, int rows
 ) {
+    atlas_pdl_enter();
     B *x; const B *w; int dim, i; size_t h_off;
     conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
     hist += h_off;
@@ -1055,6 +1125,7 @@ extern "C" __global__ void nano_conv_lanes_qkv(
     B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
     B *hist, B *saved, const int *p
 ) {
+    atlas_pdl_enter();
     B *x; const B *w; int dim, i; size_t h_off;
     conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
     int step = -p[0], l = blockIdx.y, slot = p[2 + l * 4], parity = p[5 + l * 4];
@@ -1088,6 +1159,7 @@ extern "C" __global__ void nano_conv_lanes_k_qkv(
     B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
     B *hist, B *saved, B *k_snap, const int *p
 ) {
+    atlas_pdl_enter();
     B *x; const B *w; int dim, i; size_t h_off;
     conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
     int step = -p[0], l = blockIdx.y, slot = p[2 + l * 4], parity = p[5 + l * 4];
@@ -1110,6 +1182,7 @@ extern "C" __global__ void nano_conv_tree_qkv(
     B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
     B *hist, B *saved, B *k_snap, const int *p, const int *tree_meta
 ) {
+    atlas_pdl_enter();
     B *x; const B *w; int dim, i; size_t h_off;
     conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
     int step = -p[0], slot = p[2], parity = p[5];
@@ -1179,10 +1252,12 @@ __device__ __forceinline__ void gdp_step(const B *q,const B *k,const B *v,const 
 }
 extern "C" __global__ void nano_gdp(const B *q,const B *k,const B *v,const B *beta,
     const B *decay,const B *alog,const B *bias,float *state,float *y,float *saved,int rows) {
+    atlas_pdl_enter();
     gdp_step(q,k,v,beta,decay,alog,bias,state,y,saved,rows);
 }
 extern "C" __global__ void nano_gdp_lanes(const B *q,const B *k,const B *v,const B *beta,
     const B *decay,const B *alog,const B *bias,float *state,float *y,float *saved,const int *p) {
+    atlas_pdl_enter();
     int step=-p[0], l=blockIdx.z, slot=p[2+l*4], parity=p[5+l*4];
     int t=l*step;
     size_t shift=size_t(slot)*(NANO_REC/4);
@@ -1237,6 +1312,7 @@ extern "C" __global__ void nano_gdp_lanes_k(
     const B *alog, const B *bias, float *state, float *y,
     float *saved, float *k_snap, const int *p
 ) {
+    atlas_pdl_enter();
     int step=-p[0], l=blockIdx.z, slot=p[2+l*4], parity=p[5+l*4];
     int t=l*step;
     size_t shift=size_t(slot)*(NANO_REC/4);
@@ -1287,6 +1363,7 @@ extern "C" __global__ void nano_gdp_tree(
     const B *alog, const B *bias, float *state, float *y,
     float *saved, float *k_snap, const int *p, const int *tree_meta
 ) {
+    atlas_pdl_enter();
     int step = -p[0], slot = p[2], parity = p[5];
     size_t shift = size_t(slot) * (NANO_REC / 4);
     float *src = (parity ? saved : state) + shift;
@@ -1331,6 +1408,7 @@ extern "C" __global__ void nano_gdp_tree(
     }
 }
 extern "C" __global__ void nano_gate(const float *y,const B *gate,const B *norm,B *out) {
+    atlas_pdl_enter();
     int i=blockIdx.x*64+threadIdx.x;
     float g=float(gate[i]), z=float(B(y[i]))*g*sig(g);
     __shared__ float p[2];
@@ -1362,7 +1440,7 @@ __device__ __forceinline__ void nano_gate_bf16_quant_impl(
     if (t >= (unsigned int)m) {
         if (q_mode == 1) {
             if ((lane & 15u) == 0u) sf_out[mx_sf_offset(t, h * 2u + (lane >> 4), 48u)] = 0u;
-        } else if (q_mode == 2) {
+        } else if (q_mode >= 2) {
             if ((lane & 7u) == 0u) sf_out[mx_sf_offset(t, h * 4u + (lane >> 3), 96u)] = 0u;
         }
         return;
@@ -1413,7 +1491,27 @@ __device__ __forceinline__ void nano_gate_bf16_quant_impl(
             sf_out[mx_sf_offset(t, h * 2u + (lane >> 4), 48u)] = (unsigned char)(e + 127);
         }
     } else {
-        float amax = fmaxf(fabsf(v0), fabsf(v1));
+        float qv0 = v0, qv1 = v1;
+        if (q_mode == 3) {
+            float a = (qv0 + qv1) * 0.25f;
+            float b = (qv0 - qv1) * 0.25f;
+            float oa = __shfl_xor_sync(0xffffffffu, a, 1);
+            float ob = __shfl_xor_sync(0xffffffffu, b, 1);
+            const bool h1 = (lane & 1u) != 0u;
+            a = h1 ? (oa - a) : (a + oa);
+            b = h1 ? (ob - b) : (b + ob);
+            oa = __shfl_xor_sync(0xffffffffu, a, 2);
+            ob = __shfl_xor_sync(0xffffffffu, b, 2);
+            const bool h2 = (lane & 2u) != 0u;
+            a = h2 ? (oa - a) : (a + oa);
+            b = h2 ? (ob - b) : (b + ob);
+            oa = __shfl_xor_sync(0xffffffffu, a, 4);
+            ob = __shfl_xor_sync(0xffffffffu, b, 4);
+            const bool h4 = (lane & 4u) != 0u;
+            qv0 = h4 ? (oa - a) : (a + oa);
+            qv1 = h4 ? (ob - b) : (b + ob);
+        }
+        float amax = fmaxf(fabsf(qv0), fabsf(qv1));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
@@ -1426,7 +1524,7 @@ __device__ __forceinline__ void nano_gate_bf16_quant_impl(
             if (sb != 0u) {
                 const float inv0 = 8.0f / dec;
                 p2 = __nv_cvt_float2_to_fp4x2(
-                    make_float2(v0 * inv0, v1 * inv0), __NV_E2M1, cudaRoundNearest);
+                    make_float2(qv0 * inv0, qv1 * inv0), __NV_E2M1, cudaRoundNearest);
             }
         }
         q_out[(size_t)t * 768u + (c >> 1)] = p2;
@@ -1461,6 +1559,7 @@ extern "C" __global__ void nano_gate_bf16_quant_strided(
 }
 // Bias changes the selection, never the mixture. Sort descending with stable id ties.
 extern "C" __global__ void nano_route(const float *logits,const float *bias,int *ids,float *mix) {
+    atlas_pdl_enter();
     // Each warp elects a local winner. Only the winning warp needs to
     // remove a candidate. Ordered float keys preserve all score bits.
     __shared__ float p[512];
@@ -1518,6 +1617,7 @@ extern "C" __global__ void nano_route_bf16(const B *logits,const float *bias,int
 extern "C" __global__ void nano_route_sk2(
     const float *logits, const float *bias, int *ids, float *mix, unsigned int m
 ) {
+    atlas_pdl_enter();
     __shared__ float p[512];
     __shared__ unsigned best[16], chosen[10];
     unsigned i = threadIdx.x, t = blockIdx.x, lane = i % 32, warp = i / 32;
@@ -1567,6 +1667,7 @@ extern "C" __global__ void nano_expert(const B *x,const unsigned char *w,const u
 }
 // Vectorized 96-thread (3 warps x uint4 = 768 BF16s) expert combine + RMSNorm.
 extern "C" __global__ void nano_combine(const B *values,const float *mix,const B *norm,B *out) {
+    atlas_pdl_enter();
     const unsigned int t = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     __shared__ float s_mix[10];
@@ -1726,6 +1827,7 @@ extern "C" __global__ void nano_rmsnorm_mxfp8_bf16(
 // Learned LayerNorm for the DSA indexer. In-place supported.
 // Single-pass register-cached path for dim==128 (k_norm) and dim==3072 (q_input_norm).
 extern "C" __global__ void nano_ln(const B *x,const B *w,const B *b,B *out,int dim) {
+    atlas_pdl_enter();
     const unsigned int t = blockIdx.x, tid = threadIdx.x;
     if (dim == 128) {
         const float v0 = (tid < 128u) ? float(x[(size_t)t * 128u + tid]) : 0.f;
@@ -1864,6 +1966,7 @@ extern "C" __global__ void nano_scores(const B *q,const B *g,const B *cache,floa
     }
 }
 extern "C" __global__ void nano_select(const float *scores,int *ids,const int *pos,int cap) {
+    atlas_pdl_enter();
     int t=blockIdx.x,n=nano_pos(pos,t)+1;
     if(n>2048) qsa_radix_select(scores+(size_t)t*cap,ids+(size_t)t*2048,n,2048,1,n,n);
 }
@@ -1903,6 +2006,7 @@ extern "C" __global__ void nano_mqa(const B *q,const B *cache,const int *ids,con
     if(!i){p[256]=m;p[257]=den;}
 }
 extern "C" __global__ void nano_merge(const float *p,const int *pos,B *out) {
+    atlas_pdl_enter();
     int b=blockIdx.x,n=(min(nano_pos(pos,b/16)+1,2048)+127)/128;
     p+=b*16*258;
     float m=-INFINITY,v=0,d=0;
@@ -1953,6 +2057,7 @@ extern "C" __global__ void nano_scores_tree(
 extern "C" __global__ void nano_select_tree(
     const float *scores, int *ids, const int *pos, const int *tree_meta, int cap
 ) {
+    atlas_pdl_enter();
     int t = blockIdx.x;
     int n = pos[3] + tree_meta[16 + t] + 1;
     if (n > 2048) qsa_radix_select(scores + (size_t)t * cap, ids + (size_t)t * 2048, n, 2048, 1, n, n);
@@ -2008,6 +2113,7 @@ extern "C" __global__ void nano_mqa_tree(
 extern "C" __global__ void nano_merge_tree(
     const float *p, const int *pos, const int *tree_meta, B *out
 ) {
+    atlas_pdl_enter();
     int b = blockIdx.x, r = b / 16;
     int visible = pos[3] + tree_meta[16 + r] + 1;
     int n = (min(visible, 2048) + 127) / 128;
@@ -2051,6 +2157,7 @@ extern "C" __global__ void nano_best(const float *logits,const float *screen,
 // When `reverse` is nonzero, row i writes to token[gridDim.x - 1 - i] (verify_pair).
 extern "C" __global__ void nano_best_batch(const float *logits,const float *screen,
     const unsigned *counts,const unsigned *candidates,int *token,int reverse) {
+    atlas_pdl_enter();
     __shared__ float best[32]; __shared__ int ids[32];
     int row=blockIdx.x, t=threadIdx.x, id=0;
     float v=-INFINITY;
@@ -2359,6 +2466,7 @@ extern "C" __global__ void nano_head_pair(const B *x,const B *w,float *out) {
 }
 extern "C" __global__ void nano_refine(const B *x,const B *w,float *out,
                                       const unsigned *counts,const unsigned *ids) {
+    atlas_pdl_enter();
     vocab_dot<1,true,512u,1536u>(x,w,out,counts,ids);
 }
 extern "C" __global__ void nano_refine_draft(const B *x,const B *w,float *out,

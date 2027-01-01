@@ -74,7 +74,7 @@ impl<'g> Scheduler<'g> {
                 });
             }
         }
-        let default_quantum = if e.w.nv4.is_empty() { 3072 } else { 4096 };
+        let default_quantum = if e.w.nv4.is_empty() { 4096 } else { 18432 };
         let quantum = std::env::var("NANO_PREFILL_QUANTUM")
             .ok()
             .map(|v| v.parse::<usize>())
@@ -420,13 +420,30 @@ impl<'g> Scheduler<'g> {
             active.sort_by_key(|&(_, p, t, _, tag)| (t - p, tag));
             let mut take = vec![0usize; active.len()];
             let mut rem = cap;
-            for (k, &(_, p, t, _, _)) in active.iter().enumerate() {
+            let mut finished_any = false;
+            for (k, &(_, p, t, stop, _)) in active.iter().enumerate() {
                 if rem == 0 {
                     break;
                 }
-                let add = (t - p).min(rem);
+                let end = self.slots[active[k].0].job.as_ref().unwrap().lane.req.ids.len() - 1;
+                let need = t - p;
+                // Once at least one prompt finishes its FULL prefill in this tick, avoid tacking
+                // on a partial slice of another long prompt — flush the ready prompt's TTFT first.
+                if finished_any && need > rem {
+                    break;
+                }
+                let add = need.min(rem);
                 take[k] = add;
                 rem -= add;
+                if p + add == end {
+                    finished_any = true;
+                } else if k == 0 && p + add == stop && stop < end && rem >= (end - stop) {
+                    // Active prompt 0 just reached its prefix-cache snapshot boundary (`stop`) with
+                    // only a tiny tail (`end - stop`, typically <= 256 tokens) left to complete.
+                    // Break so the next `while left > 0` iteration finishes prompt 0 immediately
+                    // in this same tick instead of burning `rem` on a second prompt first.
+                    break;
+                }
             }
             let total_m: usize = take.iter().sum();
             let mut toks = Vec::with_capacity(total_m);
@@ -488,6 +505,11 @@ impl<'g> Scheduler<'g> {
                 }
             }
             left -= total_m;
+            // Yield back to emit first tokens immediately whenever a prompt just completed
+            // prefill, instead of starting another full prompt's prefill before flushing TTFT.
+            if finished_any {
+                break;
+            }
         }
         // Batch all newly completed prompts' final tokens into one trunk + head pass.
         let mut ready = Vec::new();
@@ -660,7 +682,20 @@ impl<'g> Scheduler<'g> {
             .iter()
             .filter_map(|v| v.job.as_ref())
             .any(|w| w.lane.ids.is_empty());
-        for _ in 0..if prefill_pending { 1 } else { 4 } {
+        // If a stream just emitted its first token (often `[THINK]`, token 34) while another
+        // prompt is queued to prefill, give it 2 decode steps so visible text flushes before
+        // the next multi-thousand-token prefill chunk starts.
+        let freshly_started = self
+            .slots
+            .iter()
+            .filter_map(|v| v.job.as_ref())
+            .any(|w| w.lane.ids.len() == 1);
+        let decode_burst = if prefill_pending {
+            if freshly_started { 2 } else { 1 }
+        } else {
+            4
+        };
+        for _ in 0..decode_burst {
             let mut rows = Vec::new();
             for (i, slot) in self.slots.iter_mut().enumerate() {
                 if let Some(w) = &mut slot.job

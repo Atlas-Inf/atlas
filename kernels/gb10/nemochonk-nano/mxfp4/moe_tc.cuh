@@ -142,7 +142,7 @@ __device__ __forceinline__ void stage_e2m1_pair_lut(unsigned int* s_pair) {
 
 // w1 body (K = 768, N = 4096): 4 warp-groups x 2 warps = 64 output channels / tile,
 // 128-bit uint4 weight loads (1 full MXFP4 block/lane), register-only cvt.e2m1x2 + post-32K FP32 E8M0 scale.
-template <int NT>
+template <int NT, bool S_TILED = false>
 __device__ __forceinline__ void w1_unit_body(
     const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
     B* __restrict__ out, const int* s_slots,
@@ -160,8 +160,12 @@ __device__ __forceinline__ void w1_unit_body(
     const size_t erow1 = (size_t)expert * 4096u + r1;
     const unsigned char* w0p = w + erow0 * 384u;
     const unsigned char* w1p = w + erow1 * 384u;
-    const unsigned char* s0p = s + erow0 * 24u;
-    const unsigned char* s1p = s + erow1 * 24u;
+    const unsigned char* s0p = S_TILED
+        ? (s + (size_t)expert * 98304u + (size_t)(r0 >> 7) * 3072u + (size_t)lw * 512u + (size_t)(r0 & 127u) * 4u + c)
+        : (s + erow0 * 24u);
+    const unsigned char* s1p = S_TILED
+        ? (s + (size_t)expert * 98304u + (size_t)(r1 >> 7) * 3072u + (size_t)lw * 512u + (size_t)(r1 & 127u) * 4u + c)
+        : (s + erow1 * 24u);
 
     float acc[NT][4];
     #pragma unroll
@@ -170,8 +174,8 @@ __device__ __forceinline__ void w1_unit_body(
     unsigned int kb = lw * 128u + c * 32u;
     uint4 cw0 = ink_ld_stream(w0p + (kb >> 1));
     uint4 cw1 = ink_ld_stream(w1p + (kb >> 1));
-    unsigned char cs0 = s0p[kb >> 5];
-    unsigned char cs1 = s1p[kb >> 5];
+    unsigned char cs0 = S_TILED ? s0p[0] : s0p[kb >> 5];
+    unsigned char cs1 = S_TILED ? s1p[0] : s1p[kb >> 5];
 
     #pragma unroll
     for (int step = 0; step < 3; ++step) {
@@ -181,8 +185,8 @@ __device__ __forceinline__ void w1_unit_body(
         if (step < 2) {
             nw0 = ink_ld_stream(w0p + (nkb >> 1));
             nw1 = ink_ld_stream(w1p + (nkb >> 1));
-            ns0 = s0p[nkb >> 5];
-            ns1 = s1p[nkb >> 5];
+            ns0 = S_TILED ? s0p[(size_t)(step + 1) * 1024u] : s0p[nkb >> 5];
+            ns1 = S_TILED ? s1p[(size_t)(step + 1) * 1024u] : s1p[nkb >> 5];
         }
         const __nv_bfloat162 sc0 = e8m0_to_bf16x2(cs0);
         const __nv_bfloat162 sc1 = e8m0_to_bf16x2(cs1);
@@ -326,6 +330,7 @@ __device__ __forceinline__ void w2_unit_body(
 // Dedicated M <= 8 (NT = 1) persistent w1 kernel: 4 warp-groups x 2 warps = 64 ch/tile,
 // 2 tiles/claim (128 ch/claim), 128-bit uint4 weight loads (1 full MXFP4 block/lane),
 // register-only cvt.e2m1x2 + post-32K FP32 E8M0 scale, __launch_bounds__(256, 4).
+template <bool S_TILED = false>
 __device__ __forceinline__ void w1_nt1_tile(
     const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
     B* __restrict__ out, const int* s_slots,
@@ -343,16 +348,20 @@ __device__ __forceinline__ void w1_nt1_tile(
     const size_t erow1 = (size_t)expert * 4096u + r1;
     const unsigned char* w0p = w + erow0 * 384u;
     const unsigned char* w1p = w + erow1 * 384u;
-    const unsigned char* s0p = s + erow0 * 24u;
-    const unsigned char* s1p = s + erow1 * 24u;
+    const unsigned char* s0p = S_TILED
+        ? (s + (size_t)expert * 98304u + (size_t)(r0 >> 7) * 3072u + (size_t)lw * 512u + (size_t)(r0 & 127u) * 4u + c)
+        : (s + erow0 * 24u);
+    const unsigned char* s1p = S_TILED
+        ? (s + (size_t)expert * 98304u + (size_t)(r1 >> 7) * 3072u + (size_t)lw * 512u + (size_t)(r1 & 127u) * 4u + c)
+        : (s + erow1 * 24u);
     const B* xrow = (g < cnt) ? (x + (size_t)(s_slots[g] / 10) * 768u) : nullptr;
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     unsigned int kb = lw * 128u + c * 32u;
     uint4 cw0 = ink_ld_stream(w0p + (kb >> 1));
     uint4 cw1 = ink_ld_stream(w1p + (kb >> 1));
-    unsigned char cs0 = s0p[kb >> 5];
-    unsigned char cs1 = s1p[kb >> 5];
+    unsigned char cs0 = S_TILED ? s0p[0] : s0p[kb >> 5];
+    unsigned char cs1 = S_TILED ? s1p[0] : s1p[kb >> 5];
 
     #pragma unroll
     for (int step = 0; step < 3; ++step) {
@@ -362,8 +371,8 @@ __device__ __forceinline__ void w1_nt1_tile(
         if (step < 2) {
             nw0 = ink_ld_stream(w0p + (nkb >> 1));
             nw1 = ink_ld_stream(w1p + (nkb >> 1));
-            ns0 = s0p[nkb >> 5];
-            ns1 = s1p[nkb >> 5];
+            ns0 = S_TILED ? s0p[(size_t)(step + 1) * 1024u] : s0p[nkb >> 5];
+            ns1 = S_TILED ? s1p[(size_t)(step + 1) * 1024u] : s1p[nkb >> 5];
         }
         const __nv_bfloat162 sc0 = e8m0_to_bf16x2(cs0);
         const __nv_bfloat162 sc1 = e8m0_to_bf16x2(cs1);
@@ -487,6 +496,7 @@ __device__ __forceinline__ void w2_nt1_tile(
 // of up to 32 hits sorted heaviest-first so large experts run first with zero tail.
 // Grid: (1, 1, 1), Block: (512, 1, 1).
 extern "C" __global__ void nano_moe_plan(const int* __restrict__ ids, int* __restrict__ meta, int slots) {
+    atlas_pdl_enter();
     using namespace nano_moe_tc_ns;
     constexpr unsigned NB = MAX_UNIT_ROWS + 1u; // buckets 1..32
     __shared__ unsigned s_cnt[NEXP], s_off[NEXP], s_wsum[16], s_bucket[NB], s_base[NB];
@@ -623,7 +633,8 @@ extern "C" __global__ void __launch_bounds__(256) nano_moe_tc(
 
 // Heavy-only (cnt > 8) companion to nano_moe_tc_w1_nt1 / w2_nt1 for M = 9..64.
 // For w1 (down==0), claims 128 channels (2 x 64-ch uint4 tiles) per atomic matching w1_nt1.
-extern "C" __global__ void __launch_bounds__(256, 2) nano_moe_tc_heavy(
+template <bool S_TILED>
+__device__ __forceinline__ void nano_moe_tc_heavy_impl(
     const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
     int* __restrict__ meta, B* __restrict__ out, int down
 ) {
@@ -669,19 +680,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_moe_tc_heavy(
             const unsigned int n_base = ntile * 128u;
             switch (nt) {
                 case 2:
-                    w1_unit_body<2>(x, w, s, out, s_slots, s_red.w1, expert, n_base, cnt);
+                    w1_unit_body<2, S_TILED>(x, w, s, out, s_slots, s_red.w1, expert, n_base, cnt);
                     __syncthreads();
-                    w1_unit_body<2>(x, w, s, out, s_slots, s_red.w1, expert, n_base + 64u, cnt);
+                    w1_unit_body<2, S_TILED>(x, w, s, out, s_slots, s_red.w1, expert, n_base + 64u, cnt);
                     break;
                 case 3:
-                    w1_unit_body<3>(x, w, s, out, s_slots, s_red.w1, expert, n_base, cnt);
+                    w1_unit_body<3, S_TILED>(x, w, s, out, s_slots, s_red.w1, expert, n_base, cnt);
                     __syncthreads();
-                    w1_unit_body<3>(x, w, s, out, s_slots, s_red.w1, expert, n_base + 64u, cnt);
+                    w1_unit_body<3, S_TILED>(x, w, s, out, s_slots, s_red.w1, expert, n_base + 64u, cnt);
                     break;
                 default:
-                    w1_unit_body<4>(x, w, s, out, s_slots, s_red.w1, expert, n_base, cnt);
+                    w1_unit_body<4, S_TILED>(x, w, s, out, s_slots, s_red.w1, expert, n_base, cnt);
                     __syncthreads();
-                    w1_unit_body<4>(x, w, s, out, s_slots, s_red.w1, expert, n_base + 64u, cnt);
+                    w1_unit_body<4, S_TILED>(x, w, s, out, s_slots, s_red.w1, expert, n_base + 64u, cnt);
                     break;
             }
         }
@@ -689,9 +700,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_moe_tc_heavy(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256, 2) nano_moe_tc_heavy(
+    const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
+    int* __restrict__ meta, B* __restrict__ out, int down
+) {
+    atlas_pdl_enter();
+    nano_moe_tc_heavy_impl<false>(x, w, s, meta, out, down);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_moe_tc_heavy_st(
+    const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
+    int* __restrict__ meta, B* __restrict__ out, int down
+) {
+    atlas_pdl_enter();
+    nano_moe_tc_heavy_impl<true>(x, w, s, meta, out, down);
+}
+
 // Specialized NT=1 persistent w1 kernel for all units with cnt <= 8 (u in [heavy .. U)).
 // Claims 128 channels (2 x 64-ch tiles) per atomic to cut barrier/atomic overhead 4x.
-extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1(
+template <bool S_TILED>
+__device__ __forceinline__ void nano_moe_tc_w1_nt1_impl(
     const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
     int* __restrict__ meta, B* __restrict__ out
 ) {
@@ -723,11 +751,27 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1(
         if (threadIdx.x < cnt) s_slots[threadIdx.x] = meta[ORDER_OFF + off + threadIdx.x];
         __syncthreads();
 
-        w1_nt1_tile(x, w, s, out, s_slots, s_red, expert, chunk * 128u, cnt);
+        w1_nt1_tile<S_TILED>(x, w, s, out, s_slots, s_red, expert, chunk * 128u, cnt);
         __syncthreads();
-        w1_nt1_tile(x, w, s, out, s_slots, s_red, expert, chunk * 128u + 64u, cnt);
+        w1_nt1_tile<S_TILED>(x, w, s, out, s_slots, s_red, expert, chunk * 128u + 64u, cnt);
         __syncthreads();
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1(
+    const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
+    int* __restrict__ meta, B* __restrict__ out
+) {
+    atlas_pdl_enter();
+    nano_moe_tc_w1_nt1_impl<false>(x, w, s, meta, out);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1_st(
+    const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
+    int* __restrict__ meta, B* __restrict__ out
+) {
+    atlas_pdl_enter();
+    nano_moe_tc_w1_nt1_impl<true>(x, w, s, meta, out);
 }
 
 // Specialized NT=1 persistent w2 kernel for all units with cnt <= 8 (u in [heavy .. U)).
@@ -849,6 +893,30 @@ extern "C" __global__ void nano_w2_transpose_s(
             | ((unsigned int)sm[g * 4u + 3u][kk] << 24);
         *reinterpret_cast<unsigned int*>(
             dst + ((size_t)e * 128u + kb0 + kk) * 768u + n0 + g * 4u) = word;
+    }
+}
+
+// Tiles routed experts.w1 scales [B, 4096, 24] ([e, n, kb]) -> [B, 32, 6, 128, 4] ([e, nb, st, ni, k4])
+// so each 128-ch decode claim lives in one L1-hot 3 KB block (32B coalesced/warp, 1 KB step stride)
+// and every prefill CTA loads 512B/1024B contiguous 16B cp.async bursts (zero extra VRAM).
+// Grid: (64, 1, B), Block: (256, 1, 1).
+extern "C" __global__ void nano_w1_tile_s(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst
+) {
+    const unsigned int e = blockIdx.z;
+    const unsigned int n0 = blockIdx.x * 64u;
+    const unsigned int tid = threadIdx.x;
+    for (unsigned int idx = tid; idx < 64u * 6u; idx += 256u) {
+        const unsigned int nr = idx / 6u;
+        const unsigned int st = idx % 6u;
+        const unsigned int n = n0 + nr;
+        const unsigned int nb = n >> 7;
+        const unsigned int ni = n & 127u;
+        const unsigned int word = *reinterpret_cast<const unsigned int*>(
+            src + ((size_t)e * 4096u + n) * 24u + st * 4u);
+        *reinterpret_cast<unsigned int*>(
+            dst + (size_t)e * 98304u + (size_t)nb * 3072u + (size_t)st * 512u + (size_t)ni * 4u) = word;
     }
 }
 
@@ -1438,6 +1506,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_moe_sparse_w2_v3(
     int* __restrict__ meta,
     B* __restrict__ out
 ) {
+    atlas_pdl_enter();
     using namespace nano_moe_tc_ns;
     const unsigned int U = (unsigned int)meta[0];
     if (U == 0u) return;
@@ -1779,6 +1848,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_sparse_w2_v2(
     int* __restrict__ meta,
     B* __restrict__ out
 ) {
+    atlas_pdl_enter();
     using namespace nano_moe_tc_ns;
     const unsigned int U = (unsigned int)meta[0];
     if (U == 0u) return;

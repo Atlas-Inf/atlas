@@ -635,7 +635,7 @@ impl Engine<'_> {
                 return self.mx_product(self.w.fp8[&wo_key], t(4), [m, 3072, 1536]);
             }
             if wo_nv4_1t {
-                launch_gate(3 * m_pad, t(14), t(16), 2)?;
+                launch_gate(3 * m_pad, t(14), t(16), if self.w.nv4_wht { 3 } else { 2 })?;
                 profile::mark("nvfp4_proj")?;
                 let s2 = self.w.nv4_scale.get(&wo_key).copied().unwrap_or(1. / 256.);
                 return self.nv_w4a4_gemm(

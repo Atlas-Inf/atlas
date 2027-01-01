@@ -95,11 +95,41 @@ __device__ __forceinline__ void mma_w4a8_sel(
           "r"(sfb), "h"(b_byte), "h"((unsigned short)0));
 }
 
-} // namespace nano_w4a8
+// Normalized 16-point Walsh-Hadamard transform in registers: H_16 = (1/4) H_2^{\otimes 4}.
+// Orthogonal symmetric involution: (H_16 x) . (H_16 w) == x . w identically, smoothing outliers.
+__device__ __forceinline__ void wht16_f32(float (&v)[16]) {
+    #pragma unroll
+    for (int i = 0; i < 16; i += 2) {
+        const float a = v[i], b = v[i + 1];
+        v[i] = (a + b) * 0.25f;
+        v[i + 1] = (a - b) * 0.25f;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; i += 4) {
+        const float a0 = v[i], b0 = v[i + 2];
+        const float a1 = v[i + 1], b1 = v[i + 3];
+        v[i] = a0 + b0; v[i + 2] = a0 - b0;
+        v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; i += 8) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = v[i + j], b = v[i + j + 4];
+            v[i + j] = a + b;
+            v[i + j + 4] = a - b;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float a = v[j], b = v[j + 8];
+        v[j] = a + b;
+        v[j + 8] = a - b;
+    }
+}
 
-// Per-group MSE-optimal NVFP4 weight quantizer searching the exact E4M3 scale grid.
-// Grid: (N, 1, 1), Block: (256, 1, 1).
-extern "C" __global__ void nano_quant_nvfp4_mse(
+template <bool WHT>
+__device__ __forceinline__ void quant_nvfp4_mse_body(
     const __nv_bfloat16* __restrict__ input,
     unsigned char* __restrict__ packed_out,
     unsigned char* __restrict__ scale_out,
@@ -116,12 +146,19 @@ extern "C" __global__ void nano_quant_nvfp4_mse(
     const float inv_scale2 = scale2 > 0.f ? 1.f / scale2 : 0.f;
     float orig_ss = 0.f, quant_ss = 0.f;
     for (unsigned g = threadIdx.x; g < K / 16; g += blockDim.x) {
-        float vals[16], amax = 0.f;
+        float vals[16];
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
             vals[j] = __bfloat162float(row_in[g * 16 + j]);
-            amax = fmaxf(amax, fabsf(vals[j]));
             orig_ss += vals[j] * vals[j];
+        }
+        if constexpr (WHT) {
+            wht16_f32(vals);
+        }
+        float amax = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            amax = fmaxf(amax, fabsf(vals[j]));
         }
         if (amax == 0.f) {
             row_scale[g] = 0;
@@ -166,16 +203,124 @@ extern "C" __global__ void nano_quant_nvfp4_mse(
         }
     }
     if (norm_ss) {
+        __shared__ float s_orig[8], s_quant[8];
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             orig_ss += __shfl_down_sync(0xffffffffu, orig_ss, off);
             quant_ss += __shfl_down_sync(0xffffffffu, quant_ss, off);
         }
         if ((threadIdx.x & 31) == 0) {
-            atomicAdd(&norm_ss[0], orig_ss);
-            atomicAdd(&norm_ss[1], quant_ss);
+            s_orig[threadIdx.x >> 5] = orig_ss;
+            s_quant[threadIdx.x >> 5] = quant_ss;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float to = 0.f, tq = 0.f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                to += s_orig[w];
+                tq += s_quant[w];
+            }
+            norm_ss[(size_t)row * 2u + 0u] = to;
+            norm_ss[(size_t)row * 2u + 1u] = tq;
         }
     }
+}
+
+template <bool WHT>
+__device__ __forceinline__ void nvfp4_to_mxfp8_body(
+    const unsigned char* __restrict__ w,
+    const unsigned char* __restrict__ sf,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_lt_out,
+    float scale2,
+    unsigned int N,
+    unsigned int K
+) {
+    const unsigned int inner = K >> 5;
+    const unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (unsigned long long)N * inner) return;
+    const unsigned int row = (unsigned int)(idx / inner);
+    const unsigned int blk = (unsigned int)(idx % inner);
+
+    const uint4 packed = reinterpret_cast<const uint4*>(w)[idx];
+    const unsigned short sc2 = reinterpret_cast<const unsigned short*>(sf)[idx];
+    const unsigned char s0b = (unsigned char)(sc2 & 0xFFu);
+    const unsigned char s1b = (unsigned char)(sc2 >> 8);
+    const float eff0 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&s0b)) * scale2;
+    const float eff1 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&s1b)) * scale2;
+
+    const unsigned int words[4] = {packed.x, packed.y, packed.z, packed.w};
+    float v0[16], v1[16];
+    #pragma unroll
+    for (int w_i = 0; w_i < 2; ++w_i) {
+        const unsigned int word = words[w_i];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const unsigned int byte = (word >> (8 * b)) & 0xFFu;
+            v0[w_i * 8 + 2 * b] = nano_w4a8::e2m1_val(byte & 0xFu) * eff0;
+            v0[w_i * 8 + 2 * b + 1] = nano_w4a8::e2m1_val(byte >> 4) * eff0;
+        }
+    }
+    #pragma unroll
+    for (int w_i = 0; w_i < 2; ++w_i) {
+        const unsigned int word = words[2 + w_i];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const unsigned int byte = (word >> (8 * b)) & 0xFFu;
+            v1[w_i * 8 + 2 * b] = nano_w4a8::e2m1_val(byte & 0xFu) * eff1;
+            v1[w_i * 8 + 2 * b + 1] = nano_w4a8::e2m1_val(byte >> 4) * eff1;
+        }
+    }
+    if constexpr (WHT) {
+        wht16_f32(v0);
+        wht16_f32(v1);
+    }
+    float amax = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax = fmaxf(amax, fmaxf(fabsf(v0[i]), fabsf(v1[i])));
+    }
+    const int e = mx_e8m0_exponent(amax);
+    const float inv = mx_inv_scale(e);
+    unsigned int out_w[8] = {};
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        out_w[i >> 2] |= (unsigned int)mx_e4m3(v0[i], inv) << (8 * (i & 3));
+        out_w[4 + (i >> 2)] |= (unsigned int)mx_e4m3(v1[i], inv) << (8 * (i & 3));
+    }
+    uint4* dst = reinterpret_cast<uint4*>(q_out + (size_t)idx * 32u);
+    dst[0] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+    dst[1] = make_uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
+    sf_lt_out[mx_sf_offset(row, blk, inner)] = (unsigned char)(e + 127);
+}
+
+} // namespace nano_w4a8
+
+// Per-group MSE-optimal NVFP4 weight quantizer searching the exact E4M3 scale grid.
+// Grid: (N, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_quant_nvfp4_mse(
+    const __nv_bfloat16* __restrict__ input,
+    unsigned char* __restrict__ packed_out,
+    unsigned char* __restrict__ scale_out,
+    float* __restrict__ norm_ss,
+    float scale2,
+    unsigned int N,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_mse_body<false>(input, packed_out, scale_out, norm_ss, scale2, N, K);
+}
+
+extern "C" __global__ void nano_quant_nvfp4_mse_wht(
+    const __nv_bfloat16* __restrict__ input,
+    unsigned char* __restrict__ packed_out,
+    unsigned char* __restrict__ scale_out,
+    float* __restrict__ norm_ss,
+    float scale2,
+    unsigned int N,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_mse_body<true>(input, packed_out, scale_out, norm_ss, scale2, N, K);
 }
 
 // Convert NVFP4 weight [N, K/2] + row-major E4M3 scales [N, K/16] (global scale2)
@@ -191,47 +336,19 @@ extern "C" __global__ void __launch_bounds__(256) nano_nvfp4_to_mxfp8(
     unsigned int N,
     unsigned int K
 ) {
-    const unsigned int inner = K >> 5; // K / 32 (multiple of 4)
-    const unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (unsigned long long)N * inner) return;
-    const unsigned int row = (unsigned int)(idx / inner);
-    const unsigned int blk = (unsigned int)(idx % inner);
+    nano_w4a8::nvfp4_to_mxfp8_body<false>(w, sf, q_out, sf_lt_out, scale2, N, K);
+}
 
-    const uint4 packed = reinterpret_cast<const uint4*>(w)[idx];
-    const unsigned short sc2 = reinterpret_cast<const unsigned short*>(sf)[idx];
-    const unsigned char s0b = (unsigned char)(sc2 & 0xFFu);
-    const unsigned char s1b = (unsigned char)(sc2 >> 8);
-    const float eff0 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&s0b)) * scale2;
-    const float eff1 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&s1b)) * scale2;
-
-    const unsigned int words[4] = {packed.x, packed.y, packed.z, packed.w};
-    float v[32];
-    float amax = 0.f;
-    #pragma unroll
-    for (int w_i = 0; w_i < 4; ++w_i) {
-        const float eff = (w_i < 2) ? eff0 : eff1;
-        const unsigned int word = words[w_i];
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const unsigned int byte = (word >> (8 * b)) & 0xFFu;
-            const float a0 = nano_w4a8::e2m1_val(byte & 0xFu) * eff;
-            const float a1 = nano_w4a8::e2m1_val(byte >> 4) * eff;
-            v[w_i * 8 + 2 * b] = a0;
-            v[w_i * 8 + 2 * b + 1] = a1;
-            amax = fmaxf(amax, fmaxf(fabsf(a0), fabsf(a1)));
-        }
-    }
-    const int e = mx_e8m0_exponent(amax);
-    const float inv = mx_inv_scale(e);
-    unsigned int out_w[8] = {};
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        out_w[i >> 2] |= (unsigned int)mx_e4m3(v[i], inv) << (8 * (i & 3));
-    }
-    uint4* dst = reinterpret_cast<uint4*>(q_out + (size_t)idx * 32u);
-    dst[0] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
-    dst[1] = make_uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
-    sf_lt_out[mx_sf_offset(row, blk, inner)] = (unsigned char)(e + 127);
+extern "C" __global__ void __launch_bounds__(256) nano_nvfp4_to_mxfp8_wht(
+    const unsigned char* __restrict__ w,
+    const unsigned char* __restrict__ sf,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_lt_out,
+    float scale2,
+    unsigned int N,
+    unsigned int K
+) {
+    nano_w4a8::nvfp4_to_mxfp8_body<true>(w, sf, q_out, sf_lt_out, scale2, N, K);
 }
 
 // Quantize BF16 [M, K] -> row-major E4M3 [M, K] + row-major UE8M0 [M, K/32].
@@ -312,7 +429,7 @@ namespace nano_w4a8 {
 // with optional fused squared-ReLU. Writes E4M3 block scales directly in cuBLASLt's 128x4 tiled
 // layout (zeroing padded rows [M, M_pad)), eliminating the separate mxfp8_lt_scale_tile launch.
 // Grid: (ceil(M_pad * (K / 16) / 256), 1, 1), Block: (256, 1, 1). Requires K % 64 == 0.
-template <bool RELU, bool TWO_TERM>
+template <bool RELU, bool TWO_TERM, bool WHT = false>
 __device__ __forceinline__ void quant_nvfp4_lt_body(
     const __nv_bfloat16* __restrict__ x,
     unsigned char* __restrict__ out0,
@@ -341,7 +458,6 @@ __device__ __forceinline__ void quant_nvfp4_lt_body(
     const uint4 w0 = src[0], w1 = src[1];
     const unsigned int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
     float v[16];
-    float amax = 0.0f;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float a = __uint_as_float(w[k] << 16);
@@ -354,7 +470,14 @@ __device__ __forceinline__ void quant_nvfp4_lt_body(
         }
         v[2 * k] = a;
         v[2 * k + 1] = b;
-        amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+    }
+    if constexpr (WHT) {
+        wht16_f32(v);
+    }
+    float amax = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        amax = fmaxf(amax, fabsf(v[k]));
     }
 
     if (amax == 0.0f) {
@@ -475,7 +598,57 @@ extern "C" __global__ void __launch_bounds__(256) nano_relu_quant_nvfp4_2term(
     unsigned int M,
     unsigned int K
 ) {
-    nano_w4a8::quant_nvfp4_lt_body<true, true>(x, out0, sf0_lt, out1, sf1_lt, g0, g1, M, K);
+    nano_w4a8::quant_nvfp4_lt_body<true, true, false>(x, out0, sf0_lt, out1, sf1_lt, g0, g1, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nano_quant_nvfp4_lt_wht(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    float g0,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<false, false, true>(x, out0, sf0_lt, nullptr, nullptr, g0, 1.0f, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nano_relu_quant_nvfp4_lt_wht(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    float g0,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<true, false, true>(x, out0, sf0_lt, nullptr, nullptr, g0, 1.0f, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nano_quant_nvfp4_2term_wht(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    unsigned char* __restrict__ out1,
+    unsigned char* __restrict__ sf1_lt,
+    float g0,
+    float g1,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<false, true, true>(x, out0, sf0_lt, out1, sf1_lt, g0, g1, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nano_relu_quant_nvfp4_2term_wht(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    unsigned char* __restrict__ out1,
+    unsigned char* __restrict__ sf1_lt,
+    float g0,
+    float g1,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<true, true, true>(x, out0, sf0_lt, out1, sf1_lt, g0, g1, M, K);
 }
 
 // Fast hardware-CVT row-major NVFP4 activation quantizer [M, K] -> [M, K/2] + [M, K/16] E4M3.
@@ -559,6 +732,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a8_tile(
     };
     static_assert(sizeof(W4A8Smem) == 39424u, "fits 48 KB static SMEM for 2 blocks/SM");
 
+    const bool s_tiled = (op >= 4u);
+    op &= 3u;
     const unsigned int tile = blockIdx.y;
     if (tile >= (unsigned int)meta[512]) return;
     const int* desc = meta + 516 + tile * 3;
@@ -583,7 +758,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a8_tile(
     __syncthreads();
 
     const unsigned char* ew = w_codes + (size_t)expert * N * kh + (size_t)base * kh;
-    const unsigned char* es = w_sf + (size_t)expert * N * ks + (size_t)base * ks;
+    const unsigned char* es = s_tiled
+        ? (w_sf + (size_t)expert * 98304u + (size_t)(base >> 7) * 3072u)
+        : (w_sf + (size_t)expert * N * ks + (size_t)base * ks);
 
     auto swz4 = [](unsigned int r, unsigned int j) -> unsigned int { return j ^ ((r >> 1) & 3u); };
     auto swz2 = [](unsigned int r, unsigned int j) -> unsigned int { return j ^ ((r >> 2) & 1u); };
@@ -617,7 +794,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a8_tile(
                 } else {
                     const unsigned int col = tid - 128u;
                     const unsigned int dst = (unsigned int)__cvta_generic_to_shared(&sm.ws[sb][col][0]);
-                    cp4_ca(dst, es + (size_t)col * ks + so, true);
+                    const unsigned char* src_s = s_tiled
+                        ? (es + (size_t)(s >> 1) * 512u + (size_t)col * 4u)
+                        : (es + (size_t)col * ks + so);
+                    cp4_ca(dst, src_s, true);
                 }
             }
         }

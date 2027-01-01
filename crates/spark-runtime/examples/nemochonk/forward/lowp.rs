@@ -13,7 +13,12 @@ impl Engine<'_> {
         let q_out = self.nv_scratch;
         let sf_out = self.nv_scratch.offset(n as usize * k as usize);
         let blocks = n * (k / 32);
-        KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", "nano_nvfp4_to_mxfp8")?)
+        let kname = if self.w.nv4_wht {
+            "nano_nvfp4_to_mxfp8_wht"
+        } else {
+            "nano_nvfp4_to_mxfp8"
+        };
+        KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
             .grid([blocks.div_ceil(256), 1, 1])
             .block([256, 1, 1])
             .arg_ptr(w)
@@ -49,10 +54,11 @@ impl Engine<'_> {
 
     fn pack4_lt(&self, x: P, m: u32, k: u32, relu: bool) -> Result<()> {
         let groups = m.next_multiple_of(128) * (k / 16);
-        let kname = if relu {
-            "nano_relu_quant_nvfp4_lt"
-        } else {
-            "nano_quant_nvfp4_lt"
+        let kname = match (relu, self.w.nv4_wht) {
+            (true, true) => "nano_relu_quant_nvfp4_lt_wht",
+            (true, false) => "nano_relu_quant_nvfp4_lt",
+            (false, true) => "nano_quant_nvfp4_lt_wht",
+            (false, false) => "nano_quant_nvfp4_lt",
         };
         KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
             .grid([groups.div_ceil(256), 1, 1])
@@ -69,10 +75,11 @@ impl Engine<'_> {
     fn pack4_2term(&self, x: P, m: u32, k: u32, relu: bool) -> Result<()> {
         let (x0, sf0, x1, sf1) = self.nv_act_ptrs(m, k);
         let groups = m.next_multiple_of(128) * (k / 16);
-        let kname = if relu {
-            "nano_relu_quant_nvfp4_2term"
-        } else {
-            "nano_quant_nvfp4_2term"
+        let kname = match (relu, self.w.nv4_wht) {
+            (true, true) => "nano_relu_quant_nvfp4_2term_wht",
+            (true, false) => "nano_relu_quant_nvfp4_2term",
+            (false, true) => "nano_quant_nvfp4_2term_wht",
+            (false, false) => "nano_quant_nvfp4_2term",
         };
         KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
             .grid([groups.div_ceil(256), 1, 1])
@@ -277,8 +284,39 @@ impl Engine<'_> {
                 .arg_u32(m)
                 .arg_u32(768)
                 .launch(self.gpu.default_stream())?;
+            if self.moe_down_red_active(f, m)
+                && std::env::var("NANO_MOE_FUSED").as_deref() == Ok("1")
+            {
+                let bm64 = std::env::var("NANO_MOE_FUSED_BM").as_deref() != Ok("32");
+                let (kname, gx, smem) = match (bm64, self.w.w1_s_tiled) {
+                    (true, true) => ("nano_w4a4_moe_fused_red_bm64_st", 2u32, 83968u32),
+                    (true, false) => ("nano_w4a4_moe_fused_red_bm64", 2u32, 83968u32),
+                    (false, true) => ("nano_w4a4_moe_fused_red_bm32_st", 4u32, 67584u32),
+                    (false, false) => ("nano_w4a4_moe_fused_red_bm32", 4u32, 67584u32),
+                };
+                self.gpu.memset_async(t(11), 0, m as usize * 768 * 2, self.gpu.default_stream())?;
+                return KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
+                    .grid([gx, tiles, 1])
+                    .block([512, 1, 1])
+                    .shared_mem(smem)
+                    .arg_ptr(x_codes)
+                    .arg_ptr(x_sf)
+                    .arg_ptr(w("experts.w1.weight"))
+                    .arg_ptr(w("experts.w1.weight_scale"))
+                    .arg_ptr(w("experts.w2.weight"))
+                    .arg_ptr(w("experts.w2.weight_scale"))
+                    .arg_ptr(t(20))
+                    .arg_ptr(t(7))
+                    .arg_ptr(t(11))
+                    .launch(self.gpu.default_stream());
+            }
             if std::env::var("NANO_MOE_UP_BN256").as_deref() != Ok("0") {
-                KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", "nano_w4a4_up_bm128_bn256")?)
+                let kname = if self.w.w1_s_tiled {
+                    "nano_w4a4_up_bm128_bn256_st"
+                } else {
+                    "nano_w4a4_up_bm128_bn256"
+                };
+                KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
                     .grid([1, tiles, 1])
                     .block([512, 1, 1])
                     .shared_mem(92672)
@@ -293,10 +331,15 @@ impl Engine<'_> {
                     .arg_u32(768)
                     .launch(self.gpu.default_stream())?;
             } else {
+                let kname = if self.w.w1_s_tiled {
+                    "nano_w4a4_up_ares16_st"
+                } else {
+                    "nano_w4a4_up_ares16"
+                };
                 launch(
                     self.gpu,
                     "nano_w4",
-                    "nano_w4a4_up_ares16",
+                    kname,
                     [(4096 / (16 * 128)) * 2, tiles, 1],
                     256,
                     &[
@@ -382,6 +425,7 @@ impl Engine<'_> {
             &[m, 768],
         )?;
         let w4_down = self.w.w2_col && (exp_w4 == 2 || exp_w4 == 1);
+        let tile_op = (if w4_down { 3u32 } else { 1u32 }) + if self.w.w1_s_tiled { 4u32 } else { 0u32 };
         // w1: checkpoint MXFP4 x MXFP8 -> fused sq-ReLU -> contiguous sorted MXFP8 (op=1) or NVFP4 (op=3).
         launch(
             self.gpu,
@@ -397,7 +441,7 @@ impl Engine<'_> {
                 t(20),
                 t(9),
             ],
-            &[m, 4096, 768, if w4_down { 3 } else { 1 }],
+            &[m, 4096, 768, tile_op],
         )?;
         profile::mark("expert_down")?;
         if w4_down {
@@ -515,24 +559,25 @@ impl Engine<'_> {
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
             if let Some((wt, st)) = tiled {
-                let (kname, block_x) = if rows <= 8 && k == 1536 {
-                    ("nano_w4a16_gemv_tc8_tiled_w4", 128u32)
-                } else if rows <= 8 && k == 768 {
-                    ("nano_w4a16_gemv_tc8_tiled_w6", 192u32)
-                } else if rows <= 8 {
-                    ("nano_w4a16_gemv_tc8_tiled", 256u32)
-                } else if rows <= 16 && k == 1536 {
-                    ("nano_w4a16_gemv_tc16_tiled_w4", 128u32)
-                } else if rows <= 16 && k == 768 {
-                    ("nano_w4a16_gemv_tc16_tiled_w6", 192u32)
-                } else if rows <= 16 {
-                    ("nano_w4a16_gemv_tc16_tiled", 256u32)
-                } else if k == 1536 {
-                    ("nano_w4a16_gemv_tc32_tiled_w4", 128u32)
-                } else if k == 768 {
-                    ("nano_w4a16_gemv_tc32_tiled_w6", 192u32)
-                } else {
-                    ("nano_w4a16_gemv_tc32_tiled", 256u32)
+                let (kname, block_x) = match (rows <= 8, rows <= 16, k, self.w.nv4_wht) {
+                    (true, _, 1536, true) => ("nano_w4a16_gemv_tc8_tiled_w4_wht", 128u32),
+                    (true, _, 768, true) => ("nano_w4a16_gemv_tc8_tiled_w6_wht", 192u32),
+                    (true, _, _, true) => ("nano_w4a16_gemv_tc8_tiled_wht", 256u32),
+                    (false, true, 1536, true) => ("nano_w4a16_gemv_tc16_tiled_w4_wht", 128u32),
+                    (false, true, 768, true) => ("nano_w4a16_gemv_tc16_tiled_w6_wht", 192u32),
+                    (false, true, _, true) => ("nano_w4a16_gemv_tc16_tiled_wht", 256u32),
+                    (false, false, 1536, true) => ("nano_w4a16_gemv_tc32_tiled_w4_wht", 128u32),
+                    (false, false, 768, true) => ("nano_w4a16_gemv_tc32_tiled_w6_wht", 192u32),
+                    (false, false, _, true) => ("nano_w4a16_gemv_tc32_tiled_wht", 256u32),
+                    (true, _, 1536, false) => ("nano_w4a16_gemv_tc8_tiled_w4", 128u32),
+                    (true, _, 768, false) => ("nano_w4a16_gemv_tc8_tiled_w6", 192u32),
+                    (true, _, _, false) => ("nano_w4a16_gemv_tc8_tiled", 256u32),
+                    (false, true, 1536, false) => ("nano_w4a16_gemv_tc16_tiled_w4", 128u32),
+                    (false, true, 768, false) => ("nano_w4a16_gemv_tc16_tiled_w6", 192u32),
+                    (false, true, _, false) => ("nano_w4a16_gemv_tc16_tiled", 256u32),
+                    (false, false, 1536, false) => ("nano_w4a16_gemv_tc32_tiled_w4", 128u32),
+                    (false, false, 768, false) => ("nano_w4a16_gemv_tc32_tiled_w6", 192u32),
+                    (false, false, _, false) => ("nano_w4a16_gemv_tc32_tiled", 256u32),
                 };
                 KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
                     .grid([n / 16, 1, 1])
@@ -772,12 +817,13 @@ impl Engine<'_> {
             let rows = (m as usize - base).min(32) as u32;
             if all_tiled && fuse_gate {
                 let gk = gate_key.as_ref().unwrap();
-                let kn = if rows <= 8 {
-                    "nano_w4a16_gemv_tc8_tiled_parts4"
-                } else if rows <= 16 {
-                    "nano_w4a16_gemv_tc16_tiled_parts4"
-                } else {
-                    "nano_w4a16_gemv_tc32_tiled_parts4"
+                let kn = match (rows <= 8, rows <= 16, self.w.nv4_wht) {
+                    (true, _, true) => "nano_w4a16_gemv_tc8_tiled_parts4_wht",
+                    (false, true, true) => "nano_w4a16_gemv_tc16_tiled_parts4_wht",
+                    (false, false, true) => "nano_w4a16_gemv_tc32_tiled_parts4_wht",
+                    (true, _, false) => "nano_w4a16_gemv_tc8_tiled_parts4",
+                    (false, true, false) => "nano_w4a16_gemv_tc16_tiled_parts4",
+                    (false, false, false) => "nano_w4a16_gemv_tc32_tiled_parts4",
                 };
                 let mut l = KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kn)?)
                     .grid([(ns.iter().sum::<u32>() + 1536) / 16, 1, 1])
@@ -812,12 +858,13 @@ impl Engine<'_> {
                 continue;
             }
             let (module, kname) = if all_tiled {
-                let kn = if rows <= 8 {
-                    "nano_w4a16_gemv_tc8_tiled_parts"
-                } else if rows <= 16 {
-                    "nano_w4a16_gemv_tc16_tiled_parts"
-                } else {
-                    "nano_w4a16_gemv_tc32_tiled_parts"
+                let kn = match (rows <= 8, rows <= 16, self.w.nv4_wht) {
+                    (true, _, true) => "nano_w4a16_gemv_tc8_tiled_parts_wht",
+                    (false, true, true) => "nano_w4a16_gemv_tc16_tiled_parts_wht",
+                    (false, false, true) => "nano_w4a16_gemv_tc32_tiled_parts_wht",
+                    (true, _, false) => "nano_w4a16_gemv_tc8_tiled_parts",
+                    (false, true, false) => "nano_w4a16_gemv_tc16_tiled_parts",
+                    (false, false, false) => "nano_w4a16_gemv_tc32_tiled_parts",
                 };
                 ("nano_w4", kn)
             } else {

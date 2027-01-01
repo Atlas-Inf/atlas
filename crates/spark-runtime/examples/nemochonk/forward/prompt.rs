@@ -343,6 +343,16 @@ impl Engine<'_> {
                             &[t(i), weight, scale, t(20), t(j)],
                             &[],
                         )?;
+                    } else if down == 0 && self.w.w1_s_tiled {
+                        launch(
+                            self.gpu,
+                            "nano",
+                            "nano_grouped_up_st",
+                            [4096 / 128, max_tiles(m), 1],
+                            256,
+                            &[t(i), weight, scale, t(20), t(j)],
+                            &[],
+                        )?;
                     } else {
                         grouped(self.gpu, [t(i), weight, scale, t(20), t(j)], m, down)?;
                     }
@@ -391,7 +401,11 @@ impl Engine<'_> {
                         )?;
                     } else {
                         self.op(
-                            "nano_moe_tc_w1_nt1",
+                            if self.w.w1_s_tiled {
+                                "nano_moe_tc_w1_nt1_st"
+                            } else {
+                                "nano_moe_tc_w1_nt1"
+                            },
                             192,
                             1,
                             1,
@@ -402,7 +416,11 @@ impl Engine<'_> {
                     }
                     if rows > 8 {
                         self.op(
-                            "nano_moe_tc_heavy",
+                            if self.w.w1_s_tiled {
+                                "nano_moe_tc_heavy_st"
+                            } else {
+                                "nano_moe_tc_heavy"
+                            },
                             192,
                             1,
                             1,

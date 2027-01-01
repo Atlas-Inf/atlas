@@ -4,6 +4,7 @@
 // and reuses Nano's tiled MSE-NVFP4 GEMV (nano_w4a16_gemv_tc16_tiled) and AffQ4 LM head.
 
 #include <cuda_bf16.h>
+#include "../../common/atlas_pdl.cuh"
 #include <stdint.h>
 #include <math.h>
 
@@ -56,6 +57,7 @@ extern "C" __global__ void df2_tap_readout(
     const unsigned mode,
     const unsigned row_offset
 ) {
+    atlas_pdl_enter();
     const unsigned dst_t = blockIdx.x;
     const unsigned t = row_offset + dst_t;
     const unsigned tid = threadIdx.x;
@@ -118,6 +120,7 @@ extern "C" __global__ void df2_rms_norm_3072(
     const B* __restrict__ w,
     B* __restrict__ out
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const unsigned tid = threadIdx.x;
     const uint2* xv = reinterpret_cast<const uint2*>(x + (size_t)r * DF2_D);
@@ -186,6 +189,7 @@ extern "C" __global__ void df2_embed_block(
     B* __restrict__ out,
     const unsigned mask_id
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const unsigned tid = threadIdx.x;
     const unsigned tok = (r == 0u) ? (unsigned)anchor_dev[0] : mask_id;
@@ -233,6 +237,7 @@ extern "C" __global__ void df2_cache_ctx_kv(
     const unsigned max_ctx,
     const unsigned apply_rope
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const unsigned h = blockIdx.y;
     const unsigned hkv = gridDim.y;
@@ -379,6 +384,7 @@ extern "C" __global__ void df2_silu_mul(
     B* __restrict__ out,
     const unsigned total
 ) {
+    atlas_pdl_enter();
     const unsigned idx = blockIdx.x * 256u + threadIdx.x;
     if (idx >= total) return;
     const float g = float(gate[idx]);
@@ -393,6 +399,7 @@ extern "C" __global__ void df2_res_add(
     const B* __restrict__ y,
     const unsigned total
 ) {
+    atlas_pdl_enter();
     const unsigned idx = blockIdx.x * 256u + threadIdx.x;
     if (idx >= total) return;
     x[idx] = B(float(x[idx]) + float(y[idx]));
@@ -407,6 +414,7 @@ extern "C" __global__ void df2_remap_sel_ids(
     const unsigned topk,
     const unsigned sub_n
 ) {
+    atlas_pdl_enter();
     const unsigned idx = blockIdx.x * 256u + threadIdx.x;
     const unsigned total = g * topk;
     if (idx >= total) return;
@@ -428,6 +436,7 @@ extern "C" __global__ void df2_head_norm_rope_dev(
     const unsigned* __restrict__ ctx_args,
     const unsigned apply_rope
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const bool is_q = blockIdx.y < DF2_HQ;
     const unsigned h = is_q ? blockIdx.y : (blockIdx.y - DF2_HQ);
@@ -478,6 +487,7 @@ extern "C" __global__ void df2_block_attn_dev(
     const unsigned max_ctx,
     const unsigned block_size
 ) {
+    atlas_pdl_enter();
     const unsigned kvh = blockIdx.x;
     const unsigned rg = blockIdx.y;
     const unsigned tid = threadIdx.x;
@@ -561,6 +571,7 @@ extern "C" __global__ void df2_gather_taps(
     const int* __restrict__ win_path,
     const int* __restrict__ token_buf
 ) {
+    atlas_pdl_enter();
     const int t = (int)blockIdx.x;
     const int tap = (int)blockIdx.y;
     const int a = token_buf[256]; // NANO_OUT_OFF
@@ -586,6 +597,7 @@ extern "C" __global__ void df2_embed_block_batch(
     const unsigned g_blk,
     const unsigned mask_id
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const unsigned b = blockIdx.y;
     const unsigned tid = threadIdx.x;
@@ -611,6 +623,7 @@ extern "C" __global__ void df2_head_norm_rope_batch(
     const unsigned g_blk,
     const unsigned apply_rope
 ) {
+    atlas_pdl_enter();
     const unsigned row = blockIdx.x;
     const unsigned b = row / g_blk;
     const unsigned r = row % g_blk;
@@ -662,6 +675,7 @@ extern "C" __global__ void df2_block_attn_batch(
     const unsigned max_ctx,
     const unsigned g_blk
 ) {
+    atlas_pdl_enter();
     const unsigned kvh = blockIdx.x;
     const unsigned rg_global = blockIdx.y;
     const unsigned g_groups = g_blk >> 2;
@@ -757,6 +771,7 @@ extern "C" __global__ void df2_rms_norm_gather_batch(
     const unsigned g_blk,
     const unsigned gh
 ) {
+    atlas_pdl_enter();
     const unsigned out_r = blockIdx.x;
     const unsigned b = out_r / gh;
     const unsigned r = out_r % gh;
@@ -803,6 +818,7 @@ extern "C" __global__ void df2_scatter_batch_drafts(
     const unsigned n,
     const unsigned k_draft
 ) {
+    atlas_pdl_enter();
     const unsigned b = threadIdx.x;
     if (b >= n) return;
     for (unsigned j = 0; j < k_draft; ++j) {
@@ -845,6 +861,7 @@ extern "C" __global__ void df2_cache_ctx_kv_batch(
     const unsigned max_ctx,
     const unsigned apply_rope
 ) {
+    atlas_pdl_enter();
     const unsigned r = blockIdx.x;
     const unsigned h = blockIdx.y;
     const unsigned hkv = gridDim.y;

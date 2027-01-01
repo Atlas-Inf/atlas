@@ -142,6 +142,7 @@ pub struct DFlash2 {
     pub batch_max_lanes: usize,
     pub use_graph: bool,
     pub use_bf16: bool,
+    pub use_wht: bool,
 }
 
 fn quantize_df2_linear(
@@ -150,6 +151,7 @@ fn quantize_df2_linear(
     n: usize,
     k: usize,
     use_bf16: bool,
+    use_wht: bool,
 ) -> Result<Nv4Linear> {
     let bf_dev = gpu.alloc(n * k * 2)?;
     gpu.copy_h2d(raw, bf_dev)?;
@@ -166,9 +168,13 @@ fn quantize_df2_linear(
     let inner = k / 16;
     let packed = gpu.alloc(n * k / 2)?;
     let sf = gpu.alloc(n * inner)?;
-    let norm_buf = gpu.alloc(8)?;
-    gpu.memset_async(norm_buf, 0, 8, gpu.default_stream())?;
-    KernelLaunch::new(gpu, gpu.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
+    let norm_buf = gpu.alloc(n * 8)?;
+    let q_kern = if use_wht {
+        "nano_quant_nvfp4_mse_wht"
+    } else {
+        "nano_quant_nvfp4_mse"
+    };
+    KernelLaunch::new(gpu, gpu.kernel("nano_w4", q_kern)?)
         .grid([n as u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(bf_dev)
@@ -191,12 +197,15 @@ fn quantize_df2_linear(
         &[n as u32, k as u32],
     )?;
     gpu.synchronize(gpu.default_stream())?;
-    let mut norm_bytes = [0u8; 8];
+    let mut norm_bytes = vec![0u8; n * 8];
     gpu.copy_d2h(norm_buf, &mut norm_bytes)?;
-    let orig_ss = f32::from_le_bytes(norm_bytes[0..4].try_into().unwrap());
-    let quant_ss = f32::from_le_bytes(norm_bytes[4..8].try_into().unwrap());
+    let (mut orig_ss, mut quant_ss) = (0.0f64, 0.0f64);
+    for row in norm_bytes.chunks_exact(8) {
+        orig_ss += f32::from_le_bytes(row[0..4].try_into().unwrap()) as f64;
+        quant_ss += f32::from_le_bytes(row[4..8].try_into().unwrap()) as f64;
+    }
     let comp = if orig_ss > 0. && quant_ss > 0. {
-        (orig_ss / quant_ss).sqrt()
+        (orig_ss / quant_ss).sqrt() as f32
     } else {
         1.0
     };
@@ -380,6 +389,7 @@ impl DFlash2 {
             .unwrap_or(0)
             .min(DF2_BATCH_MAX);
         let use_graph = std::env::var("NANO_DF2_GRAPH").as_deref() != Ok("0");
+        let use_wht = !use_bf16 && std::env::var("NANO_NV4_WHT").as_deref() == Ok("1");
 
         let file = File::open(dir.join("model.safetensors"))
             .with_context(|| format!("open DFlash2 safetensors in {}", dir.display()))?;
@@ -401,13 +411,13 @@ impl DFlash2 {
         };
         let load_lin = |name: &str, n: usize, k: usize| -> Result<Nv4Linear> {
             let raw = get_raw(name, &[n, k])?;
-            quantize_df2_linear(gpu, raw, n, k, use_bf16)
+            quantize_df2_linear(gpu, raw, n, k, use_bf16, use_wht)
         };
 
-        // Keep fc.weight in BF16 by default (94 MiB, runs only on ingest_taps) or optionally
-        // quantize to MSE-NVFP4 via NANO_DF2_FC_NV4=1 (23.6 MiB, ~3x faster ingest_taps).
+        // Keep fc.weight BF16 by default (protects DFlash2 5-tap conditioning & acceptance;
+        // NANO_DF2_FC_NV4=1 opts into NVFP4 fc).
         let fc_bf16 = use_bf16 || std::env::var("NANO_DF2_FC_NV4").as_deref() != Ok("1");
-        let fc = quantize_df2_linear(gpu, get_raw("fc.weight", &[3072, 15360])?, 3072, 15360, fc_bf16)?;
+        let fc = quantize_df2_linear(gpu, get_raw("fc.weight", &[3072, 15360])?, 3072, 15360, fc_bf16, use_wht)?;
         let hidden_norm = upload_bf16("hidden_norm.weight", &[3072])?;
         let norm = upload_bf16("norm.weight", &[3072])?;
 
@@ -572,6 +582,7 @@ impl DFlash2 {
             batch_max_lanes,
             use_graph,
             use_bf16,
+            use_wht,
         })
     }
 
@@ -594,12 +605,13 @@ impl DFlash2 {
         }
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
-            let kname = if rows <= 8 {
-                "nano_w4a16_gemv_tc8_tiled"
-            } else if rows <= 16 {
-                "nano_w4a16_gemv_tc16_tiled"
-            } else {
-                "nano_w4a16_gemv_tc32_tiled"
+            let kname = match (rows <= 8, rows <= 16, self.use_wht) {
+                (true, _, true) => "nano_w4a16_gemv_tc8_tiled_wht",
+                (false, true, true) => "nano_w4a16_gemv_tc16_tiled_wht",
+                (false, false, true) => "nano_w4a16_gemv_tc32_tiled_wht",
+                (true, _, false) => "nano_w4a16_gemv_tc8_tiled",
+                (false, true, false) => "nano_w4a16_gemv_tc16_tiled",
+                (false, false, false) => "nano_w4a16_gemv_tc32_tiled",
             };
             KernelLaunch::new(gpu, gpu.kernel("nano_w4", kname)?)
                 .grid([lin.n / 16, 1, 1])
@@ -634,12 +646,13 @@ impl DFlash2 {
         let total = (lins[0].n + lins[1].n) / 16;
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
-            let kname = if rows <= 8 {
-                "nano_w4a16_gemv_tc8_tiled_parts"
-            } else if rows <= 16 {
-                "nano_w4a16_gemv_tc16_tiled_parts"
-            } else {
-                "nano_w4a16_gemv_tc32_tiled_parts"
+            let kname = match (rows <= 8, rows <= 16, self.use_wht) {
+                (true, _, true) => "nano_w4a16_gemv_tc8_tiled_parts_wht",
+                (false, true, true) => "nano_w4a16_gemv_tc16_tiled_parts_wht",
+                (false, false, true) => "nano_w4a16_gemv_tc32_tiled_parts_wht",
+                (true, _, false) => "nano_w4a16_gemv_tc8_tiled_parts",
+                (false, true, false) => "nano_w4a16_gemv_tc16_tiled_parts",
+                (false, false, false) => "nano_w4a16_gemv_tc32_tiled_parts",
             };
             KernelLaunch::new(gpu, gpu.kernel("nano_w4", kname)?)
                 .grid([total, 1, 1])
@@ -689,12 +702,13 @@ impl DFlash2 {
         let total = (lins[0].n + lins[1].n + lins[2].n) / 16;
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
-            let kname = if rows <= 8 {
-                "nano_w4a16_gemv_tc8_tiled_parts"
-            } else if rows <= 16 {
-                "nano_w4a16_gemv_tc16_tiled_parts"
-            } else {
-                "nano_w4a16_gemv_tc32_tiled_parts"
+            let kname = match (rows <= 8, rows <= 16, self.use_wht) {
+                (true, _, true) => "nano_w4a16_gemv_tc8_tiled_parts_wht",
+                (false, true, true) => "nano_w4a16_gemv_tc16_tiled_parts_wht",
+                (false, false, true) => "nano_w4a16_gemv_tc32_tiled_parts_wht",
+                (true, _, false) => "nano_w4a16_gemv_tc8_tiled_parts",
+                (false, true, false) => "nano_w4a16_gemv_tc16_tiled_parts",
+                (false, false, false) => "nano_w4a16_gemv_tc32_tiled_parts",
             };
             KernelLaunch::new(gpu, gpu.kernel("nano_w4", kname)?)
                 .grid([total, 1, 1])

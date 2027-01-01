@@ -189,7 +189,7 @@ impl Schedule {
             Ok(v) => v.parse::<usize>()?,
             Err(std::env::VarError::NotPresent) => {
                 if fast {
-                    16384
+                    18432
                 } else {
                     8
                 }
@@ -441,6 +441,7 @@ impl Session<'_> {
 }
 // Loading the full GB10 common set JITs hundreds of unused PTX modules on WSL.
 fn backend() -> Result<AtlasCudaBackend> {
+    spark_runtime::cuda_backend::configure_pdl("nemochonk-nano");
     let mut set = atlas_kernels::ptx_for_model("nemochonk-nano")
         .context("build the nemochonk-nano target")?;
     let required = [

@@ -62,7 +62,7 @@ __device__ __forceinline__ uint4 mx8(unsigned data,unsigned s){
 }
 // Each warp performs [16 output channels,64 routes]. Both operands use
 // the same K permutation, letting a lane load 8 values with one transaction.
-template<int N,int K,bool Down>
+template<int N,int K,bool Down,bool STiled=false>
 __device__ __forceinline__ void grouped_mx(const B *x,const unsigned char *w,const unsigned char *sc,
                                           const int *meta,B *out) {
     int tile=blockIdx.y;
@@ -88,7 +88,13 @@ __device__ __forceinline__ void grouped_mx(const B *x,const unsigned char *w,con
         for(int h=0;h<2;h++){
             int r=row+h*8;
             unsigned raw=*(const unsigned*)(w+size_t(r)*(K/2)+i/2+4*c);
-            a[h]=mx8(raw,sc[r*(K/32)+i/32]);
+            unsigned rn = (unsigned)(n + g + h * 8);
+            unsigned kb = (unsigned)(i >> 5);
+            unsigned s_val = STiled
+                ? sc[(size_t)expert * 98304u + (size_t)(rn >> 7) * 3072u
+                     + (size_t)(kb >> 2) * 512u + (size_t)(rn & 127u) * 4u + (kb & 3u)]
+                : sc[r*(K/32)+i/32];
+            a[h]=mx8(raw,s_val);
         }
         #pragma unroll
         for(int j=0;j<8;j++){
@@ -116,6 +122,10 @@ extern "C" __global__ void nano_grouped(const B *x,const unsigned char *w,const 
                                         const int *meta,B *out,int down){
     if(down) grouped_mx<768,4096,true>(x,w,sc,meta,out);
     else grouped_mx<4096,768,false>(x,w,sc,meta,out);
+}
+extern "C" __global__ void nano_grouped_up_st(const B *x,const unsigned char *w,const unsigned char *sc,
+                                              const int *meta,B *out){
+    grouped_mx<4096,768,false,true>(x,w,sc,meta,out);
 }
 // Strict Native prefill w2 reading in-place column-major w2_col [512, 4096, 384] and s2_col [512, 128, 768].
 // Bit-identical arithmetic to grouped_mx<768, 4096, true>. Grid: (6, max_tiles(m), 1), Block: (256, 1, 1).
