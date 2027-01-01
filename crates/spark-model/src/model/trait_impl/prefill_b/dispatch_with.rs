@@ -145,7 +145,7 @@ impl TransformerModel {
         if chunk_len + passenger_rows > arena_cap {
             anyhow::bail!(
                 "Prefill chunk ({chunk_len} tokens) exceeds buffer arena capacity ({arena_cap} tokens). \
-                 Reduce --max-prefill-tokens or prompt length."
+                 Raise --max-prefill-tokens or shorten the prompt."
             );
         }
 

@@ -61,3 +61,24 @@ fn prompts_loading_together_are_clamped_like_one_alone() {
 fn prompts_loading_beside_a_decoder_are_clamped_like_one_alone() {
     assert_eq!(each(load(2, 1).1, 2), load(1, 0).1);
 }
+
+/// The first chunk used to be capped like any other model's, so the second
+/// one answered without it.
+#[test]
+fn a_model_that_cannot_chunk_gets_the_whole_prompt_at_once() {
+    for prompts in [1, 2] {
+        let model = PreemptStubModel {
+            one_chunk_mla: true,
+            ..Default::default()
+        };
+        let mut t = Tick::new(&model, false, false);
+        let (reqs, _rx): (Vec<_>, Vec<_>) = (0..prompts).map(|_| request(40)).unzip();
+        t.admit(reqs);
+        for _ in 0..4 {
+            t.step();
+        }
+        assert!(t.prefilling.is_empty(), "every prompt finished loading");
+        let chunks = model.chunk_calls.lock().unwrap().clone();
+        assert_eq!(chunks, vec![(0, 40); prompts]);
+    }
+}

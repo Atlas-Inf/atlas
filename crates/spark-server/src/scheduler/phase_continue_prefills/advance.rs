@@ -12,18 +12,7 @@ use super::super::types::PrefillInProgress;
 pub(super) fn chunk_of(model: &dyn Model, p: &PrefillInProgress, cap: usize) -> (usize, bool) {
     let total = p.prompt_tokens.len();
     let remaining = total - p.chunk_offset;
-    // MLA correctness gate: Atlas has no `prefill_attention_paged_mla_*`
-    // kernel; the existing MLA prefill at qwen3_attention/prefill.rs:1723
-    // only attends over the current chunk's K/V, so multi-chunk prefill
-    // silently corrupts attention output. Force single-chunk until a
-    // paged-MLA prefill kernel lands. Hurts cold TTFT on long MLA
-    // prompts but preserves correctness. Ling and GLM-5 read earlier chunks
-    // and chunk normally.
-    let mut len = if model.is_mla() && !model.supports_chunked_mla() {
-        remaining
-    } else {
-        remaining.min(cap)
-    };
+    let mut len = remaining.min(super::super::chunk_cap(model, cap));
     // Land a chunk boundary on `ssm_tail_boundary` so the SSM snapshot saved
     // there is exactly what the NEXT turn's block-floored `matched_tokens`
     // looks up — otherwise the warm restore falls back to the coarse
