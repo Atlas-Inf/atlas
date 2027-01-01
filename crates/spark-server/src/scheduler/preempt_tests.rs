@@ -39,6 +39,7 @@ mod queue_first_chunk;
 mod queue_first_single_gpu;
 mod resume;
 mod shared_prefix_admit;
+mod single_shot_prefill;
 mod victim_policy;
 
 /// Scripted stub: `decode_batch` fails with the KV-exhausted error for the
