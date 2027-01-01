@@ -92,6 +92,8 @@ struct PreemptStubModel {
     cut_grid: usize,
     /// The position of every `normalize_ssm_states` call.
     clamped_at: Mutex<Vec<usize>>,
+    /// An MLA model whose prompt kernel attends only over the chunk it runs.
+    one_chunk_mla: bool,
 }
 
 /// Parked requests come back in one chunk.
@@ -173,6 +175,9 @@ impl Model for PreemptStubModel {
             }
         );
         Ok(DevicePtr::NULL)
+    }
+    fn is_mla(&self) -> bool {
+        self.one_chunk_mla
     }
     fn align_prefill_chunk(&self, offset: usize, len: usize, total: usize) -> usize {
         if self.cut_grid == 0 || offset + len >= total {
