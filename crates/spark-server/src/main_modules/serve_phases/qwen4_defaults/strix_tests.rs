@@ -78,7 +78,6 @@ fn bare_linux_gets_the_serve_amd_recipe() {
     for k in [
         "ATLAS_OOM_WATCHDOG_MB",
         "ATLAS_MTP_ACCEPT_DEBUG",
-        "ATLAS_UMA_COMMIT_LIMIT_GB",
         "ATLAS_MOE_TRANSPOSE_SAFETY_MB",
         "ATLAS_DFLASH_BATCH_DEPTH",
         // GB10-only levers stay off a HIP build.
@@ -116,13 +115,12 @@ fn bare_windows_gets_the_ps1_recipe() {
         assert_eq!(r.env.get(*k).map(String::as_str), Some(*v), "{k}");
     }
     assert_eq!(r.env["ATLAS_OOM_WATCHDOG_MB"], "400");
-    // Linux-only exports, the shim-read UMA limit the script keeps, and the
-    // debug telemetry a server default must not turn on.
+    // Linux-only exports, and the debug telemetry a server default must not
+    // turn on.
     for k in [
         "ATLAS_MTP_ACCEPT_DEBUG",
         "ATLAS_FFN_SMALLM",
         "ATLAS_MTP_GATE_REPROBE",
-        "ATLAS_UMA_COMMIT_LIMIT_GB",
     ] {
         assert!(!r.env.contains_key(k), "{k}");
     }
