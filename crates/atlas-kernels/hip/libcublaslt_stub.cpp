@@ -52,6 +52,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -158,6 +159,23 @@ void* sym(void* lib, const char* name) {
 #endif
 }
 
+#ifdef _WIN32
+// HIP runtimes (`amdhip64*.dll`) loaded in this process.
+int hip_runtimes() {
+    HMODULE mods[1024];
+    DWORD bytes = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &bytes)) return 0;
+    if (bytes > sizeof(mods)) bytes = sizeof(mods);
+    int n = 0;
+    for (DWORD i = 0; i < bytes / sizeof(HMODULE); i++) {
+        char name[MAX_PATH] = {};
+        K32GetModuleBaseNameA(GetCurrentProcess(), mods[i], name, sizeof(name));
+        if (_strnicmp(name, "amdhip64", 8) == 0) n++;
+    }
+    return n;
+}
+#endif
+
 void load_hipblaslt() {
     int expected = 0;
     if (!g_state.compare_exchange_strong(expected, -1)) {
@@ -172,8 +190,17 @@ void load_hipblaslt() {
         GetEnvironmentVariableA("ATLAS_HIPBLASLT", v, sizeof(v));
         if (v[0] == '0') { g_state.store(2); return; }
     }
+    const int runtimes = hip_runtimes();
     void* lib = reinterpret_cast<void*>(LoadLibraryA("libhipblaslt.dll"));
     if (!lib) lib = reinterpret_cast<void*>(LoadLibraryA("hipblaslt.dll"));
+    // Built for another ROCm than this binary, it brings that ROCm's runtime
+    // along. Our streams mean nothing there: it drops every launch ("context
+    // is destroyed") and still returns success.
+    if (lib && hip_runtimes() > runtimes) {
+        std::fprintf(stderr, "hipBLASLt not used: it needs another HIP runtime than this build\n");
+        g_state.store(2);
+        return;
+    }
 #else
     const char* off = getenv("ATLAS_HIPBLASLT");
     if (off && off[0] == '0' && off[1] == '\0') { g_state.store(2); return; }
