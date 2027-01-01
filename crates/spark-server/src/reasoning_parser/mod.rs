@@ -91,6 +91,9 @@ pub enum ReasoningFormat {
     Gemma4,
     /// `<|content_thinking|>…<|end_message|>` — Inkling 2 message blocks.
     Inkling2,
+    /// `<|start|>assistant to=self<|message|>…<|eom|>` followed by a
+    /// `to=user` block — Muse Glimmer's recipient-addressed output.
+    Muse,
 }
 
 impl FromStr for ReasoningFormat {
@@ -105,9 +108,10 @@ impl FromStr for ReasoningFormat {
             "mistral" => Ok(Self::Mistral),
             "gemma4" | "gemma" => Ok(Self::Gemma4),
             "inkling2" | "inkling" => Ok(Self::Inkling2),
+            "muse" | "muse_glimmer" => Ok(Self::Muse),
             other => Err(format!(
                 "Unknown reasoning parser '{other}'. Supported: qwen, \
-                 deepseek_r1, minimax, mistral, gemma4, inkling2"
+                 deepseek_r1, minimax, mistral, gemma4, inkling2, muse"
             )),
         }
     }

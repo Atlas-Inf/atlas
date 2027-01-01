@@ -42,6 +42,60 @@ fn minimax_strips_model_emitted_opening_tag() {
     assert_eq!(content, "final answer");
 }
 
+#[test]
+fn muse_recipient_blocks_split_reasoning_and_answer() {
+    let p = parser(ReasoningFormat::Muse);
+    let (reasoning, content) = p.extract_thinking(
+        "<|start|>assistant to=self<|message|>think first<|eom|>\
+         <|start|>assistant to=user<|message|>Hello!<|eot|>",
+        true,
+    );
+    assert_eq!(reasoning.as_deref(), Some("think first"));
+    assert_eq!(content, "Hello!");
+}
+
+#[test]
+fn muse_skipped_special_tokens_still_split() {
+    let p = parser(ReasoningFormat::Muse);
+    let (reasoning, content) =
+        p.extract_thinking("assistant to=selfthink firstassistant to=userHello!", true);
+    assert_eq!(reasoning.as_deref(), Some("think first"));
+    assert_eq!(content, "Hello!");
+}
+
+#[test]
+fn muse_thinking_off_discards_reasoning() {
+    let p = parser(ReasoningFormat::Muse);
+    let (reasoning, content) = p.extract_thinking(
+        "<|start|>assistant to=self<|message|>think<|eom|>\
+         <|start|>assistant to=user<|message|>answer<|eot|>",
+        false,
+    );
+    assert!(reasoning.is_none());
+    assert_eq!(content, "answer");
+}
+
+#[test]
+fn muse_prompt_opened_output_splits_without_repeating_start() {
+    let p = parser(ReasoningFormat::Muse);
+    let (reasoning, content) = p.extract_thinking(
+        " to=self<|message|>think first<|eom|>\
+         <|start|>assistant to=user<|message|>4",
+        true,
+    );
+    assert_eq!(reasoning.as_deref(), Some("think first"));
+    assert_eq!(content, "4");
+}
+
+#[test]
+fn muse_format_names_parse_to_muse() {
+    for name in ["muse", "muse_glimmer"] {
+        let fmt: ReasoningFormat = name.parse().unwrap();
+        assert!(matches!(fmt, ReasoningFormat::Muse));
+        assert_eq!(fmt.into_parser().name(), "muse");
+    }
+}
+
 // ── THE BUG FIX: thinking-on, no tags (cut off mid-think) ───────────────────
 
 #[test]

@@ -35,7 +35,10 @@ pub(super) fn route_kwarg_calls(template: &str) -> String {
         rest = &rest[args_start..];
     }
     out.push_str(rest);
-    out
+    out.replace(
+        "namespace(name=tcid if tcid else '')",
+        "namespace(name=tcid or '')",
+    )
 }
 
 /// Bytes up to the `)` closing a call whose arguments start `s`, skipping

@@ -64,3 +64,4 @@ mistral     = "mistral"
 minimax_m2  = "minimax"        # MiniMax M2/M2.7 — <think>...</think>, own identity
 laguna      = "qwen"           # Laguna uses ordinary <think>...</think> tags
 inkling2_loop = "inkling2"     # Inkling 2 — message blocks, routed through inkling_turn.rs
+muse_glimmer = "muse"          # Muse Glimmer — recipient-addressed self/user blocks

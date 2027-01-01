@@ -307,7 +307,7 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
                 }
                 // F19: final structured sanitisation pass catches
                 // any leak markers the hand-rolled cleanups missed.
-                let cleaned = sanitize_content_chunk_with_literal_state(
+                let mut cleaned = sanitize_content_chunk_with_literal_state(
                     &cleaned,
                     &mut state.reasoning_tag_scan_buf,
                     &mut state.reasoning_suppressing_leak,
@@ -315,6 +315,25 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
                     &mut state.reasoning_literal_xml_state,
                     &ctx.leak_markers,
                 );
+                if ctx
+                    .state
+                    .reasoning_parser
+                    .as_deref()
+                    .is_some_and(|p| p.name() == "muse")
+                    && !state.muse_think_prefix_done
+                {
+                    state.muse_think_prefix.push_str(&cleaned);
+                    if let Some(pos) = state.muse_think_prefix.find("to=self") {
+                        let rest = &state.muse_think_prefix[pos + "to=self".len()..];
+                        cleaned = rest.strip_prefix("<|message|>").unwrap_or(rest).to_string();
+                        state.muse_think_prefix_done = true;
+                    } else if state.muse_think_prefix.len() > 32 {
+                        cleaned = state.muse_think_prefix.clone();
+                        state.muse_think_prefix_done = true;
+                    } else {
+                        cleaned.clear();
+                    }
+                }
                 // Emit whitespace-only chunks too. The `sanitize_content_chunk`
                 // holdback can roll out runs of `\n   ` (newline + indent) as
                 // a single committed chunk when the suffix exceeds tag_max
@@ -412,6 +431,27 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
                 &delta,
                 &state.literal_xml_state,
             );
+        }
+    }
+
+    // Muse Glimmer's post-thinking content begins with the recipient label
+    // `assistant to=user`. Buffer it until the marker is complete, then emit
+    // only the answer text. Other models never enter this branch.
+    if state.thinking_done
+        && !state.muse_prefix_done
+        && ctx
+            .state
+            .reasoning_parser
+            .as_deref()
+            .is_some_and(|p| p.name() == "muse")
+    {
+        state.muse_prefix.push_str(&delta);
+        if let Some(pos) = state.muse_prefix.find("to=user") {
+            let rest = &state.muse_prefix[pos + "to=user".len()..];
+            delta = rest.strip_prefix("<|message|>").unwrap_or(rest).to_string();
+            state.muse_prefix_done = true;
+        } else {
+            delta.clear();
         }
     }
 

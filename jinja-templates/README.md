@@ -64,3 +64,8 @@ The server logs which source was used:
 ```
 Using override Jinja template from jinja-templates/qwen3_5_moe.jinja (7800 chars)
 ```
+
+`muse_glimmer.jinja` is the published Muse Glimmer 1.5 template with one
+minijinja compatibility edit: `namespace(name=tcid if tcid else '')` becomes
+`namespace(name=tcid or '')`. The rest of the template, including the
+recipient-addressed `to=self` / `to=user` format and tool syntax, is unchanged.

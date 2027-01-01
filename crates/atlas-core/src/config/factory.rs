@@ -149,6 +149,10 @@ impl ModelConfig {
             fp8_kv_calibration_tokens: 0,
             fp8_kv_headroom: 2.0,
             final_logit_softcapping: 0.0,
+            output_multiplier: 1.0,
+            final_norm_vanilla: false,
+            qk_scale_factor: 1.0,
+            post_norm_eps: 0.0,
             embed_scale: 0.0,
             sliding_attention_layers: Vec::new(),
             // MiniMax M2 fields — all default to "unused" (empty/0) so the

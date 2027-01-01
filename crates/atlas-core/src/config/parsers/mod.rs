@@ -20,6 +20,8 @@ mod minicpmv;
 pub use minicpmv::MINICPMV_MAX_SLICE_NUMS;
 mod minimax;
 mod mistral;
+mod muse_glimmer;
+mod nemochonk;
 mod quantization;
 mod qwen4_exp;
 mod ricursive;
@@ -40,6 +42,7 @@ pub use lora::{PEFT_SUPPORTED_TARGET_MODULES, PeftAdapterConfig, parse_peft_adap
 pub(crate) use minicpmv::apply_minicpmv;
 pub(crate) use minimax::parse_minimax_m2;
 pub use mistral::parse_mistral_params;
+pub(crate) use muse_glimmer::parse_muse_glimmer;
 pub use quantization::parse_quantization_config;
 pub(crate) use qwen4_exp::parse_qwen4_exp;
 pub use ricursive::RICURSIVE_FFN_CLAMP;
