@@ -93,8 +93,8 @@ pub(crate) fn build_prefix_cache(
         && !config.aux_prefix_state()
     {
         tracing::warn!(
-            "Prefix caching: DISABLED for {} because the cache does not yet preserve its \
-             per-sequence state (compressed DeepSeek V4's pool/ring) required for exact reuse",
+            "Prefix caching: DISABLED for {}: it cannot yet resume a prompt exactly from \
+             cached KV alone",
             config.model_type
         );
         return Box::new(spark_runtime::prefix_cache::NoPrefixCaching);

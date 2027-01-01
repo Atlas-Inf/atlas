@@ -115,3 +115,31 @@ fn nemotron_mamba2_ssm_bytes_are_not_gdn_zero() {
         0
     );
 }
+
+/// Mistral and LongCat failed every prompt that shared only its start with a
+/// cached one; DeepSeek V4 would have answered without the shared part.
+#[test]
+fn mla_models_that_cannot_read_earlier_chunks_get_no_prefix_cache() {
+    let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+    config.compress_ratios.clear();
+    config.index_kpool = 4;
+    config.index_topk = 64;
+    for (model, reads) in [
+        ("mistral", false),
+        ("longcat_flash_ngram", false),
+        ("deepseek_v3", false),
+        ("deepseek_v4", false),
+        ("bailing_moe_v3_vl", true),
+        ("glm5_next", true),
+        ("hy_v4_flash", true),
+        ("nemochonk_nano", true),
+    ] {
+        config.model_type = model.to_string();
+        config.kv_lora_rank = 512;
+        assert_eq!(config.mla_prompt_reads_earlier_chunks(), reads, "{model}");
+        assert_eq!(config.kv_only_prefix_cache_is_safe(), reads, "{model}");
+        // Without MLA the rule does not apply.
+        config.kv_lora_rank = 0;
+        assert!(config.kv_only_prefix_cache_is_safe(), "{model}");
+    }
+}
