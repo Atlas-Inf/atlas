@@ -385,6 +385,7 @@ pub fn process_decode_logits(
         // stripped from the API output and should not consume grammar
         // slots (matches the bitmask-skip in the sampler above).
         // A strict (response_format) grammar fails loud on a refusal.
+        let grammar_steps = a.grammar_state.as_ref().map(|gs| gs.num_history_steps());
         if !a.inside_thinking
             && let Some(ref mut gs) = a.grammar_state
             && !gs.accept_token(tok)
@@ -393,6 +394,12 @@ pub fn process_decode_logits(
             crate::scheduler::emit_step::fail_strict_grammar(a, tok);
             continue;
         }
+
+        // 0 for a token the matcher did not take (a stop token, a refusal).
+        let grammar_advance = a.grammar_state.as_ref().map_or(0, |gs| {
+            gs.num_history_steps()
+                .saturating_sub(grammar_steps.unwrap_or_default())
+        });
 
         let prior = a.output_tokens.len();
         let native_glm_eos = crate::glm_tool_boundary::native_eos_while_thinking(
@@ -412,7 +419,13 @@ pub fn process_decode_logits(
             if handle_content_token(a, model, sched, steered) {
                 // A watchdog rolled back: `tok` came from the discarded
                 // context and `last_token` is the boundary token. Drop `tok`
-                // (no push / emit / EOS bookkeeping for it).
+                // (no push / emit / EOS bookkeeping for it). The rollback
+                // rewound the grammar by the dropped OUTPUT tokens only.
+                if grammar_advance > 0
+                    && let Some(ref mut gs) = a.grammar_state
+                {
+                    gs.rollback(grammar_advance);
+                }
                 continue;
             }
         }
@@ -487,27 +500,19 @@ pub fn process_decode_logits(
             a.require_tool_call = false;
         }
 
-        // Accumulate logprobs data for blocking responses.
-        if let Some(lp) = logprobs {
-            a.logprobs_data.push(lp);
-        }
-
         // </tool_call> handling. Tool-armed requests (grammar active OR
         // `tools_present`) continue generating past a closed call so the model
         // can emit multiple/parallel calls (#192); only a NON-tool request
         // that spuriously emits `</tool_call>` hard-stops here.
         if tool_call_end_token == Some(tok) && !a.inside_thinking {
             a.output_tokens.push(tok);
+            a.logprobs_data.extend(logprobs.clone());
             // Fix A (2026-06-05): mark the tool call complete so the EOS-escape
             // gate (below) can lift suppression. Inert unless
             // `tool_eos_escape_enabled()` (default OFF).
             a.tool_call_completed = true;
             if let ResponseSink::Streaming(ref tx) = a.sink {
-                let event = if let Some(lp) = a.logprobs_data.last().cloned() {
-                    StreamEvent::TokenWithLogprobs(tok, lp)
-                } else {
-                    StreamEvent::Token(tok)
-                };
+                let event = first_token_event(tok, logprobs.as_ref());
                 if !super::mod_helpers::bounded_stream_send(tx, event, "tool_call_end") {
                     tracing::warn!(
                         "Streaming receiver dropped during tool_call_end, finishing sequence"
@@ -534,18 +539,13 @@ pub fn process_decode_logits(
                 a.finished = true;
             }
             // Mirror finish_sequence (lines ~3445-3448): keep
-            // `inside_tool_body` and the grammar FSM in sync with the
-            // emitted token stream. The `continue;` below skips the
-            // `emit_token()` path that would normally do this, so
-            // without these two lines the flag stays `true` for all
-            // subsequent prose tokens — sampler penalties stay
-            // disabled for the rest of the response, and the grammar
-            // bitmask drifts out of sync with the actual emission.
+            // `inside_tool_body` in sync with the emitted token stream. The
+            // `continue;` below skips the `emit_token()` path that would
+            // normally do this, so without this line the flag stays `true`
+            // for all subsequent prose tokens — sampler penalties stay
+            // disabled for the rest of the response.
             // Root-caused 2026-04-26 (8-agent sweep, F1).
             a.inside_tool_body = false;
-            if let Some(ref mut gs) = a.grammar_state {
-                gs.accept_token(tok);
-            }
             // F9 companion (2026-04-26): clear `think_ended` at every
             // </tool_call> boundary so legitimate post-tool
             // re-thinking is allowed. F9 masks <think> when
@@ -555,6 +555,11 @@ pub fn process_decode_logits(
             // watchdog-fire counter still applies — repeated
             // re-thinking that loops will decay its budget.
             a.think_ended = false;
+            // The `continue` also skips the ceiling stops below.
+            if hard_ceiling_hit(a.remaining, a.seq.seq_len, sched.limits.max_seq_len) {
+                crate::scheduler::emit_step::emit_grammar_close(a);
+                a.finished = true;
+            }
             continue;
         }
 
@@ -562,6 +567,7 @@ pub fn process_decode_logits(
             // Recorded for the token count, never streamed (OpenAI: the text
             // excludes the stop sequence).
             EndToken::Stop => {
+                a.logprobs_data.extend(logprobs);
                 a.output_tokens.push(tok);
                 crate::scheduler::emit_step::update_tool_param_state(a, tok, false);
                 a.finished = true;
@@ -569,7 +575,7 @@ pub fn process_decode_logits(
             }
             // Discarded: never recorded or streamed, the model goes on.
             EndToken::Suppressed => continue,
-            EndToken::No => {}
+            EndToken::No => a.logprobs_data.extend(logprobs.clone()),
         }
         a.output_tokens.push(tok);
         // SM1 (2026-05-26): drive the tool-body / parameter-body
@@ -610,11 +616,7 @@ pub fn process_decode_logits(
         if let ResponseSink::Streaming(ref tx) = a.sink
             && !suppress_stream
         {
-            let event = if let Some(lp) = a.logprobs_data.last().cloned() {
-                StreamEvent::TokenWithLogprobs(tok, lp)
-            } else {
-                StreamEvent::Token(tok)
-            };
+            let event = first_token_event(tok, logprobs.as_ref());
             if !super::mod_helpers::bounded_stream_send(tx, event, "decode_logits token") {
                 tracing::debug!("Streaming receiver dropped (decode_logits), finishing seq");
                 a.finished = true;
@@ -732,3 +734,5 @@ pub fn process_decode_logits(
 
 #[cfg(test)]
 mod auto_tool_eos_tests;
+#[cfg(test)]
+mod bookkeeping_tests;
