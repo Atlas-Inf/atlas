@@ -15,9 +15,15 @@ use crate::weight_loader::LongcatWeightLoader;
 use crate::weight_loader::{
     BailingMoeV3WeightLoader, DeepSeekV4WeightLoader, DeepSeekV41WeightLoader, DflashConfig,
     Gemma4WeightLoader, Glm5WeightLoader, Inkling2WeightLoader, LagunaWeightLoader,
+<<<<<<< HEAD
     MinimaxM2WeightLoader, ModelWeightLoader, NemotronHWeightLoader, NllbWeightLoader,
     Qwen3VLWeightLoader, Qwen3WeightLoader, Qwen4ExpWeightLoader, Qwen35DenseWeightLoader,
     Qwen35WeightLoader, RicursiveWeightLoader, Step3p7WeightLoader,
+=======
+    MinimaxM2WeightLoader, ModelWeightLoader, MuseGlimmerWeightLoader, NemoChonkWeightLoader,
+    NemotronHWeightLoader, NllbWeightLoader, Qwen3VLWeightLoader, Qwen3WeightLoader,
+    Qwen4ExpWeightLoader, Qwen35DenseWeightLoader, Qwen35WeightLoader, RicursiveWeightLoader,
+    Step3p7WeightLoader,
 };
 
 mod dspark_admission;
@@ -117,6 +123,7 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
         "m2m_100" | "nllb" => Ok(Box::new(NllbWeightLoader)),
         // Gemma-4 family (pure attention, GeGLU, sliding + full attention)
         "gemma4" | "gemma_4" => Ok(Box::new(Gemma4WeightLoader)),
+        "muse_glimmer" => Ok(Box::new(MuseGlimmerWeightLoader)),
         // Mistral family (MLA + MoE, GQA fallback for initial bring-up)
         "mistral" => Ok(Box::new(MistralWeightLoader)),
         // LongCat-Flash(-Lite): MLA dual-sublayer blocks + shortcut MoE with

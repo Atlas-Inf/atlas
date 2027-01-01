@@ -164,6 +164,7 @@ impl Qwen3AttentionLayer {
             yarn_attention_factor: 1.0,
             post_attn_out_norm: None,
             post_ffn_out_norm: None,
+            post_norm_eps: None,
             layer_scalar: None,
             moe_ffn: None,
             shortcut_carry_out: None,
