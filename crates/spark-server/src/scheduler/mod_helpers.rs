@@ -383,7 +383,7 @@ pub(super) fn retire_finished_sequences(
 /// free list so no two live sequences can ever share a slot.
 ///
 /// This is the exclusivity-safe core shared by `retire_finished_sequences`
-/// (Phase 2) and `swap_out_sequence`: every sequence whose `slot_idx` is out
+/// (Phase 2) and `park_running`: every sequence whose `slot_idx` is out
 /// of the `[0..n)` range is migrated onto a FREE slot in that range.
 ///
 /// `survivors` is only the ACTIVE list, so "not held by a survivor" does NOT
