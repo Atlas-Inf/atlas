@@ -11,9 +11,11 @@ use crate::traits::{Model, PrefillSlice, SequenceState};
 
 const POOL: usize = 14;
 
-/// A model whose cache holds one block, `[1, 2, 3, 4]`.
+/// A model whose cache holds one block, `[1, 2, 3, 4]`. No snapshots: a match
+/// that carries one is never batched.
 fn cached() -> Fixture {
-    let f = fixture(POOL);
+    let mut f = fixture(POOL);
+    f.model.ssm_snapshots.num_slots = 0;
     let mut seq = Fixture::sequence();
     f.model
         .prefill_chunk(&[1, 2, 3, 4], &mut seq, 0, BS, true, CALLER)
