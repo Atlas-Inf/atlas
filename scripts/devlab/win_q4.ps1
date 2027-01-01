@@ -10,7 +10,7 @@ function Fetch($repo) { $m = "$env:RUNNER_TOOL_CACHE\atlas-models\$($repo -repla
       if ((Test-Path $p) -and (Get-Item $p).Length -eq $f.size) { break }; Write-Host "$($f.rfilename) try $try curl $rc"; if ((Test-Path $p) -and (Get-Item $p).Length -gt $f.size) { Remove-Item $p }; Start-Sleep 5 }
     if (-not (Test-Path $p) -or (Get-Item $p).Length -ne $f.size) { throw "download $($f.rfilename)" } }; $m }
 $m = Fetch 'RadixArk/Qwen4-35B-A3B-NVFP4'; $env:DRAFT_MODEL = Fetch 'RadixArk/Qwen4-35B-A3B-Dflash2'; Say 'models ready'
-$env:ATLAS_BIN = (Get-ChildItem "$env:RUNNER_TEMP\spark" -Recurse -Filter spark.exe)[0].FullName; $u = 'http://127.0.0.1:8097'; $bad = 0
+$env:ATLAS_BIN = (Get-ChildItem "$env:RUNNER_TEMP\spark" -Recurse -Filter spark.exe)[0].FullName; $env:ATLAS_GPU_UTIL = '0.66'; $u = 'http://127.0.0.1:8097'; $bad = 0
 # "-lib" keeps the machine's hipBLASLt; the others run without it.
 foreach ($arm in 'mtp','dflash2','mtp-lib') {
   $spec = $arm -replace '-lib$',''; if ($arm -like '*-lib') { Remove-Item Env:ATLAS_HIPBLASLT -ErrorAction SilentlyContinue } else { $env:ATLAS_HIPBLASLT = '0' }
