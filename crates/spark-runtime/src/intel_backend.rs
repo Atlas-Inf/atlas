@@ -294,8 +294,13 @@ impl GpuBackend for IntelGpuBackend {
         0
     }
 
+    #[track_caller]
     fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
-        crate::intel_dispatch::resolve_kernel(module, func_name)
+        let site = std::panic::Location::caller();
+        match crate::intel_dispatch::resolve_kernel(module, func_name) {
+            Ok(h) => { crate::kernel_audit::record(module, func_name, true, site); Ok(h) }
+            Err(e) => { crate::kernel_audit::record(module, func_name, false, site); Err(e) }
+        }
     }
 
     fn op_cache(&self) -> &OpCache {
