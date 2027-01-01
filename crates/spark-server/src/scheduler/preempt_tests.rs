@@ -28,6 +28,7 @@ use spark_runtime::kv_spill::KvSpillManager;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod batched_chunks;
 mod chunk_retry;
 mod kv_refusal;
 mod layer_yield;
@@ -87,6 +88,10 @@ struct PreemptStubModel {
     /// Sequences take their KV blocks (16 tokens each) from `free_blocks` and
     /// give them back; a chunk that finds too few is refused.
     counts_blocks: bool,
+    /// Chunks before the last end on a multiple of this when set.
+    cut_grid: usize,
+    /// The position of every `normalize_ssm_states` call.
+    clamped_at: Mutex<Vec<usize>>,
 }
 
 /// Parked requests come back in one chunk.
@@ -168,6 +173,16 @@ impl Model for PreemptStubModel {
             }
         );
         Ok(DevicePtr::NULL)
+    }
+    fn align_prefill_chunk(&self, offset: usize, len: usize, total: usize) -> usize {
+        if self.cut_grid == 0 || offset + len >= total {
+            return len;
+        }
+        (offset + len) / self.cut_grid * self.cut_grid - offset
+    }
+    fn normalize_ssm_states(&self, s: &SequenceState, _st: u64) -> Result<()> {
+        self.clamped_at.lock().unwrap().push(s.seq_len);
+        Ok(())
     }
     fn prefill_slices(&self) -> bool {
         self.pass_layers > 0
