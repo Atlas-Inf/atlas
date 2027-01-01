@@ -384,7 +384,9 @@ pub(super) fn start_new_requests(
                 }
                 Ok(StartPrefillResult::Finished) => {} // EOS on first token
                 Err(e) => {
-                    handle_prefill_start_error(model, &e, active);
+                    // The client was told by whoever failed. The requests
+                    // already running had no part in it.
+                    tracing::error!("Prefill start error: {e:#}");
                 }
             }
         } else {
@@ -412,7 +414,9 @@ pub(super) fn start_new_requests(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    handle_prefill_start_error(model, &e, active);
+                    // The client was told by whoever failed. The requests
+                    // already running had no part in it.
+                    tracing::error!("Prefill start error: {e:#}");
                 }
             }
         }
@@ -427,25 +431,6 @@ pub(super) fn start_new_requests(
         tool_call_end_token,
         active,
     );
-}
-
-/// SSM-pool-full preemption: free oldest active sequence and surface a
-/// 503-equivalent error to the preempted request. Mirrors vLLM's
-/// preemption strategy — never return HTTP 500 for resource exhaustion.
-fn handle_prefill_start_error(model: &dyn Model, e: &anyhow::Error, active: &mut Vec<ActiveSeq>) {
-    let err_msg = format!("{e:#}");
-    if err_msg.contains("pool exhausted") && !active.is_empty() {
-        let victim_idx = active.len() - 1;
-        let mut victim = active.swap_remove(victim_idx);
-        tracing::warn!(
-            "SSM pool full: preempting seq (slot={}, tokens={}) for new request",
-            victim.seq.slot_idx,
-            victim.output_tokens.len(),
-        );
-        send_error(model, &mut victim, "Preempted: server resource pressure");
-    } else {
-        tracing::error!("Prefill start error: {err_msg}");
-    }
 }
 
 #[cfg(test)]
