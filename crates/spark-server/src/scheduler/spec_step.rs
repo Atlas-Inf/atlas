@@ -39,17 +39,16 @@ pub fn step_self_spec(
         }
     };
     // Picked as plain decode picks it, with the request's sampling settings.
-    let token_0 = match crate::scheduler::fast_greedy::pick_row_scored(
-        model, logits, a, verify_ctx, None,
-    ) {
-        Ok((t, _)) => t,
-        Err(e) => {
-            tracing::error!("self-spec sample error: {e:#}");
-            a.engine_error = Some(format!("{e:#}"));
-            a.finished = true;
-            return;
-        }
-    };
+    let token_0 =
+        match crate::scheduler::fast_greedy::pick_row_scored(model, logits, a, verify_ctx, None) {
+            Ok((t, _)) => t,
+            Err(e) => {
+                tracing::error!("self-spec sample error: {e:#}");
+                a.engine_error = Some(format!("{e:#}"));
+                a.finished = true;
+                return;
+            }
+        };
 
     // 2. Draft phase: layer-skipping for cheap predictions
     let seq_len_before_draft = a.seq.seq_len;
