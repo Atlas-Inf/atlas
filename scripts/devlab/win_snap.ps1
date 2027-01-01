@@ -16,7 +16,7 @@ $env:ATLAS_MODEL_DIR = $m; $env:ATLAS_MAX_SEQ_LEN = '8192'; $u = 'http://127.0.0
 $first = Get-Content scripts\strix-windows\first_run.ps1 -Raw
 $flag = "'--request-timeout', '0'"; if (-not $first.Contains($flag)) { throw 'first_run.ps1 changed' }
 Set-Content scripts\strix-windows\first_run_cache.ps1 $first.Replace($flag, "$flag`n        '--enable-prefix-caching'")
-function Ask($p) { $b = @{model='x';temperature=0;max_tokens=48;messages=@(@{role='user';content=$p})} | ConvertTo-Json -Depth 5 -Compress
+function Ask($p) { $b = @{model='x';temperature=0;max_tokens=300;messages=@(@{role='user';content=$p})} | ConvertTo-Json -Depth 5 -Compress
   $s = Get-Date; $r = Invoke-RestMethod "$u/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 300
   [pscustomobject]@{Text=$r.choices[0].message.content; N=$r.usage.prompt_tokens; Cached=[int]$r.usage.prompt_tokens_details.cached_tokens; Ms=[int]((Get-Date)-$s).TotalMilliseconds} }
 $ans = @{}; $bad = 0
@@ -30,7 +30,7 @@ foreach ($arm in @(@('off','first_run.ps1'), @('on','first_run_cache.ps1'))) {
     foreach ($k in 1..18) { $q = "Run $k. " + ((0..89 | ForEach-Object { "Entry ${_}: crate $($_*7%11) weighs $($_*37%91) kg." }) -join ' ') + (' ok' * $k) + ' What does entry 40 weigh?'
       $a = Ask $q; $b = Ask $q; $ans[$n] += $a.Text; $ok = ($a.Text -match '24') -and ($b.Text -match '24'); if (-not $ok) { $bad++ }
       if ($n -eq 'on' -and $b.Cached -eq 0) { $bad++ }
-      Say "$($a.N) tokens (mod 16 = $($a.N % 16)) first $($a.Ms) ms, repeat $($b.Ms) ms, $($b.Cached) cached, right answer $ok" }
+      Say "$($a.N) tokens (mod 16 = $($a.N % 16)) first $($a.Ms) ms, repeat $($b.Ms) ms, $($b.Cached) cached, right answer $ok | $(($a.Text -replace '\s+',' ')) || $(if ($a.Text -eq $b.Text) { 'repeat same' } else { $b.Text -replace '\s+',' ' })" }
     $c = Ask 'Name the capital of France and one river that runs through it.'; Say "plain question: $($c.Text)"; if ($c.Text -notmatch 'Paris') { $bad++ } }
   Get-Process spark -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:ATLAS_BIN } | Stop-Process -Force; Start-Sleep 15
   Get-Content $log | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m",'' } | Select-String 'snapshot slot|SSM snapshot|KV cache:|blocks|MB for' | Select-Object -First 8 | ForEach-Object { Say $_.Line.Substring(0,[math]::Min(260,$_.Line.Length)) }
