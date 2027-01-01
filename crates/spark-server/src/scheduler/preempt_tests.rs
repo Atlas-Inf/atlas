@@ -338,6 +338,7 @@ impl Model for PreemptStubModel {
     }
     fn free_sequence(&self, s: &mut SequenceState) -> Result<()> {
         self.freed_slots.lock().unwrap().push(s.slot_idx);
+        s.vision = Default::default();
         if self.counts_blocks {
             let held = std::mem::take(&mut s.block_table).len();
             self.free_blocks.fetch_add(held, Ordering::SeqCst);
