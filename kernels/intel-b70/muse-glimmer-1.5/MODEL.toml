@@ -278,6 +278,7 @@ rope_forward_mrope_interleaved_k_only = "MRoPE K-only variant; Muse is text-only
 deinterleave_qg_split_qnorm_mrope = "MRoPE q/gate deinterleave variant; Muse uses the resolved deinterleave_qg path."
 
 [expected_absent.w4a16_gemv]
+w4a16_gemv_qg_batch4 = "Optional batch4 output-gated GEMV variant; the resolved batch2/batch3/generic qg GEMV paths cover Muse verify rows."
 w4a16_gemv_sw = "CUDA single-warp decode GEMV twin; Intel uses the resolved subgroup-16 W4A16 GEMV."
 w4a16_gemv_batch4_os = "Optional outsum batch4 variant; the resolved generic batched W4A16 path covers verify rows."
 w4a16_gemv_batch8_os = "Optional outsum batch8 variant; same fallback."
