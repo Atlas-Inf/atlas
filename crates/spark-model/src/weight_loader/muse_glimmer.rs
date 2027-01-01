@@ -131,14 +131,24 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
                 variant,
                 qctx,
             )?;
+            // gfx1151 has no FP4 MMA: multi-row passes run W4A16 on transposed
+            // twins (the zero-spill AMD WMMA m128 GEMM) instead of scalar W4A16.
+            let hip = cfg!(atlas_hip);
+            let twin = |w: &QuantizedWeight, n, k| -> Result<Option<QuantizedWeight>> {
+                Ok(if hip {
+                    Some(w.transpose_for_gemm(gpu, n, k)?)
+                } else {
+                    None
+                })
+            };
             let ffn = DenseFfnLayer::new_with_activation(
                 DenseFfnWeights {
+                    gate_proj_t: twin(&gate_proj, inter, h)?,
+                    up_proj_t: twin(&up_proj, inter, h)?,
+                    down_proj_t: twin(&down_proj, h, inter)?,
                     gate_proj,
                     up_proj,
                     down_proj,
-                    gate_proj_t: None,
-                    up_proj_t: None,
-                    down_proj_t: None,
                 },
                 FfnActivation::SiLU,
                 gpu,

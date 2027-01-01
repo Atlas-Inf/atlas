@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Serve a model with Atlas on AMD GPUs under Windows. Verified coherent on
 # gfx1151 / Strix Halo with Qwen3.8-27B-NVFP4. Windows twin of serve-amd.sh.
 #
@@ -7,6 +8,8 @@
 #   .\serve-amd.ps1 -Model qwen4-35b-a3b         # Qwen4-35B-A3B + MTP K=2 on :8097
 #   .\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2   # Qwen4-35B-A3B + DFlash2 γ=8 on :8097
 #   .\serve-amd.ps1 -Model minicpm-v-4.7         # MiniCPM-V-4.7-35B-A3B, images + text, on :8098
+#   .\serve-amd.ps1 -Model nemochonk-nano        # NemoChonk Nano 95B-A7B on :8099 (credit: Jason McCartney)
+#   .\serve-amd.ps1 -Model muse-glimmer-1.5      # Muse Glimmer 1.5 30B NVFP4 on :8100 (credit: Jason McCartney)
 #   .\serve-amd.ps1 D:\models\Qwen3.8-27B-NVFP4  # a local weights snapshot
 #   $env:ATLAS_PORT=9000; .\serve-amd.ps1
 #
@@ -48,7 +51,7 @@ param(
     [string]$ModelDir,
     # Which model to serve: qwen3.8 (the dense 27B), qwen3.8-flash-next, minicpm-v-4.7, or
     # qwen4-35b-a3b (auto-detected from a Qwen4-35B weights dir).
-    [ValidateSet('qwen3.8', 'qwen3.8-flash-next', 'qwen4-35b-a3b', 'minicpm-v-4.7')]
+    [ValidateSet('qwen3.8', 'qwen3.8-flash-next', 'qwen4-35b-a3b', 'minicpm-v-4.7', 'nemochonk-nano', 'muse-glimmer-1.5')]
     [string]$Model = 'qwen3.8',
     # Speculation mode: mtp (default) or dflash2 (Qwen3.8 27B / Qwen4-35B).
     [ValidateSet('mtp', 'dflash2')]
@@ -75,6 +78,42 @@ if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'Qwen4[-_
 }
 if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'MiniCPM-V-4\.7') {
     $Model = 'minicpm-v-4.7'
+}
+if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'Muse[-_]Glimmer|muse[-_]glimmer|sparkglimmer') {
+    $Model = 'muse-glimmer-1.5'
+}
+if (-not $PSBoundParameters.ContainsKey('Model') -and $ModelDir -match 'NemoChonk|nemochonk') {
+    $Model = 'nemochonk-nano'
+}
+if ($Model -eq 'muse-glimmer-1.5') {
+    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\meta-models-Muse-Glimmer-1.5-30B-NVFP4" }
+    if (-not (Test-Path $ModelDir -PathType Container)) {
+        throw "no weights at $ModelDir. Fetch with: hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir `"$ModelDir`""
+    }
+    $recipeArgs = @{ ModelDir = $ModelDir; Thinking = $Thinking }
+    if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
+    if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_MAX_PREFILL_TOKENS) { $recipeArgs.PrefillTokens = $env:ATLAS_MAX_PREFILL_TOKENS }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
+    & (Join-Path $PSScriptRoot 'scripts\strix-windows\win_serve_muse_glimmer.ps1') @recipeArgs
+    if (-not $?) { exit 1 }
+    exit 0
+}
+if ($Model -eq 'nemochonk-nano') {
+    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\mistralai-NemoChonk-Nano-95B-A7B-Preview" }
+    if (-not (Test-Path $ModelDir -PathType Container)) {
+        throw "no weights at $ModelDir. Fetch with: hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir `"$ModelDir`""
+    }
+    $recipeArgs = @{ ModelDir = $ModelDir; Thinking = $Thinking }
+    if ($env:ATLAS_PORT) { $recipeArgs.Port = $env:ATLAS_PORT }
+    if ($env:ATLAS_BIND) { $recipeArgs.BindHost = $env:ATLAS_BIND }
+    if ($env:ATLAS_MAX_SEQ_LEN) { $recipeArgs.SeqLen = $env:ATLAS_MAX_SEQ_LEN }
+    if ($env:ATLAS_MAX_PREFILL_TOKENS) { $recipeArgs.PrefillTokens = $env:ATLAS_MAX_PREFILL_TOKENS }
+    if ($env:ATLAS_GPU_UTIL) { $recipeArgs.Util = $env:ATLAS_GPU_UTIL }
+    & (Join-Path $PSScriptRoot 'scripts\strix-windows\win_serve_nemochonk.ps1') @recipeArgs
+    if (-not $?) { exit 1 }
+    exit 0
 }
 if ($Model -eq 'minicpm-v-4.7') {
     if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\openbmb-MiniCPM-V-4.7-35B-A3B-FP8" }
