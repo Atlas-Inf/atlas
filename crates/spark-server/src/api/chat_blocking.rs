@@ -224,8 +224,13 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
             tools_active,
             force_nonempty_content,
         );
-        let (output_text_i, matched_stop) =
-            super::inference_impl::strip_stop_sequences_matched(output_text_i, &req.stop);
+        let (reasoning_content_i, output_text_i, matched_stop) = cut_to_client(
+            &response.finish_reason,
+            &req.stop,
+            tools_active && state.tool_guard.enabled,
+            reasoning_content_i,
+            output_text_i,
+        );
 
         let mut choice = build_choice_message(
             &state,
@@ -259,6 +264,27 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
         total_accepted_prediction_tokens,
         prompt_len,
     )
+}
+
+/// The decoded reply up to the client's stop string, and the string that
+/// matched. With `guard_calls`, a call the reply was cut off in goes too: as
+/// in the stream, a call is sent with all its arguments or not at all.
+pub(super) fn cut_to_client(
+    finish_reason: &str,
+    stops: &[String],
+    guard_calls: bool,
+    reasoning: Option<String>,
+    text: String,
+) -> (Option<String>, String, Option<String>) {
+    let (mut text, matched) = super::inference_impl::strip_stop_sequences_matched(text, stops);
+    let cut_short = ir::is_cut_short(finish_reason);
+    if !guard_calls || !(cut_short || matched.is_some()) {
+        return (reasoning, text, matched);
+    }
+    let whole = crate::tool_parser::without_cut_off_call;
+    text.truncate(whole(&text).len());
+    let reasoning = reasoning.map(|r| if cut_short { whole(&r).to_string() } else { r });
+    (reasoning, text, matched)
 }
 
 /// Decode `(reasoning_content, output_text)` from the scheduler's
@@ -455,7 +481,7 @@ pub(crate) use tail::*;
 /// already reports "stop", and "timeout"/"tool_calls" keep outranking a
 /// stop match (same precedence as the streaming resolver in
 /// `chat_stream::handle_done::resolve_wire_finish_reason`).
-fn stop_match_corrected(fr: ir::FinishReason, stop_matched: bool) -> ir::FinishReason {
+pub(super) fn stop_match_corrected(fr: ir::FinishReason, stop_matched: bool) -> ir::FinishReason {
     if stop_matched && fr == ir::FinishReason::Length {
         ir::FinishReason::Stop
     } else {

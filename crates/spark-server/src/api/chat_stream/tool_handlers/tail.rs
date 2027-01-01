@@ -88,7 +88,9 @@ pub(crate) fn handle_tool_call_end(
             state.tool_loop_capped = true;
         }
         if ctx.state.tool_guard.enabled {
-            if state.stop_string_triggered {
+            // A client stop string may end a call that is otherwise whole.
+            if state.tool_loop_capped || (state.stop_string_triggered && !state.stop_string_matched)
+            {
                 drop_buffered_tool_chunks(state, idx);
                 state
                     .cancel_flag

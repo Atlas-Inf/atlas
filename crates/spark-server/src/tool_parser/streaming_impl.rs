@@ -110,9 +110,7 @@ impl StreamingToolDetector {
                 //   - `<tool_call|>` (gemma-4, 12 chars)
                 //   - `</minimax:tool_call>` (MiniMax canonical, 20 chars)
                 //   - `</minimax:_call>` (MiniMax BPE-broken — F73 / fix42)
-                let close_pos = self
-                    .buffer
-                    .find("</tool_call>")
+                let close_pos = cut_off::call_close(&self.buffer)
                     .map(|p| (p, 12usize))
                     .or_else(|| self.buffer.find("<tool_call|>").map(|p| (p, 12usize)))
                     .or_else(|| {

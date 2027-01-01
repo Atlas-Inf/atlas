@@ -220,6 +220,25 @@ impl StreamState {
         !self.buffered_tool_chunks.is_empty() || !self.streaming_tool_args.is_empty()
     }
 
+    /// Whether no open call has reached the client yet.
+    pub(super) fn holds_open_tool_calls(&self) -> bool {
+        self.streaming_tool_args
+            .keys()
+            .all(|idx| self.buffered_tool_chunks.contains_key(idx))
+    }
+
+    /// Drop a call the client has not seen any of.
+    pub(super) fn forget_open_tool_call(&mut self) {
+        if let Some(detector) = self.detector.as_mut() {
+            detector.reset();
+        }
+        self.tool_calls_emitted_count = self
+            .tool_calls_emitted_count
+            .saturating_sub(self.streaming_tool_args.len());
+        self.streaming_tool_args.clear();
+        self.buffered_tool_chunks.clear();
+    }
+
     pub(super) fn new(
         tools_active: bool,
         enable_thinking: bool,
