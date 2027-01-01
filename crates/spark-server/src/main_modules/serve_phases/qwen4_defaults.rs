@@ -17,7 +17,7 @@
 //! The same activation also fills unset serve flags with the tested
 //! recipe values and defaults the speculative mode (`cli`). GB10 takes the
 //! sparkrun recipes; strix-hip the `serve-amd.sh` / Windows ps1 recipe
-//! (`strix`, NVFP4 only).
+//! (`strix`, NVFP4 and official FP8).
 
 mod cli;
 #[cfg(test)]
@@ -347,8 +347,8 @@ fn profile(
     ]
 }
 
-/// The strix-hip half of `profile`: NVFP4 only, since both AMD scripts
-/// serve only that checkpoint; anything else is left untouched.
+/// The strix-hip half of `profile`: classified NVFP4 and official FP8
+/// checkpoints get their recipes; anything else is left untouched.
 fn strix_profile(
     args: &mut ServeArgs,
     quant: Quant,
@@ -361,7 +361,7 @@ fn strix_profile(
         return Vec::new();
     };
     let cli_report = cli::apply(args, Some(recipe), user_set);
-    let vars = strix::tables(args, host.windows, host.host_mem_kb);
+    let vars = strix::tables(args, quant, host.windows, host.host_mem_kb);
     let (set_n, kept_n) = apply(&vars, get, set);
     let spec = if args.dflash {
         "dflash"
@@ -372,7 +372,12 @@ fn strix_profile(
     };
     vec![
         format!(
-            "Qwen4-35B-A3B strix-hip defaults applied (mode=nvfp4, spec={spec}, {set_n} defaults set, {kept_n} user overrides preserved)"
+            "Qwen4-35B-A3B strix-hip defaults applied (mode={}, spec={spec}, {set_n} defaults set, {kept_n} user overrides preserved)",
+            match quant {
+                Quant::Nvfp4 => "nvfp4",
+                Quant::Fp8 => "fp8",
+                Quant::Unknown => "bf16",
+            }
         ),
         cli_report.line("strix-hip", Some(recipe)),
     ]
