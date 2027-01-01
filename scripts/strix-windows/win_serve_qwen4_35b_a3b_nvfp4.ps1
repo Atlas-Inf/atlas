@@ -106,14 +106,22 @@ if (-not $env:ATLAS_UMA_COMMIT_LIMIT_GB) { $env:ATLAS_UMA_COMMIT_LIMIT_GB = '96'
 if (-not $env:ATLAS_MTP_ACCEPT_DEBUG) { $env:ATLAS_MTP_ACCEPT_DEBUG = '1' }
 if (-not $env:ATLAS_QSA_VERIFY_ACTIVE) { $env:ATLAS_QSA_VERIFY_ACTIVE = '1' }
 if ($env:SPEED -eq '1') {
+    # Explicitly lossy decode preset: FP8 lm_head, NVFP4 GDN, INT8 mHC, and
+    # NVFP4 attention unless ATTN_PROJ_DTYPE overrides it.
     if (-not $env:LM_HEAD) { $env:LM_HEAD = 'fp8' }
     if (-not $env:ATLAS_QWEN4EXP_FP8_GDN) { $env:ATLAS_QWEN4EXP_FP8_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_BF16_GDN) { $env:ATLAS_QWEN4EXP_BF16_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE) { $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE = '1' }
+    if (-not $env:ATLAS_QWEN4EXP_FP8_MHC) { $env:ATLAS_QWEN4EXP_FP8_MHC = '1' }
 } else {
-    if (-not $env:ATLAS_QWEN4EXP_FP8_GDN) { $env:ATLAS_QWEN4EXP_FP8_GDN = '1' }
+    # Default preserves checkpoint precision: BF16 attention, router, shared
+    # expert, GDN, mHC, and lm_head. No hidden decode-only requantization.
+    if (-not $env:ATLAS_QWEN4EXP_FP8_GDN) { $env:ATLAS_QWEN4EXP_FP8_GDN = '0' }
+    if (-not $env:ATLAS_QWEN4EXP_FP8_MHC) { $env:ATLAS_QWEN4EXP_FP8_MHC = '0' }
+    if (-not $env:ATLAS_FP32_GATE) { $env:ATLAS_FP32_GATE = '1' }
+    if (-not $env:ATLAS_QWEN4EXP_MTP_BF16_ATTN) { $env:ATLAS_QWEN4EXP_MTP_BF16_ATTN = '1' }
+    if (-not $env:ATLAS_QWEN4EXP_MTP_BF16_ROUTER) { $env:ATLAS_QWEN4EXP_MTP_BF16_ROUTER = '1' }
 }
-if (-not $env:ATLAS_QWEN4EXP_FP8_MHC) { $env:ATLAS_QWEN4EXP_FP8_MHC = '1' }
 if (-not $env:ATLAS_MTP_SPEC_THINK) { $env:ATLAS_MTP_SPEC_THINK = '1' }
 if (-not $env:ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4) { $env:ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4 = '1' }
 if (-not $env:ATLAS_QWEN4EXP_HC_FAST) { $env:ATLAS_QWEN4EXP_HC_FAST = '1' }
@@ -154,6 +162,7 @@ if ($env:MTP_DEPTH) {
 }
 $NumDrafts = if ($env:NUM_DRAFTS) { $env:NUM_DRAFTS } else { '1' }
 $LmHead = if ($env:LM_HEAD) { $env:LM_HEAD } else { 'bf16' }
+$AttnProjDtype = if ($env:ATTN_PROJ_DTYPE) { $env:ATTN_PROJ_DTYPE } elseif ($env:SPEED -ne '1') { 'bf16' } else { '' }
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path $Repo "out\qwen4-35b-serve-$Stamp.log"
 $Fingerprint = Join-Path $Repo "out\qwen4-35b-serve-$Stamp-fingerprint.txt"
@@ -193,6 +202,7 @@ $ServeArgs = @(
     '--enable-prefix-caching',
     '--request-timeout', '0'
 )
+if ($AttnProjDtype) { $ServeArgs += '--attn-proj-dtype', $AttnProjDtype }
 if ($Spec -eq 'dflash2') {
     $ServeArgs += '--dflash'
     if ($DraftDir) { $ServeArgs += '--draft-model', $DraftDir }

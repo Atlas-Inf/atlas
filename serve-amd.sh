@@ -54,21 +54,26 @@ if [ "$IS_QWEN4_35B" = 1 ]; then
   fi
   NUM_DRAFTS="${NUM_DRAFTS:-1}"
   MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-4096}"
-  # Optional SPEED=1 preset: FP8 lm_head + NVFP4 GDN decode (BF16 QSA kept for
-  # full prefill) — BFCL ST-995 85.03 / 83.13 (run 47634113928), 70.5 code /
-  # 66.2 think-on MTP / 92.0 think-on DFlash2 / 2,183 tok/s prefill.
+  # SPEED=1 is the explicitly lossy decode preset: FP8 lm_head, NVFP4 GDN
+  # decode, INT8 mHC decode, and NVFP4 attention unless ATTN_PROJ_DTYPE says
+  # otherwise. BFCL ST-995 85.03 / 83.13 (run 47634113928).
   if [ "${SPEED:-0}" = 1 ]; then
     LM_HEAD="${LM_HEAD:-fp8}"
     export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-0}"
     export ATLAS_QWEN4EXP_BF16_GDN="${ATLAS_QWEN4EXP_BF16_GDN:-0}"
     export ATLAS_QWEN4EXP_NVFP4_GDN_DECODE="${ATLAS_QWEN4EXP_NVFP4_GDN_DECODE:-1}"
+    export ATLAS_QWEN4EXP_FP8_MHC="${ATLAS_QWEN4EXP_FP8_MHC:-1}"
   else
-    # Default ultra-quality recipe: BF16 lm_head + FP8 GDN + INT8 Q8 mHC decode
-    # (BFCL ST-995 85.53 / 84.56 [run 47634131978], KL 0.00195 [run 47631400726]).
+    # Default preserves every checkpoint-supplied precision: BF16 attention,
+    # router, shared expert, GDN, mHC, and lm_head. No hidden decode-only
+    # requantization is enabled; SPEED=1 is the lossy preset.
     LM_HEAD="${LM_HEAD:-bf16}"
-    export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
+    export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-0}"
+    export ATLAS_QWEN4EXP_FP8_MHC="${ATLAS_QWEN4EXP_FP8_MHC:-0}"
+    export ATLAS_FP32_GATE="${ATLAS_FP32_GATE:-1}"
+    export ATLAS_QWEN4EXP_MTP_BF16_ATTN="${ATLAS_QWEN4EXP_MTP_BF16_ATTN:-1}"
+    export ATLAS_QWEN4EXP_MTP_BF16_ROUTER="${ATLAS_QWEN4EXP_MTP_BF16_ROUTER:-1}"
   fi
-  export ATLAS_QWEN4EXP_FP8_MHC="${ATLAS_QWEN4EXP_FP8_MHC:-1}"
   export ATLAS_QWEN4EXP_BATCH_FAST="${ATLAS_QWEN4EXP_BATCH_FAST:-1}"
   export ATLAS_MTP_SPEC_THINK="${ATLAS_MTP_SPEC_THINK:-1}"
   export ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4="${ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4:-1}"
@@ -372,6 +377,10 @@ SSM_BATCH_ARGS=()
 case "$MODEL" in *27B*|*27b*) [ "${MAX_BATCH:-1}" -gt 1 ] && SSM_BATCH_ARGS=(--ssm-batched-recurrent) ;; esac
 OVERLAY_ARGS=()
 [ -n "${WEIGHT_OVERLAY:-}" ] && OVERLAY_ARGS=(--weight-overlay "$WEIGHT_OVERLAY")
+ATTN_ARGS=()
+if [ "$IS_QWEN4_35B" = 1 ] && { [ "${SPEED:-0}" != 1 ] || [ -n "${ATTN_PROJ_DTYPE:-}" ]; }; then
+  ATTN_ARGS=(--attn-proj-dtype "${ATTN_PROJ_DTYPE:-bf16}")
+fi
 # NemoChonk owns its GDP recurrent state natively and does not use the generic
 # Marconi SSM snapshot pool; omit those model-family-specific knobs entirely.
 SSM_ARGS=(--ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL")
@@ -382,7 +391,7 @@ exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
   --gpu-memory-utilization "$GPU_UTIL" \
   --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
-  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" "${OVERLAY_ARGS[@]}" \
+  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" "${OVERLAY_ARGS[@]}" "${ATTN_ARGS[@]}" \
   "${SSM_ARGS[@]}" \
   ${ALLOW_FALLBACKS[@]+"${ALLOW_FALLBACKS[@]}"} \
   "$@"
