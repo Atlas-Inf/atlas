@@ -189,6 +189,40 @@ fn reject_oversized(
         .collect()
 }
 
+/// Refuse a prompt that needs more KV blocks than the whole pool has. Left in,
+/// it loads until the pool is full and only then fails. The reply's room is
+/// not counted: a generation that stops early may still fit. Not for a serve
+/// whose KV is windowed (`--high-speed-swap`), where a prompt never holds all
+/// of its blocks at once.
+pub(super) fn refuse_prompts_over_pool(
+    new_reqs: Vec<InferenceRequest>,
+    total_blocks: usize,
+    block_size: usize,
+) -> Vec<InferenceRequest> {
+    if total_blocks == 0 {
+        return new_reqs; // No paged KV pool.
+    }
+    let fits = |r: &InferenceRequest| r.prompt_len().div_ceil(block_size.max(1)) <= total_blocks;
+    let (fitting, over): (Vec<_>, Vec<_>) = new_reqs.into_iter().partition(fits);
+    for req in over {
+        let message = format!(
+            "The prompt has {} tokens, but the KV cache holds {} in total: \
+             shorten it, or give the server more memory (--gpu-memory-utilization)",
+            req.prompt_len(),
+            total_blocks * block_size,
+        );
+        tracing::warn!("request refused: {message}");
+        let mut sink = match req {
+            InferenceRequest::Streaming { token_tx, .. } => ResponseSink::Streaming(token_tx),
+            InferenceRequest::Blocking { response_tx, .. } => {
+                ResponseSink::Blocking(Some(response_tx))
+            }
+        };
+        lifecycle::send_invalid_request_to_sink(&mut sink, &message);
+    }
+    fitting
+}
+
 /// Runtime gate: split this tick's drained requests into an admissible
 /// prefix (returned) and an overflow tail (pushed back to the FRONT of the
 /// pending queue, preserving arrival order ahead of newer requests).
