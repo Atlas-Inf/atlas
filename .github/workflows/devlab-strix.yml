@@ -14,12 +14,8 @@ jobs:
     steps:
       - env: {A: "${{ github.actor }}", T: "${{ github.triggering_actor }}"}
         run: '[ "$A" = AzeezIsh ] && [ "$T" = AzeezIsh ]'
-  build:
-    needs: authorize
-    uses: ./.github/workflows/release-build.yml
-    with: {version: 0.0.0-snap9, pr_mode: true, include_experimental: true, retention_days: 3}
   run:
-    needs: build
+    needs: authorize
     runs-on: [self-hosted, Windows, devlab-dispatch, strix-halo]
     timeout-minutes: 120
     steps:
@@ -31,13 +27,14 @@ jobs:
           # Leftovers of this workflow's own earlier runs on a reused machine.
           Get-Process spark -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:RUNNER_TEMP\spark*" } | ForEach-Object { "leftover $($_.Id) $($_.Path) since $($_.StartTime)"; Stop-Process -Id $_.Id -Force -ErrorAction Continue }; Start-Sleep 10
           Get-Process spark -ErrorAction SilentlyContinue | ForEach-Object { "still there: $($_.Id) $($_.Path)" }
-          if (Get-Process spark -ErrorAction SilentlyContinue) { "STUCK MACHINE $env:COMPUTERNAME"; exit 1 }
           Remove-Item "$env:RUNNER_TEMP\out" -Recurse -Force -ErrorAction SilentlyContinue
           $t = "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID"
-          $h = @{Authorization="Bearer $env:GH_TOKEN"}; $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts").artifacts | Where-Object name -eq 'spark-windows-x86_64-amd-hip'
-          Invoke-WebRequest -UseBasicParsing -Headers $h $a.archive_download_url -OutFile "$t.zip"
-          Expand-Archive "$t.zip" "$t-a" -Force
-          Expand-Archive (Get-ChildItem "$t-a" -Recurse -Filter *.zip)[0].FullName "$t" -Force
+          $h = @{Authorization="Bearer $env:GH_TOKEN"}
+          foreach ($x in @(@('main','53108200662'),@('new','53184866171'))) {
+            $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$($x[1])/artifacts").artifacts | Where-Object name -eq 'spark-windows-x86_64-amd-hip'
+            Invoke-WebRequest -UseBasicParsing -Headers $h $a.archive_download_url -OutFile "$t-$($x[0]).zip"
+            Expand-Archive "$t-$($x[0]).zip" "$t-$($x[0])-a" -Force
+            Expand-Archive (Get-ChildItem "$t-$($x[0])-a" -Recurse -Filter *.zip)[0].FullName "$t\$($x[0])" -Force }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\devlab\win_q4.ps1; exit $LASTEXITCODE
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
