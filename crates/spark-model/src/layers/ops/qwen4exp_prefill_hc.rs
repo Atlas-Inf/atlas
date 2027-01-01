@@ -18,7 +18,7 @@
 //!
 //! The down and injection GEMMs are the default's own calls, except that
 //! `hc_post_stage_inject_bf16` (Qwen4-35B-A3B) also computes the injection, in
-//! FP32: close, NOT byte-identical (see [`stage_inject_rowinv`]).
+//! FP32: close, NOT byte-identical (see `stage_inject_rowinv`).
 //!
 //! Why 2 is exact, and only on the cuBLASLt versions in
 //! `UP_MIX_VERIFIED_LT`: the default's up GEMM is cuBLASLt, and
