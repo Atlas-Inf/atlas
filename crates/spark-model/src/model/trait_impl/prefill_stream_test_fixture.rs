@@ -326,6 +326,11 @@ impl Fixture {
     pub fn with_slots(tp: usize, ep: usize, rank: usize, slots: usize) -> Self {
         Self::build(tp, ep, rank, false, slots)
     }
+    /// [`Self::with_tail_split`]'s one-SSM-layer model with `slots` SSM slots.
+    #[allow(dead_code)]
+    pub fn with_ssm_slots(slots: usize) -> Self {
+        Self::build(1, 1, 0, true, slots)
+    }
     /// A sequence of this model before its first prefill.
     pub fn sequence() -> SequenceState {
         let mut seq = SequenceState::host_only(0);
