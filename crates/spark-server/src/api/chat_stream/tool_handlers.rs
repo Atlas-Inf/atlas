@@ -148,6 +148,7 @@ pub(super) fn handle_complete_tool_call(
             token_ids: state.take_ids_if(ctx.req_return_token_ids),
         });
         state.stop_string_triggered = true;
+        state.guard_stop = Some("invalid_tool_call");
     } else if let Err((_, e)) = &validation {
         // Soft validation error (missing param / empty required string) —
         // emit the tool call as the model produced it and let the client's
@@ -429,6 +430,7 @@ pub(super) fn handle_tool_call_delta(
                     token_ids: Vec::new(),
                 });
                 state.stop_string_triggered = true;
+                state.guard_stop = Some("invalid_tool_call");
                 entry.1.push_str(&args);
                 // A held header never reaches the client for a rejected call.
                 drop_buffered_tool_chunks(state, idx);

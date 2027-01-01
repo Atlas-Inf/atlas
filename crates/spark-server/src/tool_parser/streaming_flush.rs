@@ -17,6 +17,12 @@ impl StreamingToolDetector {
         if self.buffer.is_empty() {
             return vec![];
         }
+        if !self.inside_tag {
+            let mut out = Vec::new();
+            if self.close_streamed_bare_call(self.buffer.len(), &mut out) {
+                return out;
+            }
+        }
         let text = std::mem::take(&mut self.buffer);
         let was_inside_tag = self.inside_tag;
         let literal_before = self.literal_xml_state;

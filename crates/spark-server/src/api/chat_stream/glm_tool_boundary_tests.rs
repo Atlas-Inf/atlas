@@ -111,6 +111,8 @@ fn app_for_model(model_type: &str, format: tool_parser::ToolCallFormat) -> Arc<A
         "<>",
         "basic",
         ".\n",
+        "<function=get_weather>",
+        "</function>",
     ];
     let vocab = words
         .iter()

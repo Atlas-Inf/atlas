@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A stop string cuts a streamed reply at the same place, and into the same
-//! text and calls, as a blocking one while the tool-call detector is running.
+//! A streamed reply ends like a blocking one while the tool-call detector is
+//! running: same text and calls when a stop string cuts it, no call sent
+//! twice, and no generation past a cut.
 
 use super::*;
 use crate::api::chat_blocking::decode_response_text;
@@ -11,6 +12,8 @@ use crate::api::inference_impl::strip_stop_sequences_matched;
 const LESS_THAN: u32 = 30;
 const BASIC: u32 = 54;
 const PERIOD_NEWLINE: u32 = 55;
+const BARE_CALL: [u32; 2] = [56, 57];
+const NO_STOP: &str = "never there";
 
 #[derive(Debug, PartialEq)]
 struct Reply {
@@ -108,6 +111,28 @@ fn a_stop_string_inside_a_call_does_not_turn_it_into_text() {
     }
 }
 
+/// A call without arguments or `<tool_call>` around it. Its header used to go
+/// out, then the whole call again: the guard saw the first one never end.
+#[test]
+fn a_bare_call_without_arguments_is_sent_once() {
+    let tokens = [&[1, END], &BARE_CALL[..]].concat();
+    let live = streamed(&qwen(), &tokens, NO_STOP);
+    assert_eq!(live.calls.len(), 1, "{live:?}");
+    assert_eq!(live, blocking(&qwen(), &tokens, NO_STOP));
+}
+
+/// Past the call limit nothing more is sent, so nothing more is generated.
+#[test]
+fn a_reply_cut_at_the_call_limit_stops_generating() {
+    let (mut ctx, mut state, _) = stream_for_request(qwen(), true, vec![1, END], request());
+    ctx.max_tool_calls_per_response = 0;
+    for token in [TOOL, 31] {
+        handle_token(&mut state, &ctx, token);
+    }
+    assert!(state.stop_string_triggered);
+    assert!(state.cancel_flag.load(Ordering::Acquire));
+}
+
 #[test]
 fn a_stop_string_cuts_a_streamed_reply_like_a_blocking_one() {
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -128,7 +153,7 @@ fn a_stop_string_cuts_a_streamed_reply_like_a_blocking_one() {
         if below(3) == 0 {
             tokens.extend([43, TOOL, 31, 11]);
         }
-        let stop = ["\n", ".\n", "word", "42", "never there"][below(5)];
+        let stop = ["\n", ".\n", "word", "42", NO_STOP][below(5)];
         assert_eq!(
             streamed(&app, &tokens, stop),
             blocking(&app, &tokens, stop),

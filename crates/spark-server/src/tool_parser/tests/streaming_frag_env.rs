@@ -174,3 +174,35 @@ fn bare_function_streams_incrementally_and_emits_call_once() {
         serde_json::json!({"file_path": "/tmp/x.rs", "content": "hello"})
     );
 }
+
+/// Calls begun and calls ended, and the arguments in between.
+fn bare_call_events(chunks: &[&str]) -> (usize, usize, usize, String) {
+    let mut det = StreamingToolDetector::new_with_tools(write_and_bash_tools());
+    let mut outputs: Vec<DetectorOutput> = chunks.iter().flat_map(|c| det.process(c)).collect();
+    outputs.extend(det.flush());
+    let count = |f: fn(&DetectorOutput) -> bool| outputs.iter().filter(|o| f(o)).count();
+    (
+        count(|o| matches!(o, DetectorOutput::ToolCallStart { .. })),
+        count(|o| matches!(o, DetectorOutput::ToolCallEnd { .. })),
+        count(|o| matches!(o, DetectorOutput::ToolCall(..))),
+        args_from_outputs(&outputs),
+    )
+}
+
+/// The header goes out as soon as the name is known, so a call that closes
+/// before any argument did must not be sent a second time as a whole.
+#[test]
+fn a_bare_call_that_closes_without_arguments_is_sent_once() {
+    let got = bare_call_events(&["<function=Write>", "\n", "</function>"]);
+    assert_eq!(got, (1, 1, 0, "{}".to_string()));
+}
+
+/// The same when the reply ends before `</function>`.
+#[test]
+fn a_bare_call_cut_off_after_an_argument_is_sent_once() {
+    let (starts, ends, whole, args) =
+        bare_call_events(&["<function=Bash>", "<parameter=command>ls</parameter>", "\n"]);
+    assert_eq!((starts, ends, whole), (1, 1, 0));
+    let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+    assert_eq!(args, serde_json::json!({"command": "ls"}));
+}
