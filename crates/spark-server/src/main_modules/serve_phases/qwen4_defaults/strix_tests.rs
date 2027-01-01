@@ -39,6 +39,7 @@ fn assert_strix_recipe(a: &ServeArgs) {
     assert_eq!(a.gpu_memory_utilization, 0.75);
     assert_eq!(a.kv_cache_dtype.as_deref(), Some("bf16"));
     assert_eq!(a.lm_head_dtype, "bf16");
+    assert_eq!(a.attn_proj_dtype, "bf16");
     assert_eq!(a.max_seq_len, 40960);
     assert_eq!(a.max_prefill_tokens, 4096);
     assert_eq!(a.max_batch_size, 8);
@@ -52,8 +53,11 @@ fn assert_strix_recipe(a: &ServeArgs) {
 }
 
 const SHARED_ENV: &[(&str, &str)] = &[
-    ("ATLAS_QWEN4EXP_FP8_GDN", "1"),
-    ("ATLAS_QWEN4EXP_FP8_MHC", "1"),
+    ("ATLAS_QWEN4EXP_FP8_GDN", "0"),
+    ("ATLAS_QWEN4EXP_FP8_MHC", "0"),
+    ("ATLAS_FP32_GATE", "1"),
+    ("ATLAS_QWEN4EXP_MTP_BF16_ATTN", "1"),
+    ("ATLAS_QWEN4EXP_MTP_BF16_ROUTER", "1"),
     ("ATLAS_MTP_SPEC_THINK", "1"),
     ("ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4", "1"),
     ("ATLAS_QWEN4EXP_DECODE_FUSE_MASK", "5"),
@@ -142,6 +146,8 @@ fn full_serve_amd_command_matches_the_bare_one() {
         "bf16",
         "--lm-head-dtype",
         "bf16",
+        "--attn-proj-dtype",
+        "bf16",
         "--max-batch-size",
         "8",
         "--speculative",
@@ -177,6 +183,9 @@ fn each_explicit_flag_wins_on_strix() {
             a.gpu_memory_utilization == 0.6
         }),
         (&["--lm-head-dtype", "fp8"], |a| a.lm_head_dtype == "fp8"),
+        (&["--attn-proj-dtype", "nvfp4"], |a| {
+            a.attn_proj_dtype == "nvfp4"
+        }),
         (&["--max-seq-len", "8192"], |a| a.max_seq_len == 8192),
         (&["--max-prefill-tokens", "2048"], |a| {
             a.max_prefill_tokens == 2048
@@ -219,8 +228,8 @@ fn batch_one_drops_the_batched_lanes_per_platform() {
     let r = windows(&["--max-batch-size", "1"]);
     assert!(!r.env.contains_key("ATLAS_QWEN4EXP_BATCH_SMALL"));
     assert!(!r.env.contains_key("ATLAS_QWEN4EXP_BATCH_FAST"));
-    // FP8 GDN stays on at any batch on both (see `strix` module doc).
-    assert_eq!(r.env["ATLAS_QWEN4EXP_FP8_GDN"], "1");
+    // Checkpoint-preserving GDN stays exact at any batch on both.
+    assert_eq!(r.env["ATLAS_QWEN4EXP_FP8_GDN"], "0");
 }
 
 #[test]
@@ -280,7 +289,7 @@ fn user_env_wins_on_strix() {
         .unwrap();
     let mut cli = Cli::from_arg_matches(&matches).unwrap();
     let env = RefCell::new(HashMap::from([
-        ("ATLAS_QWEN4EXP_FP8_GDN".to_string(), "0".to_string()),
+        ("ATLAS_QWEN4EXP_FP8_GDN".to_string(), "1".to_string()),
         ("ATLAS_FFN_SMALLM".to_string(), "1".to_string()),
     ]));
     let host = Host {
@@ -300,9 +309,9 @@ fn user_env_wins_on_strix() {
         },
     );
     let env = env.into_inner();
-    assert_eq!(env["ATLAS_QWEN4EXP_FP8_GDN"], "0");
+    assert_eq!(env["ATLAS_QWEN4EXP_FP8_GDN"], "1");
     assert_eq!(env["ATLAS_FFN_SMALLM"], "1");
-    assert_eq!(env["ATLAS_QWEN4EXP_FP8_MHC"], "1");
+    assert_eq!(env["ATLAS_QWEN4EXP_FP8_MHC"], "0");
     assert!(
         lines[0].contains("2 user overrides preserved"),
         "{}",

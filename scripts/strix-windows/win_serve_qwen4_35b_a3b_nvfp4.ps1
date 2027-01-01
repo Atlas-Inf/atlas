@@ -128,13 +128,16 @@ if (-not $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB) {
         if ($ramGb -gt 0 -and $ramGb -lt 96) { $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB = '20480' }
     } catch {}
 }
-# Optional SPEED=1 preset: FP8 lm_head + NVFP4 GDN decode. Explicit env
-# beats the engine's if-unset defaults, so these override its FP8 GDN.
+# Default (SPEED=0): the engine's checkpoint-preserving recipe keeps BF16
+# attention, router, shared expert, GDN, mHC, and lm_head. SPEED=1 explicitly
+# opts into the lossy decode preset; explicit env always wins.
 if ($env:SPEED -eq '1') {
     if (-not $env:LM_HEAD) { $env:LM_HEAD = 'fp8' }
+    if (-not $env:ATTN_PROJ_DTYPE) { $env:ATTN_PROJ_DTYPE = 'nvfp4' }
     if (-not $env:ATLAS_QWEN4EXP_FP8_GDN) { $env:ATLAS_QWEN4EXP_FP8_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_BF16_GDN) { $env:ATLAS_QWEN4EXP_BF16_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE) { $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE = '1' }
+    if (-not $env:ATLAS_QWEN4EXP_FP8_MHC) { $env:ATLAS_QWEN4EXP_FP8_MHC = '1' }
 }
 if ($env:MTP_DEPTH) {
     if (-not $env:ATLAS_QWEN4EXP_MTP_DEPTH) { $env:ATLAS_QWEN4EXP_MTP_DEPTH = $env:MTP_DEPTH }
@@ -156,6 +159,7 @@ $Overrides = [ordered]@{
     '--ssm-cache-slots' = $SsmSlots
     '--ssm-checkpoint-interval' = $SsmInterval
     '--lm-head-dtype' = $env:LM_HEAD
+    '--attn-proj-dtype' = $env:ATTN_PROJ_DTYPE
 }
 foreach ($flag in $Overrides.Keys) {
     if ($Overrides[$flag]) { $ServeArgs += $flag, $Overrides[$flag] }

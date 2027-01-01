@@ -12,10 +12,8 @@
 //!   both: the measured Linux gate ran at 8 (DevLab `qwen4_35b_a3b_gate.sh`
 //!   passes `MAX_BATCH=8`; BFCL ST-995 85.53/84.56, run 47634131978, the
 //!   number serve-amd.sh:65 quotes), and #484 / #492 tuned C4/C8 decode.
-//! - `ATLAS_QWEN4EXP_FP8_GDN` at batch > 1: not a real conflict. sh:313 is a
-//!   `:-0` default that sh:67 has already set to 1, so Linux keeps 1 at any
-//!   batch (run 47634131978 logs "BF16 + ... FP8 copy for decode
-//!   (ATLAS_QWEN4EXP_FP8_GDN=1)" under MAX_BATCH=8), as ps1:114 does.
+//! - The Wave 1 fidelity profile supersedes the scripts' lossy GDN/mHC
+//!   decode quantization: both are off here so checkpoint precision survives.
 //! - `--request-timeout`: sh passes none (engine 300 s), ps1 0 (ps1:194). 0:
 //!   the same DevLab gate (and run 47634131978) passes `--request-timeout 0`.
 //! - `--enable-prefix-caching`: ps1 on (ps1:193); sh never passes it, which
@@ -62,6 +60,7 @@ pub(crate) const NVFP4: &[CliDefault] = &[
     ("gpu_memory_utilization", Val::F64(0.75)), // sh:98, ps1:41
     ("kv_cache_dtype", Val::Str("bf16")),       // sh:339, ps1:191
     ("lm_head_dtype", Val::Str("bf16")),        // sh:66, ps1:156
+    ("attn_proj_dtype", Val::Str("bf16")),      // lossless checkpoint preservation
     ("max_seq_len", Val::Usize(40960)),         // sh:97, ps1:38
     ("max_prefill_tokens", Val::Usize(4096)),   // sh:54, ps1:39
     ("max_batch_size", Val::Usize(8)),          // ps1:40 (see module doc)
@@ -103,21 +102,24 @@ pub(crate) fn recipe(quant: Quant, windows: bool) -> Option<&'static Recipe> {
 
 /// Env levers both scripts set (non-`SPEED` recipe).
 const COMMON: &[Lever] = &[
-    ("ATLAS_QWEN4EXP_FP8_GDN", "1"),            // sh:67, ps1:114
-    ("ATLAS_QWEN4EXP_FP8_MHC", "1"),            // sh:69, ps1:116
-    ("ATLAS_MTP_SPEC_THINK", "1"),              // sh:71, ps1:117
-    ("ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4", "1"),   // sh:72, ps1:118
-    ("ATLAS_QWEN4EXP_HC_FAST", "1"),            // sh:73, ps1:119
-    ("ATLAS_QWEN4EXP_DECODE_GRAPH", "1"),       // sh:74, ps1:120
-    ("ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE", "1"),  // sh:75, ps1:121
-    ("ATLAS_QWEN4EXP_DECODE_FUSE", "1"),        // sh:76, ps1:122
-    ("ATLAS_QWEN4EXP_DECODE_FUSE_MASK", "5"),   // sh:77, ps1:123
-    ("ATLAS_GEMV_VL2", "0"),                    // sh:78, ps1:132
-    ("ATLAS_PLE_FAULT_POOL", "1"),              // sh:79, ps1:133
-    ("ATLAS_PLE_CACHE_GB", "1"),                // sh:80, ps1:134
-    ("ATLAS_QWEN4EXP_PREFILL_HC", "1"),         // sh:82, ps1:124
+    ("ATLAS_QWEN4EXP_FP8_GDN", "0"), // preserve checkpoint GDN precision
+    ("ATLAS_QWEN4EXP_FP8_MHC", "0"), // preserve checkpoint mHC precision
+    ("ATLAS_FP32_GATE", "1"),        // FP32-accumulated router logits/top-k
+    ("ATLAS_QWEN4EXP_MTP_BF16_ATTN", "1"), // preserve checkpoint MTP attention
+    ("ATLAS_QWEN4EXP_MTP_BF16_ROUTER", "1"), // preserve checkpoint MTP router
+    ("ATLAS_MTP_SPEC_THINK", "1"),   // sh:71, ps1:117
+    ("ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4", "1"), // sh:72, ps1:118
+    ("ATLAS_QWEN4EXP_HC_FAST", "1"), // sh:73, ps1:119
+    ("ATLAS_QWEN4EXP_DECODE_GRAPH", "1"), // sh:74, ps1:120
+    ("ATLAS_QWEN4EXP_DECODE_GRAPH_WIDE", "1"), // sh:75, ps1:121
+    ("ATLAS_QWEN4EXP_DECODE_FUSE", "1"), // sh:76, ps1:122
+    ("ATLAS_QWEN4EXP_DECODE_FUSE_MASK", "5"), // sh:77, ps1:123
+    ("ATLAS_GEMV_VL2", "0"),         // sh:78, ps1:132
+    ("ATLAS_PLE_FAULT_POOL", "1"),   // sh:79, ps1:133
+    ("ATLAS_PLE_CACHE_GB", "1"),     // sh:80, ps1:134
+    ("ATLAS_QWEN4EXP_PREFILL_HC", "1"), // sh:82, ps1:124
     ("ATLAS_HIP_MOE_GROUPED_MIN_TOKENS", "32"), // sh:85, ps1:125
-    ("ATLAS_KV_EXTERNAL_RESERVE_GB", "0"),      // sh:175, ps1:103
+    ("ATLAS_KV_EXTERNAL_RESERVE_GB", "0"), // sh:175, ps1:103
 ];
 
 /// Linux-only (`serve-amd.sh`).

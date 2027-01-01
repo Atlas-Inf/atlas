@@ -9,6 +9,7 @@
 use anyhow::Result;
 use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::GpuBackend;
+use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use crate::weight_map::DenseWeight;
 
@@ -20,6 +21,74 @@ pub(super) fn ones_norm(n: usize, gpu: &dyn GpuBackend) -> Result<DenseWeight> {
     let ptr = gpu.alloc(host.len())?;
     gpu.copy_h2d(&host, ptr)?;
     Ok(DenseWeight { weight: ptr })
+}
+
+fn preserve_attention_decision(
+    native_fp8_routed: bool,
+    bf16_attention: bool,
+    already_bf16: bool,
+    explicit_nvfp4: bool,
+) -> bool {
+    native_fp8_routed && bf16_attention && !already_bf16 && !explicit_nvfp4
+}
+
+fn explicit_nvfp4_attention_args(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--attn-proj-dtype=nvfp4"
+            || (args[i] == "--attn-proj-dtype" && args.get(i + 1).is_some_and(|v| v == "nvfp4"))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn explicit_nvfp4_attention_cli() -> bool {
+    explicit_nvfp4_attention_args(&std::env::args().collect::<Vec<_>>())
+}
+
+/// Official FP8-routed checkpoints leave their full-attention projections
+/// BF16. Serve those bytes unless the user explicitly chose NVFP4 attention.
+pub(super) fn bf16_attention_config(
+    store: &WeightStore,
+    config: &ModelConfig,
+) -> Option<ModelConfig> {
+    let moe0 = format!("{}.mlp", config.layer_prefix(0));
+    let native_fp8_routed = store
+        .get(&format!("{moe0}.experts.0.gate_proj.weight"))
+        .map(|w| w.dtype == WeightDtype::FP8E4M3)
+        .unwrap_or(false)
+        && store.contains(&format!("{moe0}.experts.0.gate_proj.weight_scale_inv"))
+        && std::env::var("ATLAS_FORCE_NVFP4_MOE").as_deref() != Ok("1");
+    let bf16_attention = config
+        .layer_types
+        .iter()
+        .position(|t| *t == atlas_core::config::LayerType::FullAttention)
+        .and_then(|i| {
+            store
+                .get(&format!(
+                    "{}.self_attn.q_proj.weight",
+                    config.layer_prefix(i)
+                ))
+                .ok()
+        })
+        .is_some_and(|w| w.dtype == WeightDtype::BF16);
+    if !preserve_attention_decision(
+        native_fp8_routed,
+        bf16_attention,
+        config.attn_proj_bf16,
+        explicit_nvfp4_attention_cli(),
+    ) {
+        return None;
+    }
+    let mut config = config.clone();
+    config.attn_proj_bf16 = true;
+    tracing::info!(
+        "qwen4_exp: official FP8 checkpoint ships BF16 full attention; preserving it (use --attn-proj-dtype nvfp4 to force the lossy quantized path)"
+    );
+    Some(config)
 }
 
 /// `model.language_model` for the multimodal layout, `model` otherwise.
@@ -44,9 +113,8 @@ pub(super) struct MtpPrecision {
     /// checkpoint's BF16 (the `--attn-proj-dtype bf16` arms).
     pub(super) bf16_attn: bool,
     /// `ATLAS_QWEN4EXP_MTP_BF16_ROUTER=1`, or a serving mode (Enntity's only
-    /// drafter MoE): the router stays the checkpoint's BF16 and the shared
-    /// expert is an NVFP4 copy fused into the expert kernels. Off: an NVFP4
-    /// router copy and the BF16-native shared expert on its own chain.
+    /// drafter MoE): the router stays the checkpoint's BF16. The BF16 shared
+    /// expert is preserved either way on its own chain.
     pub(super) bf16_router: bool,
 }
 
@@ -143,5 +211,30 @@ mod tests {
                 assert_eq!(rank1.attn_proj_bf16, target_bf16, "target untouched");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fp8_attention_tests {
+    use super::{explicit_nvfp4_attention_args, preserve_attention_decision};
+
+    #[test]
+    fn native_fp8_bf16_attention_is_preserved_only_by_default() {
+        assert!(preserve_attention_decision(true, true, false, false));
+        assert!(!preserve_attention_decision(true, true, false, true));
+        assert!(!preserve_attention_decision(true, true, true, false));
+        assert!(!preserve_attention_decision(true, false, false, false));
+        assert!(!preserve_attention_decision(false, true, false, false));
+    }
+
+    #[test]
+    fn nvfp4_attention_cli_detector_accepts_both_clap_spellings() {
+        let split = vec!["spark".into(), "--attn-proj-dtype".into(), "nvfp4".into()];
+        let joined = vec!["spark".into(), "--attn-proj-dtype=nvfp4".into()];
+        let bf16 = vec!["spark".into(), "--attn-proj-dtype".into(), "bf16".into()];
+        assert!(explicit_nvfp4_attention_args(&split));
+        assert!(explicit_nvfp4_attention_args(&joined));
+        assert!(!explicit_nvfp4_attention_args(&bf16));
+        assert!(!explicit_nvfp4_attention_args(&[]));
     }
 }
