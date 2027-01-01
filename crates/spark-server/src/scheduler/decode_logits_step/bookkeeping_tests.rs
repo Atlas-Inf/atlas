@@ -21,7 +21,7 @@ const CLOSE: u32 = b'x' as u32;
 fn model() -> TestModel {
     TestModel {
         tokens: vec![],
-        host_logits: true,
+        host_logits: false,
         cancel_after_sampling: None,
         cancel_after_row_commit: None,
         verify: None,
