@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A stop string cuts a streamed reply at the same place, and into the same
+//! text and calls, as a blocking one while the tool-call detector is running.
+
+use super::*;
+use crate::api::chat_blocking::decode_response_text;
+use crate::api::chat_blocking_choice::build_choice_message;
+use crate::api::chat_stream::handle_done::handle_done;
+use crate::api::inference_impl::strip_stop_sequences_matched;
+
+const LESS_THAN: u32 = 30;
+const BASIC: u32 = 54;
+const PERIOD_NEWLINE: u32 = 55;
+
+#[derive(Debug, PartialEq)]
+struct Reply {
+    text: String,
+    calls: Vec<(String, serde_json::Value)>,
+    stop: Option<String>,
+}
+
+/// Text without its whitespace: the blocking reply trims around calls.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+fn stopping_at(stop: &str) -> ir::ChatRequest {
+    let mut request = request();
+    request.stop = vec![stop.to_string()];
+    request
+}
+
+fn streamed(app: &Arc<AppState>, tokens: &[u32], stop: &str) -> Reply {
+    let (ctx, mut state, mut deltas) =
+        stream_for_request(app.clone(), true, tokens.to_vec(), stopping_at(stop));
+    deltas.extend(handle_done(
+        &mut state,
+        &ctx,
+        "stop".into(),
+        tokens.len(),
+        1.0,
+        1.0,
+        0,
+        0,
+        0,
+    ));
+    let (mut text, mut calls, mut matched) = (String::new(), Vec::new(), None);
+    for delta in deltas {
+        match delta {
+            ir::StreamDelta::Content { text: piece, .. } => text.push_str(&piece),
+            ir::StreamDelta::ToolCallStart { name, .. } => calls.push((name, String::new())),
+            ir::StreamDelta::ToolCallArgs { fragment, .. } => {
+                calls.last_mut().unwrap().1.push_str(&fragment)
+            }
+            ir::StreamDelta::Finish { matched_stop, .. } => matched = matched_stop,
+            _ => {}
+        }
+    }
+    Reply {
+        text: squeezed(&text),
+        calls: calls
+            .into_iter()
+            .map(|(name, args)| (name, serde_json::from_str(&args).unwrap()))
+            .collect(),
+        stop: matched,
+    }
+}
+
+fn blocking(app: &Arc<AppState>, tokens: &[u32], stop: &str) -> Reply {
+    let (request, response) = (stopping_at(stop), response(tokens.to_vec()));
+    let (reasoning, text) = decode_response_text(app, &response, true, true, false);
+    let (text, matched) = strip_stop_sequences_matched(text, &request.stop);
+    let choice = build_choice_message(app, &request, &response, reasoning, text, true, None, 0);
+    Reply {
+        text: squeezed(&choice.content.unwrap_or_default()),
+        calls: choice
+            .tool_calls
+            .into_iter()
+            .map(|call| (call.name, call.arguments))
+            .collect(),
+        stop: matched,
+    }
+}
+
+fn qwen() -> Arc<AppState> {
+    app_for_model("qwen4_exp", tool_parser::ToolCallFormat::Qwen3Coder)
+}
+
+/// The detector holds a last `c` back (it may open `call:`), and a stop string
+/// that ends the next token must not send that token's text ahead of it.
+#[test]
+fn text_before_a_stop_string_keeps_its_order() {
+    let reply = streamed(&qwen(), &[1, END, BASIC, PERIOD_NEWLINE], "\n");
+    assert_eq!(reply.text, "basic.");
+    assert_eq!(reply.stop.as_deref(), Some("\n"));
+}
+
+/// A call is never shown as text because a stop string cut it short.
+#[test]
+fn a_stop_string_inside_a_call_does_not_turn_it_into_text() {
+    for stop in ["Oslo", "</parameter>", "</function>"] {
+        let tokens = [1, END, TOOL, 31, 11];
+        let (live, whole) = (
+            streamed(&qwen(), &tokens, stop),
+            blocking(&qwen(), &tokens, stop),
+        );
+        assert_eq!(live, whole, "stop={stop:?}");
+    }
+}
+
+#[test]
+fn a_stop_string_cuts_a_streamed_reply_like_a_blocking_one() {
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 11) as usize % n
+    };
+    let app = qwen();
+    // `42`, `ordinary`, a newline, `é`, ` word `, `basic`, `.` and a newline, `<`.
+    let prose = [14, 16, 43, 49, 50, BASIC, PERIOD_NEWLINE, LESS_THAN];
+    for _ in 0..3_000 {
+        let mut tokens = vec![1, END];
+        for _ in 0..1 + below(6) {
+            tokens.push(prose[below(prose.len())]);
+        }
+        if below(3) == 0 {
+            tokens.extend([43, TOOL, 31, 11]);
+        }
+        let stop = ["\n", ".\n", "word", "42", "never there"][below(5)];
+        assert_eq!(
+            streamed(&app, &tokens, stop),
+            blocking(&app, &tokens, stop),
+            "tokens={tokens:?} stop={stop:?}"
+        );
+    }
+}

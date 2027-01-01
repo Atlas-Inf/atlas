@@ -36,6 +36,8 @@ mod glm_tool_args_tests;
 mod qwen_literal_xml_tests;
 #[path = "reasoning_done_tests.rs"]
 mod reasoning_done_tests;
+#[path = "stop_string_tests.rs"]
+mod stop_string_tests;
 #[path = "stream_blocking_tests.rs"]
 mod stream_blocking_tests;
 #[path = "tool_security_tests.rs"]
@@ -107,6 +109,8 @@ fn app_for_model(model_type: &str, format: tool_parser::ToolCallFormat) -> Arc<A
         ": \"",
         "\"",
         "<>",
+        "basic",
+        ".\n",
     ];
     let vocab = words
         .iter()
@@ -267,14 +271,19 @@ fn stream_for_request(
         enable_thinking: true,
         tool_defs_for_backfill: defs.clone(),
         cwd_for_normalize: None,
-        stop_strings: vec![],
+        stop_string_buffer_len: request
+            .stop
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0),
+        stop_strings: request.stop,
         tool_retry_enabled: false,
         prompt_tokens: Arc::new(vec![13]),
         prompt_vocab: Arc::default(),
         grammar_spec: None,
         max_tokens: 192,
         timeout_at: None,
-        stop_string_buffer_len: 0,
         leak_markers: state
             .tool_call_parser
             .as_ref()
