@@ -20,11 +20,15 @@
 //!                            (mixed_forward or plain prefill_chunk).
 //!  - `run_batched_prefill` — Q12 N-stream batched-prefill step.
 //!  - `run_batched_mixed`   — Q12 Phase 5 batched mixed (decode+prefill) step.
+//!  - `advance`             — the chunk a prompt runs next and its end, shared by
+//!                            the three above.
 //!  - `prefill_waves`       — pure wave planner for `run_batched_prefill`
 //!                            (VARLEN budget capping + geometry grouping).
 //!  - `queued_first`        — a first chunk queued at admission
 //!                            (`ATLAS_PREFILL_QUEUE_FIRST_CHUNK`).
 
+#[path = "phase_continue_prefills/advance.rs"]
+mod advance;
 #[path = "phase_continue_prefills/cached_run.rs"]
 mod cached_run;
 #[path = "phase_continue_prefills/decode_share.rs"]

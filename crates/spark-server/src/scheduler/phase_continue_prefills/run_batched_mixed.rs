@@ -43,37 +43,10 @@ pub(super) fn run_batched_mixed_step(
     let n_prefill = prefilling.len();
     let n_decode = active.len();
 
-    // Capture per-stream chunk_len + is_last (same MLA gate + WY4 alignment
-    // as `run_batched_prefill_step`).
     let mut chunk_lens: Vec<usize> = Vec::with_capacity(n_prefill);
     let mut is_last_flags: Vec<bool> = Vec::with_capacity(n_prefill);
     for p in prefilling.iter() {
-        let remaining = p.prompt_tokens.len() - p.chunk_offset;
-        let effective_max = if model.is_mla() && !model.supports_chunked_mla() {
-            remaining
-        } else {
-            max_prefill_tokens
-        };
-        let mut chunk_len = remaining.min(effective_max);
-        // Land a chunk boundary on `ssm_tail_boundary` so the SSM snapshot saved
-        // there is exactly what the NEXT turn's block-floored `matched_tokens`
-        // looks up — otherwise the warm restore falls back to the coarse
-        // --ssm-checkpoint-interval grid and replays ~254 SSM tokens per turn.
-        if spark_runtime::ssm_tail_ckpt_enabled()
-            && !spark_runtime::ssm_tail_midchunk_enabled()
-            && let Some(bs) = model.kv_block_size()
-            && let Some(tb) = spark_runtime::ssm_tail_boundary(p.prompt_tokens.len(), bs)
-            && p.chunk_offset < tb
-            && p.chunk_offset + chunk_len > tb
-        {
-            chunk_len = tb - p.chunk_offset;
-        }
-        let is_last = p.chunk_offset + chunk_len >= p.prompt_tokens.len();
-        if !is_last && chunk_len >= spark_runtime::prefill_chunk_granule() {
-            // (ATLAS_QWEN4EXP_PREFILL_ROWINV: 64, the GDN chunk.)
-            let g = spark_runtime::prefill_chunk_granule();
-            chunk_len = (chunk_len / g) * g;
-        }
+        let (chunk_len, is_last) = super::advance::chunk_of(model, p, max_prefill_tokens);
         chunk_lens.push(chunk_len);
         is_last_flags.push(is_last);
     }
@@ -133,12 +106,16 @@ pub(super) fn run_batched_mixed_step(
         }
     };
 
+    debug_assert_eq!(result.prefill_logits.len(), n_prefill);
+    for (i, logits) in result.prefill_logits.iter().enumerate() {
+        if logits.is_ok() {
+            super::advance::end_chunk(model, &mut prefilling[i], chunk_lens[i], prefill_stream);
+        }
+    }
     let _ = model.record_event(prefill_event, prefill_stream);
     let _ = model.stream_wait_event(model.default_stream(), prefill_event);
 
-    // Advance prefill offsets and sample first tokens for streams that just
-    // finished their last chunk.
-    debug_assert_eq!(result.prefill_logits.len(), n_prefill);
+    // Sample first tokens for streams that just finished their last chunk.
     for (i, (p, logits)) in prefilling.iter_mut().zip(result.prefill_logits).enumerate() {
         let logits = match logits {
             Ok(logits) => logits,
@@ -148,7 +125,6 @@ pub(super) fn run_batched_mixed_step(
                 continue;
             }
         };
-        p.chunk_offset += chunk_lens[i];
         if !is_last_flags[i] {
             continue;
         }
