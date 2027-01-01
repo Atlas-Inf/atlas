@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # TEMPORARY, not for merge: the same binary with the machine's hipBLASLt (arm lib) and without it (arm nolib).
-$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
 $out = "$env:RUNNER_TEMP\out"; New-Item -ItemType Directory -Force $out | Out-Null; $res = "$out\RESULTS.txt"
 function Say($m) { Write-Host $m; Add-Content $res $m }
 $root = if ($env:RUNNER_TOOL_CACHE) { $env:RUNNER_TOOL_CACHE } else { $env:RUNNER_TEMP }
@@ -9,7 +9,9 @@ $t = Get-Date; $hf = 'https://huggingface.co'
 foreach ($f in (Invoke-RestMethod "$hf/api/models/nvidia/Qwen3.8-27B-NVFP4?blobs=true").siblings) {
   $p = Join-Path $m $f.rfilename; New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null
   if ((Test-Path $p) -and (Get-Item $p).Length -eq $f.size) { continue }
-  curl.exe -sfL --retry 5 -o $p "$hf/nvidia/Qwen3.8-27B-NVFP4/resolve/main/$($f.rfilename)"; if ($LASTEXITCODE) { throw "download $($f.rfilename)" } }
+  foreach ($try in 1..30) { curl.exe -sSfL -C - --speed-limit 100000 --speed-time 60 -o $p "$hf/nvidia/Qwen3.8-27B-NVFP4/resolve/main/$($f.rfilename)"; $rc = $LASTEXITCODE
+    if ((Test-Path $p) -and (Get-Item $p).Length -eq $f.size) { break }; Write-Host "$($f.rfilename) try $try curl $rc"; if ((Test-Path $p) -and (Get-Item $p).Length -gt $f.size) { Remove-Item $p }; Start-Sleep 5 }
+  if (-not (Test-Path $p) -or (Get-Item $p).Length -ne $f.size) { throw "download $($f.rfilename)" } }
 Say "model ready in $([int]((Get-Date)-$t).TotalSeconds)s"
 $env:ATLAS_BIN = (Get-ChildItem "$env:RUNNER_TEMP\spark" -Recurse -Filter spark.exe)[0].FullName
 $env:ATLAS_MODEL_DIR = $m; $env:ATLAS_MAX_SEQ_LEN = '8192'; $u = 'http://127.0.0.1:8081'
