@@ -21,7 +21,6 @@ pub use minicpmv::MINICPMV_MAX_SLICE_NUMS;
 mod minimax;
 mod mistral;
 mod muse_glimmer;
-mod nemochonk;
 mod quantization;
 mod qwen4_exp;
 mod ricursive;

@@ -57,6 +57,12 @@ unsafe extern "C" {
     pub(crate) fn atlas_intel_moe_silu_mul(
         ctx: *mut c_void, g: u64, u: u64, o: u64, n: u32,
     ) -> i32;
+    pub(crate) fn atlas_intel_logit_softcap_bf16(
+        ctx: *mut c_void, logits: u64, n: u32, inv_cap: f32, cap: f32,
+    ) -> i32;
+    pub(crate) fn atlas_intel_logit_softcap_fp32(
+        ctx: *mut c_void, logits: u64, n: u32, inv_cap: f32, cap: f32,
+    ) -> i32;
     pub(crate) fn atlas_intel_fill_slots_from_block_table(
         ctx: *mut c_void, slots: u64, bt: u64, start_pos: u32, count: u32, block_size: u32,
     ) -> i32;

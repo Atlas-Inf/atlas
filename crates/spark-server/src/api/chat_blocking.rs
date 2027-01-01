@@ -280,11 +280,8 @@ pub(super) fn decode_response_text(
     tools_active: bool,
     force_nonempty_content: bool,
 ) -> (Option<String>, String) {
-    let output_tokens = if response.stop_matched {
-        &response.output_tokens
-    } else {
-        output_tokens_without_stop(&response.output_tokens, response.finish_reason.as_str())
-    };
+    let output_tokens =
+        output_tokens_without_stop(&response.output_tokens, response.finish_reason.as_str());
     if state
         .reasoning_parser
         .as_deref()

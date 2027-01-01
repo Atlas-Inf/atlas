@@ -101,6 +101,12 @@ pub(crate) unsafe fn dispatch_wave3(
             KernelId::MoeSiluMul => f3::atlas_intel_moe_silu_mul(
                 ctx, p_u64(params, 0), p_u64(params, 1), p_u64(params, 2), p_u32(params, 3),
             ),
+            KernelId::LogitSoftcapBf16 => f3::atlas_intel_logit_softcap_bf16(
+                ctx, p_u64(params, 0), p_u32(params, 1), p_f32(params, 2), p_f32(params, 3),
+            ),
+            KernelId::LogitSoftcapFp32 => f3::atlas_intel_logit_softcap_fp32(
+                ctx, p_u64(params, 0), p_u32(params, 1), p_f32(params, 2), p_f32(params, 3),
+            ),
             KernelId::FillSlotsFromBlockTable => f3::atlas_intel_fill_slots_from_block_table(
                 ctx, p_u64(params, 0), p_u64(params, 1), p_u32(params, 2), p_u32(params, 3), p_u32(params, 4),
             ),

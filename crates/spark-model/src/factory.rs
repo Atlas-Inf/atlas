@@ -15,10 +15,9 @@ use crate::weight_loader::LongcatWeightLoader;
 use crate::weight_loader::{
     BailingMoeV3WeightLoader, DeepSeekV4WeightLoader, DeepSeekV41WeightLoader, DflashConfig,
     Gemma4WeightLoader, Glm5WeightLoader, Inkling2WeightLoader, LagunaWeightLoader,
-    MinimaxM2WeightLoader, ModelWeightLoader, MuseGlimmerWeightLoader, NemoChonkWeightLoader,
-    NemotronHWeightLoader, NllbWeightLoader, Qwen3VLWeightLoader, Qwen3WeightLoader,
-    Qwen4ExpWeightLoader, Qwen35DenseWeightLoader, Qwen35WeightLoader, RicursiveWeightLoader,
-    Step3p7WeightLoader,
+    MinimaxM2WeightLoader, ModelWeightLoader, MuseGlimmerWeightLoader, NemotronHWeightLoader,
+    NllbWeightLoader, Qwen3VLWeightLoader, Qwen3WeightLoader, Qwen4ExpWeightLoader,
+    Qwen35DenseWeightLoader, Qwen35WeightLoader, RicursiveWeightLoader, Step3p7WeightLoader,
 };
 
 mod dspark_admission;
