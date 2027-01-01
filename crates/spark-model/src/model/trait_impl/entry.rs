@@ -146,18 +146,7 @@ impl TransformerModel {
     }
 
     pub(super) fn supports_chunked_mla_impl(&self) -> bool {
-        // DeepSeek-V4.1 keeps a sequence's window, compressed keys and
-        // Engram history in its layers' own state, which a later chunk reads
-        // as a decode step does.
-        if self.config.model_type == "deepseek_v41" {
-            return true;
-        }
-        // Ling's MLA prompt kernel reads the paged keys and values written
-        // by earlier chunks. Its KDA state also persists across those chunks.
-        self.config.model_type == "bailing_moe_v3_vl"
-            || (self.config.model_type == "glm5_next"
-                && self.config.index_kpool > 0
-                && self.config.index_topk > 0)
+        self.config.mla_prompt_reads_earlier_chunks()
     }
 
     /// Ling A16's verify rows use the same row-independent arithmetic as serial
