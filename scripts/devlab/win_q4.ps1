@@ -18,8 +18,9 @@ $env:ATLAS_GPU_UTIL = '0.66'
 foreach ($arm in 'main-mtp-1','new-mtp-1','main-dflash2-1','new-dflash2-1','new-mtp-2','main-mtp-2','new-dflash2-2','main-dflash2-2') {
   $build, $spec, $null = $arm -split '-'
   $env:ATLAS_BIN = (Get-ChildItem "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID\$build" -Recurse -Filter spark.exe)[0].FullName
+  $launcher = if ($build -eq 'main') { "$PWD\main-tree\serve-amd.ps1" } else { "$PWD\serve-amd.ps1" }
   $log = "$out\serve-$arm.log"
-  $p = Start-Process powershell -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err" -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','serve-amd.ps1','-Model','qwen4-35b-a3b','-Spec',$spec,'-ModelDir',$m
+  $p = Start-Process powershell -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err" -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$launcher,'-Model','qwen4-35b-a3b','-Spec',$spec,'-ModelDir',$m
   $up = $false; foreach ($i in 1..240) { Start-Sleep 2; if ($p.HasExited) { break }; try { Invoke-WebRequest "$u/v1/models" -UseBasicParsing -TimeoutSec 3 | Out-Null; $up = $true; break } catch {} }
   Say "## $arm : server up = $up"; if (-not $up) { $bad++ } else {
     foreach ($q in 'Hi.','Write a Python function that returns the n-th Fibonacci number.','Write a Python function that merges two sorted lists.','Explain how a hash table handles collisions.','Write a Python function that returns the n-th Fibonacci number.') {

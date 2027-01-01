@@ -21,6 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false, ref: af5cbdb115a38e3ede6f9fd5d1f4428ba65e4983, path: main-tree}
       - shell: powershell
         env: {GH_TOKEN: "${{ github.token }}"}
         run: |
