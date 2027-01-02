@@ -44,7 +44,7 @@ __device__ __forceinline__ float bf16bm_dot8(float acc, uint4 a, uint4 b) {
 // count: specializing it removes the dead accumulators and row-count branch
 // from the inner loop while leaving each row's FP32 operation order unchanged.
 template <int R, typename OutT>
-__device__ __forceinline__ void dense_gemv_bf16_batchm_body(
+__device__ __forceinline__ void dense_gemv_bf16_batchm_rows(
     const __nv_bfloat16* __restrict__ A,  // [R, K]
     const __nv_bfloat16* __restrict__ B,  // [N, K]
     OutT* __restrict__ C,                 // rows at C + t*out_stride
@@ -153,7 +153,7 @@ __device__ __forceinline__ void dense_gemv_bf16_batchm_body(
 }
 
 template <typename OutT>
-__device__ __forceinline__ void dense_gemv_bf16_batchm_dispatch(
+__device__ __forceinline__ void dense_gemv_bf16_batchm_body(
     const __nv_bfloat16* __restrict__ A,
     const __nv_bfloat16* __restrict__ B,
     OutT* __restrict__ C,
@@ -163,16 +163,17 @@ __device__ __forceinline__ void dense_gemv_bf16_batchm_dispatch(
     unsigned int out_stride,
     unsigned int block
 ) {
+    if (M == 0u) return;
     const unsigned int m = (M > MAX_M) ? MAX_M : M;
     switch (m) {
-        case 1: dense_gemv_bf16_batchm_body<1, OutT>(A, B, C, N, K, out_stride, block); break;
-        case 2: dense_gemv_bf16_batchm_body<2, OutT>(A, B, C, N, K, out_stride, block); break;
-        case 3: dense_gemv_bf16_batchm_body<3, OutT>(A, B, C, N, K, out_stride, block); break;
-        case 4: dense_gemv_bf16_batchm_body<4, OutT>(A, B, C, N, K, out_stride, block); break;
-        case 5: dense_gemv_bf16_batchm_body<5, OutT>(A, B, C, N, K, out_stride, block); break;
-        case 6: dense_gemv_bf16_batchm_body<6, OutT>(A, B, C, N, K, out_stride, block); break;
-        case 7: dense_gemv_bf16_batchm_body<7, OutT>(A, B, C, N, K, out_stride, block); break;
-        default: dense_gemv_bf16_batchm_body<8, OutT>(A, B, C, N, K, out_stride, block); break;
+        case 1: dense_gemv_bf16_batchm_rows<1, OutT>(A, B, C, N, K, out_stride, block); break;
+        case 2: dense_gemv_bf16_batchm_rows<2, OutT>(A, B, C, N, K, out_stride, block); break;
+        case 3: dense_gemv_bf16_batchm_rows<3, OutT>(A, B, C, N, K, out_stride, block); break;
+        case 4: dense_gemv_bf16_batchm_rows<4, OutT>(A, B, C, N, K, out_stride, block); break;
+        case 5: dense_gemv_bf16_batchm_rows<5, OutT>(A, B, C, N, K, out_stride, block); break;
+        case 6: dense_gemv_bf16_batchm_rows<6, OutT>(A, B, C, N, K, out_stride, block); break;
+        case 7: dense_gemv_bf16_batchm_rows<7, OutT>(A, B, C, N, K, out_stride, block); break;
+        default: dense_gemv_bf16_batchm_rows<8, OutT>(A, B, C, N, K, out_stride, block); break;
     }
 }
 
@@ -180,5 +181,5 @@ extern "C" __global__ void __launch_bounds__(128, 8) dense_gemv_bf16_batchm(
     const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B, __nv_bfloat16* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K, unsigned int out_stride
 ) {
-    dense_gemv_bf16_batchm_dispatch(A, B, C, M, N, K, out_stride, blockIdx.x);
+    dense_gemv_bf16_batchm_body(A, B, C, M, N, K, out_stride, blockIdx.x);
 }
