@@ -118,4 +118,3 @@ top_p = 0.95
 top_k = 20
 min_p = 0.0
 top_n_sigma = 0.0
-
