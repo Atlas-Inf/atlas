@@ -120,15 +120,14 @@ pub async fn responses_endpoint(
         }
     };
 
-    // Prepend conversation items (if any) before the lowered input so
-    // the turn sees the full prior history.
+    // Put the conversation items (if any) before the lowered input so the
+    // turn sees the full prior history. `instructions` stay first: chat
+    // templates reject or drop a system message further down.
     let conversation_prefix_len = conversation_prefix.len();
-    let instructions_index = has_instructions.then_some(conversation_prefix_len);
-    if !conversation_prefix.is_empty() {
-        let mut combined = conversation_prefix;
-        combined.append(&mut chat_req.messages);
-        chat_req.messages = combined;
-    }
+    let history_start = usize::from(has_instructions);
+    chat_req
+        .messages
+        .splice(history_start..history_start, conversation_prefix);
 
     // Session key (#209): a header, else the stable `conversation` id, else
     // whatever the lowered body carries. Not `previous_response_id`: it names
@@ -140,7 +139,11 @@ pub async fn responses_endpoint(
         )
     });
 
-    let input_messages = response_input_transcript(&chat_req.messages, instructions_index);
+    // Request-scoped instructions are not conversation history.
+    let input_messages = chat_req.messages[history_start..].to_vec();
+    if has_instructions {
+        join_leading_system(&mut chat_req.messages);
+    }
 
     if streaming {
         return responses_endpoint_stream(
@@ -179,14 +182,13 @@ pub async fn responses_endpoint(
     .await
 }
 
-pub(super) fn response_input_transcript(
-    messages: &[crate::openai::IncomingMessage],
-    instructions_index: Option<usize>,
-) -> Vec<crate::openai::IncomingMessage> {
-    let mut transcript = messages.to_vec();
-    // Request-scoped instructions are not conversation history.
-    if let Some(index) = instructions_index {
-        transcript.remove(index);
+/// Join `instructions` with a system message that opens the stored history,
+/// so the prompt has the single leading system message templates accept.
+fn join_leading_system(messages: &mut Vec<crate::openai::IncomingMessage>) {
+    if messages.get(1).is_some_and(|m| m.role == "system") {
+        let stored = messages.remove(1).content;
+        let first = &mut messages[0].content;
+        first.text = format!("{}\n\n{}", first.text, stored.text);
+        first.media.extend(stored.media);
     }
-    transcript
 }

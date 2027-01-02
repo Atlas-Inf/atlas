@@ -522,6 +522,15 @@ pub fn run(
         // arena until it ends: nothing is admitted meanwhile, as nothing was
         // while its chunk ran whole. Requests wait in `pending`.
         let pass_paused = prefilling.iter().any(|p| p.paused.is_some());
+        // A chunk is only queued on the GPU when its call returns, seconds
+        // before it is done. Wait for it here, so that who arrived and who
+        // left during it is known before the next one is chosen.
+        if !prefilling.is_empty()
+            && !pass_paused
+            && let Err(e) = model.synchronize(prefill_stream)
+        {
+            tracing::error!("waiting for the prefill chunk: {e:#}");
+        }
         let new_reqs = if pass_paused {
             Vec::new()
         } else {
@@ -540,6 +549,11 @@ pub fn run(
         };
         // ── Depth-aware admission: queue what cannot fit its decode depth ──
         // (admit-then-preempt was the C=128 thrash; see `admission` docs).
+        let new_reqs = if windowed {
+            new_reqs
+        } else {
+            admission::refuse_prompts_over_pool(new_reqs, model.num_total_blocks(), block_size)
+        };
         let new_reqs = admission::gate_admissions(
             &*model,
             &pending,
@@ -734,7 +748,6 @@ pub fn run(
         let t_loop = std::time::Instant::now();
         let prefill_queue_was_empty = prefilling.is_empty();
         let in_flight_before = active.len() + prefilling.len();
-        let decoding_before = !active.is_empty();
         ttft_trace::begin_tick();
         start_new_requests(
             &*model,
@@ -786,23 +799,20 @@ pub fn run(
                 .map_or(num_drafts, |max| num_drafts.min(max)),
             dflash_verify_raw_argmax: use_mtp && dflash_verify_raw_argmax,
         };
-        // A new prompt's first chunk ran inline just above. Under EP, or
-        // while sequences were decoding, end the tick before its second
-        // chunk: decoders get their step, and prompts that arrived during
-        // the first chunk are admitted at the next boundary (two
+        // A new prompt's first chunk ran inline just above. End the tick
+        // before its second chunk: decoders get their step, and prompts that
+        // arrived during the first chunk are admitted at the next boundary (two
         // back-to-back 8K chunks held both ~6 s under EP; on Inkling 2 Mini
         // a stream beside a 32K-token prompt waited 3.47 s for two 8K
         // chunks, 2.09 s for one).
         // (ATLAS_GLM_WARM_CHUNK_RUN: not when that chunk computed nothing.
         // ATLAS_GLM_PREFILL_YIELD_MS: nor when it queued its first chunk for
         // the continue phase, which then ran nothing yet.)
-        let head_just_started =
-            (model.is_ep() || decoding_before || phase_continue_prefills::decode_share::enabled())
-                && prefill_queue_was_empty
-                && prefilling.first().is_some_and(|p| {
-                    !phase_continue_prefills::follows_first_chunk(p)
-                        && !phase_continue_prefills::layer_yield::queued(&sched.levers, &*model, p)
-                });
+        let head_just_started = prefill_queue_was_empty
+            && prefilling.first().is_some_and(|p| {
+                !phase_continue_prefills::follows_first_chunk(p)
+                    && !phase_continue_prefills::layer_yield::queued(&sched.levers, &*model, p)
+            });
         let did_mixed_step = !head_just_started
             && continue_in_progress_prefills(
                 &*model,

@@ -16,6 +16,17 @@ fn chunk_align_for(chunk_len: usize, multiple: usize, granule: usize) -> usize {
     }
 }
 
+/// The most tokens of a prompt one chunk may hold: `cap`, or the whole prompt
+/// for an MLA model whose prompt kernel attends only over the chunk it runs
+/// and so cannot take a second one.
+pub(in crate::scheduler) fn chunk_cap(model: &dyn spark_model::traits::Model, cap: usize) -> usize {
+    if model.is_mla() && !model.supports_chunked_mla() {
+        usize::MAX
+    } else {
+        cap
+    }
+}
+
 /// The chunk of a `total`-token prompt that starts at `offset`, at most `cap`
 /// tokens: on the model's cut grid and row multiple unless it is the last.
 /// `(rows, is_last)`.

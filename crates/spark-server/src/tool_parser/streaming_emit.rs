@@ -289,20 +289,9 @@ impl StreamingToolDetector {
         }
 
         if let Some(end) = bare_function_end(&self.buffer) {
-            // If this call was already streamed incrementally below, its header
-            // and completed params are ALREADY on the wire. Re-emitting a whole
-            // `ToolCall` here would deliver the call TWICE, so close it the way
-            // the `<tool_call>` arm does: residual fragments + `ToolCallEnd`.
-            // These two paths MUST stay mutually exclusive.
-            if !self.buffer_args && self.incremental_emitted {
-                let idx = self.call_counter as usize;
-                let frags = self.stream_ready_fragments(end, true);
-                outputs.extend(frags);
-                outputs.push(DetectorOutput::ToolCallEnd { idx });
-                self.call_counter += 1;
-                self.emitted_tool_calls = true;
-                self.buffer = self.buffer[end..].to_string();
-                self.reset_call_state();
+            // If this call's header was already streamed below, re-emitting a
+            // whole `ToolCall` here would deliver the call TWICE.
+            if self.close_streamed_bare_call(end, outputs) {
                 return true;
             }
             let block = self.buffer[..end].to_string();
@@ -326,6 +315,7 @@ impl StreamingToolDetector {
         // still sitting in the buffer is simply skipped — no stripping needed.
         if self.current_tc_name.is_none()
             && let Some(name) = extract_streaming_name(&self.buffer, false)
+            && self.is_registered_tool(&name)
         {
             let id = next_tool_call_id();
             let idx = self.call_counter as usize;
@@ -342,5 +332,39 @@ impl StreamingToolDetector {
             outputs.extend(frags);
         }
         false
+    }
+
+    /// End the bare call in `self.buffer[..end]` whose header the client
+    /// already has, as the `<tool_call>` arm does: what is left of its
+    /// arguments, or all of them if none went out yet, then `ToolCallEnd`.
+    /// `false`, with nothing consumed, when no header was streamed or the
+    /// block holds no call.
+    pub(super) fn close_streamed_bare_call(
+        &mut self,
+        end: usize,
+        outputs: &mut Vec<DetectorOutput>,
+    ) -> bool {
+        if self.current_tc_name.is_none() {
+            return false;
+        }
+        let idx = self.call_counter as usize;
+        if !self.buffer_args && self.incremental_emitted {
+            outputs.extend(self.stream_ready_fragments(end, true));
+        } else {
+            let (_, calls) = parse_bare_function_calls(&self.buffer[..end]);
+            let Some(call) = calls.into_iter().next() else {
+                return false;
+            };
+            outputs.push(DetectorOutput::ToolCallDelta {
+                args: call.function.arguments,
+                idx,
+            });
+        }
+        outputs.push(DetectorOutput::ToolCallEnd { idx });
+        self.call_counter += 1;
+        self.emitted_tool_calls = true;
+        self.buffer.drain(..end);
+        self.reset_call_state();
+        true
     }
 }

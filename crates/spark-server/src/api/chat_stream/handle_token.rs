@@ -155,6 +155,14 @@ fn handle_open_token(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Delt
         state.suppress_streak_tokens = 0;
     }
 
+    // Nothing after this token reaches the client, so stop generating it,
+    // whichever cut ended the output.
+    if state.stop_string_triggered {
+        state
+            .cancel_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     result
 }
 

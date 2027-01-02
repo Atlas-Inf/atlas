@@ -62,6 +62,8 @@ pub(super) struct StreamState {
     /// "length" when the cancel landed a step late and the budget ran
     /// out first). Set via [`StreamState::note_stop_string_match`].
     pub(super) stop_string_matched: bool,
+    /// Which `stop` sequence that was (Anthropic's `stop_sequence`).
+    pub(super) matched_stop: Option<String>,
     /// Sanitiser state: suppressing content while waiting for a
     /// matching `</parameter>` close after an orphan `<parameter=`.
     pub(super) suppressing_param_leak: bool,
@@ -218,6 +220,25 @@ impl StreamState {
         !self.buffered_tool_chunks.is_empty() || !self.streaming_tool_args.is_empty()
     }
 
+    /// Whether no open call has reached the client yet.
+    pub(super) fn holds_open_tool_calls(&self) -> bool {
+        self.streaming_tool_args
+            .keys()
+            .all(|idx| self.buffered_tool_chunks.contains_key(idx))
+    }
+
+    /// Drop a call the reply ended inside of.
+    pub(super) fn forget_open_tool_call(&mut self) {
+        if let Some(detector) = self.detector.as_mut() {
+            detector.reset();
+        }
+        self.tool_calls_emitted_count = self
+            .tool_calls_emitted_count
+            .saturating_sub(self.streaming_tool_args.len());
+        self.streaming_tool_args.clear();
+        self.buffered_tool_chunks.clear();
+    }
+
     pub(super) fn new(
         tools_active: bool,
         enable_thinking: bool,
@@ -237,6 +258,7 @@ impl StreamState {
             refusal_scan_buf: String::new(),
             stop_string_triggered: false,
             stop_string_matched: false,
+            matched_stop: None,
             suppressing_param_leak: false,
             suppress_streak_tokens: 0,
             inside_envelope: false,

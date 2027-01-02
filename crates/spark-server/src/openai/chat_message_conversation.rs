@@ -28,19 +28,25 @@ impl IncomingMessage {
 
     pub fn to_conversation_items(&self) -> Vec<Value> {
         if self.role == "tool" {
+            let output = if self.content.media.is_empty() {
+                json!(self.content.text)
+            } else {
+                json!(self.content.to_responses_parts())
+            };
             return vec![json!({
                 "type": "function_call_output", "call_id": self.tool_call_id,
-                "name": self.name, "output": self.content.text,
+                "name": self.name, "output": output,
             })];
         }
         let mut items = Vec::new();
         if self.tool_calls.is_none()
             || !self.content.text.is_empty()
+            || !self.content.media.is_empty()
             || self.reasoning_content.is_some()
         {
             let mut item = json!({
                 "type": "message", "role": self.role,
-                "content": [{"type": "input_text", "text": self.content.text}],
+                "content": self.content.to_responses_parts(),
             });
             if let Some(reasoning) = &self.reasoning_content {
                 item["reasoning_content"] = json!(reasoning);
@@ -142,6 +148,30 @@ mod tests {
             let actual = IncomingMessage::from_conversation_item(&stored.items[0])
                 .expect("tool item must replay");
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn conversation_keeps_images_and_videos() {
+        let media = json!([
+            {"type":"input_text", "text":"compare"},
+            {"type":"input_video", "video_url":"v1"},
+            {"type":"input_image", "image_url":"i1"},
+        ]);
+        for item in [
+            json!({"type":"message", "role":"user", "content":media}),
+            json!({"type":"message", "role":"user", "content":[media[2]]}),
+            json!({"type":"function_call_output", "call_id":"call_1", "output":media}),
+        ] {
+            let sent = IncomingMessage::from_responses_input_item(&item)
+                .unwrap()
+                .unwrap();
+            assert!(!sent.content.media.is_empty());
+            // The client's own item (Conversations API) and the one Atlas saves.
+            for saved in [vec![item], sent.to_conversation_items()] {
+                let replay = IncomingMessage::from_conversation_items(&saved);
+                assert_eq!(format!("{replay:?}"), format!("{:?}", vec![sent.clone()]));
+            }
         }
     }
 

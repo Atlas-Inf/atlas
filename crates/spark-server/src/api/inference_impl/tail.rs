@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-/// Tokenize stop sequence strings into single-token stop IDs.
-/// Multi-token stop sequences are logged but excluded (require string matching).
+/// The stop strings that have to end a request as a token: those the decoded
+/// text never shows, such as `<|im_end|>`. Every other one is matched in the
+/// text, however many tokens it takes, so that the reply is known to have been
+/// cut there: a tool call it cuts is dropped, and the match is reported.
 pub(crate) fn tokenize_stop_sequences(
     tokenizer: &crate::tokenizer::ChatTokenizer,
     stops: &[String],
@@ -9,15 +11,12 @@ pub(crate) fn tokenize_stop_sequences(
     let mut tokens = Vec::new();
     for s in stops {
         match tokenizer.encode(s) {
-            Ok(ids) if ids.len() == 1 => tokens.push(ids[0]),
-            Ok(ids) if ids.len() > 1 => {
-                tracing::info!(
-                    "Multi-token stop '{}' ({} tokens) — use string matching",
-                    s,
-                    ids.len()
-                );
+            Ok(ids) if ids.len() == 1 => {
+                if tokenizer.decode(&ids).is_ok_and(|text| text.is_empty()) {
+                    tokens.push(ids[0]);
+                }
             }
-            Ok(_) => {} // Empty encoding
+            Ok(_) => {}
             Err(e) => tracing::warn!("Failed to tokenize stop '{}': {e}", s),
         }
     }
@@ -51,18 +50,21 @@ pub(crate) fn strip_stop_sequences_matched(
     mut text: String,
     stops: &[String],
 ) -> (String, Option<String>) {
-    // The earliest match ends the text, as on the streaming path; of several at
-    // one position (`["</answer", "</answer>"]`) the longest is reported.
-    let first = stops
-        .iter()
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| Some((text.find(s.as_str())?, s)))
-        .min_by_key(|(at, s)| (*at, std::cmp::Reverse(s.len())));
-    if let Some((at, s)) = first {
+    if let Some((at, s)) = first_stop(&text, stops) {
         text.truncate(at);
-        return (text, Some(s.clone()));
+        return (text, Some(s.to_string()));
     }
     (text, None)
+}
+
+/// Where the first stop sequence in `text` starts, and which one it is. Of
+/// several at one position (`["</answer", "</answer>"]`) the longest wins.
+pub(crate) fn first_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    stops
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| Some((text.find(s.as_str())?, s.as_str())))
+        .min_by_key(|(at, s)| (*at, std::cmp::Reverse(s.len())))
 }
 
 /// Extract `<think>...</think>` reasoning from model output.
@@ -119,5 +121,34 @@ mod tests {
             );
             assert_eq!(strip_stop_sequences(text.into(), &stops), expected_text);
         }
+    }
+
+    #[test]
+    fn only_a_stop_string_the_text_never_shows_ends_as_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [{"id": 2, "content": "<|im_end|>", "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "print": 1, "<|im_end|>": 2}}
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), json.to_string()).unwrap();
+        let tokenizer = crate::tokenizer::ChatTokenizer::from_model_dir(
+            dir.path(),
+            2,
+            true,
+            "glm5_next",
+            "",
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tokenizer.encode("print").unwrap(), [1]);
+        let stops = ["print", "<|im_end|>", "print print", ""].map(String::from);
+        assert_eq!(tokenize_stop_sequences(&tokenizer, &stops), [2]);
     }
 }

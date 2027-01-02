@@ -14,9 +14,9 @@
 //! Policy: a request reserves `prompt + min(max_tokens, WATERMARK)` tokens
 //! of blocks (clamped to the served context ceiling), counted against the
 //! TOTAL pool minus the same commitment of everything already in flight
-//! (active, prefilling, spilled, requeued). Requests beyond capacity stay
-//! in the pending queue — the existing queueing machinery — and admit as
-//! earlier sequences finish. When everything genuinely fits, the gate
+//! (active, prefilling). Requests beyond capacity stay in the pending queue
+//! — the existing queueing machinery — and admit as earlier sequences
+//! finish. While a paused request waits to come back, nothing new starts. When everything genuinely fits, the gate
 //! admits exactly what the old code admitted: behavior at C<=64 on the
 //! measured ladder is unchanged (pinned in tests below).
 //!
@@ -189,6 +189,40 @@ fn reject_oversized(
         .collect()
 }
 
+/// Refuse a prompt that needs more KV blocks than the whole pool has. Left in,
+/// it loads until the pool is full and only then fails. The reply's room is
+/// not counted: a generation that stops early may still fit. Not for a serve
+/// whose KV is windowed (`--high-speed-swap`), where a prompt never holds all
+/// of its blocks at once.
+pub(super) fn refuse_prompts_over_pool(
+    new_reqs: Vec<InferenceRequest>,
+    total_blocks: usize,
+    block_size: usize,
+) -> Vec<InferenceRequest> {
+    if total_blocks == 0 {
+        return new_reqs; // No paged KV pool.
+    }
+    let fits = |r: &InferenceRequest| r.prompt_len().div_ceil(block_size.max(1)) <= total_blocks;
+    let (fitting, over): (Vec<_>, Vec<_>) = new_reqs.into_iter().partition(fits);
+    for req in over {
+        let message = format!(
+            "The prompt has {} tokens, but the KV cache holds {} in total: \
+             shorten it, or give the server more memory (--gpu-memory-utilization)",
+            req.prompt_len(),
+            total_blocks * block_size,
+        );
+        tracing::warn!("request refused: {message}");
+        let mut sink = match req {
+            InferenceRequest::Streaming { token_tx, .. } => ResponseSink::Streaming(token_tx),
+            InferenceRequest::Blocking { response_tx, .. } => {
+                ResponseSink::Blocking(Some(response_tx))
+            }
+        };
+        lifecycle::send_invalid_request_to_sink(&mut sink, &message);
+    }
+    fitting
+}
+
 /// Runtime gate: split this tick's drained requests into an admissible
 /// prefix (returned) and an overflow tail (pushed back to the FRONT of the
 /// pending queue, preserving arrival order ahead of newer requests).
@@ -225,8 +259,14 @@ pub(super) fn gate_admissions(
     if new_reqs.is_empty() {
         return new_reqs;
     }
-    let mut demands: Vec<SeqDemand> =
-        Vec::with_capacity(active.len() + prefilling.len() + swapped.len() + preempted.len());
+    // A paused request goes before a new one, as in vLLM. It needs more free
+    // blocks to come back (`preempt::resume_headroom`) than a short request
+    // reserves, so a steady run of those would keep it out for good.
+    if !(swapped.is_empty() && preempted.is_empty()) {
+        requeue_first(pending, new_reqs);
+        return Vec::new();
+    }
+    let mut demands: Vec<SeqDemand> = Vec::with_capacity(active.len() + prefilling.len());
     demands.extend(active.iter().map(|a| SeqDemand {
         // +1: the pending `last_token` decode input not yet in seq_len.
         current_tokens: a.seq.seq_len + 1,
@@ -235,14 +275,6 @@ pub(super) fn gate_admissions(
     demands.extend(prefilling.iter().map(|p| SeqDemand {
         current_tokens: p.prompt_tokens.len(),
         budget_tokens: p.max_tokens,
-    }));
-    demands.extend(swapped.iter().map(|s| SeqDemand {
-        current_tokens: s.seq_len + 1,
-        budget_tokens: s.a.remaining,
-    }));
-    demands.extend(preempted.iter().map(|p| SeqDemand {
-        current_tokens: p.tokens.len() + 1,
-        budget_tokens: p.a.remaining,
     }));
     let committed = if model.native_mtp_enabled() {
         native::resident_commitment(
@@ -270,7 +302,7 @@ pub(super) fn gate_admissions(
         max_seq_len,
         block_size,
     );
-    if admit == 0 && swapped.is_empty() && preempted.is_empty() {
+    if admit == 0 {
         admit = usize::from(native::admit_follower(
             model,
             &new_reqs[0],
@@ -315,11 +347,16 @@ pub(super) fn gate_admissions(
             overflow.len(),
         );
     }
-    let mut g = pending.0.lock();
-    for (i, req) in overflow.into_iter().enumerate() {
-        g.requests.insert(i, req);
-    }
+    requeue_first(pending, overflow);
     admitted
+}
+
+/// Put `reqs` back at the head of the queue, in their order.
+fn requeue_first(
+    pending: &std::sync::Arc<(Mutex<PendingQueue>, Condvar)>,
+    reqs: Vec<InferenceRequest>,
+) {
+    pending.0.lock().requests.splice(0..0, reqs);
 }
 
 #[cfg(test)]

@@ -55,14 +55,12 @@ impl InferenceRequest {
         }
     }
 
-    /// Buffered (`stream: false`) caller dropped its response receiver, so any
-    /// further model work for this request is unobservable. Streaming requests
-    /// always report `false` here — they are cancelled cooperatively through
-    /// `cancel_flag`, which the scheduler checks at its step boundaries.
+    /// The caller dropped its response receiver, so any further model work
+    /// for this request is unobservable.
     pub fn caller_gone(&self) -> bool {
         match self {
             InferenceRequest::Blocking { response_tx, .. } => response_tx.is_closed(),
-            InferenceRequest::Streaming { .. } => false,
+            InferenceRequest::Streaming { token_tx, .. } => token_tx.is_closed(),
         }
     }
 

@@ -99,6 +99,13 @@ impl ChatTokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
+    /// Whether the chat encoding itself keeps markup in message text as text.
+    /// Escaping it first would put the placeholders in the prompt: only
+    /// `encode_rendered` turns them back.
+    fn encodes_text_as_data(&self) -> bool {
+        self.chat_encoding == ChatEncoding::Qwen4
+    }
+
     /// The Qwen4 segment encoding concatenated: `allow_special` segments
     /// through the full tokenizer, data segments through the plain one.
     fn encode_segments(&self, segs: &[super::qwen4::EncodeSegment]) -> Result<Vec<u32>> {

@@ -450,4 +450,4 @@ mod send;
 pub use send::*;
 
 mod chunk_alignment;
-pub(super) use chunk_alignment::{chunk_align, next_chunk, sp_final_cut};
+pub(super) use chunk_alignment::{chunk_align, chunk_cap, next_chunk, sp_final_cut};

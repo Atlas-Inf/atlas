@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::detector_outputs::{drain_detector_outputs, finish_on_stop_string};
+use super::detector_outputs::drain_detector_outputs;
 use super::*;
 
 pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> DeltaVec {
@@ -451,38 +451,40 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
     // `IncrementalDetokenizer.update`). All the state mutation lives in
     // `apply_stop_string_holdback` so the algorithm can be unit-tested
     // without spinning up a full `StreamCtx`.
-    if !ctx.stop_strings.is_empty() && !state.stop_string_triggered {
-        delta = apply_stop_string_holdback(
-            &delta,
-            &ctx.stop_strings,
-            ctx.stop_string_buffer_len,
-            &mut state.accumulated_content,
-            &mut state.stop_string_emitted_len,
-            &mut state.stop_string_triggered,
-        );
-        // Entry was gated on `!triggered`, so a flip here is a GENUINE
-        // client stop-sequence match (the watchdog paths set the flag
-        // elsewhere): record it for the wire finish_reason ("stop", per
-        // OpenAI) and cancel generation.
-        if state.stop_string_triggered {
-            state.note_stop_string_match();
-        }
-        if delta.is_empty() {
-            // Either everything is sitting in the hold-back window
-            // (waiting for the next chunk / stream close) or a match
-            // already truncated the emittable bytes to nothing.
-            return deltas;
-        }
-    }
-
-    if finish_on_stop_string(state, ctx, &delta, &mut deltas) {
+    if ctx.stop_strings.is_empty() {
+        emit_content(state, ctx, &delta, &mut deltas);
         return deltas;
     }
+    let (emit, matched) = stop_string_holdback_matched(
+        &delta,
+        &ctx.stop_strings,
+        ctx.stop_string_buffer_len,
+        &mut state.accumulated_content,
+        &mut state.stop_string_emitted_len,
+    );
+    // The text before a match takes the same path as any other: the detector
+    // may still hold what comes before it, or be inside a call it belongs to.
+    emit_content(state, ctx, &emit, &mut deltas);
+    // A client stop-sequence match: record it for the wire finish_reason
+    // ("stop", per OpenAI) and cancel generation. A guard that cut the reply
+    // on the text before it keeps its own reason.
+    if let Some(stop) = matched.filter(|_| !state.stop_string_triggered) {
+        state.stop_string_triggered = true;
+        state.matched_stop = Some(stop.to_string());
+        state.note_stop_string_match();
+    }
+    deltas
+}
 
-    // Fork: detector-active vs pure-content path.
+/// Send answer text on: through the tool-call detector when tools are active,
+/// else straight through the sanitizer.
+fn emit_content(state: &mut StreamState, ctx: &StreamCtx, text: &str, deltas: &mut DeltaVec) {
+    if text.is_empty() {
+        return;
+    }
     if state.detector.is_some() {
-        if super::super::tool_security::check_pending(state, ctx, delta.len()) {
-            return deltas;
+        if super::super::tool_security::check_pending(state, ctx, text.len()) {
+            return;
         }
         // Drain the detector outputs into a local Vec so we can drop
         // the &mut borrow on `state.detector` before the helpers below
@@ -492,28 +494,20 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
             // A native GLM boundary must not publish an unvalidated call header.
             // Keep this metadata-scoped; other models retain early headers.
             det.set_complete_poolside_calls(ctx.state.glm_tool_boundary.is_some());
-            det.process(&delta)
+            det.process(text)
         };
-        if drain_detector_outputs(state, ctx, outputs, &mut deltas) {
-            return deltas;
-        }
-    } else {
-        let sanitized = sanitize_content_chunk_with_literal_state(
-            &delta,
-            &mut state.tag_scan_buf,
-            &mut state.suppressing_param_leak,
-            &mut state.inside_envelope,
-            &mut state.literal_xml_state,
-            &ctx.leak_markers,
-        );
-        if let Some(events_out) = process_detector_content(state, ctx, &sanitized) {
-            deltas.extend(events_out);
-            return deltas;
-        }
-        // process_detector_content does NOT pre-sanitize when called
-        // from the no-detector branch — but the sanitizer was already
-        // run above, so the helper's branch handling matches.
+        drain_detector_outputs(state, ctx, outputs, deltas);
+        return;
     }
-
-    deltas
+    let sanitized = sanitize_content_chunk_with_literal_state(
+        text,
+        &mut state.tag_scan_buf,
+        &mut state.suppressing_param_leak,
+        &mut state.inside_envelope,
+        &mut state.literal_xml_state,
+        &ctx.leak_markers,
+    );
+    if let Some(events_out) = process_detector_content(state, ctx, &sanitized) {
+        deltas.extend(events_out);
+    }
 }

@@ -61,7 +61,7 @@ pub(crate) fn escape_glm_tool_markup<'a>(
     tokenizer: &ChatTokenizer,
     values: impl IntoIterator<Item = &'a mut serde_json::Value>,
 ) -> usize {
-    if !tokenizer.glm_tool_markup_as_text {
+    if !tokenizer.glm_tool_markup_as_text || tokenizer.encodes_text_as_data() {
         return 0;
     }
     let markup = markers(tokenizer);

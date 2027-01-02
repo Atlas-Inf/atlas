@@ -153,6 +153,22 @@ fn a_lenient_refusal_still_disengages_and_continues() {
     assert_eq!(a.output_tokens, vec![b'{' as u32, b'Z' as u32]);
 }
 
+/// At the token limit an open `response_format` value is closed so that it
+/// parses; an open tool call is left open, or it would be run half-written.
+#[test]
+fn only_a_response_format_is_closed_at_the_token_limit() {
+    let sched = SchedCtx::for_test();
+    for (grammar, closed) in [(strict(), true), (lenient(), false)] {
+        let (mut a, _rx) = test_seq(vec![], 20, None, 8);
+        a.finished = false;
+        a.remaining = 1;
+        a.grammar_state = Some(grammar);
+        emit_token(&mut a, b'{' as u32, None, &sched);
+        assert!(a.finished);
+        assert_eq!(a.output_tokens.len() > 1, closed);
+    }
+}
+
 #[test]
 fn a_strict_grammar_never_dispatches_speculation() {
     // Every regime that would otherwise speculate: before/after `</think>`,

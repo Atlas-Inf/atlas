@@ -67,6 +67,8 @@ pub(super) fn apply_rollback(
         keep_len,
         unfed_tail,
     );
+    let kept = a.logprobs_data.len().saturating_sub(dropped);
+    a.logprobs_data.truncate(kept);
     a.mtp_acct.truncate_accepted_output(a.output_tokens.len());
 
     // 3. Restore the generation budget that the dropped tokens consumed.

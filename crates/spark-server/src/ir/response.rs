@@ -117,6 +117,11 @@ impl Usage {
 /// `scheduler::lifecycle::guard_stop_wire_reason`).
 pub const FINISH_REASON_TIMEOUT: &str = "timeout";
 
+/// Whether a scheduler finish reason means the model was still writing.
+pub fn is_cut_short(reason: &str) -> bool {
+    matches!(reason, "length" | FINISH_REASON_TIMEOUT)
+}
+
 /// Why generation stopped. `Other` preserves unknown engine reasons
 /// losslessly (PCND: no silent default).
 #[derive(Debug, Clone, PartialEq, Eq)]

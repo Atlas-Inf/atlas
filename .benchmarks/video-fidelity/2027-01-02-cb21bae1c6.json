@@ -1,0 +1,225 @@
+{
+  "schema": 1,
+  "benchmark_id": "video-fidelity",
+  "benchmark_name": "Video Fidelity",
+  "git_sha": "cb21bae1c6",
+  "recorded_at": 1798899616,
+  "target_model": "nvidia/Qwen3.8-27B-NVFP4",
+  "params": {
+    "max_tokens": "320",
+    "request_timeout_s": "300"
+  },
+  "command": [
+    "spark",
+    "benchmark",
+    "run",
+    "video-fidelity",
+    "--param",
+    "max_tokens=320",
+    "--param",
+    "request_timeout_s=300",
+    "--pull-request-gate"
+  ],
+  "served_by": "qwen3.8/qwen3.8-27b-nvfp4-agentic",
+  "atlas_version": "1.0.0-beta-preview",
+  "hardware": {
+    "gpu": "NVIDIA GB10",
+    "driver": "580.178.04",
+    "sm_clock_mhz": 2190.0,
+    "source": "nvidia-smi"
+  },
+  "hardware_state": {
+    "sensitivity": "correctness",
+    "before": {
+      "captured_at": 1798899589,
+      "machine": {
+        "hostname": "gn100-8699",
+        "machine_id": "824cffa2cee84b36b1293772894f1066",
+        "gpu": "NVIDIA GB10",
+        "driver": "580.178.04"
+      },
+      "gpu_temp_c": 44.0,
+      "chassis_temps_c": [
+        {
+          "name": "acpitz",
+          "temp_c": 48.8
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 44.4
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 45.0
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 45.1
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 48.8
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 47.0
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 46.6
+        }
+      ],
+      "sm_clock_mhz": 2190.0,
+      "sm_clock_max_mhz": 3003.0,
+      "throttle_counters": {
+        "sw_power_cap_us": 266006436333,
+        "sw_thermal_us": 12651081,
+        "hw_thermal_us": 0,
+        "hw_power_brake_us": 0,
+        "sync_boost_us": 0
+      },
+      "throttle_active": {
+        "sw_power_cap": false,
+        "sw_thermal": false,
+        "hw_thermal": false,
+        "hw_power_brake": false
+      },
+      "mem_available_kb": 18441364,
+      "mem_total_kb": 127531628,
+      "page_cache_kb": 925572,
+      "gpu_compute_apps": [
+        {
+          "pid": 270271,
+          "name": "/home/azeez/own1229/spark-t20-27",
+          "used_mib": 101279
+        }
+      ],
+      "cpu_governor": "performance",
+      "persistence_mode": true,
+      "sources": [
+        "nvidia-smi",
+        "procfs",
+        "sysfs"
+      ]
+    },
+    "after": {
+      "captured_at": 1798899615,
+      "machine": {
+        "hostname": "gn100-8699",
+        "machine_id": "824cffa2cee84b36b1293772894f1066",
+        "gpu": "NVIDIA GB10",
+        "driver": "580.178.04"
+      },
+      "gpu_temp_c": 56.0,
+      "chassis_temps_c": [
+        {
+          "name": "acpitz",
+          "temp_c": 63.9
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 51.7
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 63.9
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 52.3
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 50.9
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 63.7
+        },
+        {
+          "name": "acpitz",
+          "temp_c": 56.8
+        }
+      ],
+      "sm_clock_mhz": 2190.0,
+      "sm_clock_max_mhz": 3003.0,
+      "throttle_counters": {
+        "sw_power_cap_us": 266006436333,
+        "sw_thermal_us": 12651081,
+        "hw_thermal_us": 0,
+        "hw_power_brake_us": 0,
+        "sync_boost_us": 0
+      },
+      "throttle_active": {
+        "sw_power_cap": false,
+        "sw_thermal": false,
+        "hw_thermal": false,
+        "hw_power_brake": false
+      },
+      "mem_available_kb": 18322016,
+      "mem_total_kb": 127531628,
+      "page_cache_kb": 951524,
+      "gpu_compute_apps": [
+        {
+          "pid": 270271,
+          "name": "/home/azeez/own1229/spark-t20-27",
+          "used_mib": 101281
+        }
+      ],
+      "cpu_governor": "performance",
+      "persistence_mode": true,
+      "sources": [
+        "nvidia-smi",
+        "procfs",
+        "sysfs"
+      ]
+    },
+    "delta": {
+      "elapsed_s": 26,
+      "sw_power_cap_us": 0,
+      "sw_thermal_us": 0,
+      "hw_thermal_us": 0,
+      "hw_power_brake_us": 0,
+      "gpu_temp_delta_c": 12.0,
+      "hottest_chassis_delta_c": 15.100000000000001
+    },
+    "precheck": {
+      "decision": "proceed"
+    },
+    "postcheck": {
+      "validity": "not-applicable",
+      "concerns": [
+        "hottest chassis zone moved +15 °C"
+      ]
+    },
+    "perf_class": "gb10@gn100-8699"
+  },
+  "metrics": {
+    "conc_1_correct": 1.0,
+    "conc_1_wall_ms": 639.0,
+    "conc_2_correct": 2.0,
+    "conc_2_wall_ms": 1224.0,
+    "conc_4_correct": 4.0,
+    "conc_4_wall_ms": 2407.0,
+    "control_held": 1.0,
+    "legs_asserted": 13.0,
+    "legs_passed": 13.0,
+    "legs_skipped": 0.0
+  },
+  "frame_status": "Completed",
+  "verdict": "PASS",
+  "verdict_reason": "13/13 legs passed, control held, 0 skipped",
+  "summary": "nvidia/Qwen3.8-27B-NVFP4 · conc_1_correct=1.00, conc_1_wall_ms=639.00, conc_2_correct=2.00, conc_2_wall_ms=1224.00, conc_4_correct=4.00, conc_4_wall_ms=2407.00, control_held=1.00, legs_asserted=13.00, legs_passed=13.00, legs_skipped=0.00 · Pass: 13/13 legs passed, control held, 0 skipped",
+  "closure": {
+    "gb10/qwen3.8-27b/nvfp4": {
+      "hash": "05bdefec9caac09b6b585fe7fe2a42f2edf9e87392a14eeb3061e957a8542023",
+      "arch": "sm_121f",
+      "compiler": "Build cuda_13.0.r13.0/compiler.36424714_0",
+      "flags": [
+        "--fmad=false",
+        "-DTQ_PLUS_SIGNS",
+        "--expt-relaxed-constexpr"
+      ]
+    }
+  }
+}

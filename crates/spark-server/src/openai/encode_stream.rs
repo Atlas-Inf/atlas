@@ -89,6 +89,7 @@ fn delta_to_payloads(d: &StreamDelta, model: &str, id: &str, include_usage: bool
             usage,
             token_ids,
             guard_stop,
+            matched_stop: _,
         } => {
             let wire_usage = wire_usage(usage);
             if include_usage {
@@ -349,6 +350,7 @@ mod tests {
             usage,
             token_ids: vec![7],
             guard_stop: None,
+            matched_stop: None,
         };
 
         // include_usage=true: usage-only chunk (`choices:[]`) FIRST,
@@ -431,6 +433,7 @@ mod tests {
                 usage: crate::ir::Usage::default(),
                 token_ids: vec![],
                 guard_stop,
+                matched_stop: None,
             };
             for include_usage in [false, true] {
                 let payloads = delta_to_payloads(&delta, "model", "id", include_usage);

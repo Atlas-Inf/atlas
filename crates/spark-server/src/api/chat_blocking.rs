@@ -192,17 +192,9 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
         let response = match rx.await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                // A request the scheduler cannot serve as asked is the
-                // client's to fix: 400, which SDKs do not retry.
-                let status = if e.is::<super::InvalidRequestError>() {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
-                return super::chat::ChatOutcome::Http(openai_error_response(
-                    status,
-                    format!("Inference error: {e}"),
-                ));
+                return super::chat::ChatOutcome::Http(
+                    super::inference_types::inference_error_response(&e),
+                );
             }
             Err(_) => {
                 return super::chat::ChatOutcome::Http(openai_error_response(
@@ -232,8 +224,13 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
             tools_active,
             force_nonempty_content,
         );
-        let (output_text_i, matched_stop) =
-            super::inference_impl::strip_stop_sequences_matched(output_text_i, &req.stop);
+        let (reasoning_content_i, output_text_i, matched_stop) = cut_to_client(
+            &response,
+            &req.stop,
+            tools_active,
+            reasoning_content_i,
+            output_text_i,
+        );
 
         let mut choice = build_choice_message(
             &state,
@@ -267,6 +264,49 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
         total_accepted_prediction_tokens,
         prompt_len,
     )
+}
+
+/// The decoded reply up to the client's stop string, and the string that
+/// matched. With `tools_active`, a call the reply was cut off in goes too: a
+/// call is sent with all its arguments or not at all.
+pub(super) fn cut_to_client(
+    response: &super::inference_types::InferenceResponse,
+    stops: &[String],
+    tools_active: bool,
+    reasoning: Option<String>,
+    text: String,
+) -> (Option<String>, String, Option<String>) {
+    let (mut text, mut matched) = super::inference_impl::strip_stop_sequences_matched(text, stops);
+    if matched.is_none()
+        && response.stop_matched
+        && let Some((at, stop)) = trimmed_stop(&text, stops)
+    {
+        text.truncate(at);
+        matched = Some(stop.to_string());
+    }
+    let cut_short = ir::is_cut_short(&response.finish_reason);
+    if !tools_active || !(cut_short || matched.is_some()) {
+        return (reasoning, text, matched);
+    }
+    let whole = crate::tool_parser::without_cut_off_call;
+    text.truncate(whole(&text).len());
+    let reasoning = reasoning.map(|r| if cut_short { whole(&r).to_string() } else { r });
+    (reasoning, text, matched)
+}
+
+/// The stop string that ended the reply when decoding trimmed its whitespace
+/// off the text (`".\n"` at the end, `"\nUser:"` at the start), and where the
+/// rest of it starts.
+fn trimmed_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    let stops = || stops.iter().map(String::as_str).filter(|s| !s.is_empty());
+    stops()
+        .filter_map(|s| Some((text.strip_suffix(s.trim_end())?.len(), s)))
+        .min_by_key(|&(at, _)| at)
+        .or_else(|| {
+            stops()
+                .find(|s| text.starts_with(s.trim_start()))
+                .map(|s| (0, s))
+        })
 }
 
 /// Decode `(reasoning_content, output_text)` from the scheduler's
@@ -463,11 +503,31 @@ pub(crate) use tail::*;
 /// already reports "stop", and "timeout"/"tool_calls" keep outranking a
 /// stop match (same precedence as the streaming resolver in
 /// `chat_stream::handle_done::resolve_wire_finish_reason`).
-fn stop_match_corrected(fr: ir::FinishReason, stop_matched: bool) -> ir::FinishReason {
+pub(super) fn stop_match_corrected(fr: ir::FinishReason, stop_matched: bool) -> ir::FinishReason {
     if stop_matched && fr == ir::FinishReason::Length {
         ir::FinishReason::Stop
     } else {
         fr
+    }
+}
+
+#[cfg(test)]
+mod trimmed_stop_tests {
+    use super::trimmed_stop;
+
+    #[test]
+    fn a_stop_string_is_found_without_its_trimmed_whitespace() {
+        for (text, stops, found) in [
+            ("It is blue.", vec![".\n"], Some((10, ".\n"))),
+            ("It is blue.", vec!["\n", ".\n"], Some((10, ".\n"))),
+            ("It is blue.", vec!["\n"], Some((11, "\n"))),
+            ("User:", vec!["\nUser:"], Some((0, "\nUser:"))),
+            ("", vec!["\n"], Some((0, "\n"))),
+            ("It is blue.", vec!["", "\nUser:"], None),
+        ] {
+            let stops: Vec<String> = stops.into_iter().map(String::from).collect();
+            assert_eq!(trimmed_stop(text, &stops), found, "{text:?} {stops:?}");
+        }
     }
 }
 

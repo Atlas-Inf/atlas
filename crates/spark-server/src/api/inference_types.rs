@@ -82,10 +82,21 @@ pub enum GrammarSpec {
 }
 
 /// The scheduler rejected the request as asked (e.g. a `response_format` it
-/// cannot enforce). The blocking chat path maps it to HTTP 400, not 500.
+/// cannot enforce). The blocking paths map it to HTTP 400, not 500.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct InvalidRequestError(pub String);
+
+/// The HTTP error of a failed blocking request. One the scheduler cannot serve
+/// as asked is the client's to fix: 400, which SDKs do not retry.
+pub(crate) fn inference_error_response(e: &anyhow::Error) -> axum::response::Response {
+    let status = if e.is::<InvalidRequestError>() {
+        axum::http::StatusCode::BAD_REQUEST
+    } else {
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    };
+    super::compact::openai_error_response(status, format!("Inference error: {e}"))
+}
 
 impl GrammarSpec {
     /// A `response_format` grammar, whose output must conform.

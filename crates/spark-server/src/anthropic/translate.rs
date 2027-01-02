@@ -32,16 +32,10 @@ impl From<crate::ir::ChatResponse> for MessagesResponse {
             stop_reason = match c.finish_reason {
                 // A client stop sequence gets its dedicated reason + echo.
                 crate::ir::FinishReason::Stop if c.matched_stop.is_some() => "stop_sequence",
-                crate::ir::FinishReason::Stop => "end_turn",
-                crate::ir::FinishReason::ToolCalls => "tool_use",
-                crate::ir::FinishReason::Length => "max_tokens",
-                // Safety-filtered output maps to Anthropic's dedicated
-                // refusal stop reason (2025-05 API), not a normal end_turn.
-                crate::ir::FinishReason::ContentFilter => "refusal",
                 // Not an Anthropic stop reason on purpose: an engine abort
                 // must not read as end_turn (the truncation this exists for).
                 crate::ir::FinishReason::Error => "error",
-                crate::ir::FinishReason::Other(_) => "end_turn",
+                other => super::helpers::convert_stop_reason(other.as_wire()),
             };
             stop_sequence = c.matched_stop;
         }

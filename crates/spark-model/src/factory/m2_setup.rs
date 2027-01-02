@@ -21,6 +21,40 @@ fn runs_prefill_transpose(config: &ModelConfig) -> bool {
     config.num_experts > 0 && config.model_type != "glm5_next"
 }
 
+/// How the K-major prefill copy of the routed experts is kept, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpertLayout {
+    /// Transposed copies beside the originals. Decode stays on the originals.
+    Hybrid,
+    /// As `Hybrid` for gate+up; down is transposed per prefill into a scratch.
+    GateUp,
+    /// Transposed in place of the originals. Decode moves to the `_t` kernels.
+    Unified,
+    /// Nothing fits: prefill uses the uncoalesced grouped GEMM.
+    None,
+}
+
+/// The best layout that fits in `free` bytes with `safety` to spare. The
+/// originals are already loaded, so `Hybrid` costs one transposed copy of the
+/// experts (`cost_full`), not two.
+fn pick_expert_layout(
+    free: usize,
+    safety: usize,
+    cost_full: usize,
+    cost_gate_up: usize,
+    unified_transient: usize,
+) -> ExpertLayout {
+    if free >= cost_full + safety {
+        ExpertLayout::Hybrid
+    } else if free >= cost_gate_up + safety {
+        ExpertLayout::GateUp
+    } else if free >= unified_transient + safety {
+        ExpertLayout::Unified
+    } else {
+        ExpertLayout::None
+    }
+}
+
 /// Pre-flight memory audit + MoE-transpose pass for MiniMax-M2 unified /
 /// hybrid layout modes.
 pub(super) fn maybe_run_minimax_m2_moe_transpose(
@@ -68,10 +102,9 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
     }
     // Tiers are chosen by measured free memory, not by operator flags. The
     // ladder is ordered best-decode-first: hybrid keeps the N-major originals
-    // so decode stays on the warp-reduction kernels, full and gate_up likewise,
+    // so decode stays on the warp-reduction kernels, gate_up likewise,
     // and unified -- which frees the originals and moves decode onto the _t
     // kernels -- is the last resort, taken only when nothing else fits.
-    let hybrid_layout = true;
     let local_experts: usize = (0..config.num_experts)
         .filter(|e| config.is_local_expert(*e))
         .count();
@@ -108,51 +141,37 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
         .map(|mb| mb * 1024 * 1024)
         .unwrap_or(2 * 1024 * 1024 * 1024); // 2 GB default, override via ATLAS_MOE_TRANSPOSE_SAFETY_MB
     let free = gpu.free_memory()?;
-    // Hybrid mode pre-flight: Block C Path 2 needs ~2× the cost_full
-    // budget — keeps originals AND builds transposed copies. Fall back
-    // to unified if it doesn't fit (defends against KV-cache-heavy
-    // configurations exceeding the 122 GB GB10 budget).
-    let hybrid_fits = hybrid_layout && free >= 2 * cost_full + safety;
-    // Unified is the automatic fallback. It is memory-neutral (transpose and
-    // free per layer, roughly one layer of transient), so it fits wherever the
-    // persistent tiers do not, and it is reached only after they are ruled out.
+    // Unified is memory-neutral (transpose and free per layer, roughly one
+    // layer of transient), so it fits where the persistent copies do not.
     let unified_transient = 4 * (local_experts * 2 * per_expert_one);
-    let unified_layout =
-        !hybrid_fits && free < cost_gate_up + safety && free >= unified_transient + safety;
+    let layout = pick_expert_layout(free, safety, cost_full, cost_gate_up, unified_transient);
     // The unified+hybrid use-after-free that used to be reachable here is
     // gone with the flags. Layout state is now derived inside
     // `transpose_for_prefill_unified_inner` from the branch that actually
     // runs, so operator intent and executed tier can no longer disagree.
     tracing::info!(
-        "MoE transpose: {} experts x {} layers, costs hybrid {:.1} / full {:.1} \
-         / gate_up {:.1} GB, free {:.1} GB -> selected {}",
+        "MoE transpose: {} experts x {} layers, costs hybrid {:.1} / gate_up {:.1} GB, \
+         free {:.1} GB -> selected {}",
         local_experts,
         config.num_hidden_layers,
-        gb(2 * cost_full),
         gb(cost_full),
         gb(cost_gate_up),
         gb(free),
-        if hybrid_fits {
-            "HYBRID (originals kept, decode unaffected)"
-        } else if free >= cost_full + safety {
-            "FULL (originals kept, decode unaffected)"
-        } else if free >= cost_gate_up + safety {
-            "GATE_UP + lazy down scratch (originals kept)"
-        } else if unified_layout {
-            "UNIFIED (originals freed, decode moves to _t kernels)"
-        } else {
-            "NONE - insufficient memory, prefill stays on the slow path"
+        match layout {
+            ExpertLayout::Hybrid => "HYBRID (originals kept, decode unaffected)",
+            ExpertLayout::GateUp => "GATE_UP + lazy down scratch (originals kept)",
+            ExpertLayout::Unified => "UNIFIED (originals freed, decode moves to _t kernels)",
+            ExpertLayout::None => "NONE - insufficient memory, prefill stays on the slow path",
         },
     );
-    if hybrid_fits {
+    if layout == ExpertLayout::Hybrid {
         // Block C Path 2 hybrid-layout: keep originals + add transposed.
         // Decode + MTP verify route through originals (warp-reduction
         // 35 tok/s preserved); prefill (forward_batched) routes through
         // transposed (Phase 8a coalesced TTFT win retained).
         tracing::info!(
-            "MoE transpose pass (hybrid layout): ATLAS_HYBRID_MOE_LAYOUT=1, \
-             dual-layout (cost {:.1} GB), free pre-pass {:.1} GB → RUNNING",
-            gb(2 * cost_full),
+            "MoE transpose pass (hybrid layout): cost {:.1} GB, free pre-pass {:.1} GB → RUNNING",
+            gb(cost_full),
             gb(free),
         );
         for layer in layers.iter_mut() {
@@ -162,7 +181,7 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
             "MoE transpose pass (hybrid layout): done, {:.1} GB free",
             gb(gpu.free_memory()?)
         );
-    } else if unified_layout {
+    } else if layout == ExpertLayout::Unified {
         // Phase 8a unified-layout: phased transpose with originals
         // freed between phases. Fits in tight budgets that the
         // straight `transpose_moe_for_prefill` would reject.
@@ -181,21 +200,7 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
             "MoE transpose pass (unified layout): done, {:.1} GB free",
             gb(gpu.free_memory()?)
         );
-    } else if free >= cost_full + safety {
-        tracing::info!(
-            "MoE transpose pass: cost {:.1} GB (full gate+up+down), \
-             free {:.1} GB → RUNNING",
-            gb(cost_full),
-            gb(free),
-        );
-        for layer in layers.iter_mut() {
-            layer.transpose_moe_for_prefill(gpu, config)?;
-        }
-        tracing::info!(
-            "MoE transpose pass: done, {:.1} GB free",
-            gb(gpu.free_memory()?)
-        );
-    } else if free >= cost_gate_up + safety {
+    } else if layout == ExpertLayout::GateUp {
         tracing::info!(
             "MoE transpose pass: full cost {:.1} GB > free {:.1} GB; \
              falling back to gate+up only (cost {:.1} GB) → RUNNING",

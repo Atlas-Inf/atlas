@@ -9,7 +9,7 @@ use anyhow::Result;
 use spark_runtime::gpu::DevicePtr;
 
 use super::super::types::TransformerModel;
-use crate::traits::SequenceState;
+use crate::traits::{Model, SequenceState};
 
 #[cfg(test)]
 #[path = "prefill_stream_tests.rs"]
@@ -56,6 +56,27 @@ impl TransformerModel {
         })()
     }
 
+    /// `tokens` as consecutive prefill chunks of at most `chunk_size`, as the
+    /// scheduler's chunked path runs them; the last chunk's logits.
+    pub(super) fn prefill_by_chunks(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        chunk_size: usize,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let mut offset = 0;
+        loop {
+            let chunk_len = (tokens.len() - offset).min(chunk_size);
+            let is_last = offset + chunk_len >= tokens.len();
+            let logits = self.prefill_chunk(tokens, seq, offset, chunk_len, is_last, stream)?;
+            offset += chunk_len;
+            if is_last {
+                return Ok(logits);
+            }
+        }
+    }
+
     pub(super) fn prefill_chunk_entry(
         &self,
         tokens: &[u32],
@@ -98,28 +119,6 @@ impl TransformerModel {
         })()
     }
 
-    pub(super) fn prefill_twophase_entry(
-        &self,
-        tokens: &[u32],
-        seq: &mut SequenceState,
-        chunk_size: usize,
-        stream: u64,
-    ) -> Result<DevicePtr> {
-        let stream = if self.multi_rank_protocol_active() {
-            self.gpu.default_stream()
-        } else {
-            stream
-        };
-        self.stamp_overlay_route(seq.adapter_slot);
-
-        (|| {
-            let logits = self.prefill_twophase_dispatch(tokens, seq, chunk_size, stream)?;
-            self.try_mtp_prompt_absorb(seq, tokens, stream);
-            self.try_eager_drafter_prefill(seq, true, stream)?;
-            Ok(logits)
-        })()
-    }
-
     pub(super) fn has_shared_prompt_capture_impl(&self) -> bool {
         // Only the MTP drafter's prompt capture is shared; DFlash captures
         // into per-sequence proposer state.
@@ -146,18 +145,7 @@ impl TransformerModel {
     }
 
     pub(super) fn supports_chunked_mla_impl(&self) -> bool {
-        // DeepSeek-V4.1 keeps a sequence's window, compressed keys and
-        // Engram history in its layers' own state, which a later chunk reads
-        // as a decode step does.
-        if self.config.model_type == "deepseek_v41" {
-            return true;
-        }
-        // Ling's MLA prompt kernel reads the paged keys and values written
-        // by earlier chunks. Its KDA state also persists across those chunks.
-        self.config.model_type == "bailing_moe_v3_vl"
-            || (self.config.model_type == "glm5_next"
-                && self.config.index_kpool > 0
-                && self.config.index_topk > 0)
+        self.config.mla_prompt_reads_earlier_chunks()
     }
 
     /// Ling A16's verify rows use the same row-independent arithmetic as serial

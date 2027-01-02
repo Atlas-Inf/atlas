@@ -334,21 +334,16 @@ fn buffered_disconnect_retires_at_decode_boundary() {
     assert_eq!(rows[0].output_tokens, vec![10]);
 }
 
-/// Streaming cancellation semantics must be unchanged: a closed stream
-/// receiver alone does not retire (the streaming batch sender may still have
-/// queued events), while the cooperative `cancel_flag` still does.
+/// A stream retires when its client is gone, or when it is cancelled.
 #[test]
-fn streaming_cancel_semantics_unchanged_for_blocking_helper() {
-    let (mut a, mut rx) = row();
-    a.cancel_flag = None;
-    // Fake a "closed-looking" streaming sink by dropping the receiver, then
-    // confirm the sink helper never treats Streaming as closed.
-    let (tx, dropped) = tokio::sync::mpsc::channel(8);
-    drop(dropped);
-    a.sink = ResponseSink::Streaming(tx);
-    assert!(!a.sink.receiver_closed());
-    assert!(!retire_if_cancelled(&mut a));
-    a.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
-    assert!(retire_if_cancelled(&mut a));
-    let _ = rx.try_recv();
+fn a_stream_retires_when_its_client_leaves_or_cancels() {
+    for (gone, cancelled) in [(false, false), (true, false), (false, true)] {
+        let (mut a, _) = row();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        a.sink = ResponseSink::Streaming(tx);
+        a.cancel_flag = Some(Arc::new(AtomicBool::new(cancelled)));
+        let _live = (!gone).then_some(rx);
+        assert_eq!(a.sink.receiver_closed(), gone);
+        assert_eq!(retire_if_cancelled(&mut a), gone || cancelled);
+    }
 }

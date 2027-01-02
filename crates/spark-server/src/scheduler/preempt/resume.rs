@@ -24,10 +24,10 @@ impl RebuildPrefill {
         seq: &mut SequenceState,
         disable_mtp: bool,
     ) -> Result<()> {
-        // As in `run_standard`: MLA without a paged prompt kernel takes the
-        // whole prompt in one chunk.
-        let whole = self.max_tokens == 0 || (model.is_mla() && !model.supports_chunked_mla());
-        let cap = if whole { tokens.len() } else { self.max_tokens };
+        let cap = match self.max_tokens {
+            0 => tokens.len(),
+            n => chunk_cap(model, n),
+        };
         let mut offset = 0;
         while offset < tokens.len() {
             let (len, last) = next_chunk(model, offset, tokens.len(), cap);

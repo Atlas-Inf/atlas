@@ -2,7 +2,6 @@
 
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
-use futures::StreamExt;
 
 use super::translator::*;
 
@@ -53,7 +52,15 @@ pub(super) fn anthropic_sse_from_deltas(
         }
 
         let mut aborted = false;
-        while let Some(delta) = deltas.next().await {
+        loop {
+            let delta = match crate::ir::next_while_read(&mut deltas, &tx).await {
+                Ok(Some(delta)) => delta,
+                Ok(None) => break,
+                Err(crate::ir::ClientGone) => {
+                    aborted = true;
+                    break;
+                }
+            };
             translator.on_delta(&delta, &mut pending);
             if !flush(&tx, &mut pending, &mut captured).await {
                 aborted = true;

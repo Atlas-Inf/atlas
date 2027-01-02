@@ -399,6 +399,12 @@ fn response_stop_reason_mapping() {
     let json = serde_json::to_value(MessagesResponse::from(ir_response(c))).unwrap();
     assert_eq!(json["stop_reason"], "max_tokens");
 
+    // A deadline cut → max_tokens, as when streaming: it is not complete.
+    let mut c = choice();
+    c.finish_reason = crate::ir::FinishReason::Other(crate::ir::FINISH_REASON_TIMEOUT.to_string());
+    let json = serde_json::to_value(MessagesResponse::from(ir_response(c))).unwrap();
+    assert_eq!(json["stop_reason"], "max_tokens");
+
     // A client stop sequence gets stop_sequence + the matched echo.
     let mut c = choice();
     c.matched_stop = Some("END".into());

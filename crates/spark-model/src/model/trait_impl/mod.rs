@@ -49,7 +49,6 @@ mod mtp_stream_rows;
 mod native_mtp_context;
 mod prefill_a;
 pub(in crate::model) mod prefill_b;
-mod prefill_c;
 mod prefill_d;
 mod sequence;
 mod speculative;
@@ -229,16 +228,6 @@ impl Model for TransformerModel {
             }),
             Err(e) => Err(e),
         }
-    }
-    fn prefill_twophase(
-        &self,
-        tokens: &[u32],
-        seq: &mut SequenceState,
-        chunk_size: usize,
-        stream: u64,
-    ) -> Result<DevicePtr> {
-        self.gdn_fuse_flush_all()?;
-        self.prefill_twophase_entry(tokens, seq, chunk_size, stream)
     }
     fn decode(&self, token: u32, seq: &mut SequenceState, _stream: u64) -> Result<DevicePtr> {
         self.gdn_fuse_flush_all()?;

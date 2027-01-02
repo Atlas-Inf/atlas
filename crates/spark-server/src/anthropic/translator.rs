@@ -336,11 +336,20 @@ impl AnthropicTranslator {
                     }),
                 ));
             }
-            StreamDelta::Finish { reason, usage, .. } => {
+            StreamDelta::Finish {
+                reason,
+                usage,
+                matched_stop,
+                ..
+            } => {
                 self.input_tokens = usage.uncached_prompt_tokens();
                 self.completion_tokens = usage.completion_tokens;
                 self.cached_prompt_tokens = usage.cached_prompt_tokens;
-                self.finish_message(convert_stop_reason(reason.as_wire()), out);
+                let (stop_reason, stop_sequence) = match (reason, matched_stop) {
+                    (crate::ir::FinishReason::Stop, Some(s)) => ("stop_sequence", Some(s.as_str())),
+                    _ => (convert_stop_reason(reason.as_wire()), None),
+                };
+                self.finish_message(stop_reason, stop_sequence, out);
             }
             StreamDelta::Refusal { .. } => {
                 // This annotates text already emitted as Content; do not repeat it.
@@ -357,15 +366,21 @@ impl AnthropicTranslator {
         }
     }
 
-    /// Stream ended without an explicit `finish_reason`. Best-effort
-    /// flush so the client sees a coherent end of message.
+    /// The stream ended with no finish reason, so the reply was cut short.
+    /// An error, not `end_turn`: a client would run a half-written tool call.
     pub(super) fn finalize(&mut self, out: &mut Vec<SseEvent>) {
         if !self.finished {
-            self.finish_message("end_turn", out);
+            out.push(Self::stream_error("the reply ended before it was finished"));
+            self.finished = true;
         }
     }
 
-    fn finish_message(&mut self, stop_reason: &str, out: &mut Vec<SseEvent>) {
+    fn finish_message(
+        &mut self,
+        stop_reason: &str,
+        stop_sequence: Option<&str>,
+        out: &mut Vec<SseEvent>,
+    ) {
         let stop_reason = if self.refused { "refusal" } else { stop_reason };
         self.ensure_message_start(out);
         if let Some(stop) = self.close_open_block() {
@@ -377,7 +392,7 @@ impl AnthropicTranslator {
                 "type": "message_delta",
                 "delta": {
                     "stop_reason": stop_reason,
-                    "stop_sequence": serde_json::Value::Null,
+                    "stop_sequence": stop_sequence,
                 },
                 "usage": self.final_usage(),
             }),

@@ -77,6 +77,8 @@ impl ToolCallFormat {
 
 // ── Sub-modules (split from monolithic file) ──
 mod bare_json;
+mod cut_off;
+pub use cut_off::without_cut_off_call;
 mod deepseek_v4_dsml;
 mod fuzzy_match;
 mod gemma4;

@@ -49,21 +49,13 @@ pub(super) fn handle_done(
         response_tokens_per_second: tps,
     };
 
-    // A truncated native call must never be salvaged into an executable call.
-    if ctx.state.tool_guard.enabled
-        && state.has_open_tool_call()
-        && state.guard_stop.is_none()
-        && !state.stop_string_triggered
-    {
-        super::tool_security::reject(state, atlas_tool_guard::BlockReason::IncompleteCall);
-    }
     let (deltas, fr) = finalization::finalize_done(
         state,
         &finish_reason,
         usage,
         ctx.req_return_token_ids,
         |state| {
-            let deltas = flush_pending_output(state, ctx);
+            let deltas = flush_pending_output(state, ctx, &finish_reason);
             if ctx.state.tool_guard.enabled
                 && !state.stop_string_triggered
                 && state.has_open_tool_call()
@@ -135,7 +127,7 @@ pub(super) fn handle_done(
     deltas
 }
 
-fn flush_pending_output(state: &mut StreamState, ctx: &StreamCtx) -> DeltaVec {
+fn flush_pending_output(state: &mut StreamState, ctx: &StreamCtx, finish_reason: &str) -> DeltaVec {
     let mut deltas: DeltaVec = Vec::new();
 
     // EOS or a token limit can arrive before </think>. The reasoning
@@ -235,6 +227,30 @@ fn flush_pending_output(state: &mut StreamState, ctx: &StreamCtx) -> DeltaVec {
                 }
             }
         }
+    }
+
+    // ── Unfinished call ─────────────────────────────────────────────
+    // Only now has the detector seen everything: the hold-back above may have
+    // had the call's closing tag. What is left must never be salvaged into a
+    // call the model did not finish.
+    let (cut_off, unused_close) = state.detector.as_ref().map_or((false, false), |d| {
+        (d.in_cut_off_call(), d.has_unused_close())
+    });
+    let cut = state.stop_string_matched || crate::ir::is_cut_short(finish_reason);
+    let held = state.holds_open_tool_calls();
+    if cut && cut_off && (held || !ctx.state.tool_guard.enabled) {
+        state.forget_open_tool_call();
+        if !held {
+            // Part of it is out. Its arguments stay open, and the turn ends
+            // for the reason it was cut, not as one with a call to run.
+            state.tool_calls_emitted_count = 0;
+        }
+    } else if ctx.state.tool_guard.enabled
+        && state.has_open_tool_call()
+        && if cut { cut_off } else { !unused_close }
+    {
+        super::tool_security::reject(state, atlas_tool_guard::BlockReason::IncompleteCall);
+        return deltas;
     }
 
     // ── Detector flush ──────────────────────────────────────────────

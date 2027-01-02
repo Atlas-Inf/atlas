@@ -209,14 +209,19 @@ pub fn flush_content_sanitizer_with_literal_state(
         let is_partial_close = markers
             .close
             .iter()
-            .any(|t| t.len() > suffix.len() && t.starts_with(suffix));
+            .any(|t| suffix.len() > 1 && t.len() > suffix.len() && t.starts_with(suffix));
         if is_partial_close {
             final_text.truncate(lt);
         }
     }
     let looks_like_partial_tag = {
         let t = final_text.trim_end();
-        tag_max > 0 && t.starts_with('<') && !t.contains(char::is_whitespace) && t.len() < tag_max
+        // A lone `<` is as likely to be the reply's own last character.
+        tag_max > 0
+            && t.len() > 1
+            && t.starts_with('<')
+            && !t.contains(char::is_whitespace)
+            && t.len() < tag_max
     };
     if looks_like_partial_tag {
         String::new()

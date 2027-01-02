@@ -134,6 +134,25 @@ pub(crate) fn apply_stop_string_holdback(
     triggered: &mut bool,
 ) -> String {
     debug_assert!(!*triggered, "caller must gate on !triggered");
+    let (out, matched) = stop_string_holdback_matched(
+        new_chars,
+        stop_strings,
+        buffer_len,
+        accumulated_content,
+        emitted_len,
+    );
+    *triggered = matched.is_some();
+    out
+}
+
+/// [`apply_stop_string_holdback`], returning which stop string matched.
+pub(crate) fn stop_string_holdback_matched<'a>(
+    new_chars: &str,
+    stop_strings: &'a [String],
+    buffer_len: usize,
+    accumulated_content: &mut String,
+    emitted_len: &mut usize,
+) -> (String, Option<&'a str>) {
     accumulated_content.push_str(new_chars);
 
     // Bounded search window: only the suffix that could contain a stop
@@ -151,20 +170,15 @@ pub(crate) fn apply_stop_string_holdback(
             .saturating_sub(new_chars.len() + buffer_len + max_stop_len);
         accumulated_content.floor_char_boundary(raw)
     };
-    let matched_pos = stop_strings
-        .iter()
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| accumulated_content[search_start..].find(s.as_str()))
-        .min()
-        .map(|rel| rel + search_start);
-
-    if let Some(pos) = matched_pos {
+    if let Some((rel, stop)) =
+        crate::api::inference_impl::first_stop(&accumulated_content[search_start..], stop_strings)
+    {
+        let pos = search_start + rel;
         accumulated_content.truncate(pos);
         let emit_start = (*emitted_len).min(pos);
         let out = accumulated_content[emit_start..pos].to_string();
         *emitted_len = pos;
-        *triggered = true;
-        return out;
+        return (out, Some(stop));
     }
 
     // No match: hold back the last `buffer_len` bytes. Snap to a UTF-8
@@ -176,7 +190,20 @@ pub(crate) fn apply_stop_string_holdback(
     let emit_start = (*emitted_len).min(emit_end);
     let out = accumulated_content[emit_start..emit_end].to_string();
     *emitted_len = emit_end;
-    out
+    (out, None)
+}
+
+#[cfg(test)]
+#[test]
+fn holdback_names_the_stop_string_that_matched() {
+    let stops = ["</a".to_string(), "</a>".to_string(), "END".to_string()];
+    let (mut acc, mut emitted) = (String::new(), 0);
+    let mut step = |s| stop_string_holdback_matched(s, &stops, 3, &mut acc, &mut emitted);
+    assert_eq!(step("hello E"), ("hell".to_string(), None));
+    assert_eq!(step("ND"), ("o ".to_string(), Some("END")));
+    let (mut acc, mut emitted) = (String::new(), 0);
+    let both = stop_string_holdback_matched("x</a> END", &stops, 3, &mut acc, &mut emitted);
+    assert_eq!(both, ("x".to_string(), Some("</a>")));
 }
 
 #[cfg(test)]

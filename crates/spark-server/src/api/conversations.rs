@@ -252,7 +252,16 @@ pub async fn list_conversation_items(
             Some("conversation_not_found"),
         );
     };
-    let mut items = snap.items;
+    item_page(snap.items, &q, &format!("conversation '{id}'"))
+}
+
+/// One page of `items`, by the `after`, `limit` and `order` query parameters.
+/// `owner` names what the items belong to in the unknown-cursor error.
+pub(super) fn item_page(
+    mut items: Vec<serde_json::Value>,
+    q: &std::collections::HashMap<String, String>,
+    owner: &str,
+) -> Response {
     let order = q.get("order").map(|s| s.as_str()).unwrap_or("asc");
     if order == "desc" {
         items.reverse();
@@ -264,7 +273,7 @@ pub async fn list_conversation_items(
         else {
             return openai_error_response_with_param(
                 StatusCode::BAD_REQUEST,
-                format!("Item '{after}' not found in conversation '{id}'."),
+                format!("Item '{after}' not found in {owner}."),
                 Some("after"),
                 Some("item_not_found"),
             );
