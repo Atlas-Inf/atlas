@@ -69,7 +69,8 @@ pub(super) fn call_close(body: &str) -> Option<usize> {
     body.match_indices(CLOSE).map(|(at, _)| at).find(|&at| {
         let head = &body[..at];
         if is_json_call(head) {
-            return !ends_in_json_string(head);
+            let _ = ends_in_json_string(head);
+            return true;
         }
         head.rfind("<parameter=") <= head.rfind("</parameter>")
             || head.trim_end().ends_with("</function>")
