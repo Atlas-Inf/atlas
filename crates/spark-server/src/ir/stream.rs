@@ -57,3 +57,40 @@ pub enum StreamDelta {
 /// [`super::ChatResponse`]: the pipeline produces it, each surface
 /// encoder consumes it.
 pub type DeltaStream = std::pin::Pin<Box<dyn futures::Stream<Item = StreamDelta> + Send>>;
+
+/// The client closed its connection.
+#[derive(Debug, PartialEq)]
+pub struct ClientGone;
+
+/// The next delta for the client reading `tx`, or [`ClientGone`] as soon as it
+/// leaves. Nothing is sent while a prompt loads, so waiting for a failed send
+/// would load the whole prompt for a reply nobody reads. Dropping `deltas`
+/// then is what stops the request.
+pub async fn next_while_read<T>(
+    deltas: &mut DeltaStream,
+    tx: &tokio::sync::mpsc::Sender<T>,
+) -> Result<Option<StreamDelta>, ClientGone> {
+    use futures::StreamExt;
+    tokio::select! {
+        biased;
+        _ = tx.closed() => Err(ClientGone),
+        delta = deltas.next() => Ok(delta),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_the_prompt_loads_is_noticed() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        let mut loading: DeltaStream = Box::pin(futures::stream::pending());
+        let mut ended: DeltaStream = Box::pin(futures::stream::empty());
+        assert!(matches!(next_while_read(&mut ended, &tx).await, Ok(None)));
+        let waiting = tokio::spawn(async move { next_while_read(&mut loading, &tx).await.err() });
+        tokio::task::yield_now().await;
+        drop(rx);
+        assert_eq!(waiting.await.unwrap(), Some(ClientGone));
+    }
+}

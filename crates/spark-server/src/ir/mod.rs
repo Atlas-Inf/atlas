@@ -21,7 +21,7 @@ pub use response::{
     ChatResponse, Choice, ChoiceLogprobs, FINISH_REASON_TIMEOUT, FinishReason, TokenLogprob, Usage,
     is_cut_short,
 };
-pub use stream::{DeltaStream, StreamDelta};
+pub use stream::{ClientGone, DeltaStream, StreamDelta, next_while_read};
 
 #[cfg(test)]
 mod tests;

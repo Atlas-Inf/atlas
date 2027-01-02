@@ -8,7 +8,6 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Json, Response, Sse};
-use futures::StreamExt;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -108,7 +107,13 @@ pub(super) async fn responses_endpoint_stream(
         let mut items = StreamItems::new(resp_id.clone(), seq);
         let mut events = Vec::new();
         let mut deltas = deltas;
-        while let Some(delta) = deltas.next().await {
+        loop {
+            let delta = match crate::ir::next_while_read(&mut deltas, &tx).await {
+                Ok(Some(delta)) => delta,
+                Ok(None) => break,
+                // Closing the connection cancels the response: nothing is stored.
+                Err(crate::ir::ClientGone) => return,
+            };
             items.on_delta(delta, &mut events);
             for ev in events.drain(..) {
                 emit(&tx, &ev).await;

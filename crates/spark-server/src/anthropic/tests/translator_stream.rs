@@ -414,3 +414,28 @@ fn a_matched_stop_sequence_is_named() {
         assert_eq!(delta["stop_sequence"].as_str(), named);
     }
 }
+
+/// A client that leaves while its prompt loads ends the request: the deltas
+/// are dropped, which is what the scheduler sees.
+#[tokio::test]
+async fn a_client_that_leaves_before_the_first_delta_ends_the_request() {
+    let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
+    let deltas = futures::stream::poll_fn(move |_| {
+        let _held = &held;
+        std::task::Poll::<Option<crate::ir::StreamDelta>>::Pending
+    });
+    let reply = crate::anthropic::handlers_stream::anthropic_sse_from_deltas(
+        Box::pin(deltas),
+        "model".into(),
+        None,
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        dropped
+            .try_recv()
+            .is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    drop(reply);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), dropped).await;
+    assert!(ended.is_ok(), "the request is still held");
+}
