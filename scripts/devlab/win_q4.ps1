@@ -12,7 +12,7 @@ function Fetch($repo) { $m = "$env:RUNNER_TOOL_CACHE\atlas-models\$($repo -repla
 $m = Fetch 'nvidia/Qwen4-35B-A3B-NVFP4'; $env:DRAFT_MODEL = Fetch 'RadixArk/Qwen4-35B-A3B-Dflash2'; Say 'models ready'
 $u = 'http://127.0.0.1:8097'; $bad = 0
 # main and the combined batch in turn at the machine's own memory setting. The new one runs without any override.
-foreach ($arm in 'old-mtp-1','new-mtp-1','new-dflash2-1','old-dflash2-1','new-mtp-2','old-mtp-2') {
+foreach ($arm in 'old-mtp-1','new-mtp-1','new-mtp-2','old-mtp-2','old-dflash2-1','new-dflash2-1') {
   $build, $spec, $null = $arm -split '-'
   # The old build fails its multiplies with this machine's hipBLASLt.
   $env:ATLAS_BIN = (Get-ChildItem "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID\$build" -Recurse -Filter spark.exe)[0].FullName

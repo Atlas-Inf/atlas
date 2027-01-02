@@ -35,7 +35,7 @@ jobs:
           Remove-Item "$env:RUNNER_TEMP\out" -Recurse -Force -ErrorAction SilentlyContinue
           $t = "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID"
           $h = @{Authorization="Bearer $env:GH_TOKEN"}
-          foreach ($x in @(@('old','53287026933'),@('new',"$env:GITHUB_RUN_ID"))) {
+          foreach ($x in @(@('old','53304196330'),@('new',"$env:GITHUB_RUN_ID"))) {
             foreach ($w in 1..60) {
               $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$($x[1])/artifacts").artifacts | Where-Object name -eq 'spark-windows-x86_64-amd-hip'
               if ($a) { break }; Start-Sleep 30 }
