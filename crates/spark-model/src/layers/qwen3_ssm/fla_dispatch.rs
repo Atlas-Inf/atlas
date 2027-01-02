@@ -202,29 +202,27 @@ impl Qwen3SsmLayer {
         };
         if segs.len() == 1
             && let (Some(cap), Some(idx)) = (ctx.midchunk_capture.as_ref(), midcap_idx)
-            && cap.cap_local > 0
-            && cap.cap_local < num_tokens
         {
-            let ssm_state = super::trait_prefill_multi::ssm_state_of(&mut *segs[0].2)?;
-            let mut start = 0usize;
-            if let Some(ce) = cap.cap_local_early {
-                launch_span(ssm_state.h_state, 0, ce as u32)?;
-                ctx.gpu.copy_d2d_async(
-                    ssm_state.h_state,
-                    cap.h_dsts_early[idx],
-                    cap.h_bytes,
-                    stream,
-                )?;
-                start = ce;
+            let points = cap.points(idx, num_tokens);
+            if !points.is_empty() {
+                let ssm_state = super::trait_prefill_multi::ssm_state_of(&mut *segs[0].2)?;
+                let mut start = 0usize;
+                for (cl, (h_dst, _)) in points {
+                    launch_span(ssm_state.h_state, start, (cl - start) as u32)?;
+                    ctx.gpu
+                        .copy_d2d_async(ssm_state.h_state, h_dst, cap.h_bytes, stream)?;
+                    start = cl;
+                }
+                launch_span(ssm_state.h_state, start, (num_tokens - start) as u32)?;
+                if crate::layers::qwen4exp_ckpt::active() {
+                    crate::layers::qwen4exp_ckpt::h_captured();
+                }
+            } else {
+                for (row0, rows, state) in segs.iter_mut() {
+                    let ssm_state = super::trait_prefill_multi::ssm_state_of(&mut **state)?;
+                    launch_span(ssm_state.h_state, *row0, *rows as u32)?;
+                }
             }
-            launch_span(ssm_state.h_state, start, (cap.cap_local - start) as u32)?;
-            ctx.gpu
-                .copy_d2d_async(ssm_state.h_state, cap.h_dsts[idx], cap.h_bytes, stream)?;
-            launch_span(
-                ssm_state.h_state,
-                cap.cap_local,
-                (num_tokens - cap.cap_local) as u32,
-            )?;
         } else {
             for (row0, rows, state) in segs.iter_mut() {
                 let ssm_state = super::trait_prefill_multi::ssm_state_of(&mut **state)?;

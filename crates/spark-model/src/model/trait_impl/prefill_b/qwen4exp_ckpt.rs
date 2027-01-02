@@ -168,17 +168,12 @@ impl TransformerModel {
         }
         let bs = kv_cache.block_size();
         let cut = super::pc_policy::tail_cut(tokens.len(), bs);
-        let tail = if is_last_chunk {
-            let cp = self.qwen4exp_ckpt_row(proc_start, proc_count, cut, bs);
-            if cp.is_none() {
-                tracing::info!(
-                    "qwen4_exp mid-chunk checkpoint: no 64-token boundary in [{proc_start}, {cut}]"
-                );
-            }
-            cp
-        } else {
-            None
-        };
+        let tail = self.qwen4exp_ckpt_row(proc_start, proc_count, cut, bs);
+        if is_last_chunk && tail.is_none() && cut >= proc_start {
+            tracing::info!(
+                "qwen4_exp mid-chunk checkpoint: no 64-token boundary in [{proc_start}, {cut}]"
+            );
+        }
         let rows = self.qwen4exp_pass_points(tokens, seq, span, tail, bs);
         let points = self.qwen4exp_reserve_points(seq, kv_cache, &rows);
         let Some(&(first, slot, _)) = points.first() else {
