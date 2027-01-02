@@ -432,10 +432,13 @@ mod tests {
             Quant::Nvfp4
         );
         assert_eq!(classify_quant("fp8", "", "", "whatever"), Quant::Fp8);
-        assert_eq!(
-            classify_quant("", "", "", "RadixArk/Qwen4-35B-A3B-NVFP4"),
-            Quant::Nvfp4
-        );
+        for model_ref in ["nvidia/Qwen4-35B-A3B-NVFP4", "RadixArk/Qwen4-35B-A3B-NVFP4"] {
+            assert_eq!(
+                classify_quant("", "", "", model_ref),
+                Quant::Nvfp4,
+                "{model_ref}"
+            );
+        }
         assert_eq!(classify_quant("", "", "", "org/model"), Quant::Unknown);
     }
 

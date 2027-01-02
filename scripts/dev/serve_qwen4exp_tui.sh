@@ -2,7 +2,7 @@
 # Serve Qwen3.8-Flash-Next (qwen4_exp architecture), not Qwen4-35B-A3B.
 # The two share the qwen4_exp model code, but this script serves the ~180B
 # Flash-Next checkpoint with --kernel-target qwen3.8-flash-next. For
-# Qwen4-35B-A3B run `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` (README,
+# Qwen4-35B-A3B run `spark serve nvidia/Qwen4-35B-A3B-NVFP4` (README,
 # "Qwen4-35B-A3B"): the engine applies that model's recipe itself.
 #
 # This serves: mHC highway on all 48 layers, PLE at model layer 1, QSA decode

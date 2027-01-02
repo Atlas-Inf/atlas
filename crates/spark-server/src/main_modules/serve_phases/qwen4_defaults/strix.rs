@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! strix-hip (gfx1151, Strix Halo) half of the Qwen4-35B-A3B profile, for
-//! Linux and Windows builds. A bare `spark serve RadixArk/Qwen4-35B-A3B-NVFP4`
+//! Linux and Windows builds. A bare `spark serve nvidia/Qwen4-35B-A3B-NVFP4`
 //! serves what `serve-amd.sh` (qwen4 block + general exports) and
 //! `scripts/strix-windows/win_serve_qwen4_35b_a3b_nvfp4.ps1` gave by hand.
 //! Line references below are to those two files at origin/main 4fe872a18

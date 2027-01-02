@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 const GB10: &str = "gb10/qwen4-35b-a3b/nvfp4";
-pub(super) const NVFP4_ID: &str = "RadixArk/Qwen4-35B-A3B-NVFP4";
+pub(super) const NVFP4_ID: &str = "nvidia/Qwen4-35B-A3B-NVFP4";
 pub(super) const FP8_ID: &str = "Qwen/Qwen4-35B-A3B-FP8";
 /// Keeps `detect_quant` off the box's real HF cache: the model id then
 /// classifies by name, exactly as on a box that has not downloaded it.

@@ -11,7 +11,7 @@
 #   SSM_CKPT_INTERVAL=128 ./serve-amd.sh   # coarser SSM snapshots for long ctx
 #   THINKING=off ./serve-amd.sh            # engine thinking kill switch
 #   THINKING=on  ./serve-amd.sh            # thinking on by server default (per-request still wins)
-#   ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4   # Qwen4-35B-A3B: the engine applies its tested profile
+#   ./serve-amd.sh nvidia/Qwen4-35B-A3B-NVFP4   # Qwen4-35B-A3B: the engine applies its tested profile
 #
 # Binds 127.0.0.1:8081 by default; HOST=0.0.0.0 exposes the server off-box.
 #
