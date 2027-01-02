@@ -72,7 +72,9 @@ fn a_streamed_mistral_call_matches_the_whole_reply() {
                         assert_eq!(idx, ended, "{input} in {size}s");
                         ended += 1;
                     }
-                    DetectorOutput::ToolCall(..) => panic!("{input} in {size}s"),
+                    DetectorOutput::ToolCall(..) | DetectorOutput::ToolCallArgsFragment { .. } => {
+                        panic!("{input} in {size}s")
+                    }
                     DetectorOutput::Content(c) => assert_eq!(c.trim(), "", "{input} in {size}s"),
                 }
             }
