@@ -397,7 +397,7 @@ fn gb10_build_is_unchanged_by_the_strix_profile() {
     // Still the sparkrun DFlash2 recipe, and none of the AMD levers.
     assert!(r.args.dflash && !r.args.speculative && !r.args.no_fast_load);
     assert_eq!(r.args.lm_head_dtype, "fp8");
-    assert_eq!(r.args.max_seq_len, 131072);
+    assert_eq!(r.args.max_seq_len, 278528);
     assert!(r.lines[0].starts_with("Qwen4-35B-A3B GB10 defaults applied"));
     assert!(r.lines[1].starts_with("Qwen4-35B-A3B GB10 CLI defaults (recipe=nvfp4-dflash2)"));
     for k in [
