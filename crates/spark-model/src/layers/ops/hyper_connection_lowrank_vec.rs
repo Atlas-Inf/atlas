@@ -237,8 +237,9 @@ pub(super) fn hc_pre_vec(
                     .arg_ptr(normed)
                     .arg_i32(chunk as i32)
                     .launch(stream)?;
+                let mix_grid = if chunk <= 4 { 32 } else { 64 };
                 KernelLaunch::new(gpu, k_mix)
-                    .grid([16, 1, 1])
+                    .grid([mix_grid, 1, 1])
                     .block([256, 1, 1])
                     .arg_ptr(w.up_w)
                     .arg_ptr(w.norm_w)

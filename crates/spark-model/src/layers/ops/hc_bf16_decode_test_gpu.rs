@@ -235,8 +235,9 @@ impl Rig {
     }
     fn run_mix(&self, rows: usize, copy: usize) -> Result<()> {
         let km = if rows <= 4 { self.km4 } else { self.km8 };
+        let mix_grid = if rows <= 4 { 32 } else { 64 };
         KernelLaunch::new(&self.gpu, km)
-            .grid([16, 1, 1])
+            .grid([mix_grid, 1, 1])
             .block([256, 1, 1])
             .arg_ptr(self.up[copy % COPIES])
             .arg_ptr(self.norm)
@@ -265,8 +266,9 @@ impl Rig {
             .arg_ptr(self.scratch)
             .arg_i32(rows as i32)
             .launch(self.stream())?;
+        let mix_grid = if rows <= 4 { 32 } else { 64 };
         KernelLaunch::new(&self.gpu, km)
-            .grid([16, 1, 1])
+            .grid([mix_grid, 1, 1])
             .block([256, 1, 1])
             .arg_ptr(self.up[copy % COPIES])
             .arg_ptr(self.norm)
@@ -356,7 +358,7 @@ fn compare(rows: usize, got: &[u16], want: &[u16], gi: &[f32], wi: &[f32]) -> Re
         "hc_bf16 rows={rows}: y max_abs={abs:.6e} max_bf16_ulp={ulp} cosine={cosine:.12} inj_max_abs={inj_abs:.3e} nans={nan}"
     );
     ensure!(nan == 0, "non-finite y");
-    ensure!(ulp <= 12, "host oracle mismatch: {ulp} BF16 ULP");
+    ensure!(ulp <= 1, "host oracle mismatch: {ulp} BF16 ULP");
     ensure!(cosine > 0.999999, "host oracle cosine {cosine}");
     ensure!(inj_abs < 2e-3, "injection mismatch {inj_abs}");
     Ok(())
