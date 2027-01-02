@@ -949,7 +949,7 @@ extern "C" __global__ void moe_expert_union_t16(
 #endif
 #define T_ROWS_INT8_ACT 0
 // Batches of more than four rows compute only the rows that picked the expert
-// (Qwen4 on gfx1151: +12% at 4 streams, +23% at 8). Smaller ones pick nearly
+// (Qwen4 on gfx1151: +12% at 4 streams, +20% at 8). Smaller ones pick nearly
 // every expert with every row, and lose more to the test (-14% at one stream).
 #define T_ROWS_SKIP(ROWS) (T_ROWS_INT8_ACT || (ROWS) > 4)
 
