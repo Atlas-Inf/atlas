@@ -6,9 +6,6 @@
 
 #![cfg(all(feature = "intel", not(feature = "cuda")))]
 
-#[rustfmt::skip]
-mod oracle {
-
 use atlas_core::qwen4exp_reference as ref_cpu;
 use spark_model::layers::ops;
 use spark_model::layers::qwen3_attention::HcLowRank;
@@ -139,5 +136,4 @@ fn intel_b70_qwen4_ple_qsa_hc_oracle_parity() {
     qsa::run(&gpu);
     mhc::run(&gpu);
     println!("=== ALL INTEL B70 QWEN4-35B-A3B ORACLE PARITY GATES PASSED! ===");
-}
 }

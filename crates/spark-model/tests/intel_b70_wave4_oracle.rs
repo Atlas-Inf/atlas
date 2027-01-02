@@ -8,9 +8,6 @@
 
 #![cfg(feature = "intel")]
 
-#[rustfmt::skip]
-mod oracle {
-
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -112,5 +109,4 @@ fn intel_b70_wave4_fused_moe_fp8_mhc_dflash2_oracle() {
     mhc_pre_down::run(&gpu);
     fused_moe::run(&gpu);
     eprintln!("[ORACLE-W4] ALL WAVE 4 INTEL B70 ROOFLINE KERNELS VERIFIED!");
-}
 }

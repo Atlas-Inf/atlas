@@ -10,9 +10,6 @@
 
 #![cfg(feature = "intel")]
 
-#[rustfmt::skip]
-mod oracle {
-
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -130,5 +127,4 @@ fn intel_b70_wave2_gdn_moe_attn_misc_oracle() {
     paged_attention::run(&gpu);
     misc::run(&gpu);
     eprintln!("[ORACLE-W2] ALL WAVE 2 INTEL B70 KERNELS VERIFIED!");
-}
 }
