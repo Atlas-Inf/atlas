@@ -356,17 +356,16 @@ fn a_queued_request_whose_caller_left_is_freed_without_a_chunk() {
     );
 }
 
-/// A queued streaming request whose client went away leaves the queue too;
-/// one already prefilling keeps the streaming contract (`cancel_flag`).
+/// A queued streaming request whose client went away leaves the queue too.
 #[test]
 fn a_queued_stream_whose_client_left_is_freed_without_a_chunk() {
     let model = multi_rank();
     let mut t = Tick::new(&model, true, false);
-    let (a, ra) = streaming(40);
+    let (a, _ra) = streaming(40);
     let (b, rb) = streaming(36);
     t.admit(vec![a]);
     t.admit(vec![b]);
-    drop((ra, rb));
+    drop(rb);
     t.step();
     assert_eq!(t.queue(), vec![(40, 16, None)]);
     t.step();
@@ -374,6 +373,38 @@ fn a_queued_stream_whose_client_left_is_freed_without_a_chunk() {
         wire(&model),
         vec![CHUNK, 16, 0, 40, RELEASE, CHUNK, 16, 16, 40]
     );
+}
+
+/// A prompt half loaded when its client leaves used to load to its end: a
+/// long one kept the GPU from everybody else for a reply nobody reads.
+#[test]
+fn a_streamed_prompt_stops_loading_when_its_client_leaves() {
+    for cancel in [false, true] {
+        let model = multi_rank();
+        let mut t = Tick::new(&model, false, false);
+        let (a, ra) = streaming(40);
+        t.admit(vec![a]);
+        if cancel {
+            let flag = t.prefilling[0].cancel_flag.clone().expect("streaming flag");
+            flag.store(true, Ordering::Release);
+        } else {
+            drop(ra);
+        }
+        t.step();
+        assert!(t.prefilling.is_empty() && t.active.is_empty());
+        assert_eq!(wire(&model), vec![CHUNK, 16, 0, 40, RELEASE]);
+    }
+}
+
+/// A request whose client left while it waited is not started.
+#[test]
+fn a_stream_whose_client_left_before_its_turn_is_not_started() {
+    let model = multi_rank();
+    let mut t = Tick::new(&model, false, false);
+    let (a, ra) = streaming(40);
+    drop(ra);
+    t.admit(vec![a]);
+    assert!(t.prefilling.is_empty() && wire(&model).is_empty());
 }
 
 /// A refused queued first chunk preempts a decoding sequence and retries,

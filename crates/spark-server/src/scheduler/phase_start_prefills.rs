@@ -41,11 +41,10 @@ pub(super) fn start_new_requests(
     active: &mut Vec<ActiveSeq>,
     prefilling: &mut Vec<PrefillInProgress>,
 ) {
-    // Buffered disconnect: `stream: false` callers that aborted the HTTP
-    // request have no receiver left, so admitting them would burn GPU
-    // prefill/decode for an unobservable response. Drop them before any
-    // model work (including the vision/beam co-dispatch pre-passes below).
-    // Streaming cancellation stays on `cancel_flag` and is untouched.
+    // Callers that aborted the HTTP request have no receiver left, so
+    // admitting them would burn GPU prefill/decode for an unobservable
+    // response. Drop them before any model work (including the vision/beam
+    // co-dispatch pre-passes below).
     let (new_reqs, pc_plants): (Vec<InferenceRequest>, Vec<Option<usize>>) = new_reqs
         .into_iter()
         .zip(pc_plants)

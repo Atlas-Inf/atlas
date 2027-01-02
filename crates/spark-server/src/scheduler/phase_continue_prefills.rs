@@ -63,12 +63,18 @@ use run_standard::run_standard_chunk_loop;
 pub(super) use cached_run::follows_first_chunk;
 pub(super) use run_fused::SpecStep;
 
-/// Drop in-progress prefills whose buffered (`stream: false`) caller
-/// disconnected, freeing their slot/KV/EP state through the normal lifecycle
+/// Nobody reads this prompt's reply: its client is gone or cancelled.
+fn abandoned(p: &PrefillInProgress) -> bool {
+    p.sink.receiver_closed()
+        || p.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Drop in-progress prefills whose caller disconnected or cancelled, freeing their slot/KV/EP state through the normal lifecycle
 /// before any further chunk forward. Returns the number retired. Any chunk
 /// forward already issued this tick cannot be undone — this only prevents the
-/// *next* chunk of model work. Streaming cancellation is untouched: it is
-/// signalled via `cancel_flag` and handled at the emit/decode boundaries.
+/// *next* chunk of model work.
 pub(super) fn retire_disconnected_prefills(
     model: &dyn Model,
     prefilling: &mut Vec<PrefillInProgress>,
@@ -76,7 +82,7 @@ pub(super) fn retire_disconnected_prefills(
     let mut retired = 0;
     let mut i = 0;
     while i < prefilling.len() {
-        if prefilling[i].sink.receiver_closed() || queued_first::abandoned(&prefilling[i]) {
+        if abandoned(&prefilling[i]) {
             let mut p = prefilling.remove(i);
             if let Err(e) = model.free_sequence(&mut p.seq) {
                 tracing::error!("phase_continue_prefills: free_sequence (disconnected): {e:#}");

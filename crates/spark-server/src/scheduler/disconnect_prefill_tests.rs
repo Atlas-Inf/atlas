@@ -70,7 +70,7 @@ fn dead_blocking_prefill_retires_and_live_one_survives() {
 }
 
 #[test]
-fn streaming_prefill_is_never_retired_by_disconnect_sweep() {
+fn a_live_streaming_prefill_is_not_retired() {
     let model = TestModel {
         tokens: vec![],
         host_logits: false,

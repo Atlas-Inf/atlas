@@ -21,7 +21,7 @@ use spark_runtime::gpu::DevicePtr;
 
 use super::super::prefill_preempt::prefill_chunk_with_preemption;
 use super::super::sample_prefill_token;
-use super::super::types::{ActiveSeq, PrefillInProgress, ResponseSink};
+use super::super::types::{ActiveSeq, PrefillInProgress};
 
 /// Run `p`'s queued first chunk, if it has one; `completed` gets `(idx,
 /// first token)` when it was the whole prompt, `(idx, None)` when it failed.
@@ -108,21 +108,6 @@ pub(super) fn run(
         tracing::info!("Prefill chunk {chunk_len}/{total} tokens");
     }
     true
-}
-
-/// A queued prompt whose streaming client is gone or cancelled: nobody reads
-/// its tokens, so it leaves the queue before its first chunk ends, having
-/// run nothing or (`layer_yield`) some slices of that chunk, which its free
-/// discards (a buffered caller is caught by `ResponseSink::receiver_closed`).
-/// Prompts already prefilling keep today's streaming contract (`cancel_flag`,
-/// read at the emit and decode boundaries).
-pub(super) fn abandoned(p: &PrefillInProgress) -> bool {
-    let cancelled = p
-        .cancel_flag
-        .as_ref()
-        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
-    p.queued_first_chunk.is_some()
-        && (cancelled || matches!(&p.sink, ResponseSink::Streaming(tx) if tx.is_closed()))
 }
 
 /// Returns `(skip_prefill_only_batch, skip_mixed_batch)` when queued first
