@@ -28,13 +28,16 @@ ARGS=(
     serve "$MODEL_DIR"
     --bind "${HOST:-127.0.0.1}"
     --port "${PORT:-8895}"
-    --max-seq-len "${MAX_SEQ:-8192}"
-    --max-batch-size "${MAX_BATCH:-1}"
+    --max-seq-len "${MAX_SEQ:-32768}"
+    --max-batch-size "${MAX_BATCH:-8}"
     --max-prefill-tokens "${PREFILL_CHUNK:-2048}"
     --gpu-memory-utilization "${GPU_UTIL:-0.96}"
     --oom-guard-mb 512
-    --kv-cache-dtype bf16
-    --ssm-cache-slots 0
+    --kv-cache-dtype "${KV_DTYPE:-bf16}"
+    --lm-head-dtype "${LM_HEAD_DTYPE:-fp8}"
+    --enable-prefix-caching
+    --exact-prefix-cache
+    --ssm-cache-slots "${SSM_CACHE_SLOTS:-8}"
 )
 case "$MODE" in
     ar) ;;
