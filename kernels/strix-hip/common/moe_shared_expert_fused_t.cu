@@ -949,9 +949,14 @@ extern "C" __global__ void moe_expert_union_t16(
 #endif
 #define T_ROWS_INT8_ACT 0
 // Batches of more than four rows compute only the rows that picked the expert
-// (Qwen4 on gfx1151: +12% at 4 streams, +20% at 8). Smaller ones pick nearly
-// every expert with every row, and lose more to the test (-14% at one stream).
+// (Qwen4 on gfx1151 Linux: +12% at 4 streams, +20% at 8). Smaller ones pick
+// nearly every expert with every row, and lose more to the test (-14% at one
+// stream). Windows builds lose at every batch size (-10% at 8 streams).
+#ifdef _WIN32
+#define T_ROWS_SKIP(ROWS) (T_ROWS_INT8_ACT)
+#else
 #define T_ROWS_SKIP(ROWS) (T_ROWS_INT8_ACT || (ROWS) > 4)
+#endif
 
 template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false, unsigned int ROW_STRIDE = MOE_MAX_K>
 __device__ __forceinline__ void gate_up_shared_t_rows_impl(
