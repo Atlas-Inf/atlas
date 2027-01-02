@@ -37,6 +37,19 @@ use spark_runtime::gpu::DevicePtr;
 
 use super::mx8_common;
 
+fn row_invariant_router_decision(
+    fp4_local: bool,
+    native_fp8_routed: bool,
+    bf16_router: bool,
+    router_nvfp4: bool,
+) -> bool {
+    (fp4_local || native_fp8_routed || bf16_router) && !router_nvfp4
+}
+
+fn null_shared_for_bf16(native_shared: bool, native_fp8_routed: bool, bf16_shared: bool) -> bool {
+    native_shared || native_fp8_routed || bf16_shared
+}
+
 /// FFN dispatcher for the layer loop: Qwen3.8-Flash-Next ships `num_experts`
 /// in config, so `num_experts == 0` is the dense backbone (Qwen4-35B, H=5120) —
 /// a plain SwiGLU via the shared dense-FFN loader at `intermediate_size`.
@@ -129,6 +142,18 @@ pub(super) fn build_moe(
         .unwrap_or(false)
         && store.contains(&format!("{lp}.mlp.experts.0.gate_proj.weight_scale_inv"))
         && std::env::var("ATLAS_FORCE_NVFP4_MOE").as_deref() != Ok("1");
+    let bf16_router = store
+        .get(&format!("{lp}.mlp.gate.weight"))
+        .is_ok_and(|w| w.dtype == WeightDtype::BF16);
+    let bf16_shared = !native_shared
+        && !native_fp8_routed
+        && ["gate_proj", "up_proj", "down_proj"].iter().all(|proj| {
+            store
+                .get(&format!("{lp}.mlp.shared_expert.{proj}.weight"))
+                .is_ok_and(|w| w.dtype == WeightDtype::BF16)
+                && !store.contains(&format!("{lp}.mlp.shared_expert.{proj}.weight_packed"))
+        });
+    let null_shared = null_shared_for_bf16(native_shared, native_fp8_routed, bf16_shared);
 
     let weights = load_moe_qwen35(
         store,
@@ -141,7 +166,7 @@ pub(super) fn build_moe(
         quantize_k,
         stream,
         native_fp8_routed,
-        native_shared || native_fp8_routed,
+        null_shared,
     )
     .with_context(|| format!("qwen4_exp: MoE block at {lp}"))?;
 
@@ -151,7 +176,8 @@ pub(super) fn build_moe(
     // as lossy).
     let fp4_local = !crate::weight_map::modelopt_local::host_decode_modules(config).is_empty();
     let router_nvfp4 = std::env::var("ATLAS_QWEN4EXP_ROUTER_NVFP4").as_deref() == Ok("1");
-    let row_invariant_router = (fp4_local || native_fp8_routed) && !router_nvfp4;
+    let row_invariant_router =
+        row_invariant_router_decision(fp4_local, native_fp8_routed, bf16_router, router_nvfp4);
     let gate_nvfp4 = if row_invariant_router {
         tracing::info!("qwen4_exp: router gate on shipped BF16 weight (gate_nvfp4=None)");
         None
@@ -196,6 +222,14 @@ pub(super) fn build_moe(
             moe.set_bf16_shared_expert(se_gate, se_up, se_down)?;
         }
     } else {
+        if bf16_shared {
+            tracing::info!("qwen4_exp: shared expert on shipped BF16 weights (gate/up/down dense)");
+            let sp = format!("{lp}.mlp.shared_expert");
+            let se_gate = dense_auto(store, &format!("{sp}.gate_proj.weight"), gpu)?;
+            let se_up = dense_auto(store, &format!("{sp}.up_proj.weight"), gpu)?;
+            let se_down = dense_auto(store, &format!("{sp}.down_proj.weight"), gpu)?;
+            moe.set_bf16_shared_expert(se_gate, se_up, se_down)?;
+        }
         // The routed prefill's W4A4 activation scales (`moe::w4a4_scales`).
         moe.load_w4a4_scales(store, &format!("{lp}.mlp"), config, gpu)?;
     }
@@ -280,4 +314,24 @@ pub(super) fn build_moe(
         )?;
     }
     Ok(FfnComponent::Moe(moe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{null_shared_for_bf16, row_invariant_router_decision};
+
+    #[test]
+    fn bf16_router_is_preserved_unless_nvfp4_is_explicit() {
+        assert!(row_invariant_router_decision(false, false, true, false));
+        assert!(!row_invariant_router_decision(false, false, true, true));
+        assert!(!row_invariant_router_decision(false, false, false, false));
+    }
+
+    #[test]
+    fn bf16_shared_expert_uses_the_null_fused_slot() {
+        assert!(null_shared_for_bf16(false, false, true));
+        assert!(null_shared_for_bf16(true, false, false));
+        assert!(null_shared_for_bf16(false, true, false));
+        assert!(!null_shared_for_bf16(false, false, false));
+    }
 }

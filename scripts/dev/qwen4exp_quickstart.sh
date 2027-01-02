@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qwen3.8-Flash-Next NVFP4 (qwen4_exp architecture), not Qwen4-35B-A3B, on a
 # GB10, from nothing to a validated server. For Qwen4-35B-A3B run
-# `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` (README, "Qwen4-35B-A3B").
+# `spark serve nvidia/Qwen4-35B-A3B-NVFP4` (README, "Qwen4-35B-A3B").
 #
 #   ./scripts/dev/qwen4exp_quickstart.sh /path/to/RadixArk-Qwen3.8-Flash-Next-NVFP4
 #

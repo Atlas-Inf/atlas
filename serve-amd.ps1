@@ -110,9 +110,9 @@ if ($Model -eq 'minicpm-v-4.7') {
     exit 0
 }
 if ($Model -eq 'qwen4-35b-a3b') {
-    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4" }
+    if (-not $ModelDir) { $ModelDir = "$env:USERPROFILE\models\nvidia-Qwen4-35B-A3B-NVFP4" }
     if (-not (Test-Path $ModelDir -PathType Container)) {
-        throw "no weights at $ModelDir. Fetch with: hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir `"$ModelDir`""
+        throw "no weights at $ModelDir. Fetch with: hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir `"$ModelDir`""
     }
     $serve = Join-Path $PSScriptRoot 'scripts\strix-windows\win_serve_qwen4_35b_a3b_nvfp4.ps1'
     $recipeArgs = @{ Spec = $Spec; ModelDir = $ModelDir }

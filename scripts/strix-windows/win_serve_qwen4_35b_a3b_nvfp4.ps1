@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Serves RadixArk/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2) on
+# Serves nvidia/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2) on
 # Windows gfx1151 (Strix Halo) - the Qwen4 35B MoE / GDN hybrid: MTP K=2 by
 # default (-Spec mtp), DFlash2 gamma=8 with -Spec dflash2.
 #
@@ -57,7 +57,7 @@ param(
     [string]$Util = '',
     [string]$SsmSlots = '',
     [string]$SsmInterval = '',
-    [string]$ModelDir = "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4",
+    [string]$ModelDir = "$env:USERPROFILE\models\nvidia-Qwen4-35B-A3B-NVFP4",
     # Empty = let MODEL.toml [dflash] resolve the drafter (-Spec dflash2).
     [string]$DraftDir = '',
     # '' resolves env: explicit -Thinking > ATLAS_THINKING > DISABLE_THINKING=1
@@ -141,23 +141,27 @@ if (-not $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB) {
         if ($ramGb -gt 0 -and $ramGb -lt 96) { $env:ATLAS_MOE_TRANSPOSE_SAFETY_MB = '20480' }
     } catch {}
 }
-# Optional SPEED=1 preset: FP8 lm_head + NVFP4 GDN decode. Explicit env
-# beats the engine's if-unset defaults, so these override its FP8 GDN.
+# Default (SPEED=0): the engine's checkpoint-preserving recipe keeps BF16
+# attention, router, shared expert, GDN, mHC, and lm_head. SPEED=1 explicitly
+# opts into the lossy decode preset; explicit env always wins.
 if ($env:SPEED -eq '1') {
     if (-not $env:LM_HEAD) { $env:LM_HEAD = 'fp8' }
+    if (-not $env:ATTN_PROJ_DTYPE) { $env:ATTN_PROJ_DTYPE = 'nvfp4' }
     if (-not $env:ATLAS_QWEN4EXP_FP8_GDN) { $env:ATLAS_QWEN4EXP_FP8_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_BF16_GDN) { $env:ATLAS_QWEN4EXP_BF16_GDN = '0' }
     if (-not $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE) { $env:ATLAS_QWEN4EXP_NVFP4_GDN_DECODE = '1' }
+    if (-not $env:ATLAS_QWEN4EXP_FP8_MHC) { $env:ATLAS_QWEN4EXP_FP8_MHC = '1' }
 }
 if ($env:MTP_DEPTH) {
     if (-not $env:ATLAS_QWEN4EXP_MTP_DEPTH) { $env:ATLAS_QWEN4EXP_MTP_DEPTH = $env:MTP_DEPTH }
     if (-not $env:NUM_DRAFTS) { $env:NUM_DRAFTS = $env:MTP_DEPTH }
 }
+$ModelName = if ($env:ATLAS_MODEL_NAME) { $env:ATLAS_MODEL_NAME } else { 'nvidia/Qwen4-35B-A3B-NVFP4' }
 # NOTE: no --dangerously-allow-unresolved-kernel-lookups - this model ships a
 # complete strix-hip kernel set, so the boot audit is the gate it exists for.
 $ServeArgs = @(
     'serve', $ModelDir, '--no-tui',
-    '--model-name', 'RadixArk/Qwen4-35B-A3B-NVFP4',
+    '--model-name', $ModelName,
     '--host', $BindHost, '--port', $Port
 )
 # Overrides, forwarded only when given (a passed flag replaces the engine value).
@@ -169,6 +173,7 @@ $Overrides = [ordered]@{
     '--ssm-cache-slots' = $SsmSlots
     '--ssm-checkpoint-interval' = $SsmInterval
     '--lm-head-dtype' = $env:LM_HEAD
+    '--attn-proj-dtype' = $env:ATTN_PROJ_DTYPE
 }
 foreach ($flag in $Overrides.Keys) {
     if ($Overrides[$flag]) { $ServeArgs += $flag, $Overrides[$flag] }
@@ -203,7 +208,7 @@ New-Item -ItemType Directory -Force (Join-Path $Repo 'out') | Out-Null
     "binary_sha256=" + (Get-FileHash -Algorithm SHA256 $Bin).Hash
     "commit=" + (git -C $Repo rev-parse HEAD)
     "hip_path=" + $env:HIP_PATH
-    "model=RadixArk/Qwen4-35B-A3B-NVFP4 dir=$ModelDir"
+    "model=$ModelName dir=$ModelDir"
     "drafter=" + $(if ($Spec -eq 'dflash2') { if ($DraftDir) { "RadixArk/Qwen4-35B-A3B-Dflash2 dir=$DraftDir" } else { 'model_toml' } } else { 'mtp num_drafts=' + $(if ($env:NUM_DRAFTS) { $env:NUM_DRAFTS } else { 'engine' }) })
     "bind=" + $BindHost + ':' + $Port
     "thinking=" + $(if ($Thinking -eq 'default') { 'default(on)' } else { $Thinking })

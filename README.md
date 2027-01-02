@@ -37,7 +37,7 @@
 
 Atlas is an open source, pure Rust local AI inference engine built to run uniformly across NVIDIA (DGX Spark / GB10) and AMD (Strix Halo / gfx1151). It ships as a single compact binary (~75 MB) with precompiled kernels, zero Python, and zero PyTorch. Paste one command and start serving in seconds.
 
-- **Qwen4-35B-A3B Flagship on Both Vendors**: Serves `RadixArk/Qwen4-35B-A3B-NVFP4` (+ DFlash2) and official `Qwen/Qwen4-35B-A3B-FP8` (native FP8 MoE + SM120 W8A8 prefill, 1M context). On **one GB10**: **112-133 tok/s** DFlash2 decode, **175 tok/s** C4 aggregate, and **3,700 tok/s** 8K cold prefill. On **AMD Strix Halo** (Linux & Windows 11, 64 GB & 128 GB): **88.0 tok/s** thinking-on decode (DFlash2 γ=8, 2.13× `llama.cpp`), **1,871 / 1,738 tok/s** cold prefill (7.4K / 29.4K), **+10.9% E2E** on AA-AgentPerf-Local, and **85.33 / 83.89** BFCL ST-995.
+- **Qwen4-35B-A3B Flagship on Both Vendors**: Serves `nvidia/Qwen4-35B-A3B-NVFP4` (+ DFlash2) and official `Qwen/Qwen4-35B-A3B-FP8` (native FP8 MoE + SM120 W8A8 prefill, 1M context). On **one GB10**: **112-133 tok/s** DFlash2 decode, **175 tok/s** C4 aggregate, and **3,700 tok/s** 8K cold prefill. On **AMD Strix Halo** (Linux & Windows 11, 64 GB & 128 GB): **88.0 tok/s** thinking-on decode (DFlash2 γ=8, 2.13× `llama.cpp`), **1,871 / 1,738 tok/s** cold prefill (7.4K / 29.4K), **+10.9% E2E** on AA-AgentPerf-Local, and **85.33 / 83.89** BFCL ST-995.
 - **Uniform Across NVIDIA and AMD**: One pure Rust engine and shared kernel codebase across DGX Spark and Strix Halo. Published in [MLPerf Inference v6.1](https://mlcommons.org/2026/09/chairs-mlperf-inference-v6-1/) at **20.10 tok/s** on DGX Spark and **19.63 tok/s** on AMD Strix Halo across 1,007 agentic turns (97.7% parity).
 - **Qwen3.6, Qwen3.8 & Inkling 2 Mini**: **#1 on AA-AgentPerf-Local** for Qwen3.6-35B-A3B (**138.8 tok/s** MTP / **121.8 tok/s** DFlash2, `KL = 0.000000`), Qwen3.8-27B (**38.8 tok/s** stock exact DFlash2 / **23.6** MTP), Qwen3.8-Flash-Next (~180B MoE off NVMe inside ~90 GB VRAM or **83.6 tok/s** across 2× GB10), and Inkling 2 Mini (**61 prose / 83 code tok/s** GB10, **43** Strix Halo).
 - **Drop-In Local API**: OpenAI, Anthropic, and Responses APIs on the same port with streaming, vision, tool calling, and reasoning traces.
@@ -70,7 +70,7 @@ One multi-model binary auto-selects the right kernels from `config.json` at star
 
 | Model | HuggingFace ID | Params / active | Architecture | Launch / Recipe | tok/s |
 |---|---|---|---:|---|---:|
-| **Qwen4-35B-A3B (NVFP4)** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | GDN + QSA + mHC + 256-expert MoE + PLE, DFlash2 / MTP | `@atlas/qwen4-35b-a3b-nvfp4-dflash2` · `./serve-amd.sh` | **112-133** GB10 (3.7K prefill) · **92.0** Strix |
+| **Qwen4-35B-A3B (NVFP4)** | `nvidia/Qwen4-35B-A3B-NVFP4` | 35B / 3B | GDN + QSA + mHC + 256-expert MoE + PLE, DFlash2 / MTP | `@atlas/qwen4-35b-a3b-nvfp4-dflash2` · `./serve-amd.sh` | **112-133** GB10 (3.7K prefill) · **92.0** Strix |
 | **Qwen4-35B-A3B (FP8)** | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | Native official FP8 MoE + SM120 W8A8 prefill, 1M ctx | `@atlas/qwen4-35b-a3b-fp8` | Native FP8 on GB10 |
 | **Qwen4-35B Dense** | `Qwen/Qwen4-35B` *(day-0 target)* | 35B dense | GDN + QSA + H=5120 mHC + PLE + dense SwiGLU | GB10 & Strix Halo targets | Ready for drop |
 | **Qwen3.6-35B-A3B** | `nvidia/Qwen3.6-35B-A3B-NVFP4` | 35B / 3B | GDN + attn + MoE, MTP K=2 / DFlash2 γ=3 | `@atlas/qwen3.6-35b-a3b-nvfp4` (`-dflash2`) | **138.8** MTP / **121.8** DFlash2 (#1 AA-AgentPerf) |
@@ -105,8 +105,8 @@ And this is only the beginning. The plug-and-play design has already carried AMD
 Atlas recognizes Qwen4-35B-A3B from its `config.json` and applies the tested recipe for the platform itself, so the bare command is the production setup:
 
 ```bash
-spark serve RadixArk/Qwen4-35B-A3B-NVFP4             # GB10 (or Qwen/Qwen4-35B-A3B-FP8; or via sparkrun, below)
-./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # Strix Halo Linux (script adds only the ROCm/shim env + port 8081)
+spark serve nvidia/Qwen4-35B-A3B-NVFP4             # GB10 (or Qwen/Qwen4-35B-A3B-FP8; or via sparkrun, below)
+./serve-amd.sh nvidia/Qwen4-35B-A3B-NVFP4          # Strix Halo Linux (script adds only the ROCm/shim env + port 8081)
 .\serve-amd.ps1 -Model qwen4-35b-a3b                  # Strix Halo Windows (port 8097)
 ```
 
@@ -126,9 +126,9 @@ What the engine picks when you pass nothing (`serve_phases/qwen4_defaults/cli.rs
 | other | `--oom-guard-mb 4096`, `--fast-load-prefetch-shards` | | | `--no-fast-load` |
 | `ATLAS_*` levers | ~90 (`qwen4_defaults.rs`) | the lossless ~60 | ~20 (`strix.rs`), plus DFlash2 and <96 GiB-host sets | ~20, Windows set |
 
-The Strix profile covers the NVFP4 checkpoint only. TP/EP > 1 and `ATLAS_QWEN4EXP_SERVING_MODE` turn the profile off.
+The Strix profile covers the NVFP4 and official FP8 checkpoints. TP/EP > 1 and `ATLAS_QWEN4EXP_SERVING_MODE` turn the profile off.
 
-**Overriding.** Any flag or `ATLAS_*` variable you set wins, and the rest keep their defaults: `spark serve RadixArk/Qwen4-35B-A3B-NVFP4 --max-seq-len 65536`. `--no-spec` serves without speculation; `--speculative` or `--dflash` picks the other mode. The AMD scripts forward their knobs only when you set them (`MAX_SEQ_LEN`, `GPU_UTIL`, `MAX_BATCH`, `NUM_DRAFTS=0` → `--no-spec`, `DFLASH=1`, `SPEED=1`, …; on Windows `-SeqLen`, `-Util`, `-MaxBatch`, `-Spec dflash2`, …).
+**Overriding.** Any flag or `ATLAS_*` variable you set wins, and the rest keep their defaults: `spark serve nvidia/Qwen4-35B-A3B-NVFP4 --max-seq-len 65536`. `--no-spec` serves without speculation; `--speculative` or `--dflash` picks the other mode. The AMD scripts forward their knobs only when you set them (`MAX_SEQ_LEN`, `GPU_UTIL`, `MAX_BATCH`, `NUM_DRAFTS=0` → `--no-spec`, `DFLASH=1`, `SPEED=1`, …; on Windows `-SeqLen`, `-Util`, `-MaxBatch`, `-Spec dflash2`, …).
 
 **Seeing what was applied.** The boot log prints two lines, for example:
 
@@ -141,7 +141,7 @@ Qwen4-35B-A3B strix-hip CLI defaults (recipe=nvfp4-mtp): applied [gpu-memory-uti
 
 ### 1. NVIDIA GB10 (DGX Spark), one command to serve
 
-Install `sparkrun` once (`uvx sparkrun setup install`, or `curl -fsSL https://atlasinference.dev/quickstart.sh | sh`) and launch **Qwen4-35B-A3B** or any verified recipe (with a local build, `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` alone gives the same Qwen4 setup, [above](#qwen4-35b-a3b)):
+Install `sparkrun` once (`uvx sparkrun setup install`, or `curl -fsSL https://atlasinference.dev/quickstart.sh | sh`) and launch **Qwen4-35B-A3B** or any verified recipe (with a local build, `spark serve nvidia/Qwen4-35B-A3B-NVFP4` alone gives the same Qwen4 setup, [above](#qwen4-35b-a3b)):
 
 ```bash
 # Qwen4-35B-A3B flagships (port 8888, ghcr.io/atlas-inf/atlas-gb10:latest)
@@ -170,23 +170,23 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && sourc
 sudo apt install rocm-hip-dev
 
 ./build-amd.sh                                       # strix-hip backend, all targets
-./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4          # engine defaults, Ultra-Quality (BFCL 85.53, KL 0.00195)
-SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4  # Speed preset (BFCL 85.03, 70.5 code, +45.4% AA-AgentPerf)
-DFLASH=1 SPEED=1 ./serve-amd.sh RadixArk/Qwen4-35B-A3B-NVFP4 # DFlash2 γ=8 (92.0 tok/s think-on)
+./serve-amd.sh nvidia/Qwen4-35B-A3B-NVFP4          # checkpoint-preserving engine defaults (BFCL 85.53)
+SPEED=1 ./serve-amd.sh nvidia/Qwen4-35B-A3B-NVFP4  # Speed preset (BFCL 85.03, 70.5 code, +45.4% AA-AgentPerf)
+DFLASH=1 SPEED=1 ./serve-amd.sh nvidia/Qwen4-35B-A3B-NVFP4 # DFlash2 γ=8 (92.0 tok/s think-on)
 ./serve-amd.sh mistralai/NemoChonk-Nano-95B-A7B-Preview      # NemoChonk Nano 95B-A7B (credit: Jason McCartney)
 ```
 
-Measured head-to-head on AMD DevLab Strix Halo (`RadixArk/Qwen4-35B-A3B-NVFP4`, native HIP): **92.0 tok/s** (`94.1` peak) thinking-on decode with DFlash2 γ=8 (**2.23×** `llama.cpp`) and **70.5 / 62.4 / 54.9 tok/s** code / JSON / prose MTP (`SPEED=1`, [run `47638476480`](https://github.com/Atlas-Inf/atlas/actions/runs/47638476480)), **2,303 / 2,183 / 2,085 / 2,001 tok/s** cold prefill at 2K / 7.4K / 14.7K / 29.4K (**2.00–2.17×** `llama.cpp`), **+45.4% E2E** (`40.98` vs `28.18`, OOTB `+32.9%` / `2.20×` lower P95 TTFT) on 168-turn `AA-AgentPerf-Local` ([run `47638567502`](https://github.com/Atlas-Inf/atlas/actions/runs/47638567502)), and **85.53 / 84.56** Golden BFCL ST-995 OOTB ([run `47634131978`](https://github.com/Atlas-Inf/atlas/actions/runs/47634131978); `mean_KL=0.00195` [run `47631400726`](https://github.com/Atlas-Inf/atlas/actions/runs/47631400726); `SPEED=1` **85.03 / 85.03** DFlash2 [run `47634122616`](https://github.com/Atlas-Inf/atlas/actions/runs/47634122616), **85.03 / 83.13** MTP [run `47634113928`](https://github.com/Atlas-Inf/atlas/actions/runs/47634113928)). Same binary also serves Qwen3.8-27B (`./serve-amd.sh`) and Inkling 2 Mini (`MODE=spark scripts/serve-inkling2-strix-linux.sh`).
+Measured head-to-head on AMD DevLab Strix Halo (Qwen4-35B-A3B NVFP4, native HIP; historical runs below on `RadixArk/Qwen4-35B-A3B-NVFP4`, default checkpoint is now `nvidia/Qwen4-35B-A3B-NVFP4`): **92.0 tok/s** (`94.1` peak) thinking-on decode with DFlash2 γ=8 (**2.23×** `llama.cpp`) and **70.5 / 62.4 / 54.9 tok/s** code / JSON / prose MTP (`SPEED=1`, [run `47638476480`](https://github.com/Atlas-Inf/atlas/actions/runs/47638476480)), **2,303 / 2,183 / 2,085 / 2,001 tok/s** cold prefill at 2K / 7.4K / 14.7K / 29.4K (**2.00–2.17×** `llama.cpp`), **+45.4% E2E** (`40.98` vs `28.18`, OOTB `+32.9%` / `2.20×` lower P95 TTFT) on 168-turn `AA-AgentPerf-Local` ([run `47638567502`](https://github.com/Atlas-Inf/atlas/actions/runs/47638567502)), and **85.53 / 84.56** Golden BFCL ST-995 OOTB ([run `47634131978`](https://github.com/Atlas-Inf/atlas/actions/runs/47634131978); `SPEED=1` **85.03 / 85.03** DFlash2 [run `47634122616`](https://github.com/Atlas-Inf/atlas/actions/runs/47634122616), **85.03 / 83.13** MTP [run `47634113928`](https://github.com/Atlas-Inf/atlas/actions/runs/47634113928)). The default OOTB recipe is checkpoint-preserving: attention, router, shared expert, GDN, mHC, and lm_head stay BF16; the `mean_KL=0.00195` sometimes associated with these runs was an NVFP4-vs-NVFP4 serving-recipe comparison, not a BF16-reference fidelity claim. Same binary also serves Qwen3.8-27B (`./serve-amd.sh`) and Inkling 2 Mini (`MODE=spark scripts/serve-inkling2-strix-linux.sh`).
 
 **Windows 11** (native MSVC + ROCm 10 / TheRock, no WSL, no container):
 
 ```powershell
 git clone https://github.com/Atlas-Inf/atlas.git; cd atlas
 winget install Rustlang.Rustup   # plus MSVC Desktop C++ and ROCm SDK (HIP_PATH)
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4"
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir "$env:USERPROFILE\models\nvidia-Qwen4-35B-A3B-NVFP4"
 
 .\build-amd.ps1                                              # run from PowerShell, not Git Bash
-.\serve-amd.ps1 -Model qwen4-35b-a3b                         # engine defaults, Ultra-Quality (port 8097)
+.\serve-amd.ps1 -Model qwen4-35b-a3b                         # checkpoint-preserving engine defaults (port 8097)
 $env:SPEED='1'; .\serve-amd.ps1 -Model qwen4-35b-a3b         # Speed preset (67.5 dec avg / 74.5 code)
 .\serve-amd.ps1 -Model qwen4-35b-a3b -Spec dflash2           # DFlash2 γ=8
 .\serve-amd.ps1 -Model nemochonk-nano                           # NemoChonk Nano 95B-A7B (credit: Jason McCartney)

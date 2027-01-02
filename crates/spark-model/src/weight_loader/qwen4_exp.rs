@@ -133,6 +133,8 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         report.log();
         report.ensure_loadable()?;
 
+        let local_config = helpers::bf16_attention_config(store, config);
+        let config = local_config.as_ref().unwrap_or(config);
         let h = config.hidden_size;
         let variant = crate::weight_map::detect_nvfp4_variant(store, config);
         let absmax_k = gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?;

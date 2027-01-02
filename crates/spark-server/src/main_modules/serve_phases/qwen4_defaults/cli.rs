@@ -2,7 +2,7 @@
 
 //! CLI half of the Qwen4-35B-A3B profile: fills the serve flags the user
 //! did not pass with the tested recipe values, so a bare
-//! `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` serves the production config.
+//! `spark serve nvidia/Qwen4-35B-A3B-NVFP4` serves the production config.
 //! The GB10 recipes live here; the strix-hip one in `strix`.
 //!
 //! A field counts as user-set when clap reports its `ValueSource` as the
@@ -145,6 +145,7 @@ fn assign(args: &mut ServeArgs, id: &str, v: Val) {
         ("oom_guard_mb", Val::Usize(x)) => args.oom_guard_mb = x,
         ("kv_cache_dtype", Val::Str(x)) => args.kv_cache_dtype = Some(x.to_string()),
         ("lm_head_dtype", Val::Str(x)) => args.lm_head_dtype = x.to_string(),
+        ("attn_proj_dtype", Val::Str(x)) => args.attn_proj_dtype = x.to_string(),
         ("max_seq_len", Val::Usize(x)) => args.max_seq_len = x,
         ("max_prefill_tokens", Val::Usize(x)) => args.max_prefill_tokens = x,
         ("max_num_seqs", Val::Usize(x)) => args.max_num_seqs = x,
@@ -166,6 +167,7 @@ fn current(args: &ServeArgs, id: &str) -> String {
         "oom_guard_mb" => args.oom_guard_mb.to_string(),
         "kv_cache_dtype" => args.kv_cache_dtype.clone().unwrap_or_default(),
         "lm_head_dtype" => args.lm_head_dtype.clone(),
+        "attn_proj_dtype" => args.attn_proj_dtype.clone(),
         "max_seq_len" => args.max_seq_len.to_string(),
         "max_prefill_tokens" => args.max_prefill_tokens.to_string(),
         "max_num_seqs" => args.max_num_seqs.to_string(),
