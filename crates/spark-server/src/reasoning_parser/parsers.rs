@@ -44,6 +44,67 @@ pub(super) fn build(fmt: ReasoningFormat) -> Box<dyn ReasoningParser> {
             prompt_opens_think: true,
             end_closes_only_reasoning: false,
         }),
+        ReasoningFormat::Muse => Box::new(MuseReasoningParser),
+    }
+}
+
+// ── Muse Glimmer recipient-addressed output ───────────────────────────────
+
+/// Muse Glimmer emits recipient-addressed blocks:
+///
+/// `<|start|>assistant to=self<|message|>reasoning<|eom|>`
+/// `<|start|>assistant to=user<|message|>answer<|eot|>`
+///
+/// The server's normal decode strips the special tokens, leaving
+/// `assistant to=self…assistant to=user…`; this parser accepts both forms.
+pub(super) struct MuseReasoningParser;
+
+impl ReasoningParser for MuseReasoningParser {
+    fn name(&self) -> &str {
+        "muse"
+    }
+    fn start_tag(&self) -> &str {
+        "<|start|>assistant to=self<|message|>"
+    }
+    fn end_tag(&self) -> &str {
+        "<|eom|>"
+    }
+    fn extract_thinking(&self, text: &str, enable_thinking: bool) -> (Option<String>, String) {
+        // The prompt ends with `<|start|>assistant`, so generation usually
+        // begins at ` to=self<|message|>` rather than repeating the opener.
+        // Accept both that form and a full `<|start|>assistant to=self...`.
+        let (reasoning, content) = if let Some(pos) = text.find("to=self") {
+            let rest = &text[pos + "to=self".len()..];
+            let rest = rest.strip_prefix("<|message|>").unwrap_or(rest);
+            let (reasoning, after) = if let Some(pair) = rest.split_once("<|eom|>") {
+                pair
+            } else if let Some(u) = rest.find("assistant to=user") {
+                (&rest[..u], &rest[u..])
+            } else if let Some(u) = rest.find("to=user") {
+                (&rest[..u], &rest[u..])
+            } else {
+                (rest, "")
+            };
+            let content = after
+                .find("to=user")
+                .map(|p| &after[p + "to=user".len()..])
+                .unwrap_or("");
+            let content = content.strip_prefix("<|message|>").unwrap_or(content);
+            let content = content.strip_suffix("<|eot|>").unwrap_or(content);
+            (reasoning.trim(), content.trim())
+        } else if let Some(pos) = text.find("to=user") {
+            let content = &text[pos + "to=user".len()..];
+            let content = content.strip_prefix("<|message|>").unwrap_or(content);
+            let content = content.strip_suffix("<|eot|>").unwrap_or(content);
+            ("", content.trim())
+        } else {
+            ("", text.trim())
+        };
+        if enable_thinking && !reasoning.is_empty() {
+            (Some(reasoning.to_string()), content.to_string())
+        } else {
+            (None, content.to_string())
+        }
     }
 }
 

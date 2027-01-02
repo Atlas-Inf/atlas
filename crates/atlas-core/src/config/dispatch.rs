@@ -13,7 +13,7 @@ use super::{
     default_rms_eps, default_rope_theta, finalize_config, parse_bailing_moe_v3_vl,
     parse_deepseek_v4, parse_deepseek_v41, parse_gemma4_params, parse_glm5_next,
     parse_inkling2_loop, parse_laguna, parse_longcat_ngram, parse_minimax_m2, parse_mistral_params,
-    parse_quantization_config, parse_qwen4_exp, parse_ricursive, parse_step3p7,
+    parse_muse_glimmer, parse_quantization_config, parse_qwen4_exp, parse_ricursive, parse_step3p7,
     parse_vision_config, validate_config,
 };
 
@@ -198,6 +198,7 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         }
         "nemotron_h_omni" => dispatch_nemotron::parse_nemotron_h_omni(&raw),
         "gemma4" => parse_gemma4_params(&raw),
+        "muse_glimmer" => parse_muse_glimmer(&raw),
         "laguna" => parse_laguna(&raw),
         "ricursive" => parse_ricursive(&raw),
         "inkling2_loop" => parse_inkling2_loop(&raw),

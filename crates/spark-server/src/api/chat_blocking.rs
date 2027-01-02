@@ -288,6 +288,21 @@ pub(super) fn decode_response_text(
     } else {
         output_tokens_without_stop(&response.output_tokens, response.finish_reason.as_str())
     };
+    if state
+        .reasoning_parser
+        .as_deref()
+        .is_some_and(|p| p.name() == "muse")
+    {
+        let text = state
+            .tokenizer
+            .decode_with_special(output_tokens)
+            .unwrap_or_default();
+        return state
+            .reasoning_parser
+            .as_ref()
+            .expect("checked above")
+            .extract_thinking(&text, enable_thinking);
+    }
     let rewritten = state.inkling_markers.map(|m| {
         m.turn(enable_thinking)
             .map_all(output_tokens, &state.tokenizer)

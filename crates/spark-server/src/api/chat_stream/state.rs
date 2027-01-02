@@ -31,6 +31,14 @@ pub(super) struct StreamState {
     /// so streaming a response is O(n) rather than re-decoding the whole
     /// history every token (O(n²)). Reset alongside `all_toks`/`emitted`.
     pub(super) content_decoded: String,
+    /// Muse Glimmer reasoning starts with `to=self`; buffer the prefix
+    /// until that marker has arrived, then emit only private reasoning.
+    pub(super) muse_think_prefix: String,
+    pub(super) muse_think_prefix_done: bool,
+    /// Muse Glimmer content starts with `to=user`; buffer the prefix until
+    /// that marker has arrived, then emit the answer.
+    pub(super) muse_prefix: String,
+    pub(super) muse_prefix_done: bool,
     /// vLLM-style incremental-detokenizer offsets into `all_toks`: the decode
     /// window is `all_toks[prefix_offset..]`, with `[prefix_offset..read_offset]`
     /// the already-emitted prefix used for left context.
@@ -229,6 +237,10 @@ impl StreamState {
             all_toks: Vec::new(),
             emitted: 0,
             content_decoded: String::new(),
+            muse_think_prefix: String::new(),
+            muse_think_prefix_done: false,
+            muse_prefix: String::new(),
+            muse_prefix_done: false,
             detok_prefix_offset: 0,
             detok_read_offset: 0,
             content_decoder: None,

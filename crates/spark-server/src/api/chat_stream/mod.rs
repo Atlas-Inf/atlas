@@ -28,6 +28,8 @@ mod glm_tool_boundary_tests;
 mod handle_done;
 mod handle_error;
 mod handle_token;
+#[cfg(test)]
+mod muse_stream_tests;
 pub(super) use handle_token::apply_stop_string_holdback;
 mod state;
 mod strip;
