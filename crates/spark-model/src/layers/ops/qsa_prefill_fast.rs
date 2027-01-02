@@ -13,16 +13,19 @@ use spark_runtime::kernel_args::KernelLaunch;
 /// K-blocks per CTA in `qsa_score_rows_tc_fast` (`QSF_B_CHUNK = 256`).
 pub const QSF_B_CHUNK: u32 = 256;
 
-/// Whether `ATLAS_QSA_PREFILL_FAST=1` (exact FP32 fast QSA scorer + radix
-/// top-k, default off).
+/// Whether the exact fast QSA path is enabled. On strix-hip the radix top-k
+/// is the default exact implementation (the CUDA/PTX scorer is not part of
+/// that target); elsewhere it remains the explicit `ATLAS_QSA_PREFILL_FAST=1`
+/// opt-in. An explicit `0`/`false` disables both.
 pub fn qsa_prefill_fast_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("ATLAS_QSA_PREFILL_FAST").as_deref(),
-            Ok("1") | Ok("true")
-        )
-    })
+    *ON.get_or_init(
+        || match std::env::var("ATLAS_QSA_PREFILL_FAST").as_deref() {
+            Ok("0") | Ok("false") => false,
+            Ok("1") | Ok("true") => true,
+            _ => cfg!(atlas_hip),
+        },
+    )
 }
 
 /// Fast long-context QSA TC scorer (`qsa_prefill_fast::qsa_score_rows_tc_fast`):

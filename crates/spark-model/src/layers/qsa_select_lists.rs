@@ -123,11 +123,13 @@ impl QsaIndexer {
             && self.k_score_rows_tc_k.0 != 0
             && ops::qsa_score_rows_tc_ok(self.n_heads, self.hd);
         if score_tc {
-            let k_fast = if ops::qsa_prefill_fast_enabled() && self.hd.is_power_of_two() {
-                crate::layers::try_kernel(gpu, "qsa_prefill_fast", "qsa_score_rows_tc_fast")
-            } else {
-                spark_runtime::gpu::KernelHandle(0)
-            };
+            let k_fast =
+                if !cfg!(atlas_hip) && ops::qsa_prefill_fast_enabled() && self.hd.is_power_of_two()
+                {
+                    crate::layers::try_kernel(gpu, "qsa_prefill_fast", "qsa_score_rows_tc_fast")
+                } else {
+                    spark_runtime::gpu::KernelHandle(0)
+                };
             if k_fast.0 != 0 {
                 ops::qsa_score_rows_tc_fast(
                     gpu,

@@ -947,6 +947,7 @@ extern "C" __global__ void moe_expert_union_t16(
 #else
 #define ROWS_TKH TILE_KH
 #endif
+#define T_ROWS_INT8_ACT 0
 
 template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false, unsigned int ROW_STRIDE = MOE_MAX_K>
 __device__ __forceinline__ void gate_up_shared_t_rows_impl(
@@ -1006,7 +1007,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     if (lane < 16) s_lut[lane] = E2M1_LUT_T[lane];
     __shared__ unsigned char s_pk[2][ROWS_TKH * STRIDE];
     __shared__ unsigned char s_sc[2][(ROWS_TKH / 8) * STRIDE];
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
     // Wave 22: per-16-group INT8 activations + exact 2x-E2M1 INT8 weight pairs
     // feeding hardware `v_dot4` (`__builtin_amdgcn_sudot4`, 4 MACs/instr).
     // 0.5f folded into s_fp8_lut undoes the 2x E2M1 integer scaling.
@@ -1029,7 +1030,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     __syncthreads();
 
     unsigned int mask = is_shared ? ((1u << num_rows) - 1u) : u_rowmask[u];
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
     // Compact active rows from the CTA-uniform mask: stage and accumulate
     // only those rows (C4/C8 decode has far fewer than ROWS selected).
     unsigned int active_rows[ROWS];
@@ -1078,7 +1079,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
             *(uint4*)&s_sc[buf][sg * STRIDE + cb] =
                 moe_t_ld_nt(&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + cb]);
         }
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
         // Quantize n_active x ng groups of 16 BF16 activations -> symmetric int8
         // (1 thread per 16-elem group, <= 16 threads total per tile).
         if (lane < n_active * ng) {
@@ -1131,7 +1132,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
         if (tg + 1u < ntg) stage(tg + 1u, (tg + 1u) & 1u);
         const unsigned int buf = tg & 1u;
         if (any) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
             // Wave 22: hardware v_dot4 (`__builtin_amdgcn_sudot4`) on exact
             // 2x-E2M1 int8 weight pairs + per-16-group int8 activations.
             _Pragma("unroll")
@@ -1287,7 +1288,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     _Pragma("unroll")
     for (unsigned int c = 0; c < COLS; c++) {
         if (!vc[c]) continue;
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
         _Pragma("unroll")
         for (unsigned int ri = 0; ri < ROWS; ri++) {
             if (ri >= n_active) break;
@@ -1369,7 +1370,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     // Activation staged per k-tile as fp32, computed once per element per
     // CTA (the single-row kernel's s_act precompute, tiled) instead of per
     // element per column thread. Same bytes budget as the s_g/s_u pair.
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
     // Wave 22: stage FP32 SiLU*up directly as per-16-group INT8 activations +
     // exact 2x-E2M1 INT8 weight pairs feeding hardware `v_dot4` (`sudot4`).
     __shared__ __align__(16) unsigned int s_aq[2][ROWS][SD_TKH / 8u][4];
@@ -1386,12 +1387,12 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
         s_e2m1_i8x2[lane] = (unsigned short)(((unsigned int)hi << 8) | (unsigned int)lo);
     }
 #else
-    __shared__ float s_act[2][ROWS * ROWS_TKH * 2];
+    __shared__ float s_act[2][ROWS * SD_TKH * 2];
 #endif
     __syncthreads();
 
     unsigned int mask = is_shared ? ((1u << num_rows) - 1u) : u_rowmask[u];
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
     // Compact active rows (same contract as gate_up): staging computes SiLU
     // on n_active rows only, not ROWS.
     unsigned int active_rows[ROWS];
@@ -1459,7 +1460,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
             *(uint4*)&s_sc[buf][sg * STRIDE + cb] =
                 moe_t_ld_nt(&B_scale[(unsigned long long)(tg * ng + sg) * N + ns0 + cb]);
         }
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
         // Compute FP32 SiLU(gate)*up and quantize directly to per-16-group INT8
         // for active rows (1 thread per 16-elem group, <= 64 threads total).
         if (lane < n_active * cur_ng) {
@@ -1494,13 +1495,13 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
         }
 #else
         _Pragma("unroll")
-        for (unsigned int j = lane; j < ROWS * (ROWS_TKH * 2 / 8u); j += BS) {
-            const unsigned int row = j / (ROWS_TKH * 2 / 8u);
-            const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
+        for (unsigned int j = lane; j < ROWS * (SD_TKH * 2 / 8u); j += BS) {
+            const unsigned int row = j / (SD_TKH * 2 / 8u);
+            const unsigned int chunk = j % (SD_TKH * 2 / 8u);
             const __nv_bfloat16* g8 =
-                (const __nv_bfloat16*)&g_base[row][tg * ROWS_TKH * 2 + chunk * 8];
+                (const __nv_bfloat16*)&g_base[row][tg * SD_TKH * 2 + chunk * 8];
             const __nv_bfloat16* u8 =
-                (const __nv_bfloat16*)&u_base[row][tg * ROWS_TKH * 2 + chunk * 8];
+                (const __nv_bfloat16*)&u_base[row][tg * SD_TKH * 2 + chunk * 8];
             float a8[8];
             _Pragma("unroll")
             for (unsigned int i = 0; i < 8; i++) {
@@ -1508,9 +1509,9 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                 const float uf = __bfloat162float(u8[i]);
                 a8[i] = (gf / (1.0f + __expf(-gf))) * uf;
             }
-            *(float4*)&s_act[buf][row * ROWS_TKH * 2 + chunk * 8] =
+            *(float4*)&s_act[buf][row * SD_TKH * 2 + chunk * 8] =
                 make_float4(a8[0], a8[1], a8[2], a8[3]);
-            *(float4*)&s_act[buf][row * ROWS_TKH * 2 + chunk * 8 + 4] =
+            *(float4*)&s_act[buf][row * SD_TKH * 2 + chunk * 8 + 4] =
                 make_float4(a8[4], a8[5], a8[6], a8[7]);
         }
 #endif
@@ -1528,7 +1529,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
         if (tg + 1u < ntg) stage(tg + 1u, (tg + 1u) & 1u);
         const unsigned int buf = tg & 1u;
         if (any) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
             // Wave 22 + Wave 28: hardware v_dot4 (`__builtin_amdgcn_sudot4`) on
             // SD_TKH=64 tiles with tail guard for K not divisible by 128.
             const unsigned int rem_ng = ((K / 2u) - tg * SD_TKH) / 8u;
@@ -1633,12 +1634,12 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
 #else
             if constexpr (VEC) {
                 _Pragma("unroll")
-                for (unsigned int rr4 = 0; rr4 < ROWS_TKH / 4u; rr4++) {
+                for (unsigned int rr4 = 0; rr4 < SD_TKH / 4u; rr4++) {
                     float a8[ROWS][8];
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        *(float4*)&a8[r][0] = *(const float4*)&s_act[buf][r * ROWS_TKH * 2 + rr4 * 8];
-                        *(float4*)&a8[r][4] = *(const float4*)&s_act[buf][r * ROWS_TKH * 2 + rr4 * 8 + 4];
+                        *(float4*)&a8[r][0] = *(const float4*)&s_act[buf][r * SD_TKH * 2 + rr4 * 8];
+                        *(float4*)&a8[r][4] = *(const float4*)&s_act[buf][r * SD_TKH * 2 + rr4 * 8 + 4];
                     }
                     _Pragma("unroll")
                     for (unsigned int j = 0; j < 4; j++) {
@@ -1663,7 +1664,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                 }
             } else {
                 _Pragma("unroll 8")
-                for (unsigned int rr = 0; rr < ROWS_TKH; rr++) {
+                for (unsigned int rr = 0; rr < SD_TKH; rr++) {
                     float w_lo[COLS], w_hi[COLS];
                     _Pragma("unroll")
                     for (unsigned int c = 0; c < COLS; c++) {
@@ -1674,8 +1675,8 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                     }
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        const float act0 = s_act[buf][r * ROWS_TKH * 2 + rr * 2];
-                        const float act1 = s_act[buf][r * ROWS_TKH * 2 + rr * 2 + 1];
+                        const float act0 = s_act[buf][r * SD_TKH * 2 + rr * 2];
+                        const float act1 = s_act[buf][r * SD_TKH * 2 + rr * 2 + 1];
                         _Pragma("unroll")
                         for (unsigned int c = 0; c < COLS; c++)
                             acc[c][r] += act0 * w_lo[c] + act1 * w_hi[c];
@@ -1689,7 +1690,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     _Pragma("unroll")
     for (unsigned int c = 0; c < COLS; c++) {
         if (!vc[c]) continue;
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
         _Pragma("unroll")
         for (unsigned int ri = 0; ri < ROWS; ri++) {
             if (ri >= n_active) break;
