@@ -2,7 +2,7 @@
 
 //! CLI half of the Qwen4-35B-A3B profile: fills the serve flags the user
 //! did not pass with the tested recipe values, so a bare
-//! `spark serve RadixArk/Qwen4-35B-A3B-NVFP4` serves the production config.
+//! `spark serve nvidia/Qwen4-35B-A3B-NVFP4` serves the production config.
 //! The GB10 recipes live here; the strix-hip one in `strix`.
 //!
 //! A field counts as user-set when clap reports its `ValueSource` as the

@@ -428,6 +428,10 @@ mod tests {
         );
         assert_eq!(classify_quant("fp8", "", "", "whatever"), Quant::Fp8);
         assert_eq!(
+            classify_quant("", "", "", "nvidia/Qwen4-35B-A3B-NVFP4"),
+            Quant::Nvfp4
+        );
+        assert_eq!(
             classify_quant("", "", "", "RadixArk/Qwen4-35B-A3B-NVFP4"),
             Quant::Nvfp4
         );

@@ -102,6 +102,10 @@ fn resolve_on(hw: &str, model_type: &str, hidden: usize, refs: &[&str]) -> Optio
 fn qwen4_35b_a3b_resolves_cleanly_on_strix_hip_and_gb10() {
     for hw in ["strix-hip", "gb10"] {
         assert_eq!(
+            resolve_on(hw, "qwen4_exp", 2048, &["nvidia/Qwen4-35B-A3B-NVFP4"]),
+            Some("qwen4-35b-a3b")
+        );
+        assert_eq!(
             resolve_on(hw, "qwen4_exp", 2048, &["RadixArk/Qwen4-35B-A3B-NVFP4"]),
             Some("qwen4-35b-a3b")
         );

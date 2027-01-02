@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Serves RadixArk/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2) on
+# Serves nvidia/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2) on
 # Windows gfx1151 (Strix Halo) - the Qwen4 35B MoE / GDN hybrid: MTP K=2 by
 # default (-Spec mtp), DFlash2 gamma=8 with -Spec dflash2.
 #
@@ -56,7 +56,7 @@ param(
     [string]$Util = '',
     [string]$SsmSlots = '',
     [string]$SsmInterval = '',
-    [string]$ModelDir = "$env:USERPROFILE\models\RadixArk-Qwen4-35B-A3B-NVFP4",
+    [string]$ModelDir = "$env:USERPROFILE\models\nvidia-Qwen4-35B-A3B-NVFP4",
     # Empty = let MODEL.toml [dflash] resolve the drafter (-Spec dflash2).
     [string]$DraftDir = '',
     # '' resolves env: explicit -Thinking > ATLAS_THINKING > DISABLE_THINKING=1
@@ -144,7 +144,7 @@ if ($env:MTP_DEPTH) {
 # complete strix-hip kernel set, so the boot audit is the gate it exists for.
 $ServeArgs = @(
     'serve', $ModelDir, '--no-tui',
-    '--model-name', 'RadixArk/Qwen4-35B-A3B-NVFP4',
+    '--model-name', 'nvidia/Qwen4-35B-A3B-NVFP4',
     '--host', $BindHost, '--port', $Port
 )
 # Overrides, forwarded only when given (a passed flag replaces the engine value).
@@ -190,7 +190,7 @@ New-Item -ItemType Directory -Force (Join-Path $Repo 'out') | Out-Null
     "binary_sha256=" + (Get-FileHash -Algorithm SHA256 $Bin).Hash
     "commit=" + (git -C $Repo rev-parse HEAD)
     "hip_path=" + $env:HIP_PATH
-    "model=RadixArk/Qwen4-35B-A3B-NVFP4 dir=$ModelDir"
+    "model=nvidia/Qwen4-35B-A3B-NVFP4 dir=$ModelDir"
     "drafter=" + $(if ($Spec -eq 'dflash2') { if ($DraftDir) { "RadixArk/Qwen4-35B-A3B-Dflash2 dir=$DraftDir" } else { 'model_toml' } } else { 'mtp num_drafts=' + $(if ($env:NUM_DRAFTS) { $env:NUM_DRAFTS } else { 'engine' }) })
     "bind=" + $BindHost + ':' + $Port
     "thinking=" + $(if ($Thinking -eq 'default') { 'default(on)' } else { $Thinking })
