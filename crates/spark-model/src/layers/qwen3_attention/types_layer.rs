@@ -3,9 +3,7 @@
 //! The `Qwen3AttentionLayer` struct, split from `types.rs` (500-LoC cap).
 
 use super::types_weights::{HcWeights, HeadGateActivation, MlaWeights};
-use crate::layers::FfnComponent;
-use crate::layers::fp8_calibration::Fp8KvCalibration;
-use crate::layers::w4a16_gemv_tiers::W4a16BatchmTiers;
+use crate::layers::{FfnComponent, fp8_calibration, w4a16_gemv_tiers};
 use crate::weight_map::{AttentionWeights, DenseWeight, QuantWeight, QuantizedWeight};
 use spark_runtime::gpu::{DevicePtr, KernelHandle};
 use spark_runtime::kv_cache::KvCacheDtype;
@@ -69,6 +67,8 @@ pub struct Qwen3AttentionLayer {
     pub(crate) post_attn_out_norm: Option<DenseWeight>,
     /// Post-FFN output norm (Gemma-4).
     pub(crate) post_ffn_out_norm: Option<DenseWeight>,
+    /// Post-sublayer norm epsilon override; `None` uses `rms_norm_eps`.
+    pub(crate) post_norm_eps: Option<f32>,
     /// Per-layer scalar (Gemma-4): hidden_states *= layer_scalar at end of forward.
     pub(crate) layer_scalar: Option<f32>,
     /// Secondary FFN (Gemma-4 26B MoE): runs in parallel with primary FFN (dense).
@@ -355,7 +355,7 @@ pub struct Qwen3AttentionLayer {
     /// Narrow `w4a16_gemv_batch{M}` family (M=4..8) for the K=4 verify and the
     /// K=5..8 chain verify q/k/v/o projections. SSOT for the M -> tier
     /// decision; individual tiers are 0-handles when the target lacks them.
-    pub(super) w4a16_batchm: W4a16BatchmTiers,
+    pub(super) w4a16_batchm: w4a16_gemv_tiers::W4a16BatchmTiers,
     /// Wide fallback for `wide_verify_gemm` at m=9..16 (batched DFlash
     /// verify): one weight stream for all rows instead of the M64-tile
     /// `w4a16_gemm_t` cliff. Same "narrow tier first, else batch16" rule as
@@ -496,5 +496,5 @@ pub struct Qwen3AttentionLayer {
     pub(super) w4a4_gemm_k: KernelHandle,
     pub(super) quantize_nvfp4_k: KernelHandle,
     /// Online FP8 KV scale calibration.
-    pub(super) fp8_calibration: Option<Fp8KvCalibration>,
+    pub(super) fp8_calibration: Option<fp8_calibration::Fp8KvCalibration>,
 }
