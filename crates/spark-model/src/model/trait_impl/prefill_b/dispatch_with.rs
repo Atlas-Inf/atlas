@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// Whether the tail cut lies strictly inside this chunk's interval.
+pub(super) fn tail_split_crosses(cut: usize, chunk_start: usize, chunk_end: usize) -> bool {
+    cut > chunk_start && cut < chunk_end
+}
+
 impl TransformerModel {
     /// The chunk, optionally carrying DFlash verify owners after its rows
     /// (`glm_fused_chunk`).
@@ -62,8 +67,7 @@ impl TransformerModel {
         if let Some(r) = self.grid_cut(tokens, seq, chunk_start, chunk_len, is_last_chunk, stream) {
             return r;
         }
-        if is_last_chunk
-            && self.config.snapshot_prefix_state()
+        if self.config.snapshot_prefix_state()
             && total >= self.config.tail_split_min_tokens()
             && self.tail_split_snapshots()
             && self.prefix_cache.is_active()
@@ -103,7 +107,8 @@ impl TransformerModel {
             // grid; without the in-pass checkpoint the last chunk stays whole.
             let split_disabled =
                 pc_policy::tail_split_disabled() || pc_policy::rowinv_tail_unsplit(in_pass);
-            if !split_disabled && !in_pass && cut > chunk_start && cut < total {
+            let chunk_end = chunk_start + chunk_len;
+            if !split_disabled && !in_pass && tail_split_crosses(cut, chunk_start, chunk_end) {
                 anyhow::ensure!(
                     passengers.is_none(),
                     "GLM fused chunk cannot take the tail-checkpoint split"
@@ -116,7 +121,14 @@ impl TransformerModel {
                     false,
                     stream,
                 )?;
-                return self.prefill_chunk_dispatch(tokens, seq, cut, total - cut, true, stream);
+                return self.prefill_chunk_dispatch(
+                    tokens,
+                    seq,
+                    cut,
+                    chunk_end - cut,
+                    is_last_chunk,
+                    stream,
+                );
             }
         }
 
