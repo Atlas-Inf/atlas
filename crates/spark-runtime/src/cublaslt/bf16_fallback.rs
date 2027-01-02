@@ -28,14 +28,15 @@ pub const DENSE_GEMM_BF16_PIPELINED_THREADS: u32 = 256;
 pub const DENSE_GEMM_BF16_SCALAR_TILE: u32 = 16;
 
 /// Single source of truth for the `dense_gemv_bf16_batchm` launch geometry —
-/// the M-row BF16 GEMV (`(A,B,C,M,N,K,out_stride)`, 4 outputs per 256-thread
-/// block). The kernel CLAMPS `M` silently above `DENSE_GEMV_BATCHM_MAX_M`
+/// the M-row BF16 GEMV (`(A,B,C,M,N,K,out_stride)`, 4 outputs per block).
+/// CUDA/GB10 keeps the original 256-thread launch; gfx1151 uses 128 threads
+/// because its one-warp-per-output kernel only occupies four warps. The kernel CLAMPS `M` silently above `DENSE_GEMV_BATCHM_MAX_M`
 /// (mirror of `MAX_M` in `kernels/gb10/common/dense_gemv_bf16_batchm.cu`), so
 /// every caller must refuse wider batches rather than get stale rows. Used by
 /// `make_bf16_fallback` and by spark-model's `ops::dense_gemv_batchm`.
 pub const DENSE_GEMV_BATCHM_MAX_M: u32 = 8;
 pub const DENSE_GEMV_BATCHM_OUTPUTS_PER_BLOCK: u32 = 4;
-pub const DENSE_GEMV_BATCHM_THREADS: u32 = 256;
+pub const DENSE_GEMV_BATCHM_THREADS: u32 = if cfg!(atlas_hip) { 128 } else { 256 };
 
 /// Install the GEMM [`bf16_gemm_act_weight_t`] routes to when `ctx()` fails.
 /// Returns false if one was already installed — first install wins: the

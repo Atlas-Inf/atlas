@@ -177,38 +177,41 @@ pub(super) fn run_standard_chunk_loop(
             prefill_stream,
         ) {
             Ok(result) => {
-                p.chunk_offset += chunk_len;
-                tracing::info!(
-                    "Mixed forward: prefill {}/{} tokens + {} decode",
-                    p.chunk_offset,
-                    p.prompt_tokens.len(),
-                    decode_tokens.len(),
-                );
+                match result.prefill_logits {
+                    Ok(logits) => {
+                        p.chunk_offset += chunk_len;
+                        tracing::info!(
+                            "Mixed forward: prefill {}/{} tokens + {} decode",
+                            p.chunk_offset,
+                            p.prompt_tokens.len(),
+                            decode_tokens.len(),
+                        );
 
-                // Process prefill logits (if last chunk).
-                if is_last {
-                    // NOTE: the SSM-state normalize for the mixed path is done
-                    // INSIDE mixed_forward on default_stream (the stream the GDN
-                    // recurrence wrote h_state on) — for EVERY chunk including
-                    // this last one. Normalizing here on prefill_stream raced
-                    // those writes (the B1 failure, 0/12 token-for-token), so it
-                    // is gone. Do NOT re-add it.
-                    let _ = model.record_event(prefill_event, prefill_stream);
-                    let _ = model.stream_wait_event(model.default_stream(), prefill_event);
-                    match sample_prefill_token(
-                        model,
-                        result.prefill_logits,
-                        p,
-                        &sched.levers.sampling(),
-                    ) {
-                        Ok(first) => {
-                            tracing::info!("Mixed prefill first token: {first}");
-                            completed_indices.push((idx, Some(first)));
+                        // Process prefill logits (if last chunk).
+                        if is_last {
+                            // NOTE: the SSM-state normalize for the mixed path is done
+                            // INSIDE mixed_forward on default_stream (the stream the GDN
+                            // recurrence wrote h_state on) — for EVERY chunk including
+                            // this last one. Normalizing here on prefill_stream raced
+                            // those writes (the B1 failure, 0/12 token-for-token), so it
+                            // is gone. Do NOT re-add it.
+                            let _ = model.record_event(prefill_event, prefill_stream);
+                            let _ = model.stream_wait_event(model.default_stream(), prefill_event);
+                            match sample_prefill_token(model, logits, p, &sched.levers.sampling()) {
+                                Ok(first) => {
+                                    tracing::info!("Mixed prefill first token: {first}");
+                                    completed_indices.push((idx, Some(first)));
+                                }
+                                Err(e) => {
+                                    tracing::error!("Mixed prefill sampling: {e:#}");
+                                    completed_indices.push((idx, None));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            tracing::error!("Mixed prefill sampling: {e:#}");
-                            completed_indices.push((idx, None));
-                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("Mixed forward, prefill alone: {e:#}");
+                        completed_indices.push((idx, None));
                     }
                 }
 

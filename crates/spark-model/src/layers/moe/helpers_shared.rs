@@ -163,17 +163,43 @@ impl MoeLayer {
                        n: u32,
                        k: u32|
          -> Result<()> {
-            if exact
-                && self.wide_rows.try_bf16_m32(
-                    ctx.gpu,
-                    activation,
-                    weight,
-                    output,
-                    (num_tokens, n, k, n),
-                    stream,
-                )?
-            {
-                Ok(())
+            if exact {
+                if num_tokens == 1 {
+                    ops::dense_gemv(
+                        ctx.gpu,
+                        self.dense_gemv,
+                        activation,
+                        weight,
+                        output,
+                        n,
+                        k,
+                        stream,
+                    )
+                } else if self.dense_gemv_batchm.0 != 0 {
+                    self.wide_rows.dense_rows(
+                        ctx.gpu,
+                        self.dense_gemv_batchm,
+                        activation,
+                        weight,
+                        output,
+                        (num_tokens, n, k, n),
+                        stream,
+                    )
+                } else {
+                    for row in 0..num_tokens as usize {
+                        ops::dense_gemv(
+                            ctx.gpu,
+                            self.dense_gemv,
+                            activation.offset(row * k as usize * 2),
+                            weight,
+                            output.offset(row * n as usize * 2),
+                            n,
+                            k,
+                            stream,
+                        )?;
+                    }
+                    Ok(())
+                }
             } else if num_tokens == 1 {
                 ops::dense_gemv(
                     ctx.gpu,

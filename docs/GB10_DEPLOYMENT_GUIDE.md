@@ -65,7 +65,7 @@ KV dtype (see §4).
 
 | Model | HuggingFace id | Params (total/active) | Weight quant | Architecture | ~tok/s | Practical ctx | Notes |
 |-------|----------------|----------------------|--------------|--------------|--------|---------------|-------|
-| **Qwen4-35B-A3B (NVFP4)** ⭐ | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | NVFP4 | GDN + QSA sparse attn + mHC + 256-expert MoE + PLE | ~112–133 (DFlash2) | **64K+** (1M native) | **Current flagship.** DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`), MTP, 3.7K tok/s 8K prefill, 175 tok/s C4, vision |
+| **Qwen4-35B-A3B (NVFP4)** ⭐ | `nvidia/Qwen4-35B-A3B-NVFP4` | 35B / 3B | NVFP4 | GDN + QSA sparse attn + mHC + 256-expert MoE + PLE | ~112–133 (DFlash2) | **64K+** (1M native) | **Current flagship.** DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`), MTP, 3.7K tok/s 8K prefill, 175 tok/s C4, vision |
 | **Qwen4-35B-A3B (Official FP8)** ⭐ | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8 | Native FP8 MoE + SM120 W8A8 prefill, GDN + QSA + mHC + PLE | Native FP8 | **64K+** (1M native) | Official FP8 checkpoint served natively on `atlas-gb10:latest` |
 | **Qwen4-35B Dense** | `Qwen/Qwen4-35B` *(day-0 target)* | 35B dense | NVFP4 / FP8 | GDN + QSA + H=5120 mHC + PLE + dense SwiGLU | Day-0 target | **64K+** | Dense `qwen4_exp` target baked into the multi-model image |
 | **Qwen3.6-35B-A3B (NVFP4)** | `nvidia/Qwen3.6-35B-A3B-NVFP4` | 35B / 3B | NVFP4 | hybrid GDN + attn + MoE | **138.8** MTP / **121.8** DFlash2 | **64K** | **#1 AA-AgentPerf-Local** (`KL=0.000000`). Recipes: `@atlas/qwen3.6-35b-a3b-nvfp4` (`-dflash2`) |
@@ -133,7 +133,7 @@ launch with the recipe's `max_model_len`; trade context against batch/KV via §4
 
 | Your goal | Start with | Why |
 |-----------|-----------|-----|
-| **Newest flagship (Qwen4, 1M native ctx)** | `RadixArk/Qwen4-35B-A3B-NVFP4` (+ DFlash2) or `Qwen/Qwen4-35B-A3B-FP8` | 112–133 tok/s DFlash2, 3.7K tok/s 8K prefill, native FP8 MoE loader on `atlas-gb10:latest` |
+| **Newest flagship (Qwen4, 1M native ctx)** | `nvidia/Qwen4-35B-A3B-NVFP4` (+ DFlash2) or `Qwen/Qwen4-35B-A3B-FP8` | 112–133 tok/s DFlash2, 3.7K tok/s 8K prefill, native FP8 MoE loader on `atlas-gb10:latest` |
 | **Max single-stream agentic throughput (#1 AA-AgentPerf)** | `@atlas/qwen3.6-35b-a3b-nvfp4` (`138.8` MTP) or `-dflash2` (`121.8`) | Verified #1 AA-AgentPerf-Local (`KL=0.000000`), 64K ctx, live tool calling |
 | **Dense flagship reasoning & long-context replay** | `@atlas/qwen3.8-27b-nvfp4-dflash2-exact` (`38.8`) or `-qad` | Exact BF16 KV (`KL=0.000000`), sub-400 ms 128K prefix-cache replay |
 | **Biggest single-box MoE (~180B)** | `@atlas/qwen3.8-flash-next-nvfp4` (or `-fp4-local-tp2` on 2 Sparks) | Streams PLE off NVMe (~90 GB VRAM) or **83.6 tok/s** across 2× GB10 |
@@ -167,8 +167,8 @@ these plus `turbo2` and nine asymmetric K/V pairings (`bf16k_turbo3v`,
 
 | `--kv-cache-dtype` | Bits/elem | Notes |
 |--------------------|-----------|-------|
-| `bf16` | 16 | Reference precision; most KV memory. Bring-up default for new models. |
-| `fp8` | 8 | The workhorse. Pair with `--kv-high-precision-layers auto` to keep the sensitive layers in bf16. Flagship uses this at 64K. |
+| `bf16` | 16 | Reference precision; most KV memory. Bring-up default for new models, and the MODEL.toml `default_kv_dtype` for Qwen4-35B-A3B and Qwen3.8-Flash-Next (applied when the flag is omitted). |
+| `fp8` | 8 | The workhorse. Pair with `--kv-high-precision-layers auto` to keep the sensitive layers in bf16. |
 | `turbo8` | 8 | FP8 variant with a different scale layout. |
 | `nvfp4` | 4 | Half the memory of fp8 — the throughput recipes (35B) use this. |
 | `turbo4` / `turbo3` | 4 / ~3 | Aggressive low-bit KV; most context per GB, most fidelity risk. |

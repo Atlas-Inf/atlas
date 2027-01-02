@@ -391,7 +391,7 @@ impl Qwen3AttentionLayer {
             .map_err(|e| {
                 anyhow::anyhow!("{label} w4a16_gemm failed: m={n} n={out_dim} k={h}: {e}")
             })?;
-        } else if ctx.dispatch.cublas_gemm && n > 1 {
+        } else if (cfg!(atlas_hip) || ctx.dispatch.cublas_gemm) && n > 1 {
             // Native-BF16 checkpoints (Laguna) never produce an Fp8Weight, so the
             // cuBLAS arm above is unreachable for them; route the dense weight
             // straight to cuBLASLt, which is ~3x the hand-written mma.sync GEMM.

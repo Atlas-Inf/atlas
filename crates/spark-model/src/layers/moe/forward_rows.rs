@@ -56,7 +56,8 @@ impl MoeLayer {
     /// expert) in between.
     pub(super) fn rows_pair_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
         let top_k = ctx.config.num_experts_per_tok;
-        self.qwen4exp_moe_rows.ready()
+        (self.qwen4exp_moe_rows.ready()
+            || (self.fp8_gate_weight_ptrs.is_some() && self.qwen4exp_moe_rows.units_fp8_ready()))
             && !ctx.levers.batch_bisect(ops::BISECT_MOE_ROWS)
             && rows >= 2
             && rows * top_k * 3 * 4 <= 32 * 1024

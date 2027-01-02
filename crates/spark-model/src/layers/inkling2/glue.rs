@@ -176,7 +176,7 @@ impl GlueKernels {
     ) -> Result<()> {
         KernelLaunch::new(gpu, kernel)
             .grid([(n as u32).div_ceil(4), 1, 1])
-            .block([256, 1, 1])
+            .block([spark_runtime::cublaslt::DENSE_GEMV_BATCHM_THREADS, 1, 1])
             .arg_ptr(x)
             .arg_ptr(w)
             .arg_ptr(y)

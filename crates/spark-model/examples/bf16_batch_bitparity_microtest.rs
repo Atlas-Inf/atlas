@@ -175,7 +175,7 @@ fn batchm(
 ) -> Result<()> {
     KernelLaunch::new(g, kh)
         .grid([div_ceil(n, 4), 1, 1])
-        .block([256, 1, 1])
+        .block([spark_runtime::cublaslt::DENSE_GEMV_BATCHM_THREADS, 1, 1])
         .arg_ptr(a)
         .arg_ptr(w)
         .arg_ptr(c)

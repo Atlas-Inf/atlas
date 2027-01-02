@@ -78,3 +78,48 @@ fn a_failed_commit_wait_releases_the_compaction_target_for_retry() {
     f.model.free_sequence(&mut seq).unwrap();
     assert!(f.model.ssm_pool.slot_is_free(target));
 }
+
+/// Compaction moves a live reply to another slot while it decodes. The states
+/// it saved for a rollback must come along: the new slot's previous owner
+/// saved its own there, and the old slot's next owner will too.
+#[test]
+fn rollback_states_follow_a_compacted_sequence() {
+    let f = Fixture::with_ssm_slots(2);
+    let m = &f.model;
+    assert!(m.decode_rollback_ring_slots() > 0);
+    let bytes = m.ssm_pool.h_stored_bytes;
+    let live = |slot| m.ssm_pool.h_state(0, slot);
+    let fill = |slot, v| m.gpu.memset(live(slot), v, bytes).unwrap();
+    let state = |slot| {
+        let mut b = vec![0u8; bytes];
+        m.gpu.copy_d2h(live(slot), &mut b).unwrap();
+        b
+    };
+
+    let mut gone = m.alloc_sequence().unwrap();
+    let mut kept = m.alloc_sequence().unwrap();
+    let (to, from) = (gone.slot_idx, kept.slot_idx);
+    fill(to, 0xA);
+    m.save_decode_ssm_snapshot(&gone, 0).unwrap();
+    fill(from, 0xB);
+    m.save_decode_ssm_snapshot(&kept, 0).unwrap();
+
+    m.free_sequence(&mut gone).unwrap();
+    assert!(m.compact_sequence(&mut kept, to).unwrap());
+    // The vacated slot goes to a new request, which saves its own state.
+    let next = m.alloc_sequence().unwrap();
+    assert_eq!(next.slot_idx, from);
+    fill(from, 0xC);
+    m.save_decode_ssm_snapshot(&next, 0).unwrap();
+
+    fill(to, 0xFF);
+    m.restore_decode_ssm_snapshot(&kept, 0).unwrap();
+    assert_eq!(
+        state(to),
+        vec![0xB; bytes],
+        "another request's state came back"
+    );
+    fill(from, 0xFF);
+    m.restore_decode_ssm_snapshot(&next, 0).unwrap();
+    assert_eq!(state(from), vec![0xC; bytes]);
+}

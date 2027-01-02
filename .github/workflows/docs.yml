@@ -18,8 +18,9 @@ on:
   # No path filter on pull_request: this check is in the required set, and a
   # path-filtered required check never reports on PRs outside its paths
   # (kernel-only diffs), leaving them permanently "expected" and unmergeable.
+  # No branch filter either: a PR stacked on another PR would skip this check
+  # and first fail it on main.
   pull_request:
-    branches: [main, master]
   # Merge queue: same reasoning — this job is required, queue commits fire
   # none of the events above, so report on every entry unfiltered. The deploy
   # job stays push-only by its own `if`.

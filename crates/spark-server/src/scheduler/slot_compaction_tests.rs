@@ -14,7 +14,7 @@
 //! The pool half of the contract is covered in `spark-model`
 //! (`ssm_pool::slot_guard_tests`).
 
-use super::lifecycle::swap_out_sequence;
+use super::lifecycle::park_running;
 use super::lifecycle_tests::{FREE_CALLS, HELD_SLOTS, MAX_SEQ_LEN, StubModel, test_seq};
 use super::mod_helpers::{compact_survivors_into_range, retire_finished_sequences};
 use super::types::ActiveSeq;
@@ -97,15 +97,15 @@ fn swap_out_frees_the_victim_then_compacts_only_onto_free_slots() {
     let mut active = vec![victim, live_on(2), live_on(3)];
     let (mut swapped, mut preempted) = (Vec::new(), Vec::new());
     FREE_CALLS.with(|c| c.set(0));
-    let saved = swap_out_sequence(
+    park_running(
         &StubModel::default(),
         &mut active,
         0,
-        &mut spill,
+        Some(&mut spill),
         &mut swapped,
         &mut preempted,
     );
-    assert!(!saved, "StubModel cannot save a swap image");
+    // StubModel cannot save a swap image.
     assert_eq!((swapped.len(), preempted.len()), (0, 1));
     assert!(rx.try_recv().is_err(), "a running request is not failed");
     assert_eq!(FREE_CALLS.with(|c| c.get()), 1, "victim freed exactly once");
