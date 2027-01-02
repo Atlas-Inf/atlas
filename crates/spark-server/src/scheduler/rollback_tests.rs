@@ -314,3 +314,42 @@ fn no_aux_snapshot_is_a_distinct_fallback() {
         RollbackFallback::NoBoundary
     );
 }
+
+/// A speculative serve keeps no snapshot ring, so a hybrid model has nothing
+/// to put its recurrent state back with: the rollback must decline and leave
+/// the sequence as it was. An attention-only model needs no snapshot.
+#[test]
+fn a_hybrid_model_without_a_ring_declines_and_changes_nothing() {
+    use crate::scheduler::cancel_test_model::{HAS_SSM, TestModel};
+    let model = TestModel {
+        tokens: vec![],
+        host_logits: false,
+        cancel_after_sampling: None,
+        cancel_after_row_commit: None,
+        verify: None,
+    };
+    let mut sched = crate::scheduler::sched_ctx::SchedCtx::for_test();
+    sched.masks.boundary = Some(mask_of(&[99], 100).into());
+    let output = vec![1, 99, 2, 3, 4, 5, 6];
+    for (hybrid, want, kept) in [
+        (false, RollbackOutcome::RolledBack { dropped: 5 }, 2),
+        (
+            true,
+            RollbackOutcome::Fallback(RollbackFallback::NoSsmSnapshot),
+            7,
+        ),
+    ] {
+        HAS_SSM.set(hybrid);
+        let (mut a, _rx) =
+            crate::scheduler::test_support::test_seq(output.clone(), 10, None, output.len());
+        a.seq.tokens = output.clone();
+        assert!(!a.ssm_rollback_ring.is_enabled());
+        let got = super::rollback_to_boundary(&mut a, 2, &model, &sched, 0);
+        assert_eq!(got, want, "hybrid {hybrid}");
+        assert_eq!(a.output_tokens, output[..kept], "hybrid {hybrid}");
+        if hybrid {
+            assert_eq!((a.seq.seq_len, a.rollback_count), (output.len(), 0));
+        }
+    }
+    HAS_SSM.set(false);
+}
