@@ -207,9 +207,8 @@ extern "C" __global__ void ple_conv(
     if (c >= channels) return;
     const unsigned int state_len = (k_size - 1) * dilation;
 
-#if defined(__HIP_PLATFORM_AMD__)
-    // Wave 30 (gfx1151): register-ring-buffered fast path for k_size=4, dilation=3
-    // (state_len=9). 128 CTAs (block=64) saturate all 40 CUs with 1 NT read of x
+    // Register-ring-buffered fast path for k_size=4, dilation=3
+    // (state_len=9). 128 CTAs (block=64) saturate the GPU with one read of x
     // per token in exact left-to-right IEEE FP32 order; bit-identical to fallback.
     if (k_size == 4u && dilation == 3u) {
         const float w0 = (float)weight[(size_t)c * 4u + 0u];
@@ -228,7 +227,11 @@ extern "C" __global__ void ple_conv(
 
         for (unsigned int t = 0; t < num_tokens; ++t) {
             const size_t idx = (size_t)t * channels + c;
+#if defined(__HIP_PLATFORM_AMD__)
             const float cur = __builtin_nontemporal_load(&x[idx]);
+#else
+            const float cur = __ldg(&x[idx]);
+#endif
             float acc = 0.0f;
             acc += r0 * w0;
             acc += r3 * w1;
@@ -250,7 +253,6 @@ extern "C" __global__ void ple_conv(
         state[(size_t)8u * channels + c] = r8;
         return;
     }
-#endif
 
     for (unsigned int t = 0; t < num_tokens; ++t) {
         float acc = 0.0f;
@@ -299,7 +301,6 @@ extern "C" __global__ void ple_add_highway(
     float* __restrict__ hidden,                // [T, C] FP32 highway, in/out
     const unsigned int n
 ) {
-#if defined(__HIP_PLATFORM_AMD__)
     if ((n & 3u) == 0u && gridDim.x * blockDim.x < n) {
         const unsigned int i4 = blockIdx.x * blockDim.x + threadIdx.x;
         if (i4 < (n >> 2)) {
@@ -310,7 +311,6 @@ extern "C" __global__ void ple_add_highway(
         }
         return;
     }
-#endif
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) hidden[i] += ple_out[i];
 }

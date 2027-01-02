@@ -57,7 +57,7 @@ pub(crate) const NVFP4: &[CliDefault] = &[
     ("oom_guard_mb", Val::Usize(4096)),
     ("kv_cache_dtype", Val::Str("bf16")),
     ("lm_head_dtype", Val::Str("fp8")),
-    ("max_seq_len", Val::Usize(131072)),
+    ("max_seq_len", Val::Usize(278528)),
     ("max_prefill_tokens", Val::Usize(16384)),
     ("max_num_seqs", Val::Usize(32)),
     ("max_batch_size", Val::Usize(32)),
