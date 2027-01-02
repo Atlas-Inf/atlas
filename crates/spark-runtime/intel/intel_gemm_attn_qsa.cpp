@@ -209,7 +209,7 @@ int atlas_intel_w4a16_gemm(
             auto *BP = reinterpret_cast<const uint8_t *>(bp_ptr);
             auto *BS = reinterpret_cast<const uint8_t *>(bs_ptr);
             auto *C = reinterpret_cast<bf16_t *>(c_ptr);
-            constexpr uint32_t ROWS_PER_WG = 4;
+            constexpr uint32_t ROWS_PER_WG = 16;
             constexpr uint32_t SG = 16;
             constexpr uint32_t WG = ROWS_PER_WG * SG;
             uint32_t n_wgs = (N + ROWS_PER_WG - 1) / ROWS_PER_WG;
@@ -225,7 +225,7 @@ int atlas_intel_w4a16_gemm(
                         uint32_t m0 = it.get_group(0) * 8u;
                         uint32_t mb = (M - m0 < 8u) ? (M - m0) : 8u;
                         uint32_t lid = it.get_local_id(1);
-                        for (uint32_t fi = lid; fi < 256; fi += WG) s_fp8[fi] = e4m3_to_f32(static_cast<uint8_t>(fi));
+                        if (lid < 256) s_fp8[lid] = e4m3_to_f32(static_cast<uint8_t>(lid));
                         if (lid < 16) s_lut[lid] = ATLAS_E2M1_LUT[lid];
                         sycl::group_barrier(it.get_group());
                         auto sg = it.get_sub_group();
