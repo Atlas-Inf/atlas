@@ -12,7 +12,7 @@ pub(crate) fn tokenize_stop_sequences(
     for s in stops {
         match tokenizer.encode(s) {
             Ok(ids) if ids.len() == 1 => {
-                if tokenizer.decode(&ids).is_ok_and(|text| text.is_empty()) {
+                if tokenizer.decode(&ids).is_ok() {
                     tokens.push(ids[0]);
                 }
             }
