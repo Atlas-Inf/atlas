@@ -29,12 +29,13 @@ exec "$SPARK_BIN" serve "$MODEL_DIR" \
     --bind "$HOST" \
     --port "$PORT" \
     --max-seq-len "${MAX_SEQ:-32768}" \
-    --max-batch-size "${MAX_BATCH:-1}" \
+    --max-batch-size "${MAX_BATCH:-8}" \
     --max-prefill-tokens "${PREFILL_CHUNK:-2048}" \
-    --gpu-memory-utilization "${GPU_UTIL:-0.90}" \
+    --gpu-memory-utilization "${GPU_UTIL:-0.95}" \
     --oom-guard-mb 512 \
-    --kv-cache-dtype bf16 \
-    --attn-proj-dtype bf16 \
+    --kv-cache-dtype "${KV_DTYPE:-bf16}" \
+    --attn-proj-dtype "${ATTN_DTYPE:-nvfp4}" \
+    --enable-prefix-caching \
     --lm-head-dtype nvfp4 \
     --ssm-cache-slots 0 \
     "$@"

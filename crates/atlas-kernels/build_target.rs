@@ -465,7 +465,6 @@ fn find_xcrun() -> PathBuf {
 
 /// Resolve the compilation target from the HARDWARE.toml vendor field.
 /// Falls back to NVIDIA if no vendor is specified.
-
 pub(super) fn resolve_compute_target(vendor: Option<&str>) -> Box<dyn ComputeTarget> {
     match vendor.unwrap_or("nvidia") {
         "nvidia" | "cuda" => {
