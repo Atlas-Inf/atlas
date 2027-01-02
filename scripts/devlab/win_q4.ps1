@@ -11,7 +11,7 @@ function Fetch($repo) { $m = "$env:RUNNER_TOOL_CACHE\atlas-models\$($repo -repla
     if (-not (Test-Path $p) -or (Get-Item $p).Length -ne $f.size) { throw "download $($f.rfilename)" } }; $m }
 $m = Fetch 'nvidia/Qwen4-35B-A3B-NVFP4'; $env:DRAFT_MODEL = Fetch 'RadixArk/Qwen4-35B-A3B-Dflash2'; Say 'models ready'
 $u = 'http://127.0.0.1:8097'; $bad = 0
-# Old and new build in turn at the machine's own memory setting. The new one runs without any override.
+# main and the combined batch in turn at the machine's own memory setting. The new one runs without any override.
 foreach ($arm in 'old-dflash2-1','new-dflash2-1','new-mtp-1','old-mtp-1','new-dflash2-2','old-dflash2-2') {
   $build, $spec, $null = $arm -split '-'
   # The old build fails its multiplies with this machine's hipBLASLt.
