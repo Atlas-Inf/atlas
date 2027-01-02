@@ -434,8 +434,8 @@ fn send_stream_event(a: &ActiveSeq, event: StreamEvent) -> bool {
     super::mod_helpers::bounded_stream_send(tx, event, "token stream")
 }
 
-/// #144 budget-aware graceful close. At budget exhaustion, if a
-/// `response_format` grammar is active, not terminated, and the stop token is NOT legal at the current
+/// #144 budget-aware graceful close. At budget exhaustion, if a grammar is
+/// active, not terminated, and the stop token is NOT legal at the current
 /// position, emit the shortest grammar-legal close so a length-truncated
 /// structured-output response is still parseable instead of ending with an
 /// open string / unbalanced JSON. The close tokens are pushed to
@@ -444,10 +444,8 @@ fn send_stream_event(a: &ActiveSeq, event: StreamEvent) -> bool {
 /// bounded close length, mirroring a graceful EOS. No-op when disabled
 /// (`ATLAS_GRAMMAR_BUDGET_CLOSE=0`), inside `<think>`, or when no bounded close
 /// is found — all of which fall back to the prior plain length-stop.
-/// Nor for a tool call: closing one the model had not finished makes a call
-/// nobody wrote, such as a file saved without its content.
 pub(crate) fn emit_grammar_close(a: &mut ActiveSeq) {
-    if a.inside_thinking || !a.strict_grammar() || !grammar_budget_close_enabled() {
+    if a.inside_thinking || !grammar_budget_close_enabled() {
         return;
     }
     let close = {
