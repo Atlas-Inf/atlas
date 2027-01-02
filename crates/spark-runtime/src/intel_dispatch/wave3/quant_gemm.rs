@@ -140,6 +140,17 @@ pub(super) unsafe fn dispatch_quant_gemm(
                 p_u32(params, 6),
                 p_u32(params, 7),
             ),
+            KernelId::W4a16GemvSiluInput => f3::atlas_intel_w4a16_gemv_silu_input(
+                ctx,
+                p_u64(params, 0),
+                p_u64(params, 1),
+                p_u64(params, 2),
+                p_u64(params, 3),
+                p_f32(params, 4),
+                p_u64(params, 5),
+                p_u32(params, 6),
+                p_u32(params, 7),
+            ),
             KernelId::W4a16GemvDual => f3::atlas_intel_w4a16_gemv_dual(
                 ctx,
                 p_u64(params, 0),

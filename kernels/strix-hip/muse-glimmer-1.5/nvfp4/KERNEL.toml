@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Muse Glimmer 1.5 on strix-hip (gfx1151): qwen3.6-27b kernel tree compiled at
+# head_dim=128 plus logit_softcap overlay.
+[build]
+extra_nvcc_flags = ["-ffp-contract=off", "-DHDIM=128"]
+
+[modules]
+logit_softcap = "logit_softcap"

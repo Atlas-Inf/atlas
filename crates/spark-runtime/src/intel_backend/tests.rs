@@ -70,6 +70,10 @@ fn intel_b70_rms_norm_and_w4a16_gemv_parity() -> Result<()> {
     for &(label, n, k, iters) in &[
         ("QKVZ 8192x2048", 8192usize, 2048usize, 200usize),
         ("LM_HEAD 248320x2048", 248320usize, 2048usize, 40usize),
+        ("MUSE_QG 8192x6656", 8192usize, 6656usize, 100usize),
+        ("MUSE_MLP_GU 19968x6656", 19968usize, 6656usize, 60usize),
+        ("MUSE_MLP_DOWN 6656x19968", 6656usize, 19968usize, 60usize),
+        ("MUSE_LM_HEAD 202048x6656", 202048usize, 6656usize, 20usize),
     ] {
         let ha: Vec<bf16> = (0..k)
             .map(|i| bf16::from_f32((i as f32 * 0.017).sin() * 0.5))

@@ -78,6 +78,8 @@ pub(crate) fn resolve_kernel(module: &str, func_name: &str) -> Result<KernelHand
         ("residual_add", "sigmoid_gate_mul_batched") => KernelId::SigmoidGateMulBatched,
         ("moe_silu_mul", "moe_silu_mul") => KernelId::MoeSiluMul,
         ("metadata_fill", "fill_slots_from_block_table") => KernelId::FillSlotsFromBlockTable,
+        ("logit_softcap", "logit_softcap_bf16") => KernelId::LogitSoftcapBf16,
+        ("logit_softcap", "logit_softcap_fp32") => KernelId::LogitSoftcapFp32,
         ("embed_from_argmax", "batched_embed_fp8") => KernelId::BatchedEmbedFp8,
         ("ssm_preprocess", "deinterleave_qkvz") => KernelId::DeinterleaveQkvz,
         ("ssm_preprocess", "deinterleave_qg") => KernelId::DeinterleaveQg,
@@ -113,6 +115,7 @@ pub(crate) fn resolve_kernel(module: &str, func_name: &str) -> Result<KernelHand
             "w4a16_gemv_batch4" | "w4a16_gemv_batch8" | "w4a16_gemv_batch16" | "w4a16_gemv_batch32",
         ) => KernelId::W4a16GemvBatchM,
         ("w4a16_gemv_fused", "w4a16_gemv_dual") => KernelId::W4a16GemvDual,
+        ("w4a16_gemv_fused", "w4a16_gemv_silu_input") => KernelId::W4a16GemvSiluInput,
         ("w4a16_gemv", "w4a16_gemv_dual_batch2") => KernelId::W4a16GemvDualBatch2,
         ("w4a16_gemv", "w4a16_gemv_dual_batch3") => KernelId::W4a16GemvDualBatch3,
         ("w4a16_gemv", "w4a16_gemv_qkvz") => KernelId::W4a16GemvQkvz,
@@ -135,7 +138,7 @@ pub(crate) fn resolve_kernel(module: &str, func_name: &str) -> Result<KernelHand
             | "gated_delta_rule_prefill_split"
             | "gated_delta_rule_prefill_split4",
         ) => KernelId::GdnPrefill,
-        ("rope", "rope_forward") => KernelId::RopeForward,
+        ("rope", "rope_forward" | "rope_forward_rows") => KernelId::RopeForward,
         (
             "inferspark_prefill" | "inferspark_prefill_h128",
             "inferspark_prefill" | "inferspark_prefill_64" | "inferspark_prefill_h128",

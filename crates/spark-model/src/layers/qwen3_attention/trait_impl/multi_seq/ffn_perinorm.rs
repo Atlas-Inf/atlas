@@ -55,7 +55,7 @@ impl Qwen3AttentionLayer {
             o_out,
             rows,
             width,
-            eps,
+            self.post_norm_eps_or(eps),
             stream,
         )?;
         let normed2 = fwd.buffers.norm_output();
@@ -82,7 +82,7 @@ impl Qwen3AttentionLayer {
             ffn_out,
             rows,
             width,
-            eps,
+            self.post_norm_eps_or(eps),
             stream,
         )?;
         ops::residual_add(

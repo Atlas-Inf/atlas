@@ -263,6 +263,17 @@ impl Qwen3AttentionLayer {
         self.post_ffn_out_norm = Some(post_ffn_out);
     }
 
+    /// Set the epsilon used by the post-attention and post-FFN norms.
+    pub fn set_post_norm_eps(&mut self, eps: f32) {
+        self.post_norm_eps = Some(eps);
+    }
+
+    /// Epsilon for post-sublayer norms, falling back to the shared pre-norm
+    /// epsilon when the model does not override it.
+    pub(crate) fn post_norm_eps_or(&self, eps: f32) -> f32 {
+        self.post_norm_eps.unwrap_or(eps)
+    }
+
     /// Set per-layer scalar (Gemma-4: hidden_states *= scalar at end of
     /// layer).
     pub fn set_layer_scalar(&mut self, scalar: f32) {

@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Muse Glimmer 1.5 30B NVFP4 (`model_type: muse_glimmer`), Strict text.
+#
+# Dense 52-layer transformer: 39 sliding-window RoPE layers (2048) and 13
+# full-attention NoPE layers. 32 Q / 2 KV heads at head_dim 128, gated
+# attention, weightless per-head Q/K RMSNorm, centered pre/post sublayer
+# norms, vanilla final norm, output multiplier before a 20.0 tanh softcap.
+# Strict keeps the checkpoint's NVFP4 MLP and lm_head weights. Intel B70
+# kernels are AOT-compiled into libatlas_intel.so; this file is target metadata.
+
+[model]
+name = "muse-glimmer-1.5"
+hf_id = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+model_type = "muse_glimmer"
+architecture = "Dense hybrid sliding/full attention, gated attention"
+parameters = "29.6B"
+layers_total = 52
+layers_sliding_attention = 39
+layers_full_attention = 13
+layer_pattern = "3 sliding attention followed by 1 full attention (NoPE)"
+hidden_dim = 6656
+head_dim = 128
+q_heads = 32
+kv_heads = 2
+intermediate_size = 19968
+rope_theta = 500000
+vocab_size = 202048
+max_position_embeddings = 1048576
+sliding_window = 2048
+vision = false
+mtp_layers = 0
+
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 64
+presence_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 64
+presence_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.non_thinking]
+temperature = 1.0
+top_p = 0.95
+top_k = 64
+presence_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.tools]
+temperature = 1.0
+top_p = 0.95
+top_k = 64
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[behavior]
+default_kv_dtype = "bf16"
+default_reasoning_effort = "xhigh"
+thinking_default = true
+thinking_in_tools = true
+max_thinking_budget = 0
+use_sampling_presets_for_core = true
+use_sampling_preset_penalties_for_core = true
+disable_cwd_hint_injection = true
+enable_think_loop_watchdog = false
+confidence_early_stop = false
+rollback_resteer = false
+cap_thinking_at_max_tokens = false
+
+[[model_types]]
+model_type = "muse_glimmer"
+hidden_size = 6656
+
+# Optional kernel families probed by the shared dense-FFN/attention
+# constructors. Muse Glimmer uses the safetensors NVFP4 MLP and BF16
+# attention paths; every lookup below is handle-gated and falls back to a
+# compiled kernel. They are declared here so the boot audit reports zero
+# unresolved lookups.
+[expected_absent.nvfp4_mmq]
+atlas_nvfp4_mmq128_nc = "Keep-packed NVFP4 MMQ family; DenseFfnLayer gates every dispatch on handle != 0 and Muse's safetensors NVFP4 MLP uses the resolved w4a16 path."
+atlas_nvfp4_mmq128_wc = "Same family; handle-gated, w4a16 arm resolves."
+atlas_nvfp4_mmq16_nc = "Same family; handle-gated, w4a16 arm resolves."
+atlas_nvfp4_mmq16_wc = "Same family; handle-gated, w4a16 arm resolves."
+atlas_nvfp4_mmq32_nc = "Same family; handle-gated, w4a16 arm resolves."
+atlas_nvfp4_mmq32_wc = "Same family; handle-gated, w4a16 arm resolves."
+atlas_nvfp4_mmq64_nc = "Same family; handle-gated, w4a16 arm resolves."
+atlas_nvfp4_mmq64_wc = "Same family; handle-gated, w4a16 arm resolves."
+atlas_nvfp4_quantize_bf16 = "MMQ-family activation quantizer; only reached from the MMQ arms above."
+atlas_nvfp4_repack = "MMQ-family weight repacker; only reached from the MMQ arms above."
+atlas_nvfp4_scale_bf16 = "MMQ-family scale conversion; only reached from the MMQ arms above."
+atlas_nvfp4_silu_mul_quant = "MMQ-family fused epilogue; only reached from the MMQ arms above."
+atlas_nvfp4_silu_mul_scaled = "MMQ-family fused epilogue; only reached from the MMQ arms above."
+
+[expected_absent.dequant_gguf_bf16]
+dequant_q2_0_gn_to_bf16 = "GGUF Q2_0 group dequant; fires only when packed-Q2 weights are installed (q2_weights.is_some() early-returns first, dense_ffn.rs:463). NVFP4 checkpoint."
+
+[expected_absent.q2_0_gemv_vec]
+q2_0_gemv_vec = "Q2_0 GGUF decode GEMV; q2_weights is None on this checkpoint — dtype-gated dead handle."
+q2_0_gemv_vec_batchm = "batched twin; same dtype gate."
+
+[expected_absent.w8a16_gemv_fused]
+w8a16_gemv_dual = "fused gate/up W8A16 GEMV; W8A16 weights never materialize on an NVFP4 checkpoint (dtype-gated)."
+w8a16_gemv_silu_input = "SiLU-input twin; same dtype gate."
+
+[expected_absent.w8a16_gemm_pipelined]
+w8a16_gemm_pipelined = "Pipelined W8A16 GEMM alternate probed at qwen3_ssm/init.rs:432; dtype-gated, resolved w8a16_gemm/w4a16 arms cover the shapes it would take."
+
+[expected_absent.w8a16_gemm_t]
+w8a16_gemm_t = "Transposed FP8 attention/projection GEMM; Muse runs NVFP4 attention projections on Intel, so this dtype-gated handle is never dispatchable."
+w8a16_gemm_t_pipelined = "Pipelined transposed W8A16 GEMM alternate (attn init.rs:178); dtype-gated; resolved w8a16_gemm_t serves."
+
+# ── dense FFN: w4a16/nvfp4 alternative instantiations ──────────────────────
+# Pipelined/bf16-projection/int8 twins of RESOLVED w4a16 arms. Each probes
+# then falls back within the same dtype family.
+[expected_absent.w4a16]
+int8_gemm_faith2 = "Int8 requant experiment probed by dense_ffn; handle-gated, w4a16 arm resolves."
+int8_gemm_i32acc = "Same family; handle-gated."
+requant_a_bf16_int8 = "Same family — activation requant; only reached from the int8 arms above."
+requant_w_nvfp4_int8 = "Same family — weight requant; only reached from the int8 arms above."
+w4a16_gemm_t_p3 = "3-deep weight-pipeline twin; dense_ffn probes it and falls back to the resolved w4a16_gemm_t."
+w4a16_gemm_t_k64_p3 = "Same family; falls back to the resolved w4a16_gemm_t_k64."
+w4a16_gemm_t_k64_n64_p3 = "Narrow-N twin; qwen3_attention::init returns 0-handle, dispatch gates on handle != 0."
+w4a16_gemm_t_m128_bf16 = "BF16-projection prefill twin; handle-gated, falls back through the resolved w4a16 path."
+w4a16_gemm_t_m128_bf16_v2 = "Same family — v2 twin; handle-gated."
+w4a16_gemm_t_m128_k16 = "K16-tile w4a16 GEMM variant; Intel uses the resolved generic w4a16_gemm/W4A16-GEMV arms; handle != 0 gated."
+fp8_gemm_t_row_scaled = "FP8 drafter twin; Muse has no Intel DFlash path yet, so this lookup is never installed."
+fp8_gemm_t_row_scaled_m16 = "Small-M FP8 drafter lm_head twin; same absent DFlash gate."
+
+[expected_absent.w4a4]
+w4a4_gemm = "Direct FP4-activation GEMM probed by dense_ffn; opt-in path, handle-gated, never default-dispatched."
+w4a4_gemm_mfast = "Multi-row W4A4 twin; handle-gated, never default-dispatched by this strict BF16-attention target."
+
+[expected_absent.q4k_mmq]
+atlas_q4k_mmq128_nc = "Q4_K keep-packed MMQ; DenseFfnLayer gates every dispatch on handle != 0 and a safetensors NVFP4 checkpoint never installs packed-Q4K weights."
+atlas_q4k_mmq128_wc = "Same family — unreachable without packed-Q4K weights."
+atlas_q8_1_quantize_ds4_bf16 = "MMQ-family activation quantizer; only reached from the Q4K MMQ arms above."
+
+[expected_absent.q4k_quantize]
+q4k_quantize = "Q4_K runtime quantizer probed by dense_ffn for GGUF paths; handle-gated, unreachable here."
+
+# Shared model constructors probe SSM dtype converters even though Muse has zero
+# SSM layers; every handle is unused on this dense attention-only model.
+[expected_absent.ssm_h_dtype]
+ssm_h_state_f16_to_f32 = "FP16 h-state converter; only under ATLAS_SSM_H_FP16 (off; preflight refuses the flag without the wy_f16 twins anyway)."
+ssm_h_state_f32_to_f16 = "Same, reverse direction."
+ssm_h_state_f32_to_bf16 = "BF16 h-state converter (PR #526); qwen4exp_h_bf16 is !cfg!(atlas_hip) and off on this target."
+ssm_h_state_bf16_to_f32 = "Same, reverse direction."
+
+# ── attention: TurboQuant KV prefill family + fused rope + Hadamard ────────
+# All require a turboKV KV-compression mode (env/config) that this recipe
+# does not enable; the resolved prefill_paged_nvfp4 / prefill_paged arms
+# serve attention prefill. wht_bf16 and tq_plus_innerq are the Hadamard /
+# inner-quant machinery of the same feature family.
+[expected_absent.prefill_paged_turbo2]
+inferspark_prefill_paged_turbo2 = "Turbo2 K/V prefill; turboKV modes off (bf16 KV cache in recipe). Resolved prefill_paged_nvfp4 serves."
+
+[expected_absent.prefill_paged_turbo3]
+inferspark_prefill_paged_turbo3_64 = "Same family, BR=64."
+
+[expected_absent.prefill_paged_turbo4]
+inferspark_prefill_paged_turbo4 = "Same family."
+inferspark_prefill_paged_turbo4_64 = "Same family, BR=64."
+
+[expected_absent.prefill_paged_turbo8]
+inferspark_prefill_paged_turbo8_64 = "Same family, 8-bit-V tile BR=64."
+
+[expected_absent.prefill_paged_bf16k_turbo2v]
+inferspark_prefill_paged_bf16k_turbo2v_64 = "BF16-K + Turbo2-V asym prefill; turboKV off."
+
+[expected_absent.prefill_paged_bf16k_turbo3v]
+inferspark_prefill_paged_bf16k_turbo3v_64 = "BF16-K + Turbo3-V; turboKV off."
+
+[expected_absent.prefill_paged_bf16k_turbo4v]
+inferspark_prefill_paged_bf16k_turbo4v_64 = "BF16-K + Turbo4-V; turboKV off."
+
+[expected_absent.prefill_paged_fp8k_turbo2v]
+inferspark_prefill_paged_fp8k_turbo2v_64 = "FP8-K + Turbo2-V; turboKV off."
+
+[expected_absent.prefill_paged_fp8k_turbo3v]
+inferspark_prefill_paged_fp8k_turbo3v_64 = "FP8-K + Turbo3-V; turboKV off."
+
+[expected_absent.prefill_paged_fp8k_turbo4v]
+inferspark_prefill_paged_fp8k_turbo4v_64 = "FP8-K + Turbo4-V; turboKV off."
+
+[expected_absent.prefill_paged_turbo3k_turbo8v]
+inferspark_prefill_paged_turbo3k_turbo8v_64 = "Both-sides Turbo3K+8V; turboKV off."
+
+[expected_absent.prefill_paged_turbo4k_turbo3v]
+inferspark_prefill_paged_turbo4k_turbo3v_64 = "Both-sides Turbo4K+3V; turboKV off."
+
+[expected_absent.prefill_paged_turbo4k_turbo8v]
+inferspark_prefill_paged_turbo4k_turbo8v_64 = "Both-sides Turbo4K+8V; turboKV off."
+
+[expected_absent.fused_k_norm_rope_cache]
+fused_k_norm_rope_cache_write_bf16 = "Fused K-norm+rope+cache-write; dispatch falls back to the separate norm/rope/reshape_and_cache kernels (all resolved)."
+fused_k_norm_rope_mrope_cache_write_bf16 = "MRoPE twin; same unfused fallback."
+
+[expected_absent.wht_bf16]
+wht_bf16_inplace = "Hadamard transform for TurboQuant+ K path; turboKV off — dead handle."
+wht_bf16_inplace_inv = "Inverse twin; same."
+
+[expected_absent.tq_plus_innerq_apply]
+tq_plus_innerq_apply_q = "TurboQuant+ inner-quant apply on Q; turboKV off."
+tq_plus_innerq_apply_k = "K-side twin; same."
+
+# ── misc optional features ─────────────────────────────────────────────────
+[expected_absent.token_overlay]
+embed_rowdiff_bf16 = "Routed-token overlay feature; every hook guards kernel.0==0 (token_overlay.rs:31) — feature unused on this dense model."
+embed_overlay_routed_bf16 = "Same feature."
+lmhead_overlay_routed_bf16 = "Same feature."
+lmhead_overlay_routed_f32 = "Same feature."
+
+# Additional optional fast-path probes issued by the shared Qwen3 attention
+# constructor. Muse's bf16-KV batch-1 Intel recipe uses the resolved generic
+# BF16/NVFP4 paths; these alternatives are either dtype-, multi-sequence-, or
+# model-family-specific and have correct unfused/generic fallbacks.
+[expected_absent.gemm_splitk]
+dense_gemm_splitk_partial = "Optional split-K BF16 GEMM acceleration; dense_gemm_bf16 fallback is resolved."
+dense_gemm_splitk_reduce = "Split-K reducer twin; only used with the optional partial kernel above."
+
+[expected_absent.gemm_tc]
+dense_gemm_tc = "Optional tensor-core BF16 GEMM twin; dense_gemm_bf16 fallback is resolved."
+
+[expected_absent.inferspark_prefill_paged_batched]
+inferspark_prefill_paged_batched = "Optional multi-sequence batched prefill fast path; this recipe is max-batch-size 1 and uses the resolved per-sequence paged prefill kernel."
+inferspark_prefill_paged_batched_64 = "Same family, 64-token tile."
+
+[expected_absent.inferspark_prefill_paged_fp8_batched]
+inferspark_prefill_paged_fp8_batched = "FP8-KV batched prefill; Muse is served with BF16 KV and max-batch-size 1."
+inferspark_prefill_paged_fp8_batched_64 = "Same family, 64-token tile."
+
+[expected_absent.inferspark_prefill_paged_nvfp4_batched]
+inferspark_prefill_paged_nvfp4_batched = "NVFP4-KV batched prefill; Muse is served with BF16 KV on Intel."
+inferspark_prefill_paged_nvfp4_batched_64 = "Same family, 64-token tile."
+
+[expected_absent.norm]
+residual_add_rms_norm_gatef32 = "GLM-family fused residual/norm variant; Muse uses the resolved vanilla residual/RMS-norm pair."
+rms_norm_strided = "Optional strided QK-norm fast path; the constructor falls back to the per-row resolved RMS norm path when absent."
+
+[expected_absent.per_token_group_quant_fp8]
+per_token_group_quant_fp8 = "FP8 activation quantizer for FP8 attention projection arms; Muse's Intel recipe uses NVFP4 attention projections."
+
+[expected_absent.reshape_and_cache]
+reshape_and_cache_flash_v_only = "Optional V-only cache-write fast path for compressed-KV layouts; BF16 KV uses the resolved reshape_and_cache_flash."
+
+[expected_absent.residual_add]
+sigmoid_gate_mul_head_broadcast = "Optional per-head broadcast gate variant; Muse's output gate uses the resolved per-channel sigmoid_gate_mul."
+softplus_gate_mul_head_broadcast = "Softplus twin for other model families; unused by Muse."
+
+[expected_absent.rope]
+rope_forward_strided = "Optional strided RoPE layout fast path; standard rope_forward is resolved for Muse."
+rope_forward_proportional = "Model-specific proportional RoPE variant; Muse uses standard theta RoPE on sliding layers."
+rope_forward_yarn_scaled = "YaRN scaling variant; Muse does not enable YaRN."
+rope_forward_yarn_interleaved = "Interleaved YaRN variant for other families; unused by Muse."
+rope_forward_yarn_interleaved_inv = "Inverse-frequency interleaved YaRN twin; unused by Muse."
+
+[expected_absent.rope_mrope_interleaved]
+rope_forward_mrope_interleaved = "Full MRoPE interleaved variant; Muse is text-only standard RoPE/NoPE."
+rope_forward_mrope_interleaved_k_only = "MRoPE K-only variant; Muse is text-only standard RoPE/NoPE."
+
+[expected_absent.ssm_preprocess]
+deinterleave_qg_split_qnorm_mrope = "MRoPE q/gate deinterleave variant; Muse uses the resolved deinterleave_qg path."
+
+[expected_absent.w4a16_gemv]
+w4a16_gemv_qg_batch4 = "Optional batch4 output-gated GEMV variant; the resolved batch2/batch3/generic qg GEMV paths cover Muse verify rows."
+w4a16_gemv_batch5 = "Optional specialized batch5 verify GEMV; absent falls back through the resolved batch2/batch3/generic W4A16 paths."
+w4a16_gemv_batch6 = "Optional specialized batch6 verify GEMV; same fallback."
+w4a16_gemv_batch7 = "Optional specialized batch7 verify GEMV; same fallback."
+w4a16_gemv_sw = "CUDA single-warp decode GEMV twin; Intel uses the resolved subgroup-16 W4A16 GEMV."
+w4a16_gemv_batch4_os = "Optional outsum batch4 variant; the resolved generic batched W4A16 path covers verify rows."
+w4a16_gemv_batch8_os = "Optional outsum batch8 variant; same fallback."
+
+[expected_absent.w4a16_gemv_fused]
+w4a16_gemv_dual_sw = "CUDA single-warp fused gate/up twin; Intel uses the resolved fused dual GEMV."
+w4a16_gemv_silu_input_sw = "CUDA single-warp fused SiLU-input twin; Intel resolves the non-SW fused kernel and normally uses the split-SiLU path."
+
+[expected_absent.w8a16_gemm_t_m128]
+w8a16_gemm_t_m128 = "Optional transposed FP8 GEMM tile; no FP8 attention weights are installed for this NVFP4/BF16 recipe."
+
+
+[expected_absent.dense_gemv_fp8w_batch2]
+dense_gemv_fp8w_batch2 = "FP8-weight two-row lm-head decode variant; this recipe uses the resolved NVFP4 lm-head path."
+
+[expected_absent.fp8_gemm_t_blockscaled]
+fp8_gemm_t_blockscaled = "Block-scaled FP8 transposed attention GEMM; no FP8 attention weights are installed in this NVFP4/BF16 recipe."
+
+[expected_absent.ssm_state_norm]
+ssm_state_clamp_norm_fused = "SSM state clamp/norm probe; Muse has zero SSM layers, so the handle is dead."
+ssm_state_clamp_norm_fused_f16 = "FP16 SSM-state twin; same dead handle."

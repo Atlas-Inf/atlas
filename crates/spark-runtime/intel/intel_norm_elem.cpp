@@ -1057,4 +1057,34 @@ int atlas_intel_quantize_bf16_to_fp8_rowwise(
     } catch (...) { return -3; }
 }
 
+int atlas_intel_logit_softcap_bf16(
+    void *raw, uint64_t logits_ptr, uint32_t N, float inv_cap, float cap
+) {
+    try {
+        auto *c = static_cast<AtlasIntelCtx *>(raw);
+        if (!c || N == 0) return 0;
+        auto *logits = reinterpret_cast<bf16_t *>(logits_ptr);
+        c->q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> idx) {
+            float x = bf16_to_f32(logits[idx[0]]);
+            logits[idx[0]] = f32_to_bf16(cap * sycl::tanh(x * inv_cap));
+        });
+        return 0;
+    } catch (...) { return -1; }
+}
+
+int atlas_intel_logit_softcap_fp32(
+    void *raw, uint64_t logits_ptr, uint32_t N, float inv_cap, float cap
+) {
+    try {
+        auto *c = static_cast<AtlasIntelCtx *>(raw);
+        if (!c || N == 0) return 0;
+        auto *logits = reinterpret_cast<float *>(logits_ptr);
+        c->q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> idx) {
+            float x = logits[idx[0]];
+            logits[idx[0]] = cap * sycl::tanh(x * inv_cap);
+        });
+        return 0;
+    } catch (...) { return -1; }
+}
+
 } // extern "C"

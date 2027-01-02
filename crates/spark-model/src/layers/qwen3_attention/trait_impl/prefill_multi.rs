@@ -133,7 +133,7 @@ impl Qwen3AttentionLayer {
                 attn_out,
                 n,
                 h as u32,
-                eps,
+                self.post_norm_eps_or(eps),
                 stream,
             )?;
         }
@@ -171,7 +171,7 @@ impl Qwen3AttentionLayer {
                 dense_out,
                 n,
                 h as u32,
-                eps,
+                self.post_norm_eps_or(eps),
                 stream,
             )?;
         }

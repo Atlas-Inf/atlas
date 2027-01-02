@@ -597,6 +597,22 @@ pub struct ModelConfig {
     /// 0.0 = disabled (default for all models except Gemma-4 which uses 30.0).
     #[serde(skip)]
     pub final_logit_softcapping: f32,
+    /// Multiplier applied to logits before the final softcap. Muse Glimmer
+    /// uses this to keep the pre-softcap logits in a useful range.
+    #[serde(default = "default_one_f32")]
+    pub output_multiplier: f32,
+    /// Whether the final norm weight is HF-vanilla (`x * w`) instead of the
+    /// offset-from-1 convention (`x * (1 + w)`). Per-layer norms may use the
+    /// other convention; this flag is only for the final norm.
+    #[serde(skip)]
+    pub final_norm_vanilla: bool,
+    /// Q scaling applied after weightless Q/K RMSNorm (Muse Glimmer).
+    #[serde(default = "default_one_f32")]
+    pub qk_scale_factor: f32,
+    /// Epsilon for post-attention/post-FFN norms when different from
+    /// `rms_norm_eps`. Zero means use `rms_norm_eps`.
+    #[serde(skip)]
+    pub post_norm_eps: f64,
     /// Embedding scale factor: embeddings *= scale after lookup.
     /// 0.0 = disabled (default). Gemma models use sqrt(hidden_size).
     #[serde(skip)]
@@ -915,8 +931,8 @@ pub use parsers::{INKLING2_IMAGE_TOKEN, INKLING2_IMAGE_TOKEN_ID, MINICPMV_MAX_SL
 pub(crate) use parsers::{
     apply_minicpmv, parse_bailing_moe_v3_vl, parse_deepseek_v4, parse_deepseek_v41,
     parse_gemma4_params, parse_glm5_next, parse_glm5_vision_config, parse_inkling2_loop,
-    parse_laguna, parse_longcat_ngram, parse_minimax_m2, parse_qwen4_exp, parse_ricursive,
-    parse_step3p7, parse_vision_config,
+    parse_laguna, parse_longcat_ngram, parse_minimax_m2, parse_muse_glimmer, parse_qwen4_exp,
+    parse_ricursive, parse_step3p7, parse_vision_config,
 };
 pub use vision::{
     MiniCpmVisionConfig, OmniVisionConfig, PixelBounds, VisionConfig, VisionTokenBudgets,

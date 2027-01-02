@@ -180,6 +180,9 @@ pub(crate) enum KernelId {
     VisionSpatialMerge = 256,
     MiniCpmWindowAttention = 257,
     MiniCpmWindowMean = 258,
+    LogitSoftcapBf16 = 259,
+    LogitSoftcapFp32 = 260,
+    W4a16GemvSiluInput = 261,
     // Unused init-time probes (fail loudly ONLY if actually launched at runtime)
     UnimplementedTrap = 9999,
 }
@@ -361,6 +364,9 @@ impl KernelId {
             256 => Self::VisionSpatialMerge,
             257 => Self::MiniCpmWindowAttention,
             258 => Self::MiniCpmWindowMean,
+            259 => Self::LogitSoftcapBf16,
+            260 => Self::LogitSoftcapFp32,
+            261 => Self::W4a16GemvSiluInput,
             _ => return None,
         })
     }
