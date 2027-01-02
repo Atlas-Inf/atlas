@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use super::*;
 use half::bf16;
 use std::time::Instant;
 
@@ -64,13 +63,17 @@ fn intel_b70_rms_norm_and_w4a16_gemv_parity() -> Result<()> {
     gpu.free(dw)?;
     gpu.free(dout)?;
 
-    // 2. NVFP4 W4A16 GEMV parity + bandwidth (Qwen4 QKVZ 8192x2048 & LM_HEAD 248320x2048)
+    // 2. NVFP4 W4A16 GEMV parity + bandwidth (Qwen4 and Muse decode shapes)
     const LUT: [f32; 16] = [
         0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
     ];
     for &(label, n, k, iters) in &[
         ("QKVZ 8192x2048", 8192usize, 2048usize, 200usize),
         ("LM_HEAD 248320x2048", 248320usize, 2048usize, 40usize),
+        ("MUSE_QG 8192x6656", 8192usize, 6656usize, 100usize),
+        ("MUSE_MLP_GU 19968x6656", 19968usize, 6656usize, 60usize),
+        ("MUSE_MLP_DOWN 6656x19968", 6656usize, 19968usize, 60usize),
+        ("MUSE_LM_HEAD 202048x6656", 202048usize, 6656usize, 20usize),
     ] {
         let ha: Vec<bf16> = (0..k)
             .map(|i| bf16::from_f32((i as f32 * 0.017).sin() * 0.5))

@@ -288,7 +288,7 @@ int atlas_intel_w4a16_gemv(
     const uint32_t k_groups = K >> 4;
     try {
         h->q.submit([&](sycl::handler &cgh) {
-            sycl::local_accessor<float, 1> s_A(sycl::range<1>(K), cgh);
+            sycl::local_accessor<bf16_t, 1> s_A(sycl::range<1>(K), cgh);
             sycl::local_accessor<float, 1> s_lut(sycl::range<1>(16), cgh);
             sycl::local_accessor<float, 1> s_fp8(sycl::range<1>(256), cgh);
             cgh.parallel_for(
@@ -301,7 +301,7 @@ int atlas_intel_w4a16_gemv(
                     uint32_t base_row = it.get_group(0) * ROWS_PER_WG + sg_id * R;
                     if (lid < 16) s_lut[lid] = ATLAS_E2M1_LUT[lid];
                     for (uint32_t fi = lid; fi < 256; fi += WG) s_fp8[fi] = e4m3_to_f32(static_cast<uint8_t>(fi));
-                    for (uint32_t k = lid; k < K; k += WG) s_A[k] = bf16_to_f32(A[k]);
+                    for (uint32_t k = lid; k < K; k += WG) s_A[k] = A[k];
                     sycl::group_barrier(it.get_group());
 
                     float acc[R];
@@ -312,10 +312,15 @@ int atlas_intel_w4a16_gemv(
                     for (uint32_t g = lane * 2; g < k_groups; g += SG * 2) {
                         uint32_t k0 = g * 16;
                         float a_lo[16], a_hi[16];
+                        const bf16_t *sA_raw = s_A.get_multi_ptr<sycl::access::decorated::no>().get();
+                        const sycl::uint4 *sA_vec = reinterpret_cast<const sycl::uint4 *>(sA_raw + k0);
                         #pragma unroll
-                        for (int j = 0; j < 16; ++j) {
-                            a_lo[j] = s_A[k0 + j];
-                            a_hi[j] = s_A[k0 + 16 + j];
+                        for (int qv = 0; qv < 4; ++qv) {
+                            sycl::uint4 packed_a = sA_vec[qv];
+                            const bf16_t *pa = reinterpret_cast<const bf16_t *>(&packed_a);
+                            float *dst = (qv < 2) ? (a_lo + qv * 8) : (a_hi + (qv - 2) * 8);
+                            #pragma unroll
+                            for (int j = 0; j < 8; ++j) dst[j] = bf16_to_f32(pa[j]);
                         }
                         #pragma unroll
                         for (int r = 0; r < R; ++r) {
