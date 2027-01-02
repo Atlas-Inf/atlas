@@ -947,7 +947,7 @@ extern "C" __global__ void moe_expert_union_t16(
 #else
 #define ROWS_TKH TILE_KH
 #endif
-#define T_ROWS_INT8_ACT 0
+#define T_ROWS_INT8_ACT 1
 
 template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false, unsigned int ROW_STRIDE = MOE_MAX_K>
 __device__ __forceinline__ void gate_up_shared_t_rows_impl(
