@@ -29,6 +29,10 @@ pub fn version() -> usize {
     0
 }
 
+/// No cuBLASLt one-time cost exists without cuBLASLt; Intel and Metal GEMM
+/// dispatch already warms through their native backends.
+pub fn prewarm(_stream: u64) {}
+
 /// Mirrors `cublaslt::Bf16Epilogue`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bf16Epilogue {
