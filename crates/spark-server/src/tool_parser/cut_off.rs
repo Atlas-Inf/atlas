@@ -49,13 +49,29 @@ pub fn without_cut_off_call(text: &str) -> &str {
     text
 }
 
-/// Where a call's `</tool_call>` starts. In an XML argument that is still
-/// open the tag is text, as in a file that describes this format.
+/// Whether JSON text ends inside a string.
+fn ends_in_json_string(json: &str) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    for byte in json.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = inside,
+            b'"' => inside = !inside,
+            _ => {}
+        }
+    }
+    inside
+}
+
+/// Where a call's `</tool_call>` starts. In an argument that is still open
+/// the tag is text, as in a file that describes this format.
 pub(super) fn call_close(body: &str) -> Option<usize> {
     body.match_indices(CLOSE).map(|(at, _)| at).find(|&at| {
         let head = &body[..at];
-        is_json_call(head)
-            || head.rfind("<parameter=") <= head.rfind("</parameter>")
+        if is_json_call(head) {
+            return !ends_in_json_string(head);
+        }
+        head.rfind("<parameter=") <= head.rfind("</parameter>")
             || head.trim_end().ends_with("</function>")
     })
 }
@@ -106,6 +122,48 @@ mod tests {
             without_cut_off_call(&two),
             two.strip_suffix("<tool_call>\n<function=f").unwrap()
         );
+    }
+
+    #[test]
+    fn a_closing_tag_in_a_json_string_is_text() {
+        let body = "say \"</tool_call>\" \\ then </tool_call> { end";
+        let json = serde_json::json!({"name": "Write", "arguments": {"content": body}});
+        let call = format!("<tool_call>\n{json}\n</tool_call>");
+        let (content, whole) = parse_tool_calls(&format!("{call}\n{call}"));
+        assert_eq!((content, whole.len()), (None, 2));
+        for size in 1..30 {
+            let mut detector = StreamingToolDetector::new();
+            let (mut args, mut ends) = (String::new(), 0);
+            let text = format!("{call}\n{call}");
+            let mut outputs = Vec::new();
+            for chunk in text.as_bytes().chunks(size) {
+                outputs.extend(detector.process(std::str::from_utf8(chunk).unwrap()));
+            }
+            outputs.extend(detector.flush());
+            for output in outputs {
+                match output {
+                    DetectorOutput::ToolCallArgsFragment { fragment, .. } => {
+                        args.push_str(&fragment)
+                    }
+                    DetectorOutput::ToolCallDelta { args: whole, .. } => args.push_str(&whole),
+                    DetectorOutput::ToolCallEnd { .. } => {
+                        let parsed: serde_json::Value = serde_json::from_str(&args).unwrap();
+                        assert_eq!(parsed["content"], body, "size={size}");
+                        args.clear();
+                        ends += 1;
+                    }
+                    DetectorOutput::ToolCall(call, _) => {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&call.function.arguments).unwrap();
+                        assert_eq!(parsed["content"], body, "size={size}");
+                        ends += 1;
+                    }
+                    DetectorOutput::Content(text) => assert_eq!(text.trim(), "", "size={size}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(ends, 2, "size={size}");
+        }
     }
 
     #[test]
