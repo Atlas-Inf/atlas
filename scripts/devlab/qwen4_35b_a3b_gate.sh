@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 # DevLab Strix Halo (gfx1151) verification + speed + KL + golden BFCL ST-995
-# gate for RadixArk/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2)
+# gate for nvidia/Qwen4-35B-A3B-NVFP4 (+ RadixArk/Qwen4-35B-A3B-Dflash2)
 # served directly through ./serve-amd.sh (strict kernel audit, no escape hatch).
 #
 #   scripts/devlab/qwen4_35b_a3b_gate.sh [mode=verify|speed|bfcl] [arm=ootb-mtp|ootb-dflash2]
@@ -29,7 +29,7 @@ SHIM_DIR=$(ls -dt target/release/build/atlas-kernels-*/out 2>/dev/null | while r
 log "binary $(sha256sum target/release/spark | cut -c1-16)"
 
 t0=$(date +%s)
-CK=$(hf_get RadixArk/Qwen4-35B-A3B-NVFP4 "") || { log "NVFP4 DOWNLOAD FAILED: $(tail -5 "$OUT/download.log")"; exit 1; }
+CK=$(hf_get nvidia/Qwen4-35B-A3B-NVFP4 "") || { log "NVFP4 DOWNLOAD FAILED: $(tail -5 "$OUT/download.log")"; exit 1; }
 log "NVFP4 ready in $(( $(date +%s) - t0 ))s at $CK"
 DF=""
 if [ "$MODE" = verify ] || [ "$MODE" = speed ] || [[ "$ARM" == *dflash2* ]]; then

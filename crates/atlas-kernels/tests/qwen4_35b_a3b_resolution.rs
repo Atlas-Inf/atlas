@@ -18,6 +18,7 @@ fn hw_dir(hw: &str) -> PathBuf {
 
 struct ParsedTarget {
     name: &'static str,
+    hf_id: Option<&'static str>,
     type_matches: Vec<ModelTypeMatch>,
     match_names: Vec<&'static str>,
 }
@@ -44,6 +45,11 @@ fn parse_targets(hw: &str) -> Vec<ParsedTarget> {
             let text = std::fs::read_to_string(&path).expect("readable MODEL.toml");
             let toml: toml::Value = toml::from_str(&text)
                 .unwrap_or_else(|e| panic!("bad TOML in {}: {e}", path.display()));
+            let hf_id = toml
+                .get("model")
+                .and_then(|m| m.get("hf_id"))
+                .and_then(|v| v.as_str())
+                .map(leak);
             let type_matches = toml
                 .get("model_types")
                 .and_then(|v| v.as_array())
@@ -76,6 +82,7 @@ fn parse_targets(hw: &str) -> Vec<ParsedTarget> {
                 .unwrap_or_default();
             ParsedTarget {
                 name: leak(&name),
+                hf_id,
                 type_matches,
                 match_names,
             }
@@ -83,8 +90,17 @@ fn parse_targets(hw: &str) -> Vec<ParsedTarget> {
         .collect()
 }
 
-fn resolve_on(hw: &str, model_type: &str, hidden: usize, refs: &[&str]) -> Option<&'static str> {
-    let parsed = parse_targets(hw);
+fn parsed_targets(hw: &str) -> Vec<ParsedTarget> {
+    parse_targets(hw)
+}
+
+fn resolve_on_parsed(
+    hw: &str,
+    parsed: &[ParsedTarget],
+    model_type: &str,
+    hidden: usize,
+    refs: &[&str],
+) -> Option<&'static str> {
     let cands: Vec<ResolveCandidate<'_>> = parsed
         .iter()
         .map(|t| ResolveCandidate {
@@ -101,17 +117,41 @@ fn resolve_on(hw: &str, model_type: &str, hidden: usize, refs: &[&str]) -> Optio
 #[test]
 fn qwen4_35b_a3b_resolves_cleanly_on_strix_hip_and_gb10() {
     for hw in ["strix-hip", "gb10"] {
+        let parsed = parsed_targets(hw);
+        for model_ref in [
+            "nvidia/Qwen4-35B-A3B-NVFP4",
+            "nvidia/Qwen4-35B-A3B-FP4-Local",
+            "Qwen/Qwen4-35B-A3B-FP8",
+            "RadixArk/Qwen4-35B-A3B-NVFP4",
+        ] {
+            assert_eq!(
+                resolve_on_parsed(hw, &parsed, "qwen4_exp", 2048, &[model_ref]),
+                Some("qwen4-35b-a3b"),
+                "{hw}: {model_ref}"
+            );
+        }
         assert_eq!(
-            resolve_on(hw, "qwen4_exp", 2048, &["RadixArk/Qwen4-35B-A3B-NVFP4"]),
+            resolve_on_parsed(hw, &parsed, "qwen4_exp", 2048, &[]),
             Some("qwen4-35b-a3b")
         );
         assert_eq!(
-            resolve_on(hw, "qwen4_exp", 2048, &[]),
-            Some("qwen4-35b-a3b")
-        );
-        assert_eq!(
-            resolve_on(hw, "qwen4_exp", 2560, &["nvidia/Qwen3.8-Flash-Next-NVFP4"]),
+            resolve_on_parsed(
+                hw,
+                &parsed,
+                "qwen4_exp",
+                2560,
+                &["nvidia/Qwen3.8-Flash-Next-NVFP4"],
+            ),
             Some("qwen3.8-flash-next")
+        );
+        let qwen4 = parsed
+            .iter()
+            .find(|t| t.name == "qwen4-35b-a3b")
+            .expect("qwen4-35b-a3b target");
+        assert_eq!(
+            qwen4.hf_id,
+            Some("nvidia/Qwen4-35B-A3B-NVFP4"),
+            "{hw} hf_id"
         );
     }
 }

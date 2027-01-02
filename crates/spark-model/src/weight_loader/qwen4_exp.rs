@@ -133,6 +133,8 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         report.log();
         report.ensure_loadable()?;
 
+        let local_config = helpers::bf16_attention_config(store, config);
+        let config = local_config.as_ref().unwrap_or(config);
         let h = config.hidden_size;
         let variant = crate::weight_map::detect_nvfp4_variant(store, config);
         let absmax_k = gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?;
@@ -229,7 +231,7 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
                 if n < ple_floor {
                     tracing::warn!(
                         "ATLAS_PLE_MAX_TOKENS={n} is below the {ple_floor}-token forward \
-                         width — clamped UP; lower --max-num-batched-tokens instead."
+                         width — clamped UP; lower --max-prefill-tokens instead."
                     );
                 }
                 n.max(ple_floor)

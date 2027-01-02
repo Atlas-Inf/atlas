@@ -131,14 +131,14 @@ impl<'a> Tick<'a> {
         );
     }
 
-    /// One tick's continue phase.
-    pub(super) fn step(&mut self) {
-        self.step_spec(false, false);
+    /// One tick's continue phase: whether it took the decode step too.
+    pub(super) fn step(&mut self) -> bool {
+        self.step_spec(false, false)
     }
 
     /// One tick's continue phase on a serve that speculates with MTP
     /// (`use_mtp`) or DFlash (`dflash`, which implies it).
-    pub(super) fn step_spec(&mut self, use_mtp: bool, dflash: bool) {
+    pub(super) fn step_spec(&mut self, use_mtp: bool, dflash: bool) -> bool {
         let spec = SpecStep {
             num_drafts: 0,
             dflash_verify_raw_argmax: dflash,
@@ -165,7 +165,7 @@ impl<'a> Tick<'a> {
             &self.sched,
             &spec,
             &mut rode,
-        );
+        )
     }
 
     /// `(prompt tokens, tokens done, queued first chunk)` per prefill, in

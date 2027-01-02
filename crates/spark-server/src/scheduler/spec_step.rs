@@ -172,7 +172,9 @@ pub fn step_self_spec(
         }
         // +1 because token_0 is always accepted in the verify batch
         if let Err(e) = model.rollback_ssm_states(&mut a.seq, num_accepted + 1) {
+            // The live state still holds the rejected drafts.
             tracing::error!("self-spec rollback: {e:#}");
+            a.abort_on_engine_error(&e);
         }
     }
 }
@@ -183,6 +185,9 @@ pub fn step_self_spec(
 // `step_ngram` and by nothing else.
 #[path = "spec_step/ngram.rs"]
 mod ngram;
+#[cfg(test)]
+#[path = "spec_step/self_spec_tests.rs"]
+mod self_spec_tests;
 pub use ngram::step_ngram;
 
 /// Fill the XGrammar bitmask for the current matcher position and clone it

@@ -26,7 +26,8 @@ pub(super) use build::{
 pub(super) use config::{
     apply_model_default_dflash_gamma, apply_model_default_dflash_window,
     apply_model_default_num_drafts, cap_vocab_size_to_tokenizer, configure_attn_projection,
-    load_model_config, merge_sidecar_quant_config, resolve_model_dir, tokenizer_vocab_size,
+    drop_unreachable_ssm_slots, load_model_config, merge_sidecar_quant_config, resolve_model_dir,
+    tokenizer_vocab_size,
 };
 pub(super) use fp4_local_precision::warn_if_native_precision_unset;
 pub(super) use kernel_gate::audit_and_gate;

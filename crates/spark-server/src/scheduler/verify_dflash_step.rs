@@ -118,18 +118,18 @@ fn step_verify_dflash_inner(
     }
     if let Err(e) = model.ep_broadcast_cmd_for_seq(a.seq.slot_idx as u32, 0xFFFFFFF5) {
         tracing::error!("EP broadcast generic verify cmd: {e:#}");
-        a.finished = true;
+        a.abort_on_engine_error(&e);
         return;
     }
     let width = super::strict_spec::width_word(tokens.len(), &strict);
     if let Err(e) = model.ep_broadcast_cmd(width) {
         tracing::error!("EP broadcast generic verify width: {e:#}");
-        a.finished = true;
+        a.abort_on_engine_error(&e);
         return;
     }
     if let Err(e) = model.ep_broadcast_tokens(&tokens) {
         tracing::error!("EP broadcast generic verify tokens: {e:#}");
-        a.finished = true;
+        a.abort_on_engine_error(&e);
         return;
     }
     if let Err(e) = super::strict_spec::send(model, &strict) {
@@ -371,7 +371,7 @@ pub(super) fn verify_dflash_tail(
 
     if let Err(e) = model.ep_broadcast_cmd(num_accepted as u32) {
         tracing::error!("EP broadcast generic verify result: {e:#}");
-        a.finished = true;
+        a.abort_on_engine_error(&e);
         return None;
     }
     if record_stats {
@@ -620,7 +620,7 @@ pub(super) fn propose_after_verify(
                     crate::scheduler::helpers::ProposalOutcome::Empty,
                 );
                 if spark_model::speculative::glm_repair_policy::enabled() {
-                    a.finished = true;
+                    a.abort_on_engine_error("re-propose returned no drafts");
                 }
             }
             Err(e) => {
@@ -637,7 +637,7 @@ pub(super) fn propose_after_verify(
                     crate::scheduler::helpers::ProposalOutcome::Error,
                 );
                 if spark_model::speculative::glm_repair_policy::enabled() {
-                    a.finished = true;
+                    a.abort_on_engine_error(format_args!("re-propose failed: {e:#}"));
                 }
             }
         }
@@ -680,5 +680,7 @@ pub(super) fn exact_picks(raw_lane: bool, verify_bit_exact: bool) -> bool {
 
 #[cfg(test)]
 mod exact_pick_tests;
+#[cfg(test)]
+mod failed_call_tests;
 #[cfg(test)]
 mod masked_path_tests;

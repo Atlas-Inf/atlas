@@ -70,7 +70,7 @@ use crate::weight_map::{
 };
 
 /// The `mtp.layers.0` prefix — this checkpoint has `mtp_num_hidden_layers = 1`.
-const MTP_LAYER_PREFIX: &str = "mtp.layers.0";
+pub(super) const MTP_LAYER_PREFIX: &str = "mtp.layers.0";
 
 /// How the MTP block's routed experts are stored on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +196,7 @@ fn build_mtp_moe(
     };
 
     let mut experts = Vec::with_capacity(n_experts);
+    let mut fp8_experts = None;
     match mtp_expert_layout(store, &mlp) {
         MtpExpertLayout::StackedBf16 => {
             let bf16_experts = load_mtp_experts_stacked(store, &mlp, n_experts)
@@ -214,9 +215,16 @@ fn build_mtp_moe(
         MtpExpertLayout::PerExpertNvfp4 => {
             experts = nvfp4::experts(store, &mlp, config, gpu, absmax_k, quantize_k, stream)?;
         }
-        // nvidia pack: per-expert FP8_PB_WO (weight + weight_scale_inv, g=128
-        // blocks) instead of RadixArk's fused BF16 pair. Dequant to BF16 then
-        // requant to NVFP4 so the body gets the same MoeLayer either way.
+        // Official FP8 checkpoint: keep the drafter's routed experts in their
+        // native block-128 FP8 storage. The fused NVFP4 expert slots stay null;
+        // `set_fp8_experts` below installs the pointer tables the native FP8
+        // decode/verify lane consumes.
+        MtpExpertLayout::PerExpertFp8BlockScaled if !fp8::force_nvfp4() => {
+            fp8_experts = Some(fp8::load_native(store, n_experts, gpu, config)?);
+            experts = vec![ExpertWeight::null(); n_experts];
+        }
+        // nvidia pack with ATLAS_FORCE_NVFP4_MOE=1: dequant to BF16 then
+        // requant to NVFP4 so the body gets the legacy MoeLayer arm.
         MtpExpertLayout::PerExpertFp8BlockScaled => {
             for e in 0..n_experts {
                 let p = |name| format!("{mlp}.experts.{e}.{name}_proj");
@@ -271,25 +279,15 @@ fn build_mtp_moe(
     }
 
     // The shared expert ships per-tensor BF16 like a main layer's, so it takes
-    // the ordinary named path rather than the stacked slicer. With the BF16
-    // router (Enntity's drafter MoE) it is an NVFP4 copy the fused expert
-    // kernels apply. Otherwise it is installed BF16-native on the layer below
-    // — the fused kernels then take a NULL shared expert and the BF16 chain
-    // applies it separately, sparing the one expert every drafted token sees
-    // the 4-bit requant.
+    // the ordinary named path rather than the stacked slicer. It is installed
+    // BF16-native on the layer below — the fused kernels take a NULL shared
+    // expert and the BF16 chain applies it separately, sparing the one expert
+    // every drafted token sees the 4-bit requant.
     let se = format!("{mlp}.shared_expert");
     let se_gate = dense_auto(store, &format!("{se}.gate_proj.weight"), gpu)?;
     let se_up = dense_auto(store, &format!("{se}.up_proj.weight"), gpu)?;
     let se_down = dense_auto(store, &format!("{se}.down_proj.weight"), gpu)?;
-    let shared_expert = if precision.bf16_router {
-        ExpertWeight {
-            gate_proj: q(&se_gate, inter, h)?,
-            up_proj: q(&se_up, inter, h)?,
-            down_proj: q(&se_down, h, inter)?,
-        }
-    } else {
-        ExpertWeight::null()
-    };
+    let shared_expert = ExpertWeight::null();
 
     let gate = dense_auto(store, &format!("{mlp}.gate.weight"), gpu)?;
     let weights = MoeWeights {
@@ -312,9 +310,11 @@ fn build_mtp_moe(
     };
     let mut moe = MoeLayer::new(weights, n_experts, gate_nvfp4, gpu, config)
         .context("qwen4_exp MTP: MoeLayer")?;
-    if !precision.bf16_router {
-        moe.set_bf16_shared_expert(se_gate, se_up, se_down)?;
+    if let Some(fp8_experts) = fp8_experts {
+        fp8::install(&mut moe, &fp8_experts, gpu)?;
     }
+    moe.set_bf16_shared_expert(se_gate, se_up, se_down)?;
+    tracing::info!("qwen4_exp MTP: shared expert preserved at checkpoint BF16");
     Ok(FfnComponent::Moe(moe))
 }
 
@@ -485,6 +485,8 @@ pub fn load_qwen4exp_mtp_module(
 }
 
 /// Per-expert NVFP4 MTP experts (FP4-Local).
+#[path = "mtp_fp8.rs"]
+mod fp8;
 #[path = "mtp_nvfp4.rs"]
 mod nvfp4;
 

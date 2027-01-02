@@ -327,7 +327,7 @@ impl Model for TransformerModel {
         &self,
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<crate::traits::StreamLogits> {
         self.prefill_batch_chunk_rows(streams, stream, 0)
     }
     fn score_requests(
@@ -390,7 +390,7 @@ impl Model for TransformerModel {
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
         row_base: usize,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<crate::traits::StreamLogits> {
         self.gdn_fuse_flush_all()?;
         self.prefill_batch_chunk_dispatch(streams, stream, row_base)
     }
@@ -570,7 +570,7 @@ impl Model for TransformerModel {
             return Ok(());
         }
         let stream = self.gpu.default_stream();
-        let key = (seq.slot_idx, ring_slot);
+        let key = (self.ssm_snapshots.decode_ring(seq.slot_idx), ring_slot);
         // Take the slot's previous blob set OUT of the map so
         // `collect_aux_states_into` can refill its Vecs in place — after
         // warm-up the ring stops allocating per boundary token entirely.
@@ -603,7 +603,8 @@ impl Model for TransformerModel {
             .decode_aux_snapshots
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let blobs = map.get(&(seq.slot_idx, ring_slot)).ok_or_else(|| {
+        let key = (self.ssm_snapshots.decode_ring(seq.slot_idx), ring_slot);
+        let blobs = map.get(&key).ok_or_else(|| {
             anyhow::anyhow!(
                 "no decode aux snapshot for slot {} ring {ring_slot}",
                 seq.slot_idx

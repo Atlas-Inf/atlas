@@ -139,12 +139,19 @@ pub(super) fn run_batched_mixed_step(
     // Advance prefill offsets and sample first tokens for streams that just
     // finished their last chunk.
     debug_assert_eq!(result.prefill_logits.len(), n_prefill);
-    for (i, p) in prefilling.iter_mut().enumerate() {
+    for (i, (p, logits)) in prefilling.iter_mut().zip(result.prefill_logits).enumerate() {
+        let logits = match logits {
+            Ok(logits) => logits,
+            Err(e) => {
+                tracing::error!("Mixed-batch prefill[{i}/{n_prefill}] failed alone: {e:#}");
+                completed_indices.push((i, None));
+                continue;
+            }
+        };
         p.chunk_offset += chunk_lens[i];
         if !is_last_flags[i] {
             continue;
         }
-        let logits = result.prefill_logits[i];
         if logits == DevicePtr::NULL {
             tracing::error!(
                 "Mixed-batch: stream {i} marked is_last but model returned NULL logits"
