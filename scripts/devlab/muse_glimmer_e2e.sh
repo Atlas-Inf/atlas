@@ -128,7 +128,7 @@ stream_body = dict(think_body)
 stream_body["stream"] = True
 streamed = post_stream(stream_body)
 receipts["checks"]["streaming_thinking_on"] = streamed
-low_body = {"model": model, "temperature": 0, "max_tokens": 32, "reasoning_effort": "low",
+low_body = {"model": model, "temperature": 0, "max_tokens": 64, "reasoning_effort": "low",
     "messages": [{"role": "user", "content": "Compute exactly: 2+2. Return only the final number."}]}
 low = run_case("low_effort_arithmetic", low_body)
 mt_body = {"model": model, "temperature": 0, "max_tokens": 96, "reasoning_effort": "low",

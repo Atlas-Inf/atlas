@@ -10,6 +10,8 @@ param(
     [string]$SeqLen = '32768',
     [string]$PrefillTokens = '2048',
     [string]$Util = '0.85',
+    # C>1 HIP multiseq decode graphs need follow-up; default to the validated lane.
+    [string]$MaxBatch = '1',
     [ValidateSet('default', 'off', 'on')]
     [string]$Thinking = 'default'
 )
@@ -49,7 +51,7 @@ $ServeArgs = @(
     '--model-name', 'meta-models/Muse-Glimmer-1.5-30B-NVFP4',
     '--host', $BindHost, '--port', $Port,
     '--max-seq-len', $SeqLen, '--max-prefill-tokens', $PrefillTokens,
-    '--gpu-memory-utilization', $Util, '--max-batch-size', '1',
+    '--gpu-memory-utilization', $Util, '--max-batch-size', $MaxBatch,
     '--kv-cache-dtype', 'bf16', '--lm-head-dtype', 'nvfp4',
     '--request-timeout', '0'
 )
