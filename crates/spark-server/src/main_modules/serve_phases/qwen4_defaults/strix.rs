@@ -75,6 +75,23 @@ pub(crate) const NVFP4_WINDOWS: &[CliDefault] = &[
     ("no_fast_load", Val::Bool(true)), // ps1:185
 ];
 
+/// Official FP8 checkpoint on 128 GB Strix Halo: the same lossless serving
+/// shape as NVFP4, with the larger native-FP8 weight footprint budgeted at
+/// 0.85 rather than 0.75.
+pub(crate) const FP8: &[CliDefault] = &[
+    ("gpu_memory_utilization", Val::F64(0.85)),
+    ("kv_cache_dtype", Val::Str("bf16")),
+    ("lm_head_dtype", Val::Str("bf16")),
+    ("attn_proj_dtype", Val::Str("bf16")),
+    ("max_seq_len", Val::Usize(40960)),
+    ("max_prefill_tokens", Val::Usize(4096)),
+    ("max_batch_size", Val::Usize(8)),
+    ("ssm_cache_slots", Val::Usize(8)),
+    ("ssm_checkpoint_interval", Val::Usize(2048)),
+    ("enable_prefix_caching", Val::Bool(true)),
+    ("request_timeout", Val::U32(0)),
+];
+
 /// MTP at K=2 (`num_drafts` 1 from MODEL.toml `default_num_drafts`), the
 /// speculation both scripts default to (sh:53, ps1:155).
 const LINUX: Recipe = Recipe {
@@ -89,13 +106,26 @@ const WINDOWS: Recipe = Recipe {
     extra: NVFP4_WINDOWS,
     spec: SpecDefault::Mtp,
 };
+const LINUX_FP8: Recipe = Recipe {
+    name: "fp8-mtp",
+    table: FP8,
+    extra: &[],
+    spec: SpecDefault::Mtp,
+};
+const WINDOWS_FP8: Recipe = Recipe {
+    name: "fp8-mtp",
+    table: FP8,
+    extra: NVFP4_WINDOWS,
+    spec: SpecDefault::Mtp,
+};
 
-/// The strix-hip recipe. Both scripts serve the NVFP4 checkpoint only, so
-/// an FP8 or unclassified checkpoint gets no strix defaults at all.
+/// The strix-hip recipe for a classified Qwen4-35B-A3B checkpoint.
 pub(crate) fn recipe(quant: Quant, windows: bool) -> Option<&'static Recipe> {
     match (quant, windows) {
         (Quant::Nvfp4, false) => Some(&LINUX),
         (Quant::Nvfp4, true) => Some(&WINDOWS),
+        (Quant::Fp8, false) => Some(&LINUX_FP8),
+        (Quant::Fp8, true) => Some(&WINDOWS_FP8),
         _ => None,
     }
 }
@@ -134,6 +164,9 @@ const WINDOWS_ONLY: &[Lever] = &[
     ("ATLAS_OOM_WATCHDOG_MB", "400"), // ps1:104
 ];
 
+/// Native-FP8 routed experts: the persistent TC v3 decode/verify lane.
+const FP8_ONLY: &[Lever] = &[("ATLAS_QWEN4EXP_MOE_TC", "1")];
+
 /// Above batch 1 (sh:312-325, ps1:135-140).
 const BATCHED: &[Lever] = &[
     ("ATLAS_QWEN4EXP_BATCH_FAST", "1"),
@@ -164,11 +197,15 @@ const SMALL_HOST_KB: u64 = 96 * 1024 * 1024;
 /// skips the small-host lever, as sh:90 does without `/proc/meminfo`.
 pub(crate) fn tables(
     args: &ServeArgs,
+    quant: Quant,
     windows: bool,
     host_mem_kb: Option<u64>,
 ) -> Vec<&'static Lever> {
     let mut groups: Vec<&'static [Lever]> = vec![COMMON];
     groups.push(if windows { WINDOWS_ONLY } else { LINUX_ONLY });
+    if quant == Quant::Fp8 {
+        groups.push(FP8_ONLY);
+    }
     if args.max_batch_size > 1 {
         groups.push(BATCHED);
     }
