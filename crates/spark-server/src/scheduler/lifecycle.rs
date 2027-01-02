@@ -330,41 +330,26 @@ fn send_sink_error(sink: &mut ResponseSink, event: StreamEvent, err: anyhow::Err
     }
 }
 
-/// Swap out an active sequence to disk, freeing its GPU blocks.
-///
-/// Removes the sequence at `victim_idx` from `active`, saves its state to a
-/// swap file and frees its GPU resources. When it cannot be saved (swap space
-/// full) it is requeued for re-prefill, as in `preempt::park`; returns
-/// whether it was saved.
-///
-/// ORDER: the victim is saved and freed FIRST — releasing its own SSM slot to
-/// the pool — and only then are the survivors compacted. The old order
-/// compacted the swapped-in sequence onto slot `victim_idx` before the save,
-/// as an ownership transfer from the victim. That (a) wrote the survivor's
-/// SSM state over the victim's slot BEFORE `save_sequence_state` read it, so
-/// the swap image carried the wrong recurrent state, and (b) assumed
-/// `slot_idx == position`, so on a non-contiguous active vec it copied onto
-/// a slot owned by a third sequence. `compact_sequence` now only accepts
-/// targets it can claim from the free list, which this order satisfies.
-pub fn swap_out_sequence(
+/// Take the running request `active[idx]` out of the batch and park it for a
+/// later resume, then close the gap its slot leaves. In that order: moving a
+/// survivor onto the slot first overwrote the SSM state the save then read.
+pub(super) fn park_running(
     model: &dyn Model,
     active: &mut Vec<ActiveSeq>,
-    victim_idx: usize,
-    spill: &mut KvSpillManager,
+    idx: usize,
+    spill: Option<&mut KvSpillManager>,
     swapped: &mut Vec<SwappedSeq>,
     preempted: &mut Vec<PreemptedSeq>,
-) -> bool {
-    let a = active.swap_remove(victim_idx);
+) {
+    let a = active.swap_remove(idx);
+    super::preempt::park(model, a, spill, swapped, preempted);
 
-    let saved = super::preempt::park(model, a, Some(spill), swapped, preempted);
-
-    // The victim's slot is back in the pool whether or not it was saved, which is the PRECONDITION of the
-    // shared compaction core. v2 EP keeps slots pinned (same rule as the
-    // retire path).
+    // The parked request's slot is back in the pool, which is the PRECONDITION
+    // of the shared compaction core. v2 EP keeps slots pinned (same rule as
+    // the retire path).
     if !model.ep_protocol_v2() {
         super::mod_helpers::compact_survivors_into_range(model, active);
     }
-    saved
 }
 
 /// Resume a swapped-out sequence by restoring its state from disk. On error
@@ -402,6 +387,12 @@ pub fn resume_swapped_seq(
     // Restore CPU-side metadata.
     seq.tokens = s.tokens;
     seq.seq_len = s.seq_len;
+    // Decode positions after an image follow from its grid and the prompt's end.
+    // Text leaves `prompt_len` at 0: the cache lent this sequence no blocks.
+    if !s.vision.grids.is_empty() {
+        seq.prompt_len = a.seq.prompt_len;
+        seq.vision = s.vision;
+    }
     seq.session_hash = a.session_hash;
     seq.adapter_slot = a.seq.adapter_slot;
     // Task #24: the STABLE adapter_id stamped at prefill, not recomputed. A

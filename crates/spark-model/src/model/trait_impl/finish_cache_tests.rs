@@ -243,3 +243,6 @@ fn a_reply_stays_cached_when_the_prompt_ends_inside_a_block() {
 
 #[path = "cache_ownership_tests.rs"]
 mod ownership;
+
+#[path = "group_prefill_tests.rs"]
+mod group_prefill;

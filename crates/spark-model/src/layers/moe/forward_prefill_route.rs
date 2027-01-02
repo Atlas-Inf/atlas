@@ -128,6 +128,24 @@ impl MoeLayer {
         if !self.row_invariant_bf16_router || !h.is_multiple_of(16) {
             return Ok(false);
         }
+        if cfg!(atlas_hip) && n > 1 {
+            match ops::cublas_bf16_proj_dense(
+                router_in,
+                self.weights.gate.weight,
+                logits,
+                n,
+                self.router_logits_n,
+                h,
+                stream,
+            ) {
+                Ok(()) => return Ok(true),
+                Err(e) => {
+                    tracing::warn!(
+                        "hipBLASLt BF16 router prefill failed ({e}); using dense_gemm_bf16_pipelined"
+                    );
+                }
+            }
+        }
         let Ok(k_gemm) = gpu.kernel("gemm", "dense_gemm_bf16_pipelined") else {
             return Ok(false);
         };

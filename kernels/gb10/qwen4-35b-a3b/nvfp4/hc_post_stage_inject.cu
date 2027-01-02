@@ -19,6 +19,11 @@
 //   3. Safely supports in-place `inj_in == inj_out` (each CTA loads row `t` of
 //      `inj_in` into registers before the first barrier and writes row `t` of
 //      `inj_out` after the final barrier).
+//   4. `block_out == NULL` runs the stage and the injection alone, over a
+//      highway already posted, with the same arithmetic. A row-invariant
+//      prefill (`ATLAS_QWEN4EXP_PREFILL_ROWINV`) takes it at every site whose
+//      post was not folded in, so a row's bytes do not depend on whether its
+//      pass was wide enough for the fused seam.
 //
 // Grid: (T, 1, 1), Block: (256, 1, 1).
 
@@ -29,9 +34,9 @@ __device__ __forceinline__ float qhpi_sigmoid(float x) {
 }
 
 extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
-    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16
+    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16, or NULL (no post)
     float* __restrict__ streams,                 // [T, 4, 2048] FP32 (in-place)
-    const float* inj_in,                         // [T, 4] FP32 (may alias inj_out)
+    const float* inj_in,                         // [T, 4] FP32 (may alias inj_out; unread without block_out)
     const float* __restrict__ hc_norm_w,         // [8192] FP32
     const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16
     __nv_bfloat16* __restrict__ normed_out,      // [T, 8192] BF16
@@ -49,6 +54,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
     constexpr unsigned int H = 2048u;
     constexpr unsigned int HC_DIM = 4u * H;
 
+    const bool post = block_out != nullptr;
     const __nv_bfloat16* xb = block_out + (size_t)t * H;
     float* x = streams + (size_t)t * HC_DIM;
     __nv_bfloat16* out = normed_out + (size_t)t * HC_DIM;
@@ -57,7 +63,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
     __shared__ float smem_red[4][8];
 
     // Load row t's previous-sublayer injection weights before anything writes inj_out.
-    const float4 w4 = *reinterpret_cast<const float4*>(inj_in + (size_t)t * 4u);
+    const float4 w4 = post ? *reinterpret_cast<const float4*>(inj_in + (size_t)t * 4u)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
 
     // 256 threads x 4 floats/iter x 2 iters = 2048 columns per stream.
@@ -67,7 +74,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
     #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const unsigned int d4 = (tid + (unsigned int)k * 256u) * 4u;
-        const uint2 xb_u2 = *reinterpret_cast<const uint2*>(xb + d4);
+        const uint2 xb_u2 =
+            post ? *reinterpret_cast<const uint2*>(xb + d4) : make_uint2(0u, 0u);
         const float2 xf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb_u2.x));
         const float2 xf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb_u2.y));
 
@@ -78,13 +86,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
             asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
                          : "=f"(sv.x), "=f"(sv.y), "=f"(sv.z), "=f"(sv.w)
                          : "l"(sp));
-            const float ws = wv[s];
-            sv.x += xf0.x * ws;
-            sv.y += xf0.y * ws;
-            sv.z += xf1.x * ws;
-            sv.w += xf1.y * ws;
-            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(sp), "f"(sv.x), "f"(sv.y), "f"(sv.z), "f"(sv.w));
+            if (post) {
+                const float ws = wv[s];
+                sv.x += xf0.x * ws;
+                sv.y += xf0.y * ws;
+                sv.z += xf1.x * ws;
+                sv.w += xf1.y * ws;
+                asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(sp), "f"(sv.x), "f"(sv.y), "f"(sv.z), "f"(sv.w));
+            }
             v[k][s] = sv;
             acc[s] += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
         }

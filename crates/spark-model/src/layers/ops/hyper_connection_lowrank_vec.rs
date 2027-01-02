@@ -177,6 +177,84 @@ pub(super) fn hc_pre_vec(
             return Ok(true);
         }
     }
+    // Streaming lossless BF16 hyper-connections (gfx1151 Qwen4-35B-A3B): the
+    // checkpoint BF16 weights are read directly with nontemporal vector loads;
+    // there is no packing or extra weight copy. Like the Q8 arm this skips the
+    // stage kernel and the normed DRAM pass while preserving row-invariant FP32
+    // accumulation for serial decode versus verify.
+    if cfg!(atlas_hip)
+        && hidden_size == 2048
+        && hc_mult == 4
+        && rank == 256
+        && w.down_fp8_w.is_null()
+    {
+        let k_dots_r4 = crate::layers::try_shipped_kernel(gpu, "hc_bf16_decode", "hc_bf16_dots_r4");
+        let k_dots_r8 = crate::layers::try_shipped_kernel(gpu, "hc_bf16_decode", "hc_bf16_dots_r8");
+        let k_mix_r4 = crate::layers::try_shipped_kernel(gpu, "hc_bf16_decode", "hc_bf16_mix_r4");
+        let k_mix_r8 = crate::layers::try_shipped_kernel(gpu, "hc_bf16_decode", "hc_bf16_mix_r8");
+        if k_dots_r4.0 != 0 && k_dots_r8.0 != 0 && k_mix_r4.0 != 0 && k_mix_r8.0 != 0 {
+            if let Some(f) = fold {
+                let k_post = gpu.kernel("hyper_connection", "hc_post")?;
+                super::hyper_connection_lowrank::hc_post_lowrank(
+                    gpu,
+                    k_post,
+                    f.block_out,
+                    streams,
+                    f.inj,
+                    streams,
+                    num_tokens,
+                    hidden_size,
+                    hc_mult,
+                    stream,
+                )?;
+            }
+            let with_inj = !inj_out.is_null();
+            let m_rows: u32 = if with_inj { 260 } else { 256 };
+            let m_tiles: u32 = m_rows.div_ceil(16);
+            let mut r0: u32 = 0;
+            while r0 < num_tokens {
+                let chunk = (num_tokens - r0).min(8);
+                let (k_dots, k_mix) = if chunk <= 4 {
+                    (k_dots_r4, k_mix_r4)
+                } else {
+                    (k_dots_r8, k_mix_r8)
+                };
+                let h_off = streams.offset(r0 as usize * hc_dim as usize * 4);
+                let y_off = y_out.offset(r0 as usize * hidden_size as usize * 2);
+                let inj_off = if with_inj {
+                    inj_out.offset(r0 as usize * hc_mult as usize * 4)
+                } else {
+                    DevicePtr::NULL
+                };
+                KernelLaunch::new(gpu, k_dots)
+                    .grid([m_tiles, 16, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(w.down_w)
+                    .arg_ptr(w.inject_w)
+                    .arg_ptr(w.norm_w)
+                    .arg_u32(m_rows)
+                    .arg_ptr(h_off)
+                    .arg_ptr(normed)
+                    .arg_i32(chunk as i32)
+                    .launch(stream)?;
+                let mix_grid = if chunk <= 4 { 32 } else { 64 };
+                KernelLaunch::new(gpu, k_mix)
+                    .grid([mix_grid, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(w.up_w)
+                    .arg_ptr(w.norm_w)
+                    .arg_ptr(normed)
+                    .arg_ptr(h_off)
+                    .arg_ptr(y_off)
+                    .arg_ptr(inj_off)
+                    .arg_f32(norm_eps)
+                    .arg_i32(chunk as i32)
+                    .launch(stream)?;
+                r0 += chunk;
+            }
+            return Ok(true);
+        }
+    }
     // Past HC_V_MAX tokens (the exact batching lane's wide steps): groups of
     // HC_V_MAX tokens on blockIdx.y of one launch, each the `_vec8` body.
     let groups = num_tokens.div_ceil(HC_V_MAX);

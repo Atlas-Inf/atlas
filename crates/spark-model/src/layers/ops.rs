@@ -31,6 +31,9 @@ mod dispatch_helpers;
 mod dispatch_proj;
 #[path = "ops/fp8b.rs"]
 mod fp8b;
+#[cfg(test)]
+#[path = "ops/hc_bf16_decode_test_gpu.rs"]
+mod hc_bf16_decode_test_gpu;
 #[path = "ops/mxfp8.rs"]
 mod mxfp8;
 #[path = "ops/mxfp8_act.rs"]
