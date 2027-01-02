@@ -176,7 +176,10 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
             prompt_logprobs: None,
             echo: false,
             timeout_at,
-            response_tx: tx,
+            response_tx: super::BlockingTx::new(
+                tx,
+                super::inference_impl::stop_watch(&state, &req.stop),
+            ),
         };
 
         if state.request_tx.send(request).await.is_err() {
@@ -280,8 +283,11 @@ pub(super) fn decode_response_text(
     tools_active: bool,
     force_nonempty_content: bool,
 ) -> (Option<String>, String) {
-    let output_tokens =
-        output_tokens_without_stop(&response.output_tokens, response.finish_reason.as_str());
+    let output_tokens = if response.stop_matched {
+        &response.output_tokens
+    } else {
+        output_tokens_without_stop(&response.output_tokens, response.finish_reason.as_str())
+    };
     if state
         .reasoning_parser
         .as_deref()
@@ -335,7 +341,13 @@ pub(super) fn decode_response_text(
                 .tokenizer
                 .decode(thinking_tokens)
                 .ok()
-                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    super::strip::strip_leading_think_start(
+                        &s,
+                        state.reasoning_parser.as_deref().map(|p| p.start_tag()),
+                    )
+                })
+                .filter(|s| !s.is_empty())
         } else {
             None
         };
@@ -460,9 +472,9 @@ mod tail;
 pub(crate) use tail::*;
 
 /// OpenAI contract: a response ended by a client stop sequence is
-/// `finish_reason="stop"`, never `"length"`. The blocking path only
-/// detects multi-token stop strings post-hoc (the suffix strip in the
-/// caller), so this corrects exactly the "length" misreport — EOS
+/// `finish_reason="stop"`, never `"length"`. A match the scheduler could
+/// not see (the first token, or content behind a close it did not
+/// recognise) is only found in the text, so this corrects "length" — EOS
 /// already reports "stop", and "timeout"/"tool_calls" keep outranking a
 /// stop match (same precedence as the streaming resolver in
 /// `chat_stream::handle_done::resolve_wire_finish_reason`).

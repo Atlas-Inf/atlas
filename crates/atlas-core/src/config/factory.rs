@@ -54,6 +54,7 @@ impl ModelConfig {
             lm_head_bf16_override: None,
             max_batch_tokens: 0,
             max_seq_len: 0,
+            checkpoint_dir: None,
             lm_head_fp8: false,
             attn_proj_bf16: false,
             model_type: "qwen3_next".to_string(),

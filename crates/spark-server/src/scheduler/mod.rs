@@ -449,6 +449,11 @@ pub fn run(
     let prefill_event = model
         .create_event()
         .expect("Failed to create prefill CUDA event");
+    let rebuild = preempt::RebuildPrefill {
+        max_tokens: max_prefill_tokens,
+        stream: prefill_stream,
+        event: prefill_event,
+    };
 
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut prefilling: Vec<PrefillInProgress> = Vec::new();
@@ -478,6 +483,7 @@ pub fn run(
         None
     };
 
+    let windowed = high_speed_swap_cfg.is_some();
     install_high_speed_swap(&*model, high_speed_swap_cfg);
 
     let mut snapshot_steps: u64 = 0;
@@ -688,61 +694,36 @@ pub fn run(
             }
         }
 
-        // ── Swap-out: evict active sequences to disk when blocks run low ──
-        if let Some(ref mut spill) = spill_manager {
-            for req in &new_reqs {
-                // Only the blocks this request will allocate: its cached prefix
-                // is handed over by the lookup (`swap_gate`).
-                let blocks_needed = swap_gate::blocks_for_admission(
-                    &*model,
-                    &req.prompt_tokens_arc(),
-                    req.adapter_slot(),
-                    block_size,
-                );
-                // Reclaim from the prefix cache BEFORE paying disk I/O for a live
-                // sequence. Cached blocks are a pure optimization; a swapped-out
-                // sequence is in-flight work that costs a write now and a read
-                // plus realloc later. This gate reads `num_free_blocks()`, which
-                // counts only UNHELD blocks — and the cache legitimately pins
-                // everything it caches, so "free" sits near zero on a warm server
-                // while thousands of blocks remain reclaimable. Measured at C=4 on
-                // a 8869-block pool: 10 swap-outs of ~40-block sequences followed
-                // by 16 swap-ins, all of it avoidable churn.
-                loop {
-                    let free = model.num_free_blocks();
-                    if free >= blocks_needed
-                        || model.reclaim_prefix_blocks(blocks_needed - free) == 0
-                    {
-                        break;
-                    }
-                }
-                while model.num_free_blocks() < blocks_needed && !active.is_empty() {
-                    let victim_idx = active
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, a)| a.grammar_state.is_none())
-                        .max_by_key(|(_, a)| a.seq.block_table.len())
-                        .map(|(i, _)| i);
-                    let Some(victim_idx) = victim_idx else {
-                        tracing::warn!("No swappable sequences (all grammar-active)");
-                        break;
-                    };
-                    match swap_out_sequence(&*model, &mut active, victim_idx, spill) {
-                        Ok(s) => {
-                            tracing::info!(
-                                "Swap-out: evicted seq (seq_len={}, blocks={}) to disk",
-                                s.seq_len,
-                                s.num_blocks,
-                            );
-                            swapped.push(s);
-                        }
-                        Err(e) => {
-                            tracing::error!("Swap-out failed: {e:#}");
-                            break;
-                        }
-                    }
-                }
-            }
+        // ── Pause running requests the prompts leave no room for ──
+        if !(new_reqs.is_empty() && prefilling.is_empty()) {
+            // Only the blocks a new request will allocate: its cached prefix
+            // is handed over by the lookup (`swap_gate`).
+            // Windowed KV holds only part of a prompt, so without a swap pool
+            // to park in, its prompts displace nobody.
+            let new_blocks: usize = new_reqs
+                .iter()
+                .filter(|_| !windowed || spill_manager.is_some())
+                .map(|req| {
+                    swap_gate::blocks_for_admission(
+                        &*model,
+                        &req.prompt_tokens_arc(),
+                        req.adapter_slot(),
+                        block_size,
+                    )
+                })
+                .sum();
+            let owed =
+                new_blocks + preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
+            preempt::make_room(
+                &*model,
+                &mut active,
+                owed,
+                num_drafts,
+                spill_manager.as_mut(),
+                &mut swapped,
+                &mut preempted,
+                block_size,
+            );
         }
 
         // Every finished prefill passed through `active`: its pixels (and
@@ -853,19 +834,23 @@ pub fn run(
 
         if active.is_empty() {
             phase_continue_prefills::decode_share::note_idle();
-            // Every sequence can be parked (decode-preempted/spilled) with
-            // nothing new admitted; the resume passes at the tail of the
-            // loop sit AFTER decode, which this `continue` skips — so give
-            // requeued victims their resume chance here or an otherwise
-            // idle server would strand them.
-            // Not beside a paused prefill pass: a resume prefills, on its arena.
-            if !preempted.is_empty() && !prefilling.iter().any(|p| p.paused.is_some()) {
-                preempt::resume_preempted_seqs(
+            // Every sequence can be parked with nothing new admitted; the
+            // resume pass at the tail of the loop sits AFTER decode, which
+            // this `continue` skips, so resume here or an otherwise idle
+            // server would strand them.
+            // Not beside a paused prefill pass: a resume uses its arena.
+            if !prefilling.iter().any(|p| p.paused.is_some()) {
+                let owed = preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
+                preempt::resume_parked(
                     &*model,
                     &mut active,
+                    &mut swapped,
                     &mut preempted,
+                    spill_manager.as_mut(),
                     max_batch_size,
                     block_size,
+                    rebuild,
+                    owed,
                 );
             }
             if active.is_empty() {
@@ -1367,88 +1352,21 @@ pub fn run(
         retire_finished_sequences(&*model, &mut active, sched.limits.max_seq_len);
         sched.timing.record(mtp_timing::Phase::LoopRetire, t_loop);
 
-        // ── Swap-in: resume swapped sequences when blocks free up ──
+        // ── Resume parked requests when blocks free up ──
         let t_loop = std::time::Instant::now();
         // Not beside a paused prefill pass, which admits nothing either.
-        let pass_paused = prefilling.iter().any(|p| p.paused.is_some());
-        if let Some(ref mut spill) = spill_manager
-            && !pass_paused
-        {
-            preempt::discard_disconnected_swapped(&mut swapped, spill);
-            let mut resumed_any = true;
-            while resumed_any && !swapped.is_empty() && active.len() < max_batch_size {
-                resumed_any = false;
-                let mut free = model.num_free_blocks();
-                // Nothing fits: the blocks this sequence needs may be sitting in
-                // the prefix cache, which holds one ref per radix node and so
-                // never volunteers them. Prefill and decode reclaim implicitly
-                // (`try_alloc` → evict → retry); swap-in gates on free blocks
-                // BEFORE restoring, so it has to ask. Without this a swapped-out
-                // sequence waits forever on capacity that is reclaimable but not
-                // free — the scheduler goes idle with clients still connected.
-                if let Some(smallest) = swapped
-                    .iter()
-                    .filter(|s| !s.sink.receiver_closed())
-                    .map(|s| s.num_blocks)
-                    .min()
-                    && smallest > free
-                {
-                    // Evicting N radix nodes frees FEWER than N blocks whenever a
-                    // live sequence still holds one (eviction returns only the
-                    // cache's own ref), so a single pass sized to the shortfall
-                    // undershoots and the gate below still fails — measured as
-                    // "reclaimed 303 ... to restore a 305-block sequence" with
-                    // zero restores. Keep asking until the sequence fits or the
-                    // cache has nothing evictable left; each pass either frees at
-                    // least one block or returns 0, so this terminates.
-                    let was = free;
-                    let mut total = 0usize;
-                    while free < smallest {
-                        let got = model.reclaim_prefix_blocks(smallest - free);
-                        if got == 0 {
-                            break;
-                        }
-                        total += got;
-                        free = model.num_free_blocks();
-                    }
-                    if total > 0 {
-                        tracing::info!(
-                            "Swap-in: reclaimed {total} block(s) from the prefix cache for a \
-                             {smallest}-block sequence (free {was} -> {free})",
-                        );
-                    }
-                }
-                if let Some(idx) = swapped
-                    .iter()
-                    .position(|s| !s.sink.receiver_closed() && s.num_blocks <= free)
-                {
-                    let s = swapped.remove(idx);
-                    match resume_swapped_seq(think_end_token, think_start_token, &*model, s, spill)
-                    {
-                        Ok(a) => {
-                            tracing::info!(
-                                "Swap-in: restored seq (seq_len={}, blocks={})",
-                                a.seq.seq_len,
-                                a.seq.block_table.len(),
-                            );
-                            active.push(a);
-                            resumed_any = true;
-                        }
-                        Err(e) => {
-                            tracing::error!("Swap-in failed: {e:#}");
-                        }
-                    }
-                }
-            }
-        }
-        // ── Resume requeued (decode-preempted) sequences when blocks free ──
-        if !pass_paused {
-            preempt::resume_preempted_seqs(
+        if !prefilling.iter().any(|p| p.paused.is_some()) {
+            let owed = preempt::owed_to_prefills(&*model, &prefilling, block_size, windowed);
+            preempt::resume_parked(
                 &*model,
                 &mut active,
+                &mut swapped,
                 &mut preempted,
+                spill_manager.as_mut(),
                 max_batch_size,
                 block_size,
+                rebuild,
+                owed,
             );
         }
         sched.timing.record(mtp_timing::Phase::LoopSwap, t_loop);
@@ -1471,8 +1389,9 @@ pub fn run(
         finish_sequence(&*model, &mut a, sched.limits.max_seq_len);
     }
     if let Some(ref mut spill) = spill_manager {
-        for s in swapped {
+        for mut s in swapped {
             let _ = spill.remove_file(s.swap_id);
+            send_error_to_sink(&mut s.a.sink, "server shutting down before swap-in");
         }
     }
     for mut p in preempted {

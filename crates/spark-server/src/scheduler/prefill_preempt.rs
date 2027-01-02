@@ -97,8 +97,9 @@ pub(super) fn prefill_chunk_with_preemption(
     }
 }
 
+/// Send (EP) and run the prompt chunk `[offset, end)` once.
 #[allow(clippy::too_many_arguments)]
-fn send_and_run(
+pub(super) fn send_and_run(
     model: &dyn Model,
     prompt: &[u32],
     seq: &mut SequenceState,

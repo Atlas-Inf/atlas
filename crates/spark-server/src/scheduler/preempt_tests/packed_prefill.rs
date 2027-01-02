@@ -19,7 +19,7 @@ const PREFILL: u32 = 0xFFFF_FFF0;
 fn request(tokens: Vec<u32>) -> InferenceRequest {
     let (response_tx, rx) = tokio::sync::oneshot::channel();
     std::mem::forget(rx); // keep the caller "connected"
-    let mut req = test_request!(Blocking, response_tx,);
+    let mut req = test_request!(Blocking, response_tx: response_tx.into(),);
     if let InferenceRequest::Blocking { prompt_tokens, .. } = &mut req {
         *prompt_tokens = Arc::new(tokens);
     }

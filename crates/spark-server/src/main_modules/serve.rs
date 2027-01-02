@@ -535,6 +535,9 @@ pub(super) fn quant_pair_compatible(kernel_quant: &str, model_quant: &str) -> bo
         // The NVFP4-labeled bundle today carries native FP8 paths
         // (FP8 fused MoE batch1/2/3, w8a16_gemv decode, FP8 prefill).
         ("nvfp4", "fp8") |
+        // NemoChonk packs routed experts as MXFP4 inside the same NVFP4
+        // W4A16 bundle.
+        ("nvfp4", "mxfp4") |
         // The NVFP4 bundle also handles unquantized BF16 inputs via
         // runtime dequant → quantize. Slow but correct.
         ("nvfp4", "bf16") |

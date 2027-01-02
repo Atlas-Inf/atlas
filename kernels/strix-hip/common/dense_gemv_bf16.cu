@@ -76,7 +76,50 @@ extern "C" __global__ void dense_gemv_bf16(
     const uint4* B_vec = (const uint4*)(B + (unsigned long long)n * K);
 
 #if defined(__HIP_PLATFORM_AMD__)
-    for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
+    unsigned int kv = lane;
+    // Eight weight lines in flight, accumulated in exactly the original
+    // ascending per-lane order before advancing by 256.
+    for (; kv + 224u < K_VEC; kv += 256u) {
+        const uint4 a0 = A_vec[kv];
+        const uint4 a1 = A_vec[kv + 32u];
+        const uint4 a2 = A_vec[kv + 64u];
+        const uint4 a3 = A_vec[kv + 96u];
+        const uint4 a4 = A_vec[kv + 128u];
+        const uint4 a5 = A_vec[kv + 160u];
+        const uint4 a6 = A_vec[kv + 192u];
+        const uint4 a7 = A_vec[kv + 224u];
+        const uint4 b0 = bf16m1_ld_nt(B_vec + kv);
+        const uint4 b1 = bf16m1_ld_nt(B_vec + kv + 32u);
+        const uint4 b2 = bf16m1_ld_nt(B_vec + kv + 64u);
+        const uint4 b3 = bf16m1_ld_nt(B_vec + kv + 96u);
+        const uint4 b4 = bf16m1_ld_nt(B_vec + kv + 128u);
+        const uint4 b5 = bf16m1_ld_nt(B_vec + kv + 160u);
+        const uint4 b6 = bf16m1_ld_nt(B_vec + kv + 192u);
+        const uint4 b7 = bf16m1_ld_nt(B_vec + kv + 224u);
+        acc = bf16m1_dot8(acc, a0, b0);
+        acc = bf16m1_dot8(acc, a1, b1);
+        acc = bf16m1_dot8(acc, a2, b2);
+        acc = bf16m1_dot8(acc, a3, b3);
+        acc = bf16m1_dot8(acc, a4, b4);
+        acc = bf16m1_dot8(acc, a5, b5);
+        acc = bf16m1_dot8(acc, a6, b6);
+        acc = bf16m1_dot8(acc, a7, b7);
+    }
+    for (; kv + 96u < K_VEC; kv += 128u) {
+        const uint4 a0 = A_vec[kv];
+        const uint4 a1 = A_vec[kv + 32u];
+        const uint4 a2 = A_vec[kv + 64u];
+        const uint4 a3 = A_vec[kv + 96u];
+        const uint4 b0 = bf16m1_ld_nt(B_vec + kv);
+        const uint4 b1 = bf16m1_ld_nt(B_vec + kv + 32u);
+        const uint4 b2 = bf16m1_ld_nt(B_vec + kv + 64u);
+        const uint4 b3 = bf16m1_ld_nt(B_vec + kv + 96u);
+        acc = bf16m1_dot8(acc, a0, b0);
+        acc = bf16m1_dot8(acc, a1, b1);
+        acc = bf16m1_dot8(acc, a2, b2);
+        acc = bf16m1_dot8(acc, a3, b3);
+    }
+    for (; kv < K_VEC; kv += threads_per_out) {
         acc = bf16m1_dot8(acc, A_vec[kv], bf16m1_ld_nt(B_vec + kv));
     }
 #else
@@ -113,7 +156,7 @@ extern "C" __global__ void dense_gemv_bf16(
     // One warp per output: pure shuffle reduction.
     #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xFFFFFFFF, acc, offset);
+        acc += __shfl_down_sync(0xFFFFFFFFULL, acc, offset);
     }
 
     if (lane == 0) {
@@ -153,7 +196,50 @@ extern "C" __global__ void dense_gemv_bf16_fp32out(
     const uint4* B_vec = (const uint4*)(B + (unsigned long long)n * K);
 
 #if defined(__HIP_PLATFORM_AMD__)
-    for (unsigned int kv = lane; kv < K_VEC; kv += threads_per_out) {
+    unsigned int kv = lane;
+    // Eight weight lines in flight, accumulated in exactly the original
+    // ascending per-lane order before advancing by 256.
+    for (; kv + 224u < K_VEC; kv += 256u) {
+        const uint4 a0 = A_vec[kv];
+        const uint4 a1 = A_vec[kv + 32u];
+        const uint4 a2 = A_vec[kv + 64u];
+        const uint4 a3 = A_vec[kv + 96u];
+        const uint4 a4 = A_vec[kv + 128u];
+        const uint4 a5 = A_vec[kv + 160u];
+        const uint4 a6 = A_vec[kv + 192u];
+        const uint4 a7 = A_vec[kv + 224u];
+        const uint4 b0 = bf16m1_ld_nt(B_vec + kv);
+        const uint4 b1 = bf16m1_ld_nt(B_vec + kv + 32u);
+        const uint4 b2 = bf16m1_ld_nt(B_vec + kv + 64u);
+        const uint4 b3 = bf16m1_ld_nt(B_vec + kv + 96u);
+        const uint4 b4 = bf16m1_ld_nt(B_vec + kv + 128u);
+        const uint4 b5 = bf16m1_ld_nt(B_vec + kv + 160u);
+        const uint4 b6 = bf16m1_ld_nt(B_vec + kv + 192u);
+        const uint4 b7 = bf16m1_ld_nt(B_vec + kv + 224u);
+        acc = bf16m1_dot8(acc, a0, b0);
+        acc = bf16m1_dot8(acc, a1, b1);
+        acc = bf16m1_dot8(acc, a2, b2);
+        acc = bf16m1_dot8(acc, a3, b3);
+        acc = bf16m1_dot8(acc, a4, b4);
+        acc = bf16m1_dot8(acc, a5, b5);
+        acc = bf16m1_dot8(acc, a6, b6);
+        acc = bf16m1_dot8(acc, a7, b7);
+    }
+    for (; kv + 96u < K_VEC; kv += 128u) {
+        const uint4 a0 = A_vec[kv];
+        const uint4 a1 = A_vec[kv + 32u];
+        const uint4 a2 = A_vec[kv + 64u];
+        const uint4 a3 = A_vec[kv + 96u];
+        const uint4 b0 = bf16m1_ld_nt(B_vec + kv);
+        const uint4 b1 = bf16m1_ld_nt(B_vec + kv + 32u);
+        const uint4 b2 = bf16m1_ld_nt(B_vec + kv + 64u);
+        const uint4 b3 = bf16m1_ld_nt(B_vec + kv + 96u);
+        acc = bf16m1_dot8(acc, a0, b0);
+        acc = bf16m1_dot8(acc, a1, b1);
+        acc = bf16m1_dot8(acc, a2, b2);
+        acc = bf16m1_dot8(acc, a3, b3);
+    }
+    for (; kv < K_VEC; kv += threads_per_out) {
         acc = bf16m1_dot8(acc, A_vec[kv], bf16m1_ld_nt(B_vec + kv));
     }
 #else
@@ -187,7 +273,7 @@ extern "C" __global__ void dense_gemv_bf16_fp32out(
 
     #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        acc += __shfl_down_sync(0xFFFFFFFF, acc, offset);
+        acc += __shfl_down_sync(0xFFFFFFFFULL, acc, offset);
     }
 
     if (threadIdx.x % WARP_SIZE == 0) {

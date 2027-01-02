@@ -120,7 +120,7 @@ impl TransformerModel {
             };
             return Ok(crate::traits::MixedForwardResult {
                 decode_logits,
-                prefill_logits,
+                prefill_logits: Ok(prefill_logits),
             });
         }
 
@@ -418,6 +418,11 @@ impl TransformerModel {
             moe_row_adapter: spark_runtime::gpu::DevicePtr::NULL,
         };
 
+        // Refuse a non-active-adapter decode row host-side (mirrors
+        // decode_batch_compute_main); base + active rows in the mixed batch fold fine.
+        // Before step 5 takes the sequences' states, which only success returns.
+        crate::lora::ensure_decode_route_servable(self.decode_moe_route(), "mixed_forward decode")?;
+
         // ── 5. Build decode layer states ──
         let (seq_lens, block_tables, mut all_layer_states) =
             self.mixed_build_decode_layer_states(decode_seqs, padded_n, n_decode)?;
@@ -472,13 +477,6 @@ impl TransformerModel {
             midchunk_capture: None,
             moe_lora_route: self.moe_lora_route(prefill_seq.adapter_slot),
         };
-
-        // Refuse a non-active-adapter decode row host-side (mirrors
-        // decode_batch_compute_main); base + active rows in the mixed batch fold fine.
-        crate::lora::ensure_decode_route_servable(
-            decode_ctx.moe_lora_route,
-            "mixed_forward decode",
-        )?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // 6a. Decode: N sequences × 1 token each on hidden[0..padded_n*H)
@@ -597,7 +595,7 @@ impl TransformerModel {
 
         Ok(crate::traits::MixedForwardResult {
             decode_logits,
-            prefill_logits,
+            prefill_logits: Ok(prefill_logits),
         })
     }
 }

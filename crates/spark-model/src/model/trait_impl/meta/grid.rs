@@ -57,6 +57,7 @@ impl TransformerModel {
                 seq.adapter_id,
             );
             super::super::super::block_mgmt::cache_acquires_refs(
+                seq,
                 &acquired,
                 &mut self.kv_cache.lock(),
             );

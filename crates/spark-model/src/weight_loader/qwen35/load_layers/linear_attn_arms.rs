@@ -208,7 +208,7 @@ pub(crate) fn dense_bf16_layer(
             )?;
         }
         tracing::info!(
-            "Layer {layer_idx}: SSM runtime FP8 copy installed              (prefill {})",
+            "Layer {layer_idx}: SSM runtime FP8 copy installed (prefill {})",
             if keep_bf16_prefill { "BF16" } else { "FP8" }
         );
     }

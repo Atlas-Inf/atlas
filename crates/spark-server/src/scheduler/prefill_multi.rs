@@ -27,7 +27,7 @@ use spark_model::traits::{Model, PrefillSlice};
 use spark_runtime::gpu::DevicePtr;
 
 use super::lifecycle::send_error;
-use super::sample_first_token;
+use super::sample_prefill_token;
 use super::types::{ActiveSeq, PrefillInProgress};
 
 /// Whether a prompt takes the multi-sequence prefill.
@@ -181,17 +181,7 @@ fn run_pass(
     for (k, &i) in pass.iter().enumerate() {
         let p = &mut prefilling[i];
         p.chunk_offset = p.prompt_tokens.len();
-        match sample_first_token(
-            model,
-            logits[k],
-            p.temperature,
-            p.top_k,
-            p.top_p,
-            p.min_p,
-            &crate::scheduler::min_tokens_ban::first_token_suppress(&p.eos_tokens, p.min_tokens),
-            p.grammar_state.as_mut(),
-            &sched.levers.sampling(),
-        ) {
+        match sample_prefill_token(model, logits[k], p, &sched.levers.sampling()) {
             Ok(first) => completed.push((i, Some(first))),
             Err(e) => {
                 tracing::error!("prefill_multi[{k}] sampling: {e:#}");

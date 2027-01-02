@@ -39,6 +39,11 @@ fn delta_to_payloads(d: &StreamDelta, model: &str, id: &str, include_usage: bool
             ChatCompletionChunk::content_chunk(model, id, text.clone())
                 .with_token_ids(token_ids.clone()),
         )],
+        StreamDelta::Logprobs(lp) => {
+            let mut chunk = ChatCompletionChunk::content_chunk(model, id, String::new());
+            chunk.choices[0].logprobs = Some(super::encode::encode_logprobs(lp.clone()));
+            vec![chunk_json(chunk)]
+        }
         StreamDelta::Reasoning { text, token_ids } => vec![chunk_json(
             ChatCompletionChunk::reasoning_chunk(model, id, text.clone())
                 .with_token_ids(token_ids.clone()),
@@ -248,6 +253,26 @@ mod tests {
         };
         let p = delta_to_payloads(&d, "m", "chatcmpl-x", false);
         assert!(p[0].contains("\"token_ids\":[1,2]"), "payload: {}", p[0]);
+    }
+
+    #[test]
+    fn logprobs_delta_encodes_on_an_empty_content_chunk() {
+        let d = StreamDelta::Logprobs(crate::ir::ChoiceLogprobs {
+            content: vec![crate::ir::TokenLogprob {
+                token: "hi".into(),
+                logprob: -0.5,
+                top: vec![("hi".into(), -0.5), ("yo".into(), -1.5)],
+            }],
+        });
+        let p = delta_to_payloads(&d, "m", "chatcmpl-x", false);
+        assert_eq!(p.len(), 1);
+        let c = &norm(&p[0])["choices"][0];
+        assert_eq!(c["delta"]["content"], "");
+        assert_eq!(c["logprobs"]["content"][0]["token"], "hi");
+        assert_eq!(
+            c["logprobs"]["content"][0]["top_logprobs"][1]["token"],
+            "yo"
+        );
     }
 
     #[test]

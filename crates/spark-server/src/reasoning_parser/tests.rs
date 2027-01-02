@@ -305,3 +305,20 @@ fn inkling2_end_tag_is_shared_with_the_other_blocks() {
     assert_eq!(reasoning.as_deref(), Some("still thinking"));
     assert_eq!(content, "");
 }
+
+/// `</think>` in a call's arguments is not the end of the reasoning, with
+/// thinking off or after the real end, and a pair in there is not a leftover.
+#[test]
+fn think_tags_in_tool_arguments_are_kept() {
+    let p = ReasoningFormat::Qwen.into_parser();
+    let call = "<tool_call>\n<function=Write>\n<parameter=content>\n<think>x</think>\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(p.extract_thinking(call, false), (None, call.to_string()));
+    let reply = format!("plan</think>\n\n{call}");
+    assert_eq!(
+        p.extract_thinking(&reply, true),
+        (Some("plan".into()), call.to_string())
+    );
+    // A call the model only thinks about still ends with the reasoning.
+    let thought = format!("{call} no</think>done");
+    assert_eq!(p.extract_thinking(&thought, true).1, "done");
+}

@@ -60,6 +60,14 @@ impl TransformerModel {
 
         let mut kv_cache = self.kv_cache.lock();
 
+        // Every position's block before any layer runs: a refusal must leave
+        // the sequence as it was, and the layers ahead of the first attention
+        // one advance their state.
+        let bs = kv_cache.block_size();
+        for t in 0..k {
+            self.reserve_decode_blocks(seq, (seq.seq_len + t) / bs, &mut kv_cache, stream)?;
+        }
+
         // ── Embed all K tokens into hidden[K, H] ──
         for (t, &token) in tokens.iter().enumerate() {
             let h_t = hidden.offset(t * h * fp32);
@@ -76,9 +84,6 @@ impl TransformerModel {
                 // Attention layers: sequential per-token (need per-token metadata)
                 for t in 0..k {
                     let pos = seq.seq_len + t;
-                    let bs = kv_cache.block_size();
-                    let blocks_needed = (pos / bs) + 1;
-                    self.reserve_decode_blocks(seq, blocks_needed - 1, &mut kv_cache, stream)?;
 
                     // Upload per-token attention metadata
                     let meta_base = self.buffers.scratch().offset(32768);

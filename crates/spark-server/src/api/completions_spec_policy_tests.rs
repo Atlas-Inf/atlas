@@ -77,6 +77,7 @@ async fn completion_disable_mtp_reaches_scheduler_for_blocking_and_streaming() {
                         let result = response_tx.send(Ok(InferenceResponse {
                             output_tokens: vec![1],
                             finish_reason: "length".into(),
+                            stop_matched: false,
                             time_to_first_token_ms: 0.0,
                             decode_time_ms: 0.0,
                             logprobs: vec![],
@@ -127,6 +128,7 @@ async fn completion_usage_counts_prompt_once_for_multiple_choices() {
             let result = response_tx.send(Ok(InferenceResponse {
                 output_tokens: vec![1],
                 finish_reason: "length".into(),
+                stop_matched: false,
                 time_to_first_token_ms: 0.0,
                 decode_time_ms: 0.0,
                 logprobs: vec![],
@@ -316,6 +318,7 @@ async fn completion_with_top_p(top_p: Option<f32>, stream: bool) -> (Response, O
                 let result = response_tx.send(Ok(InferenceResponse {
                     output_tokens: vec![1],
                     finish_reason: "length".into(),
+                    stop_matched: false,
                     time_to_first_token_ms: 0.0,
                     decode_time_ms: 0.0,
                     logprobs: vec![],

@@ -124,6 +124,7 @@ pub(crate) fn build_full_attention_nvfp4(
         }
         Nvfp4Variant::Standard | Nvfp4Variant::Fp8Dequanted | Nvfp4Variant::Bf16Raw => {
             tracing::info!("Layer {i}: loading attention projections ({variant:?})");
+            let keep_bf16 = config.attn_proj_bf16;
             let load_bf16_then_nvfp4 =
                 |name: &str,
                  full_n: usize,
@@ -175,17 +176,23 @@ pub(crate) fn build_full_attention_nvfp4(
                         }
                     }
                     // The full matrix sets the global scale, so a TP shard holds
-                    // exactly the NVFP4 bytes of the matching TP=1 rows.
-                    let q = quantize_to_nvfp4_scaled_by(
-                        &sharded,
-                        local_n,
-                        local_k,
-                        (src.weight, full_n * full_k),
-                        gpu,
-                        absmax_k,
-                        quantize_k,
-                        stream,
-                    )?;
+                    // exactly the NVFP4 bytes of the matching TP=1 rows. With
+                    // checkpoint-preserving BF16 attention there is no consumer
+                    // for the 4-bit copy, so do not allocate or compute it.
+                    let q = if keep_bf16 {
+                        crate::weight_map::QuantizedWeight::null()
+                    } else {
+                        quantize_to_nvfp4_scaled_by(
+                            &sharded,
+                            local_n,
+                            local_k,
+                            (src.weight, full_n * full_k),
+                            gpu,
+                            absmax_k,
+                            quantize_k,
+                            stream,
+                        )?
+                    };
                     // Under TP the dense copy handed to the layer must be this
                     // rank's shard: the dense arms (`--attn-proj-dtype bf16`, the
                     // prefill fallbacks, `o_dense_bf16`) size their GEMMs with the
@@ -197,28 +204,28 @@ pub(crate) fn build_full_attention_nvfp4(
                     }
                     Ok((src, q))
                 };
-            tracing::info!("Layer {i}: BF16 → NVFP4 (TP-aware)");
+            if !keep_bf16 {
+                tracing::info!("Layer {i}: BF16 → NVFP4 (TP-aware)");
+            }
             let [
                 (q_dense, q_nvfp4),
                 (k_dense, k_nvfp4),
                 (v_dense, v_nvfp4),
                 (o_dense, o_nvfp4),
             ] = load_qkvo_tp(config, load_bf16_then_nvfp4)?;
-            // `--attn-proj-dtype bf16`: hand the layer no NVFP4 Q/K/V so its
-            // dense arms run on the resident BF16 sources, and keep O's BF16
-            // copy for `o_dense_bf16`. The NVFP4 copies just built stay
-            // allocated but unused (a few MB per layer) — simpler than a
-            // second loader closure, and this is a quality-gate lever.
-            let keep_bf16 = config.attn_proj_bf16;
+            // `--attn-proj-dtype bf16`: hand the layer no NVFP4 Q/K/V/O so
+            // its dense arms run on the resident BF16 sources; O uses
+            // `o_dense_bf16`, which takes precedence in decode and prefill.
             if keep_bf16 {
                 tracing::info!(
-                    "Layer {i}: --attn-proj-dtype bf16 — Q/K/V/O stay at checkpoint BF16"
+                    "Layer {i}: attention Q/K/V/O kept at checkpoint BF16 (--attn-proj-dtype bf16)"
+                );
+            } else {
+                tracing::info!(
+                    "Layer {i}: Q/K/V/O quantized, {:.1} GB free",
+                    gpu.free_memory()? as f64 / (1024.0 * 1024.0 * 1024.0)
                 );
             }
-            tracing::info!(
-                "Layer {i}: Q/K/V/O quantized, {:.1} GB free",
-                gpu.free_memory()? as f64 / (1024.0 * 1024.0 * 1024.0)
-            );
 
             let (k_scale, v_scale) = load_kv_scales(store, &p, gpu);
 

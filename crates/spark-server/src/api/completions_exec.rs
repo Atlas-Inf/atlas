@@ -14,7 +14,7 @@ use crate::openai::{CompletionChoice, CompletionRequest, CompletionResponse, Usa
 
 use super::compact::openai_error_response;
 use super::completions_logprobs::build_completion_logprobs;
-use super::inference_impl::strip_stop_sequences;
+use super::inference_impl::strip_stop_sequences_matched;
 use super::inference_types::{InferenceRequest, RepetitionDetectionParams};
 use super::strip::strip_thinking_tags;
 
@@ -156,7 +156,10 @@ pub(super) async fn run_blocking(
                 prompt_logprobs: if req.echo { p.logprobs_k } else { None },
                 echo: req.echo,
                 timeout_at,
-                response_tx: tx,
+                response_tx: super::BlockingTx::new(
+                    tx,
+                    super::inference_impl::stop_watch(&state, &req.stop),
+                ),
             };
 
             if state.request_tx.send(request).await.is_err() {
@@ -165,7 +168,7 @@ pub(super) async fn run_blocking(
                     "Scheduler queue full".to_string(),
                 );
             }
-            let response = match rx.await {
+            let mut response = match rx.await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     return openai_error_response(
@@ -192,7 +195,11 @@ pub(super) async fn run_blocking(
             };
             // Strips apply to the COMPLETION only; echoed prompt text is
             // returned verbatim per the legacy spec.
-            let completion_text = strip_stop_sequences(completion_text, &req.stop);
+            let (completion_text, matched) =
+                strip_stop_sequences_matched(completion_text, &req.stop);
+            if matched.is_some() && response.finish_reason == "length" {
+                response.finish_reason = "stop".into();
+            }
             let completion_text = strip_thinking_tags(&completion_text);
             let text = if req.echo {
                 let prompt_text = state.tokenizer.decode(prompt_tokens).unwrap_or_default();

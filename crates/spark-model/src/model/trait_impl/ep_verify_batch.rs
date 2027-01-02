@@ -120,7 +120,8 @@ impl TransformerModel {
         for (seq, &k) in refs.iter_mut().zip(&ks) {
             self.mark_gdn_deferred_commit(seq, k)?;
         }
-        self.decode_verify_batched_dispatch(&tokens, &ks, &mut refs, stream)?;
+        let rows = self.decode_verify_batched_dispatch(&tokens, &ks, &mut refs, stream);
+        self.unmark_if_refused(rows, &mut refs)?;
 
         let accepted = self.ep_broadcast_tokens(&vec![0u32; n])?;
         let mut row = 0usize;

@@ -8,6 +8,7 @@ fn response(tokens: Vec<u32>) -> super::super::inference_types::InferenceRespons
     super::super::inference_types::InferenceResponse {
         output_tokens: tokens,
         finish_reason: "length".into(),
+        stop_matched: false,
         time_to_first_token_ms: 0.0,
         decode_time_ms: 0.0,
         logprobs: Vec::new(),

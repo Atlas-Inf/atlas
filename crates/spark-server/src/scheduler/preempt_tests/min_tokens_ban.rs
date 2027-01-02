@@ -39,7 +39,7 @@ fn drafter_floor(seq: &SequenceState) -> usize {
 /// The 3-token test prompt with `min_tokens` set.
 fn request(min_tokens: usize) -> InferenceRequest {
     let (response_tx, _rx) = tokio::sync::oneshot::channel();
-    let mut req = test_request!(Blocking, response_tx,);
+    let mut req = test_request!(Blocking, response_tx: response_tx.into(),);
     if let InferenceRequest::Blocking { min_tokens: m, .. } = &mut req {
         *m = min_tokens;
     }
@@ -164,7 +164,8 @@ fn a_preempt_resume_keeps_the_min_tokens_ban() {
     let (mut a, _rx) = active_seq(3, 6);
     let ban = EosBan::new(4, 64, EOS);
     a.seq.eos_ban = ban;
-    let resumed = resume_preempted_seq(&model, preempt_requeue(&model, a)).expect("resumes");
+    let resumed =
+        resume_preempted_seq(&model, preempt_requeue(&model, a), REBUILD).expect("resumes");
     // The re-prefill restamps prompt_len to the whole history; the floor is
     // an absolute position and must survive it.
     assert_eq!(resumed.seq.prompt_len, resumed.seq.tokens.len());
@@ -188,7 +189,7 @@ fn a_swap_resume_keeps_the_min_tokens_ban() {
         Err((_active, error)) => panic!("swap out failed: {error:#}"),
     };
     // The restore allocates a fresh sequence: the ban travels with the image.
-    let resumed = resume_swapped_seq(None, None, &model, swapped, &mut spill).unwrap();
+    let resumed = resume_swapped_seq(&model, swapped, &mut spill).unwrap();
     assert_eq!(resumed.seq.eos_ban, ban);
 }
 

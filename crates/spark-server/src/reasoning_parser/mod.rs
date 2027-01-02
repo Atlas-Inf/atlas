@@ -48,6 +48,15 @@ pub trait ReasoningParser: Send + Sync {
     /// Closing delimiter (e.g. `"</think>"`, `"[/THINK]"`, `"<channel|>"`).
     fn end_tag(&self) -> &str;
 
+    /// Resolve the start-of-thinking token ID from the tokenizer.
+    /// Returns `None` if the start tag doesn't encode to a single token.
+    fn start_token_id(&self, tokenizer: &ChatTokenizer) -> Option<u32> {
+        match tokenizer.encode(self.start_tag()) {
+            Ok(ids) if ids.len() == 1 => Some(ids[0]),
+            _ => None,
+        }
+    }
+
     /// Resolve the end-of-thinking token ID from the tokenizer.
     /// Returns `None` if the end tag doesn't encode to a single token.
     fn end_token_id(&self, tokenizer: &ChatTokenizer) -> Option<u32> {
@@ -73,6 +82,31 @@ pub trait ReasoningParser: Send + Sync {
     fn end_tag_closes_only_reasoning(&self) -> bool {
         true
     }
+}
+
+/// The first `tag` in `text` that is not argument text of a complete tool
+/// call: a call may well write a file that mentions `</think>`.
+pub(crate) fn find_outside_calls(text: &str, tag: &str) -> Option<usize> {
+    const ENVELOPES: [(&str, &str); 4] = [
+        ("<tool_call>", "</tool_call>"),
+        ("<|tool_call>", "<tool_call|>"),
+        ("<function=", "</function>"),
+        ("<invoke ", "</invoke>"),
+    ];
+    let inside_call = |pos: usize| {
+        ENVELOPES.iter().any(|(open, close)| {
+            let (before, after) = text.split_at(pos);
+            before
+                .rfind(open)
+                .is_some_and(|o| !before[o..].contains(close))
+                && after
+                    .find(close)
+                    .is_some_and(|c| !after[..c].contains(open))
+        })
+    };
+    text.match_indices(tag)
+        .map(|(pos, _)| pos)
+        .find(|&pos| !inside_call(pos))
 }
 
 /// Supported reasoning-block formats. One variant per model family — see

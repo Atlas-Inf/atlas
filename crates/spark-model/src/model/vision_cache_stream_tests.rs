@@ -306,7 +306,7 @@ fn a_vision_sequence_releases_its_prompt_not_its_reply() {
     f.model.prefix_cache = Box::new(spark_runtime::radix_tree::RadixTree::new());
     f.model.stamp_vision_cache_key(&tokens, &mut f.seq);
     let key = f.seq.vision_cache_key.clone();
-    f.seq.prompt_len = tokens.len();
+    f.seq.hold_radix(tokens.len()); // its prompt's insert
     f.seq.tokens = tokens.iter().copied().chain([9, 10, 11]).collect();
     assert_eq!(&*f.model.radix_held_tokens(&f.seq), &key[..]);
 }

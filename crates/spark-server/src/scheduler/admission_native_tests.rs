@@ -200,7 +200,7 @@ fn owner(slot: usize) -> (ActiveSeq, RespRx) {
 
 fn request() -> (InferenceRequest, RespRx) {
     let (response_tx, rx) = tokio::sync::oneshot::channel();
-    let mut request = test_request!(Blocking, response_tx,);
+    let mut request = test_request!(Blocking, response_tx: response_tx.into(),);
     if let InferenceRequest::Blocking {
         prompt_tokens,
         max_tokens,

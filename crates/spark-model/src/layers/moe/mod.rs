@@ -304,6 +304,8 @@ mod prequant_fp4_down;
 pub(crate) use prequant_fp4::{glm_tp_ep, with_owner_rows};
 pub(crate) use route_fuse::DeadRows;
 mod ptr_table_build;
+#[cfg(test)]
+mod qwen4_fp8_tc3_test_gpu;
 mod qwen4exp_fast;
 pub(crate) mod union_stats;
 pub(crate) use ptr_table_build::*;

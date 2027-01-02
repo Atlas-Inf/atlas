@@ -14,8 +14,9 @@
 
 use super::lifecycle::resume_swapped_seq;
 use super::preempt::{
-    PREEMPT_IMMUNITY_TOKENS, decode_batch_with_preemption, preempt_requeue, resume_preempted_seq,
-    resume_preempted_seqs, spill_out_sequence, spill_pool_enabled,
+    PREEMPT_IMMUNITY_TOKENS, RebuildPrefill, decode_batch_with_preemption, preempt_requeue,
+    resume_preempted_seq, resume_preempted_seqs, resume_swapped_seqs, spill_out_sequence,
+    spill_pool_enabled,
 };
 use super::test_support::test_seq;
 use super::types::{ActiveSeq, ResponseSink};
@@ -30,6 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod chunk_retry;
 mod kv_refusal;
 mod layer_yield;
+mod make_room;
 mod min_tokens_ban;
 mod mixed_gate;
 mod packed_prefill;
@@ -50,7 +52,6 @@ struct PreemptStubModel {
     decode_calls: AtomicUsize,
     freed_slots: Mutex<Vec<usize>>,
     cached_seqs: AtomicUsize,
-    prefilled: Mutex<Vec<Vec<u32>>>,
     vision_pad: Option<u32>,
     free_blocks: AtomicUsize,
     total_blocks: usize,
@@ -82,12 +83,36 @@ struct PreemptStubModel {
     pass_layers: usize,
     /// `(start, len, layer limit)` of every `prefill_chunk_slice` call.
     slice_calls: Mutex<Vec<(usize, usize, Option<usize>)>>,
+    /// Sequences take their KV blocks (16 tokens each) from `free_blocks` and
+    /// give them back; a chunk that finds too few is refused.
+    counts_blocks: bool,
 }
+
+/// Parked requests come back in one chunk.
+const REBUILD: RebuildPrefill = RebuildPrefill {
+    max_tokens: 8192,
+    stream: 0,
+    event: 0,
+};
 
 /// A token that marks a prompt as a prefix-cache hit for the packed stub.
 const PACKED_HIT: u32 = 999_999;
 
 impl PreemptStubModel {
+    /// Grow `s` to `blocks` blocks from the pool; false when it has too few.
+    fn take_blocks(&self, s: &mut SequenceState, blocks: usize) -> bool {
+        let more = blocks.saturating_sub(s.block_table.len());
+        let free = self.free_blocks.load(Ordering::SeqCst);
+        if !self.counts_blocks || more == 0 {
+            return true;
+        }
+        if free < more {
+            return false;
+        }
+        self.free_blocks.store(free - more, Ordering::SeqCst);
+        s.block_table.resize(blocks, 0);
+        true
+    }
     fn failing(n: usize) -> Self {
         Self {
             fail_decodes: AtomicUsize::new(n),
@@ -98,7 +123,6 @@ impl PreemptStubModel {
 
 impl Model for PreemptStubModel {
     fn prefill(&self, t: &[u32], s: &mut SequenceState, _st: u64) -> Result<DevicePtr> {
-        self.prefilled.lock().unwrap().push(t.to_vec());
         // Mirror the real contract: prefill populates tokens/seq_len/prompt_len.
         s.tokens.extend_from_slice(t);
         s.seq_len = s.tokens.len();
@@ -123,7 +147,8 @@ impl Model for PreemptStubModel {
         }
         let refuse = (self.refuse_chunks)
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
+            .is_ok()
+            || !self.take_blocks(s, (cs + cl).div_ceil(16));
         let split = cs < self.split_cut && self.split_cut < cs + cl;
         let stop = match (refuse, split) {
             (false, _) => cs + cl,
@@ -301,10 +326,11 @@ impl Model for PreemptStubModel {
     }
     fn restore_sequence_state(
         &self,
-        _s: &mut SequenceState,
-        _num_blocks: usize,
+        s: &mut SequenceState,
+        num_blocks: usize,
         _reader: &mut dyn std::io::Read,
     ) -> Result<()> {
+        anyhow::ensure!(self.take_blocks(s, num_blocks), "no room for a swap-in");
         Ok(())
     }
     fn swap_resumable(&self) -> bool {
@@ -312,6 +338,11 @@ impl Model for PreemptStubModel {
     }
     fn free_sequence(&self, s: &mut SequenceState) -> Result<()> {
         self.freed_slots.lock().unwrap().push(s.slot_idx);
+        s.vision = Default::default();
+        if self.counts_blocks {
+            let held = std::mem::take(&mut s.block_table).len();
+            self.free_blocks.fetch_add(held, Ordering::SeqCst);
+        }
         Ok(())
     }
     fn compact_sequence(&self, _s: &mut SequenceState, _slot: usize) -> Result<bool> {

@@ -10,7 +10,7 @@ use spark_model::traits::{Model, SequenceState};
 use std::time::Instant;
 
 use super::super::decode_logits_step::process_decode_logits;
-use super::super::sample_first_token;
+use super::super::sample_prefill_token;
 use super::super::types::{ActiveSeq, PrefillInProgress};
 
 #[allow(clippy::too_many_arguments)]
@@ -94,18 +94,8 @@ pub(super) fn run_standard_chunk_loop(
     {
         chunk_len = tb - p.chunk_offset;
     }
-    // R11 fix 5: end non-last chunks on the model's prefill cut grid.
-    chunk_len = model.align_prefill_chunk(p.chunk_offset, chunk_len, p.prompt_tokens.len());
-    let mut is_last = p.chunk_offset + chunk_len >= p.prompt_tokens.len();
-    // Align intermediate chunks to GDN WY4 boundary (4 tokens;
-    // ATLAS_QWEN4EXP_PREFILL_ROWINV: 64, the GDN chunk), and to the
-    // sequence-parallel row multiple.
-    let multiple = model.prefill_row_multiple();
-    if !is_last {
-        chunk_len = super::super::chunk_align(chunk_len, multiple);
-    } else {
-        (chunk_len, is_last) = super::super::sp_final_cut(chunk_len, multiple);
-    }
+    let (chunk_len, is_last) =
+        super::super::next_chunk(model, p.chunk_offset, p.prompt_tokens.len(), chunk_len);
 
     // ── Mixed forward: fuse prefill chunk + decode in one pass ──
     // ATLAS_BISECT_NO_MIX=1 forces this branch to false so we can
@@ -187,51 +177,41 @@ pub(super) fn run_standard_chunk_loop(
             prefill_stream,
         ) {
             Ok(result) => {
-                p.chunk_offset += chunk_len;
-                tracing::info!(
-                    "Mixed forward: prefill {}/{} tokens + {} decode",
-                    p.chunk_offset,
-                    p.prompt_tokens.len(),
-                    decode_tokens.len(),
-                );
+                match result.prefill_logits {
+                    Ok(logits) => {
+                        p.chunk_offset += chunk_len;
+                        tracing::info!(
+                            "Mixed forward: prefill {}/{} tokens + {} decode",
+                            p.chunk_offset,
+                            p.prompt_tokens.len(),
+                            decode_tokens.len(),
+                        );
 
-                // Process prefill logits (if last chunk).
-                if is_last {
-                    // NOTE: the SSM-state normalize for the mixed path is done
-                    // INSIDE mixed_forward on default_stream (the stream the GDN
-                    // recurrence wrote h_state on) — for EVERY chunk including
-                    // this last one. Normalizing here on prefill_stream raced
-                    // those writes (the B1 failure, 0/12 token-for-token), so it
-                    // is gone. Do NOT re-add it.
-                    let _ = model.record_event(prefill_event, prefill_stream);
-                    let _ = model.stream_wait_event(model.default_stream(), prefill_event);
-                    // #131: grammar-constrain the FIRST token (and advance the
-                    // matcher); no-op without a grammar.
-                    // P1-4 (2026-07-09): thread the resolved `min_p` —
-                    // previously a hardcoded 0.0 inside the sampler.
-                    // Kill-switch: ATLAS_NO_MTP_MINP=1.
-                    match sample_first_token(
-                        model,
-                        result.prefill_logits,
-                        p.temperature,
-                        p.top_k,
-                        p.top_p,
-                        p.min_p,
-                        &crate::scheduler::min_tokens_ban::first_token_suppress(
-                            &p.eos_tokens,
-                            p.min_tokens,
-                        ),
-                        p.grammar_state.as_mut(),
-                        &sched.levers.sampling(),
-                    ) {
-                        Ok(first) => {
-                            tracing::info!("Mixed prefill first token: {first}");
-                            completed_indices.push((idx, Some(first)));
+                        // Process prefill logits (if last chunk).
+                        if is_last {
+                            // NOTE: the SSM-state normalize for the mixed path is done
+                            // INSIDE mixed_forward on default_stream (the stream the GDN
+                            // recurrence wrote h_state on) — for EVERY chunk including
+                            // this last one. Normalizing here on prefill_stream raced
+                            // those writes (the B1 failure, 0/12 token-for-token), so it
+                            // is gone. Do NOT re-add it.
+                            let _ = model.record_event(prefill_event, prefill_stream);
+                            let _ = model.stream_wait_event(model.default_stream(), prefill_event);
+                            match sample_prefill_token(model, logits, p, &sched.levers.sampling()) {
+                                Ok(first) => {
+                                    tracing::info!("Mixed prefill first token: {first}");
+                                    completed_indices.push((idx, Some(first)));
+                                }
+                                Err(e) => {
+                                    tracing::error!("Mixed prefill sampling: {e:#}");
+                                    completed_indices.push((idx, None));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            tracing::error!("Mixed prefill sampling: {e:#}");
-                            completed_indices.push((idx, None));
-                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("Mixed forward, prefill alone: {e:#}");
+                        completed_indices.push((idx, None));
                     }
                 }
 
@@ -325,25 +305,7 @@ pub(super) fn run_standard_chunk_loop(
             if is_last {
                 let _ = model.record_event(prefill_event, prefill_stream);
                 let _ = model.stream_wait_event(model.default_stream(), prefill_event);
-                // #131: grammar-constrain the FIRST token (and advance the
-                // matcher); no-op without a grammar.
-                // P1-4 (2026-07-09): thread the resolved `min_p` —
-                // previously a hardcoded 0.0 inside the sampler.
-                // Kill-switch: ATLAS_NO_MTP_MINP=1.
-                match sample_first_token(
-                    model,
-                    logits,
-                    p.temperature,
-                    p.top_k,
-                    p.top_p,
-                    p.min_p,
-                    &crate::scheduler::min_tokens_ban::first_token_suppress(
-                        &p.eos_tokens,
-                        p.min_tokens,
-                    ),
-                    p.grammar_state.as_mut(),
-                    &sched.levers.sampling(),
-                ) {
+                match sample_prefill_token(model, logits, p, &sched.levers.sampling()) {
                     Ok(first) => {
                         tracing::info!("Prefill first token: {first}");
                         completed_indices.push((idx, Some(first)));
