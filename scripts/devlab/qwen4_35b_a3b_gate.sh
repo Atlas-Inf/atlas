@@ -152,6 +152,10 @@ arm() { # label env... : one server start, decode speeds only
   fi
 }
 OLD="ATLAS_QWEN4EXP_FP8_GDN=1 ATLAS_QWEN4EXP_FP8_MHC=1 ATLAS_FP32_GATE=0 ATLAS_QWEN4EXP_ROUTER_NVFP4=1 ATLAS_QWEN4EXP_MTP_BF16_ATTN=0 ATLAS_QWEN4EXP_MTP_BF16_ROUTER=0 ATTN_PROJ_DTYPE=nvfp4"
+if [ "$MODE" = rows ]; then
+  arm now; arm dflash2 DFLASH=1; arm old $OLD; arm speed1 SPEED=1
+  log "DONE mode=$MODE"; exit 0
+fi
 if [ "$MODE" = levers1 ]; then
   arm now; arm gdn ATLAS_QWEN4EXP_FP8_GDN=1; arm mhc ATLAS_QWEN4EXP_FP8_MHC=1; arm old $OLD; arm now2
   log "DONE mode=$MODE"; exit 0
