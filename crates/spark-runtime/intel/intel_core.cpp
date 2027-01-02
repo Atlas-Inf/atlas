@@ -14,8 +14,6 @@ static bool intel_graphs_disabled() {
     static const bool disabled = []() {
         const char *ng = std::getenv("ATLAS_INTEL_NO_GRAPH");
         if (ng && std::strcmp(ng, "1") == 0) return true;
-        const char *pr = std::getenv("ATLAS_INTEL_PROFILE");
-        if (pr && std::strcmp(pr, "1") == 0) return true;
         return false;
     }();
     return disabled;

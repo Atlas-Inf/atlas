@@ -188,9 +188,9 @@ impl FfnComponent {
         }
     }
 
-    /// A wide verify's MoE with each expert read once for all rows, under
-    /// `ATLAS_MOE_T_ROWS`. `false`, nothing launched, where the batched
-    /// kernels do not apply: the caller keeps its per-row loop.
+    /// A wide verify's MoE with each expert read once for all rows when the
+    /// tiled-row lever is enabled. `false`, nothing launched, where the
+    /// batched kernels do not apply: the caller keeps its per-row loop.
     pub fn try_verify_rows(
         &self,
         input: DevicePtr,
