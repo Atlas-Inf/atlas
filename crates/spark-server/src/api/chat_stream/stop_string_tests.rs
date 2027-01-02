@@ -70,7 +70,7 @@ fn streamed(app: &Arc<AppState>, tokens: &[u32], stop: &str, end: &str) -> Reply
         text: squeezed(&text),
         calls: calls
             .into_iter()
-            .map(|(name, args)| (name, serde_json::from_str(&args).unwrap()))
+            .map(|(name, args)| (name, serde_json::from_str(&args).unwrap_or_default()))
             .collect(),
         stop: matched,
         finish,
@@ -144,6 +144,32 @@ fn a_call_that_was_cut_off_is_sent_whole_or_not_at_all() {
         let whole = blocking(&qwen(), tokens, stop, "length");
         assert_eq!(live, whole, "stop={stop:?}");
     }
+}
+
+/// Without the tool guard (the default) a call streams as it is written, so
+/// part of it may be out when the reply is cut. It must not be completed.
+#[test]
+fn a_call_that_was_cut_off_while_streaming_is_left_open() {
+    let mut app = qwen();
+    Arc::get_mut(&mut app).unwrap().tool_guard.enabled = false;
+    let call = [1, END, TOOL, 31, 11];
+    for (tokens, stop, finish) in [
+        (&call[..], "Oslo", ir::FinishReason::Stop),
+        (&call[..], "</parameter>", ir::FinishReason::Stop),
+        (&call[..3], NO_STOP, ir::FinishReason::Length),
+    ] {
+        let live = streamed(&app, tokens, stop, "length");
+        assert!(
+            live.calls.iter().all(|(_, args)| args.is_null()),
+            "{live:?}"
+        );
+        assert_eq!(live.finish, finish, "stop={stop:?}");
+        let whole = blocking(&app, tokens, stop, "length");
+        assert_eq!((whole.calls.len(), whole.finish), (0, finish));
+    }
+    let whole = streamed(&app, &call, NO_STOP, "length");
+    assert_eq!(whole.calls[0].1["city"], "Oslo");
+    assert_eq!(whole.finish, ir::FinishReason::ToolCalls);
 }
 
 /// A call without arguments or `<tool_call>` around it. Its header used to go

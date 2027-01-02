@@ -227,7 +227,7 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
         let (reasoning_content_i, output_text_i, matched_stop) = cut_to_client(
             &response,
             &req.stop,
-            tools_active && state.tool_guard.enabled,
+            tools_active,
             reasoning_content_i,
             output_text_i,
         );
@@ -267,12 +267,12 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> super::chat::Ch
 }
 
 /// The decoded reply up to the client's stop string, and the string that
-/// matched. With `guard_calls`, a call the reply was cut off in goes too: as
-/// in the stream, a call is sent with all its arguments or not at all.
+/// matched. With `tools_active`, a call the reply was cut off in goes too: a
+/// call is sent with all its arguments or not at all.
 pub(super) fn cut_to_client(
     response: &super::inference_types::InferenceResponse,
     stops: &[String],
-    guard_calls: bool,
+    tools_active: bool,
     reasoning: Option<String>,
     text: String,
 ) -> (Option<String>, String, Option<String>) {
@@ -285,7 +285,7 @@ pub(super) fn cut_to_client(
         matched = Some(stop.to_string());
     }
     let cut_short = ir::is_cut_short(&response.finish_reason);
-    if !guard_calls || !(cut_short || matched.is_some()) {
+    if !tools_active || !(cut_short || matched.is_some()) {
         return (reasoning, text, matched);
     }
     let whole = crate::tool_parser::without_cut_off_call;
