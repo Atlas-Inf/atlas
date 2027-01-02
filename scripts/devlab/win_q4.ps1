@@ -30,6 +30,24 @@ foreach ($arm in 'old-dflash2-1','new-dflash2-1','new-mtp-1','old-mtp-1','new-df
       $x = (Get-Content $f -Raw -Encoding UTF8) -replace '[^\x20-\x7E\n]',''; $x = $x.Substring(0,[math]::Min(9000,$x.Length))
       $b = @{model='x';prompt=$x;max_tokens=1;temperature=0;echo=$true;logprobs=5} | ConvertTo-Json -Compress
       Invoke-WebRequest "$u/v1/completions" -Method Post -ContentType 'application/json' -Body $b -UseBasicParsing -TimeoutSec 300 -OutFile "$out\text-$arm-$k.json" }
+    # Thinking off, one exact tool call, a stop string inside a tool call, and a fact hidden in a long prompt.
+    function Ask($h) { Invoke-RestMethod "$u/v1/chat/completions" -Method Post -ContentType 'application/json' -Body ($h | ConvertTo-Json -Depth 12 -Compress) -TimeoutSec 600 }
+    $off = @{enable_thinking=$false}
+    $r = Ask @{model='x';temperature=0;max_tokens=256;messages=@(@{role='user';content='What is 17*23? Reply with just the number.'})}
+    $ok = $r.choices[0].message.content -match '391'; if (-not $ok) { $bad++ }; Say "thinking on: ok=$ok"
+    $r = Ask @{model='x';temperature=0;max_tokens=64;chat_template_kwargs=$off;messages=@(@{role='user';content='What is the capital of France? One word.'})}
+    $ok = $r.choices[0].message.content -match 'Paris' -and -not $r.choices[0].message.reasoning_content; if (-not $ok) { $bad++ }; Say "thinking off: ok=$ok"
+    $tool = @(@{type='function';function=@{name='write_file';description='Write a file';parameters=@{type='object';properties=@{path=@{type='string'};content=@{type='string'}};required=@('path','content')}}})
+    $q = 'Use write_file to save exactly the text print("hello") to hello.py.'
+    $r = Ask @{model='x';temperature=0;max_tokens=300;chat_template_kwargs=$off;tools=$tool;messages=@(@{role='user';content=$q})}
+    $c = @($r.choices[0].message.tool_calls)[0]; $a = $null; if ($c) { $a = $c.function.arguments | ConvertFrom-Json }
+    $ok = $c.function.name -eq 'write_file' -and $a.path -match 'hello\.py$' -and $a.content.Trim() -eq 'print("hello")'; if (-not $ok) { $bad++ }; Say "tool call: ok=$ok $($c.function.arguments)"
+    $r = Ask @{model='x';temperature=0;max_tokens=300;chat_template_kwargs=$off;tools=$tool;stop=@('print');messages=@(@{role='user';content=$q})}
+    $n = @($r.choices[0].message.tool_calls | Where-Object { $_ }).Count; $ok = $n -eq 0 -and $r.choices[0].finish_reason -eq 'stop'
+    Say "stop string in a call: calls=$n finish=$($r.choices[0].finish_reason) ok=$ok"; if (-not $ok -and $build -eq 'new') { $bad++ }
+    $line = 'The harbour logs list ships, weather and cargo for each quiet morning of the year. '; $t = ($line * 500) + 'The secret code is 7419. ' + ($line * 300)
+    $s = Get-Date; $r = Ask @{model='x';temperature=0;max_tokens=32;chat_template_kwargs=$off;messages=@(@{role='user';content="$t What is the secret code? Reply with just the number."})}
+    $ok = $r.choices[0].message.content -match '7419'; if (-not $ok) { $bad++ }; Say ("long prompt: ok={0} {1} tokens in {2:n1}s" -f $ok,$r.usage.prompt_tokens,((Get-Date)-$s).TotalSeconds)
     Say "failed launches: $(@(Select-String -Path "$log.err",$log -Pattern 'LaunchKernel failed').Count)"
     $o = Get-CimInstance Win32_OperatingSystem; Say "free RAM $([math]::Round($o.FreePhysicalMemory/1MB,1)) GB" }
   Select-String -Path $log -Pattern 'selected [A-Z_]+','KV cache: .* budget' | ForEach-Object { Say $_.Matches[0].Value }

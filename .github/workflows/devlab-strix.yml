@@ -14,12 +14,8 @@ jobs:
     steps:
       - env: {A: "${{ github.actor }}", T: "${{ github.triggering_actor }}"}
         run: '[ "$A" = AzeezIsh ] && [ "$T" = AzeezIsh ]'
-  build:
-    needs: authorize
-    uses: ./.github/workflows/release-build.yml
-    with: {version: 0.0.0-snap9, pr_mode: true, include_experimental: true, retention_days: 3}
   run:
-    needs: build
+    needs: authorize
     runs-on: [self-hosted, Windows, devlab-dispatch, strix-halo]
     timeout-minutes: 120
     steps:
@@ -35,7 +31,7 @@ jobs:
           Remove-Item "$env:RUNNER_TEMP\out" -Recurse -Force -ErrorAction SilentlyContinue
           $t = "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID"
           $h = @{Authorization="Bearer $env:GH_TOKEN"}
-          foreach ($x in @(@('old','53281398598'),@('new',"$env:GITHUB_RUN_ID"))) {
+          foreach ($x in @(@('old','53281398598'),@('new','53287026933'))) {
             foreach ($w in 1..60) {
               $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$($x[1])/artifacts").artifacts | Where-Object name -eq 'spark-windows-x86_64-amd-hip'
               if ($a) { break }; Start-Sleep 30 }
