@@ -10,7 +10,8 @@ param(
     [string]$SeqLen = '32768',
     [string]$PrefillTokens = '2048',
     [string]$Util = '0.85',
-    [string]$MaxBatch = '8',
+    # C>1 HIP multiseq decode graphs need follow-up; default to the validated lane.
+    [string]$MaxBatch = '1',
     [ValidateSet('default', 'off', 'on')]
     [string]$Thinking = 'default'
 )
