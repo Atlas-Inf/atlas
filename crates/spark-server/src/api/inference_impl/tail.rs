@@ -51,18 +51,21 @@ pub(crate) fn strip_stop_sequences_matched(
     mut text: String,
     stops: &[String],
 ) -> (String, Option<String>) {
-    // The earliest match ends the text, as on the streaming path; of several at
-    // one position (`["</answer", "</answer>"]`) the longest is reported.
-    let first = stops
-        .iter()
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| Some((text.find(s.as_str())?, s)))
-        .min_by_key(|(at, s)| (*at, std::cmp::Reverse(s.len())));
-    if let Some((at, s)) = first {
+    if let Some((at, s)) = first_stop(&text, stops) {
         text.truncate(at);
-        return (text, Some(s.clone()));
+        return (text, Some(s.to_string()));
     }
     (text, None)
+}
+
+/// Where the first stop sequence in `text` starts, and which one it is. Of
+/// several at one position (`["</answer", "</answer>"]`) the longest wins.
+pub(crate) fn first_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    stops
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| Some((text.find(s.as_str())?, s.as_str())))
+        .min_by_key(|(at, s)| (*at, std::cmp::Reverse(s.len())))
 }
 
 /// Extract `<think>...</think>` reasoning from model output.
