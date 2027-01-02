@@ -73,7 +73,39 @@ __device__ __forceinline__ float hcb_sigmoid(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
 
-// Grid: (ceil(M / 16), 16, 1), block (128, 1, 1). blockIdx.y = kc * 4 + stream;
+#define HCB_DOT_ROWS_CTA 64u
+
+__device__ __forceinline__ void hcb_load_down_group(
+    const __nv_bfloat16* __restrict__ down_w,
+    const __nv_bfloat16* __restrict__ inject_w,
+    const unsigned int M,
+    const unsigned int row0,
+    const unsigned int s,
+    const unsigned int k0,
+    const unsigned int w,
+    const unsigned int lane,
+    uint4 (&wa)[4],
+    uint4 (&wb)[4]
+) {
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        const unsigned int m = row0 + (unsigned int)rr * 4u + w;
+        const __nv_bfloat16* row_w = nullptr;
+        if (m < HCB_RANK) {
+            row_w = down_w + (size_t)m * HCB_WIDE;
+        } else if (m < M && inject_w != nullptr) {
+            row_w = inject_w + (size_t)(m - HCB_RANK) * HCB_WIDE;
+        }
+        wa[rr] = make_uint4(0u, 0u, 0u, 0u);
+        wb[rr] = make_uint4(0u, 0u, 0u, 0u);
+        if (row_w != nullptr) {
+            wa[rr] = hcb_ld_nt4(row_w + s * HCB_H + k0 + lane * 16u);
+            wb[rr] = hcb_ld_nt4(row_w + s * HCB_H + k0 + lane * 16u + 8u);
+        }
+    }
+}
+
+// Grid: (ceil(M / 64), 16, 1), block (128, 1, 1). blockIdx.y = kc * 4 + stream;
 // each of the four waves owns one weight row and covers the whole 512-element
 // chunk. The four wave partial sums make the chunk sum-of-squares, while the
 // shared tile lets every row wave read all 512 activations. A lane covers 16 contiguous
@@ -98,36 +130,19 @@ __device__ __forceinline__ void hc_bf16_dots_body(
     const unsigned int t = threadIdx.x;
     const unsigned int w = t >> 5;
     const unsigned int lane = t & 31u;
-    // One CTA covers sixteen weight rows. Each wave still walks contiguous
-    // row-major BF16 memory, but carries four rows (w, w+4, w+8, w+12) so the
-    // activation tile is staged once per sixteen rows rather than once per
-    // four. The four rows' vector loads are issued before the H barrier.
-    uint4 wa[4], wb[4];
-    #pragma unroll
-    for (int rr = 0; rr < 4; ++rr) {
-        const unsigned int m = tile * 16u + rr * 4u + w;
-        const __nv_bfloat16* row_w = nullptr;
-        if (m < HCB_RANK) {
-            row_w = down_w + (size_t)m * HCB_WIDE;
-        } else if (m < M && inject_w != nullptr) {
-            row_w = inject_w + (size_t)(m - HCB_RANK) * HCB_WIDE;
-        }
-        wa[rr] = make_uint4(0u, 0u, 0u, 0u);
-        wb[rr] = make_uint4(0u, 0u, 0u, 0u);
-        if (row_w != nullptr) {
-            wa[rr] = hcb_ld_nt4(row_w + s * HCB_H + k0 + lane * 16u);
-            wb[rr] = hcb_ld_nt4(row_w + s * HCB_H + k0 + lane * 16u + 8u);
-        }
-    }
+    // One CTA covers sixty-four weight rows in four sixteen-row groups. The
+    // first group is in flight while H/norm are staged.
+    const unsigned int row_base = tile * HCB_DOT_ROWS_CTA;
+    uint4 wa[2][4], wb[2][4];
+    hcb_load_down_group(down_w, inject_w, M, row_base, s, k0, w, lane, wa[0], wb[0]);
 
     __shared__ float hs[R_MAX][512];
     __shared__ float w_sq[4][R_MAX];
 
+    const float4 nw = *reinterpret_cast<const float4*>(norm_w + s * HCB_H + k0 + t * 4u);
     for (int r = 0; r < R; ++r) {
         const float* hp = H + ((size_t)r * HCB_STREAMS + s) * HCB_H + k0 + t * 4u;
-        const float* np = norm_w + s * HCB_H + k0 + t * 4u;
         const float4 hv = *reinterpret_cast<const float4*>(hp);
-        const float4 nw = *reinterpret_cast<const float4*>(np);
         float4 scaled;
         scaled.x = hv.x * (1.0f + nw.x);
         scaled.y = hv.y * (1.0f + nw.y);
@@ -147,39 +162,45 @@ __device__ __forceinline__ void hc_bf16_dots_body(
             (w_sq[0][t] + w_sq[1][t]) + (w_sq[2][t] + w_sq[3][t]);
     }
 
-    // Token rows outer, weight rows inner: the lane's sixteen scaled FP32
-    // activations are read from LDS once per token and reused for all four
-    // weight rows this wave carries. Each weight row's element order and the
-    // final xor reduction are fixed, so the result for a token row does not
-    // depend on R.
-    for (int r = 0; r < R; ++r) {
-        float hv[16];
-        {
-            const float* hp = hs[r] + lane * 16u;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) hv[j] = hp[j];
+    // Token rows outer, weight-row groups inner. Within every weight row the
+    // element FMA order and xor reduction are identical to the sixteen-row
+    // kernel; grouping only reuses the staged activations for more rows.
+    #pragma unroll
+    for (unsigned int gg = 0u; gg < HCB_DOT_ROWS_CTA / 16u; ++gg) {
+        const unsigned int cur = gg & 1u;
+        if (gg + 1u < HCB_DOT_ROWS_CTA / 16u) {
+            hcb_load_down_group(down_w, inject_w, M, row_base + (gg + 1u) * 16u,
+                                s, k0, w, lane, wa[1u - cur], wb[1u - cur]);
         }
-        float accm[4];
-        #pragma unroll
-        for (int rr = 0; rr < 4; ++rr) {
-            const unsigned int words[8] = {
-                wa[rr].x, wa[rr].y, wa[rr].z, wa[rr].w,
-                wb[rr].x, wb[rr].y, wb[rr].z, wb[rr].w,
-            };
-            float a = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                a = fmaf(hcb_bf16_lo(words[j]), hv[j * 2], a);
-                a = fmaf(hcb_bf16_hi(words[j]), hv[j * 2 + 1], a);
+        for (int r = 0; r < R; ++r) {
+            float hv[16];
+            {
+                const float* hp = hs[r] + lane * 16u;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) hv[j] = hp[j];
             }
-            accm[rr] = a;
-        }
-        #pragma unroll
-        for (int rr = 0; rr < 4; ++rr) {
-            const unsigned int m = tile * 16u + (unsigned int)rr * 4u + w;
-            const float v = hcb_wave_sum(accm[rr]);
-            if (lane == 0u && m < M) {
-                part[((size_t)(kc * HCB_STREAMS + s) * HCB_R_STRIDE + (size_t)r) * HCB_MPAD_MAX + m] = v;
+            float accm[4];
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const unsigned int words[8] = {
+                    wa[cur][rr].x, wa[cur][rr].y, wa[cur][rr].z, wa[cur][rr].w,
+                    wb[cur][rr].x, wb[cur][rr].y, wb[cur][rr].z, wb[cur][rr].w,
+                };
+                float a = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    a = fmaf(hcb_bf16_lo(words[j]), hv[j * 2], a);
+                    a = fmaf(hcb_bf16_hi(words[j]), hv[j * 2 + 1], a);
+                }
+                accm[rr] = a;
+            }
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const unsigned int m = row_base + gg * 16u + (unsigned int)rr * 4u + w;
+                const float v = hcb_wave_sum(accm[rr]);
+                if (lane == 0u && m < M) {
+                    part[((size_t)(kc * HCB_STREAMS + s) * HCB_R_STRIDE + (size_t)r) * HCB_MPAD_MAX + m] = v;
+                }
             }
         }
     }
@@ -282,11 +303,11 @@ __device__ __forceinline__ void hc_bf16_mix_body(
     const unsigned int d0 = b * COLS;
 
     __shared__ float inv[R_MAX][HCB_STREAMS];
-    __shared__ float ts[R_MAX][HCB_RANK];
-    __shared__ float s_sum[8][HCB_STREAMS][64];
+    __shared__ __align__(16) float ts[HCB_RANK][R_MAX];
+    __shared__ float s_sum[8][HCB_STREAMS][COLS];
     // 16 ranks x 4 streams x up to 64 columns, unpacked as uint words.
     constexpr unsigned int TILE_WORDS = 256u * CHUNKS;
-    constexpr unsigned int PIPE = (R_MAX == 4) ? 2u : 1u;
+    constexpr unsigned int PIPE = 2u;
     __shared__ unsigned int wraw[PIPE][TILE_WORDS];
 
     if ((int)t < R * (int)HCB_STREAMS) {
@@ -315,7 +336,7 @@ __device__ __forceinline__ void hc_bf16_mix_body(
                 }
                 a += inv[r][st] * sum;
             }
-            ts[r][rank_i] = hcb_silu(a * 0.25f);
+            ts[rank_i][r] = hcb_silu(a * 0.25f);
         }
     }
 
@@ -349,70 +370,43 @@ __device__ __forceinline__ void hc_bf16_mix_body(
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    if constexpr (R_MAX == 4) {
-        // Double-buffer the 16-rank weight tile. The next tile's global loads
-        // issue before the current tile's arithmetic, so memory latency
-        // overlaps compute and only one barrier per rank group remains.
-        hcb_stage_up_tile<CHUNKS>(up_w, wraw[0], 0, d0, t);
-        __syncthreads();
-        unsigned int cur = 0u;
-        #pragma unroll 1
-        for (unsigned int rg = 0; rg < HCB_RANK; rg += 16u) {
-            const unsigned int buf = cur;
-            uint4 nextv[2];
-            const bool have_next = rg + 16u < HCB_RANK;
-            if (have_next) {
-                hcb_load_up_tile<CHUNKS>(up_w, nextv, rg + 16u, d0, t);
-            }
+    // Double-buffer the 16-rank weight tile for both row widths. The next
+    // tile's global loads issue before the current tile's arithmetic, so
+    // memory latency overlaps compute and only one barrier per rank group
+    // remains.
+    hcb_stage_up_tile<CHUNKS>(up_w, wraw[0], 0, d0, t);
+    __syncthreads();
+    unsigned int cur = 0u;
+    #pragma unroll 1
+    for (unsigned int rg = 0; rg < HCB_RANK; rg += 16u) {
+        const unsigned int buf = cur;
+        uint4 nextv[2];
+        const bool have_next = rg + 16u < HCB_RANK;
+        if (have_next) {
+            hcb_load_up_tile<CHUNKS>(up_w, nextv, rg + 16u, d0, t);
+        }
 
-            if (active) {
-            #pragma unroll 4
-            for (unsigned int rr = 0; rr < 16u; ++rr) {
-                const unsigned int rank_i = rg + rr;
-                #pragma unroll
-                for (int ri = 0; ri < 4; ++ri) {
-                    const int r = r_base + ri;
-                    if (r < R) {
-                        const float tv = ts[r][rank_i];
-                        const unsigned int wi = rr * WORDS_PER_RANK + st * WORDS_PER_STREAM + (col >> 1);
-                        const unsigned int word = wraw[buf][wi];
-                        const float wv = (col & 1u) == 0u ? hcb_bf16_lo(word) : hcb_bf16_hi(word);
-                        acc[ri] = fmaf(wv, tv, acc[ri]);
-                    }
+        #pragma unroll 4
+        for (unsigned int rr = 0; rr < 16u; ++rr) {
+            const unsigned int rank_i = rg + rr;
+            const unsigned int wi = rr * WORDS_PER_RANK + st * WORDS_PER_STREAM + (col >> 1);
+            const unsigned int word = wraw[buf][wi];
+            const float wv = (col & 1u) == 0u ? hcb_bf16_lo(word) : hcb_bf16_hi(word);
+            const float4 tv4 = *reinterpret_cast<const float4*>(&ts[rank_i][r_base]);
+            const float tv[4] = {tv4.x, tv4.y, tv4.z, tv4.w};
+            #pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                const int r = r_base + ri;
+                if (r < R) {
+                    acc[ri] = fmaf(wv, tv[ri], acc[ri]);
                 }
             }
-            }
-            if (have_next) {
-                hcb_store_up_tile<CHUNKS>(wraw[1u - cur], nextv, t);
-            }
-            __syncthreads();
-            cur = 1u - cur;
         }
-    } else {
-        #pragma unroll 1
-        for (unsigned int rg = 0; rg < HCB_RANK; rg += 16u) {
-            const unsigned int buf = 0u;
-            hcb_stage_up_tile<CHUNKS>(up_w, wraw[0], rg, d0, t);
-            __syncthreads();
-            if (active) {
-            #pragma unroll 4
-            for (unsigned int rr = 0; rr < 16u; ++rr) {
-                const unsigned int rank_i = rg + rr;
-                #pragma unroll
-                for (int ri = 0; ri < 4; ++ri) {
-                    const int r = r_base + ri;
-                    if (r < R) {
-                        const float tv = ts[r][rank_i];
-                        const unsigned int wi = rr * WORDS_PER_RANK + st * WORDS_PER_STREAM + (col >> 1);
-                        const unsigned int word = wraw[buf][wi];
-                        const float wv = (col & 1u) == 0u ? hcb_bf16_lo(word) : hcb_bf16_hi(word);
-                        acc[ri] = fmaf(wv, tv, acc[ri]);
-                    }
-                }
-            }
-            }
-            __syncthreads();
+        if (have_next) {
+            hcb_store_up_tile<CHUNKS>(wraw[1u - cur], nextv, t);
         }
+        __syncthreads();
+        cur = 1u - cur;
     }
 
     if (active) {
