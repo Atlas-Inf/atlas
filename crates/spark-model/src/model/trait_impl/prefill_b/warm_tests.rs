@@ -161,7 +161,14 @@ fn actual_cached_chunks_skip_the_zero_and_nothing_else_changes() {
         );
         let passes = &off.0;
         assert!(
-            matches!(passes[..], [Event::Target(8, _), Event::Target(4, _)]),
+            matches!(
+                passes[..],
+                [
+                    Event::Target(4, _),
+                    Event::Target(4, _),
+                    Event::Target(4, _)
+                ]
+            ),
             "{ctx}: {passes:?}"
         );
         assert_eq!(off.1, (28, 7, 24, 16, 28), "{ctx}");
