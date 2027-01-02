@@ -90,6 +90,10 @@ pub(crate) struct SsmSnapshotPool {
     /// (equals `max_batch_size`). A sequence's SSM-pool `slot_idx` must
     /// be `< decode_max_seqs` to use the decode region.
     pub(super) decode_max_seqs: usize,
+    /// Which ring each SSM slot's sequence uses. Starts as its own number;
+    /// compaction swaps two entries, so a moved sequence keeps its saved
+    /// states without copying them ([`Self::move_decode_ring`]).
+    pub(super) decode_ring_of: Mutex<Vec<usize>>,
     /// Last-token post-final-norm hidden state for each Marconi snapshot
     /// slot. Single buffer of `num_slots * hidden_bytes`; slot `s` lives
     /// at `offset(s * hidden_bytes)`. NULL when Marconi is disabled.
@@ -172,6 +176,7 @@ impl SsmSnapshotPool {
                 decode_conv_snapshots: Vec::new(),
                 decode_ring_slots: 0,
                 decode_max_seqs: 0,
+                decode_ring_of: Mutex::new(Vec::new()),
                 hidden_snapshot: DevicePtr::NULL,
                 hidden_bytes,
                 slot_has_hidden: Mutex::new(std::collections::HashSet::new()),
@@ -267,6 +272,11 @@ impl SsmSnapshotPool {
             decode_conv_snapshots,
             decode_ring_slots: if decode_enabled { decode_ring_slots } else { 0 },
             decode_max_seqs: if decode_enabled { decode_max_seqs } else { 0 },
+            decode_ring_of: Mutex::new(if decode_enabled {
+                (0..decode_max_seqs).collect()
+            } else {
+                Vec::new()
+            }),
             hidden_snapshot,
             hidden_bytes,
             slot_has_hidden: Mutex::new(std::collections::HashSet::new()),
@@ -355,6 +365,22 @@ impl SsmSnapshotPool {
         Ok(())
     }
 
+    /// The ring that holds `ssm_slot`'s saved rollback states.
+    pub(super) fn decode_ring(&self, ssm_slot: usize) -> usize {
+        let rings = self.decode_ring_of.lock();
+        rings.get(ssm_slot).copied().unwrap_or(ssm_slot)
+    }
+
+    /// The sequence in slot `from` moved to the free slot `to`: its rollback
+    /// states go with it. The ring `to` had belongs to a finished sequence,
+    /// so `from`'s next owner can have it.
+    pub(super) fn move_decode_ring(&self, from: usize, to: usize) {
+        let mut rings = self.decode_ring_of.lock();
+        if from < rings.len() && to < rings.len() {
+            rings.swap(from, to);
+        }
+    }
+
     /// Flat index into the decode-rollback region, with bounds checks.
     fn decode_flat_index(&self, ssm_slot: usize, ring_slot: usize) -> Result<usize> {
         if !self.decode_rollback_enabled() {
@@ -372,7 +398,7 @@ impl SsmSnapshotPool {
                 self.decode_ring_slots
             );
         }
-        Ok(ssm_slot * self.decode_ring_slots + ring_slot)
+        Ok(self.decode_ring(ssm_slot) * self.decode_ring_slots + ring_slot)
     }
 
     /// Save SSM state from active pool slot into a snapshot slot.

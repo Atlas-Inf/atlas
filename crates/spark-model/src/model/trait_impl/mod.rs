@@ -327,7 +327,7 @@ impl Model for TransformerModel {
         &self,
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<crate::traits::StreamLogits> {
         self.prefill_batch_chunk_rows(streams, stream, 0)
     }
     fn score_requests(
@@ -390,7 +390,7 @@ impl Model for TransformerModel {
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
         row_base: usize,
-    ) -> Result<Vec<DevicePtr>> {
+    ) -> Result<crate::traits::StreamLogits> {
         self.gdn_fuse_flush_all()?;
         self.prefill_batch_chunk_dispatch(streams, stream, row_base)
     }
@@ -524,6 +524,7 @@ impl Model for TransformerModel {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
         let r = self.decode_verify_dispatch(tokens, seq, stream);
+        let r = self.unmark_if_refused(r, &mut [&mut *seq]);
         if r.is_err() {
             // Same brick guard as decode_batch: a refuse mid-verify-capture
             // (MTP/spec) must not leave the default stream recording. No-op when
@@ -569,7 +570,7 @@ impl Model for TransformerModel {
             return Ok(());
         }
         let stream = self.gpu.default_stream();
-        let key = (seq.slot_idx, ring_slot);
+        let key = (self.ssm_snapshots.decode_ring(seq.slot_idx), ring_slot);
         // Take the slot's previous blob set OUT of the map so
         // `collect_aux_states_into` can refill its Vecs in place — after
         // warm-up the ring stops allocating per boundary token entirely.
@@ -602,7 +603,8 @@ impl Model for TransformerModel {
             .decode_aux_snapshots
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let blobs = map.get(&(seq.slot_idx, ring_slot)).ok_or_else(|| {
+        let key = (self.ssm_snapshots.decode_ring(seq.slot_idx), ring_slot);
+        let blobs = map.get(&key).ok_or_else(|| {
             anyhow::anyhow!(
                 "no decode aux snapshot for slot {} ring {ring_slot}",
                 seq.slot_idx
@@ -710,12 +712,14 @@ impl Model for TransformerModel {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
         if self.verifies_in_one_pass() {
-            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream)?;
+            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream);
+            let rows = self.unmark_if_refused(rows, &mut [seq])?;
             return Ok([rows[0], rows[1]]);
         }
         if self.native_glm_mtp_enabled() {
             let allow = self.take_verify_row_masks(2)?;
-            let rows = self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow)?;
+            let rows = self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow);
+            let rows = self.unmark_if_refused(rows, &mut [seq])?;
             anyhow::ensure!(
                 rows.len() == 2,
                 "native GLM K2 verifier returned {} rows",
@@ -723,7 +727,8 @@ impl Model for TransformerModel {
             );
             return Ok([rows[0], rows[1]]);
         }
-        self.decode_verify_graphed_dispatch(tokens, seq, _stream)
+        let rows = self.decode_verify_graphed_dispatch(tokens, seq, _stream);
+        self.unmark_if_refused(rows, &mut [seq])
     }
     fn decode_verify_graphed_k3(
         &self,
@@ -734,10 +739,12 @@ impl Model for TransformerModel {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
         if self.verifies_in_one_pass() {
-            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream)?;
+            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream);
+            let rows = self.unmark_if_refused(rows, &mut [seq])?;
             return Ok([rows[0], rows[1], rows[2]]);
         }
-        self.decode_verify_graphed_k3_dispatch(tokens, seq, _stream)
+        let rows = self.decode_verify_graphed_k3_dispatch(tokens, seq, _stream);
+        self.unmark_if_refused(rows, &mut [seq])
     }
     fn decode_verify_graphed_k4(
         &self,
@@ -748,10 +755,12 @@ impl Model for TransformerModel {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
         if self.verifies_in_one_pass() {
-            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream)?;
+            let rows = self.decode_verify_dispatch(&tokens[..], seq, _stream);
+            let rows = self.unmark_if_refused(rows, &mut [seq])?;
             return Ok([rows[0], rows[1], rows[2], rows[3]]);
         }
-        self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream)
+        let rows = self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream);
+        self.unmark_if_refused(rows, &mut [seq])
     }
     fn can_batch_glm_long_verify_rows(&self, owners: usize, rows: usize) -> bool {
         self.can_batch_glm_long_verify_impl(owners, rows)
@@ -850,7 +859,8 @@ impl Model for TransformerModel {
         }
         // Over a TP pair the worker runs the same forward (`ep_verify_batch`).
         self.ep_broadcast_verify_batch(tokens, ks, seqs)?;
-        self.decode_verify_batched_dispatch(tokens, ks, seqs, _stream)
+        let rows = self.decode_verify_batched_dispatch(tokens, ks, seqs, _stream);
+        self.unmark_if_refused(rows, seqs)
     }
     fn ep_broadcast_verify_verdicts(&self, accepted: &[u32]) -> Result<()> {
         self.ep_broadcast_verify_verdicts_impl(accepted)
@@ -922,7 +932,8 @@ impl Model for TransformerModel {
         tree: &crate::speculative::draft_tree::DraftTree,
         seq: &mut SequenceState,
     ) -> Result<Vec<u32>> {
-        self.decode_verify_dflash_tree_impl(tree, seq)
+        let rows = self.decode_verify_dflash_tree_impl(tree, seq);
+        self.unmark_if_refused(rows, &mut [seq])
     }
     fn dflash_tree_gather_rows(&self, rows: &[usize]) -> Result<()> {
         self.dflash_tree_gather_rows_impl(rows)
@@ -950,9 +961,11 @@ impl Model for TransformerModel {
         let seq_len = seq.seq_len;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
         if self.verifies_in_one_pass() {
-            return self.decode_verify_dispatch(tokens, seq, _stream);
+            let rows = self.decode_verify_dispatch(tokens, seq, _stream);
+            return self.unmark_if_refused(rows, &mut [seq]);
         }
-        let rows = self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow)?;
+        let rows = self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow);
+        let rows = self.unmark_if_refused(rows, &mut [seq])?;
         if let Some(serial) = serial {
             self.exact_verify_compare(serial, seq_len)?;
         }
@@ -966,7 +979,8 @@ impl Model for TransformerModel {
     ) -> Result<Vec<u32>> {
         self.ssm_pool.require_verify_rollback_supported()?;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
-        self.decode_and_verify_fused_dispatch(tokens, seq, _stream)
+        let rows = self.decode_and_verify_fused_dispatch(tokens, seq, _stream);
+        self.unmark_if_refused(rows, &mut [seq])
     }
     fn save_hidden_for_catchup(&self, token_idx: usize, pos: usize) -> Result<()> {
         self.save_hidden_for_catchup_dispatch(token_idx, pos)
@@ -1378,9 +1392,15 @@ impl Model for TransformerModel {
         self.restore_sequence_state_dispatch(seq, num_blocks, reader)
     }
     fn swap_resumable(&self) -> bool {
-        // The spill image holds no GLM semantic-index pools or tails, nor
-        // window-bounded rows.
-        self.kv_cache.lock().sparse_index_config().is_none() && !self.kv_window.is_active()
+        // The spill image holds no GLM semantic-index pools or tails, no
+        // window-bounded rows, none of the blocks `--high-speed-swap` already
+        // moved out, and not the window, compressed keys and Engram history
+        // DeepSeek-V4.1 keeps in its layers' own state.
+        let kv = self.kv_cache.lock();
+        kv.sparse_index_config().is_none()
+            && kv.config().cache_blocks_per_seq.is_none()
+            && !self.kv_window.is_active()
+            && self.config.model_type != "deepseek_v41"
     }
     fn num_free_blocks(&self) -> usize {
         self.num_free_blocks_dispatch()

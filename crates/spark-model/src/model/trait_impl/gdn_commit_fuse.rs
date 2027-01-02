@@ -31,8 +31,10 @@
 //! mixed, rollback, checkpoints), the snapshot / leaf / prefix-cache saves
 //! and slot moves (`sync_secondary_dispatch`, the point they already order
 //! after the commit at), state save/restore, and on the EP worker every
-//! command but the batched verify and the draft-assist walk. A freed
-//! sequence's pending commit is dropped. Ranks decide independently: GDN
+//! command but the batched verify and the draft-assist walk. A verify refused
+//! for KV before its forward gives the commit back
+//! ([`TransformerModel::unmark_if_refused`]). A freed sequence's pending
+//! commit is dropped. Ranks decide independently: GDN
 //! state is rank-local and both forms land the same bytes.
 
 use std::collections::HashMap;
@@ -46,6 +48,7 @@ use parking_lot::Mutex;
 use super::super::types::TransformerModel;
 use crate::layer::SsmLayerState;
 use crate::layers::ops::qwen4exp_gdn_defer::GdnCommitLayer;
+use crate::model::kv_admission::kv_admission_refusal;
 use crate::traits::SequenceState;
 
 /// `ATLAS_QWEN4EXP_GDN_COMMIT_FUSE=1`, read once. Off under the serial
@@ -81,11 +84,28 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct GdnFuse {
     pending: Mutex<HashMap<usize, Pending>>,
+    /// What each slot's last verify took to fuse, until its next one: the
+    /// commit is still owed if that verify never ran. Locked after `pending`.
+    handed: Mutex<HashMap<usize, Pending>>,
     fused: AtomicU64,
     flushed: AtomicU64,
 }
 
 impl GdnFuse {
+    /// `slot`'s verify was refused before it launched: its commit is pending
+    /// again.
+    fn give_back(&self, slot: usize) {
+        let mut pending = self.pending.lock();
+        if let Some(p) = self.handed.lock().remove(&slot) {
+            pending.insert(slot, p);
+        }
+    }
+
+    fn drop_slot(&self, slot: usize) {
+        self.pending.lock().remove(&slot);
+        self.handed.lock().remove(&slot);
+    }
+
     fn count(&self, fused: bool) {
         let (f, s) = if fused {
             (
@@ -155,6 +175,30 @@ impl TransformerModel {
         self.gdn_fuse_arm(seq)
     }
 
+    /// After a verify of the marked `seqs`: an agreed KV refusal came before
+    /// its forward pass, so undo [`Self::mark_gdn_deferred_commit`]. Without
+    /// this the accepted tokens it was to commit never reach the GDN state,
+    /// and every later token of those sequences reads the wrong one.
+    pub(super) fn unmark_if_refused<T>(
+        &self,
+        verified: Result<T>,
+        seqs: &mut [&mut SequenceState],
+    ) -> Result<T> {
+        if let Err(e) = &verified
+            && kv_admission_refusal(e).is_some()
+        {
+            for seq in seqs {
+                for state in &mut seq.layer_states {
+                    if let Some(ssm) = state.as_any_mut().downcast_mut::<SsmLayerState>() {
+                        ssm.gdn_commit_pending = false;
+                    }
+                }
+                self.gdn_fuse.give_back(seq.slot_idx);
+            }
+        }
+        verified
+    }
+
     /// The verdict's exact commit of `n` tokens over `layers` (model indices
     /// `idx`) of `seq`: left pending when the fuse is on and every layer has
     /// its slot word, else launched now on `stream` as before.
@@ -222,10 +266,14 @@ impl TransformerModel {
         // Held across the launches: a flush on another thread cannot land a
         // commit after this verify has been ordered behind it.
         let mut map = self.gdn_fuse.pending.lock();
+        let mut handed = self.gdn_fuse.handed.lock();
+        handed.remove(&seq.slot_idx);
         let n = match map.remove(&seq.slot_idx) {
             Some(p) if fuses(&p.idx, &deferred, exact) => {
                 self.gdn_fuse.count(true);
-                p.n
+                let n = p.n;
+                handed.insert(seq.slot_idx, p);
+                n
             }
             // Landed on this verify's stream, ahead of it.
             Some(p) => {
@@ -277,14 +325,42 @@ impl TransformerModel {
     /// A freed slot's pending commit is moot.
     pub(crate) fn gdn_fuse_drop_slot(&self, slot: usize) {
         if requested() {
-            self.gdn_fuse.pending.lock().remove(&slot);
+            self.gdn_fuse.drop_slot(slot);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fuses;
+    use super::{GdnFuse, Pending, fuses};
+
+    fn commit(n: usize) -> Pending {
+        Pending {
+            n,
+            h_bf16: false,
+            idx: vec![0],
+            layers: Vec::new(),
+        }
+    }
+
+    /// The commit a refused verify had taken is owed again; one that ran
+    /// leaves nothing to give back once its slot is freed.
+    #[test]
+    fn a_refused_verify_gives_its_commit_back() {
+        let f = GdnFuse::default();
+        f.handed.lock().insert(2, commit(3));
+        f.give_back(2);
+        assert_eq!(f.pending.lock().get(&2).map(|p| p.n), Some(3));
+        assert!(f.handed.lock().is_empty());
+        // Nothing was taken: what is pending stays as it is.
+        f.give_back(2);
+        assert_eq!(f.pending.lock().get(&2).map(|p| p.n), Some(3));
+
+        f.handed.lock().insert(2, commit(1));
+        f.drop_slot(2);
+        f.give_back(2);
+        assert!(f.pending.lock().is_empty());
+    }
 
     #[test]
     fn only_the_same_deferred_layers_fuse() {

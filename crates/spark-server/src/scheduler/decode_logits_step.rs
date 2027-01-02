@@ -604,6 +604,9 @@ pub fn process_decode_logits(
         // continues the pattern. Tokens stay in `output_tokens` for the
         // blocking response path's reasoning_content extraction.
         let suppress_stream = a.inside_thinking && !a.enable_thinking;
+        if crate::scheduler::emit_step::finish_on_stop_string(a) {
+            continue;
+        }
         if let ResponseSink::Streaming(ref tx) = a.sink
             && !suppress_stream
         {

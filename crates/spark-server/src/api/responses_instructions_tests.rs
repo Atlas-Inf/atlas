@@ -103,6 +103,7 @@ async fn check_resume(stream: bool, conversation: bool) {
                                 .send(Ok(InferenceResponse {
                                     output_tokens: vec![0],
                                     finish_reason: "stop".into(),
+                                    stop_matched: false,
                                     time_to_first_token_ms: 0.0,
                                     decode_time_ms: 0.0,
                                     logprobs: vec![],
@@ -225,6 +226,7 @@ async fn check_filtered_conversation_prefix(stream: bool) {
                         .send(Ok(InferenceResponse {
                             output_tokens: vec![0],
                             finish_reason: "stop".into(),
+                            stop_matched: false,
                             time_to_first_token_ms: 0.0,
                             decode_time_ms: 0.0,
                             logprobs: vec![],

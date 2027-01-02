@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 
+mod build_cache;
 mod build_kernel_flags;
 
 /// Per-category sampling defaults parsed from MODEL.toml `[sampling.*]`.
@@ -192,6 +193,10 @@ fn main() {
     // tests (e.g. `-DATLAS_FAST_SOFTMAX_EXP=1` to flip the softmax
     // polynomial vs `__expf` `#ifdef` choice).
     println!("cargo:rerun-if-env-changed=ATLAS_EXTRA_NVCC_FLAGS");
+    println!("cargo:rerun-if-env-changed=ATLAS_KERNEL_NO_STRICT");
+    println!("cargo:rerun-if-env-changed=ATLAS_HIPCC");
+    println!("cargo:rerun-if-env-changed=ATLAS_HIP_COMPAT_INCLUDE");
+    println!("cargo:rerun-if-env-changed=SCALE_HOME");
     // Auto-skip the kernel build on macOS unless an explicit Apple Metal
     // target was selected. The default `gb10` target is NVIDIA-only and
     // cannot find nvcc on a Mac. Phase 2 onwards will populate
@@ -294,8 +299,17 @@ fn main() {
     //     own build.rs reading ATLAS_TARGET_HW.
     // Re-adding a HARDWARE.toml key for this would re-create the dead lever.
     let compute_target = resolve_compute_target(vendor_str);
+    let compiler_id = compute_target.compiler_id();
     let output_ext = compute_target.output_extension();
     let uses_cuda_api = compute_target.uses_cuda_module_api();
+    let cache_dir =
+        build_cache::default_cache_dir().and_then(|dir| match std::fs::create_dir_all(&dir) {
+            Ok(()) => Some(dir),
+            Err(err) => {
+                println!("cargo:warning=atlas-kernels: persistent kernel cache disabled: {err}");
+                None
+            }
+        });
 
     // Per-target: (target_idx, vec of (stem, module_name))
     let mut all_target_modules: Vec<Vec<(String, String)>> = Vec::new();
@@ -323,6 +337,7 @@ fn main() {
         arch: String,
         extra_flags: Vec<String>,
         out_file: std::path::PathBuf,
+        cache_key: Option<String>,
     }
     let mut compile_jobs: Vec<CompileJob> = Vec::new();
     let mut copy_jobs: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
@@ -351,8 +366,9 @@ fn main() {
     //       NVIDIA/SCALE compile the originals directly.
     let is_hip = vendor_str == Some("hip");
     let hip_mirror_dir = out_dir.join("hip_mirror");
+    let hip_compat_dir = is_hip.then(|| manifest_dir.join("hip").join("compat"));
     if is_hip {
-        let compat_dir = manifest_dir.join("hip").join("compat");
+        let compat_dir = hip_compat_dir.clone().expect("HIP compat dir exists");
         assert!(
             compat_dir.join("cuda_runtime.h").exists(),
             "HIP compat headers missing at {} — expected the staged \
@@ -441,6 +457,7 @@ fn main() {
                     arch: target.arch.clone(),
                     extra_flags: flags,
                     out_file: out_file.clone(),
+                    cache_key: None,
                 });
                 compile_cache.insert(key, out_file);
             }
@@ -536,10 +553,65 @@ fn main() {
         );
     }
 
-    // ── Parallel compile of unique jobs ──
-    let nvcc_invocations = compile_jobs.len();
+    // ── Persistent disk-cache lookup, then parallel compile of unique misses ──
+    let mut workspace_deps = std::collections::BTreeSet::new();
+    let empty_include_paths = Vec::new();
+    let hip_include_paths = hip_compat_dir.clone().into_iter().collect::<Vec<_>>();
+    let extra_nvcc_flags = env::var("ATLAS_EXTRA_NVCC_FLAGS").ok();
+    for job in &mut compile_jobs {
+        let key_inputs = build_cache::CacheKeyInputs {
+            source: &job.cu_file,
+            workspace_root,
+            mirror_root: is_hip.then_some(hip_mirror_dir.as_path()),
+            include_paths: if is_hip {
+                &hip_include_paths
+            } else {
+                &empty_include_paths
+            },
+            compat_dir: hip_compat_dir.as_deref(),
+            compiler_id: compiler_id.as_deref(),
+            target_os: &target_os,
+            output_ext,
+            arch: &job.arch,
+            extra_flags: &job.extra_flags,
+            extra_nvcc_flags: extra_nvcc_flags.as_deref(),
+            no_strict: env::var("ATLAS_KERNEL_NO_STRICT").as_deref() == Ok("1"),
+            is_hip,
+        };
+        match build_cache::compute_key(&key_inputs) {
+            Ok(Some(result)) => {
+                job.cache_key = Some(result.key);
+                workspace_deps.extend(result.workspace_deps);
+            }
+            Ok(None) => {}
+            Err(err) => println!(
+                "cargo:warning=atlas-kernels: kernel cache key failed for {}: {err}",
+                job.cu_file.display()
+            ),
+        }
+    }
+    for dep in &workspace_deps {
+        println!("cargo:rerun-if-changed={}", dep.display());
+    }
+
+    let mut disk_hits = 0usize;
+    let mut miss_jobs = Vec::new();
+    for job in compile_jobs {
+        let restored = job.cache_key.as_ref().is_some_and(|key| {
+            cache_dir
+                .as_ref()
+                .is_some_and(|dir| build_cache::try_restore(dir, key, output_ext, &job.out_file))
+        });
+        if restored {
+            disk_hits += 1;
+        } else {
+            miss_jobs.push(job);
+        }
+    }
+
+    let nvcc_invocations = miss_jobs.len();
     let cache_hits = copy_jobs.len();
-    let total = nvcc_invocations + cache_hits;
+    let total = nvcc_invocations + disk_hits + cache_hits;
 
     // One hipcc/nvcc process per core is fine on a discrete-GPU host with real
     // RAM headroom, but Strix Halo is a 64 GB APU whose weights already live in
@@ -559,13 +631,14 @@ fn main() {
 
     if nvcc_invocations > 0 {
         let compute = &*compute_target;
+        let cache_dir = cache_dir.as_deref();
         let errors_mutex: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
 
         std::thread::scope(|s| {
             for _ in 0..n_threads {
                 let next_idx = &next_idx;
-                let compile_jobs = &compile_jobs;
+                let compile_jobs = &miss_jobs;
                 let errors_mutex = &errors_mutex;
                 s.spawn(move || {
                     loop {
@@ -574,13 +647,24 @@ fn main() {
                             break;
                         }
                         let job = &compile_jobs[i];
-                        if let Err(e) = compute.compile(
+                        match compute.compile(
                             &job.cu_file,
                             &job.out_file,
                             &job.arch,
                             &job.extra_flags,
                         ) {
-                            errors_mutex.lock().unwrap().push(e);
+                            Ok(()) => {
+                                if let (Some(dir), Some(key)) = (cache_dir, job.cache_key.as_ref())
+                                {
+                                    let _ = build_cache::store_atomic(
+                                        dir,
+                                        key,
+                                        output_ext,
+                                        &job.out_file,
+                                    );
+                                }
+                            }
+                            Err(e) => errors_mutex.lock().unwrap().push(e),
                         }
                     }
                 });
@@ -617,8 +701,9 @@ fn main() {
     // Dedup+parallel summary.
     if total > 0 {
         println!(
-            "cargo:warning=atlas-kernels: dedup+parallel: {nvcc_invocations}/{total} unique nvcc \
-             invocations ({cache_hits} cache hits, {:.1}× dedup), {n_threads} parallel workers",
+            "cargo:warning=atlas-kernels: dedup+parallel: {nvcc_invocations}/{total} compiled \
+             ({disk_hits} disk cache hits, {cache_hits} dedup hits, {:.1}× work reduction), \
+             {n_threads} parallel workers",
             total as f64 / nvcc_invocations.max(1) as f64,
         );
     }

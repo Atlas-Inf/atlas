@@ -143,6 +143,14 @@ pub struct ServeArgs {
     #[arg(long, value_name = "TARGET")]
     pub kernel_target: Option<String>,
 
+    /// Overlay compiled `.fatbin`/`.co`/`.ptx` kernel modules from this
+    /// directory onto the embedded kernel set for fast kernel iteration.
+    /// File stems must match embedded module names, optionally with a
+    /// `t<digits>__` target prefix; unknown, empty, duplicate, or missing
+    /// kernel files fail startup closed.
+    #[arg(long, value_name = "DIR")]
+    pub kernel_dir: Option<PathBuf>,
+
     /// Override HuggingFace cache directory
     /// (default: $HF_HUB_CACHE, $HF_HOME/hub, or ~/.cache/huggingface/hub).
     #[arg(long, value_name = "DIR")]
@@ -600,6 +608,15 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = false, conflicts_with = "speculative")]
     pub dflash: bool,
 
+    /// Disable the model's default speculative decoding.
+    /// Some model profiles (Qwen4-35B-A3B NVFP4 on GB10 and strix-hip) turn on their tested
+    /// speculative mode when no speculation flag is passed; this serves
+    /// without speculation instead.
+    #[arg(long, default_value_t = false,
+        conflicts_with_all = ["speculative", "self_speculative", "ngram_speculative",
+            "dfly_speculative", "dflash"])]
+    pub no_spec: bool,
+
     /// HuggingFace id (or local path) of the DFlash drafter checkpoint.
     /// When `--dflash` is set without `--draft-model`, the value falls
     /// through from the target's MODEL.toml `[dflash].draft_model` field.
@@ -793,7 +810,8 @@ pub struct ServeArgs {
     /// Number of SSM state snapshot slots for Marconi prefix caching.
     /// Each slot stores SSM h_state + conv_state for all SSM layers,
     /// enabling full prefix skip (KV + SSM) on cache hits.
-    /// 0 = disabled. 16 = recommended for repeated-prefix and multi-turn workloads.
+    /// 0 = disabled, as without --enable-prefix-caching, which finds them.
+    /// 16 = recommended for repeated-prefix and multi-turn workloads.
     /// Intermediate checkpoints (--ssm-checkpoint-interval) require extra slots:
     /// ~(max_context / checkpoint_interval_tokens) per cached sequence.
     #[arg(long, default_value_t = 16)]
@@ -854,8 +872,9 @@ pub struct ServeArgs {
     pub default_min_p: f32,
 
     /// Swap space in GB for KV cache overflow to disk. When GPU blocks are
-    /// exhausted, sequences are swapped to disk and resumed later.
-    /// 0 = disabled. Swap files stored in /tmp/atlas-swap/.
+    /// exhausted, sequences are swapped to disk and resumed later. One that
+    /// no longer fits is recomputed from its tokens instead. 0 = disabled.
+    /// Swap files are stored in the temp directory (`atlas-swap-<pid>`).
     #[arg(long, default_value_t = 3)]
     pub swap_space_gb: usize,
 

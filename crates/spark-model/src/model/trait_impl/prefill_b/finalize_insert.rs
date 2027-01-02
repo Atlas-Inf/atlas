@@ -40,6 +40,6 @@ impl TransformerModel {
         let acquired = self
             .prefix_cache
             .insert(&key, blocks, disk, bs, matched, seq.adapter_id);
-        super::super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
+        super::super::super::super::block_mgmt::cache_acquires_refs(seq, &acquired, kv_cache);
     }
 }

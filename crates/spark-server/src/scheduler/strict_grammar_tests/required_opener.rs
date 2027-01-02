@@ -5,6 +5,7 @@
 //! is not a tool call: a literal `<` sampled inside `<think>` is reasoning,
 //! the reasoning runs unmasked, and the grammar resumes after it mid-tag.
 
+use super::first_token::greedy_first;
 use super::tool_or_json::tools;
 use super::tool_or_json_branch::{Row, model};
 use super::*;
@@ -42,14 +43,11 @@ fn first(gs: &mut GrammarState) -> u32 {
     sample_first_token(
         &model(),
         DevicePtr::NULL,
-        0.0,
-        0,
-        1.0,
-        0.0,
-        &[],
+        &greedy_first(&[]),
         Some(gs),
         &levers,
     )
+    .map(|(tok, _)| tok)
     .unwrap()
 }
 

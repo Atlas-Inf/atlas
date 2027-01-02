@@ -10,7 +10,7 @@
 //! and has its own [`Gemma4ReasoningParser`]. Inkling 2 reuses the struct
 //! with its message markers and a non-exclusive end tag.
 
-use super::{ReasoningFormat, ReasoningParser};
+use super::{ReasoningFormat, ReasoningParser, find_outside_calls};
 
 /// Build the boxed parser for a [`ReasoningFormat`].
 pub(super) fn build(fmt: ReasoningFormat) -> Box<dyn ReasoningParser> {
@@ -145,7 +145,7 @@ pub(super) fn extract_tag_thinking(
         }
     };
 
-    let (reasoning, content) = match body.find(end) {
+    let (reasoning, content) = match find_outside_calls(body, end) {
         // Closed block: reasoning before `end`, content = pre + tail.
         Some(e) => {
             let mut c = String::with_capacity(pre.len() + body.len() - e);
@@ -174,10 +174,10 @@ pub(super) fn extract_tag_thinking(
 }
 
 /// Remove every balanced `start..end` pair from `s` (an unmatched
-/// trailing `start` is left intact).
+/// trailing `start` is left intact, and so is a tool call's own text).
 fn strip_tag_pairs(s: &str, start: &str, end: &str) -> String {
     let mut out = s.to_string();
-    while let Some(a) = out.find(start) {
+    while let Some(a) = find_outside_calls(&out, start) {
         match out[a + start.len()..].find(end) {
             Some(rel) => {
                 let b = a + start.len() + rel + end.len();

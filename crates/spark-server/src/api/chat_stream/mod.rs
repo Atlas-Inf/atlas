@@ -28,6 +28,7 @@ mod glm_tool_boundary_tests;
 mod handle_done;
 mod handle_error;
 mod handle_token;
+pub(super) use handle_token::apply_stop_string_holdback;
 mod state;
 mod strip;
 mod token_ids;
@@ -44,6 +45,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::AppState;
 use crate::tool_parser;
 
+use super::chat_blocking_choice::token_logprobs;
 use super::inference_types::{GrammarSpec, InferenceRequest, StreamEvent};
 
 use ctx::StreamCtx;
@@ -286,8 +288,17 @@ pub(crate) async fn run_chat_stream(
         // they never touch the wire format. Encoding happens in the
         // caller's surface encoder.
         let deltas = match event {
-            StreamEvent::Token(tok) | StreamEvent::TokenWithLogprobs(tok, _) => {
-                handle_token::handle_token(&mut stream_state, &ctx, tok)
+            StreamEvent::Token(tok) => handle_token::handle_token(&mut stream_state, &ctx, tok),
+            StreamEvent::TokenWithLogprobs(tok, lp) => {
+                // Tokens still in flight after a stop string cut the reply
+                // are not part of it.
+                let mut deltas = Vec::new();
+                if !stream_state.stop_string_triggered {
+                    let lp = token_logprobs(&ctx.state.tokenizer, &[lp]);
+                    deltas.push(crate::ir::StreamDelta::Logprobs(lp));
+                }
+                deltas.extend(handle_token::handle_token(&mut stream_state, &ctx, tok));
+                deltas
             }
             // Legacy /v1/completions-only event; chat never requests
             // prompt_logprobs, so nothing to emit here.

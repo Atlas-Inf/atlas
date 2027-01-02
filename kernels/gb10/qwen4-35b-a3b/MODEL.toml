@@ -6,7 +6,7 @@
 # family at H=2048, 40L, 16Q/2KV, 16K/32V GDN, hc_lowrank=256).
 [model]
 name = "qwen4-35b-a3b"
-hf_id = "RadixArk/Qwen4-35B-A3B-NVFP4"
+hf_id = "nvidia/Qwen4-35B-A3B-NVFP4"
 architecture = "GDN + QSA sparse attention + mHC + PLE n-gram + MoE"
 params = "35B"
 active_params = "3B"
@@ -62,10 +62,12 @@ mtp_type = "full_attention"
 vision = true
 
 match_names = [
-    "qwen4-35b-a3b",
+    "nvidia/Qwen4-35B-A3B-NVFP4",
+    "nvidia/Qwen4-35B-A3B-FP4-Local",
     "RadixArk/Qwen4-35B-A3B-NVFP4",
     "Qwen/Qwen4-35B-A3B-FP8",
     "Qwen/Qwen4-35B-A3B",
+    "qwen4-35b-a3b",
 ]
 
 # Unique pair: qwen3.8-flash-next binds (qwen4_exp, 2560).

@@ -47,7 +47,7 @@ fn sched(queue: bool, srpt: bool) -> SchedCtx {
 /// token from the first sample, which the stub then draws on the host.
 pub(super) fn request(len: usize) -> (InferenceRequest, RespRx) {
     let (response_tx, rx) = tokio::sync::oneshot::channel();
-    let mut req = test_request!(Blocking, response_tx,);
+    let mut req = test_request!(Blocking, response_tx: response_tx.into(),);
     if let InferenceRequest::Blocking {
         prompt_tokens,
         min_tokens,
@@ -131,14 +131,14 @@ impl<'a> Tick<'a> {
         );
     }
 
-    /// One tick's continue phase.
-    pub(super) fn step(&mut self) {
-        self.step_spec(false, false);
+    /// One tick's continue phase: whether it took the decode step too.
+    pub(super) fn step(&mut self) -> bool {
+        self.step_spec(false, false)
     }
 
     /// One tick's continue phase on a serve that speculates with MTP
     /// (`use_mtp`) or DFlash (`dflash`, which implies it).
-    pub(super) fn step_spec(&mut self, use_mtp: bool, dflash: bool) {
+    pub(super) fn step_spec(&mut self, use_mtp: bool, dflash: bool) -> bool {
         let spec = SpecStep {
             num_drafts: 0,
             dflash_verify_raw_argmax: dflash,
@@ -165,7 +165,7 @@ impl<'a> Tick<'a> {
             &self.sched,
             &spec,
             &mut rode,
-        );
+        )
     }
 
     /// `(prompt tokens, tokens done, queued first chunk)` per prefill, in

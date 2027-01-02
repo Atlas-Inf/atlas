@@ -17,8 +17,9 @@ pub struct MixedForwardResult {
     /// NULL if no decode sequences.
     pub decode_logits: DevicePtr,
     /// Logits for the prefill sequence's last token: [1, vocab_size] BF16.
-    /// NULL if `is_last_chunk` was false (intermediate chunk, no logits).
-    pub prefill_logits: DevicePtr,
+    /// NULL if `is_last_chunk` was false (intermediate chunk, no logits);
+    /// `Err` when only the prefill failed and the decode rows advanced.
+    pub prefill_logits: anyhow::Result<DevicePtr>,
 }
 
 /// Per-stream input slice for batched prefill.
@@ -43,15 +44,18 @@ pub struct PrefillSlice<'a> {
     pub is_last_chunk: bool,
 }
 
+/// What each stream's chunk gave, in the order of the input slice: its last
+/// token's logits (`[1, vocab]` BF16) when the chunk was `is_last_chunk`, NULL
+/// when it was not, or why that stream alone failed.
+pub type StreamLogits = Vec<anyhow::Result<DevicePtr>>;
+
 /// Result of a fully-batched mixed forward pass: M decode tokens + N prefill
 /// chunks in one pass.
 pub struct MixedBatchResult {
     /// Logits for decode lanes: [M, vocab] BF16. NULL if no decode lanes.
     pub decode_logits: DevicePtr,
-    /// Logits per prefill stream — one DevicePtr per stream in the input
-    /// slice, in the same order. Each entry is `[1, vocab]` BF16 when that
-    /// stream's chunk was `is_last_chunk`, or NULL otherwise.
-    pub prefill_logits: Vec<DevicePtr>,
+    /// One result per prefill stream, as [`StreamLogits`] describes.
+    pub prefill_logits: StreamLogits,
 }
 
 /// A prefill pass stopped between layers ([`Model::prefill_chunk_slice`];
@@ -176,6 +180,11 @@ pub struct SequenceState {
     /// ref nothing can ever release, permanently pinning the whole reused prefix
     /// on every warm turn until the pool wedges. 0 when there was no cache hit.
     pub cached_prefix_blocks: usize,
+    /// Leading tokens whose radix nodes this sequence holds a reference on: its
+    /// match, then whatever its inserts took (`hold_radix`). Freeing
+    /// it releases exactly these. Atomic because the finish-time insert has
+    /// the sequence by shared reference.
+    pub radix_held: std::sync::atomic::AtomicUsize,
     /// The matched prefix token IDs (`tokens[..cached_prefix_tokens]`) stashed
     /// at prefix-lookup time. `free_sequence` releases the prefix cache's radix
     /// refs over these when `tokens` is too short to cover the prefix — i.e. a
@@ -326,6 +335,17 @@ pub struct SequenceState {
 }
 
 impl SequenceState {
+    /// An insert took references for this sequence through `tokens` tokens.
+    pub(crate) fn hold_radix(&self, tokens: usize) {
+        self.radix_held
+            .fetch_max(tokens, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// See [`Self::radix_held`].
+    pub(crate) fn radix_held(&self) -> usize {
+        self.radix_held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A detached, host-only sequence state: no GPU resources, no SSM
     /// slot, no layer states, every counter zeroed. The single source
     /// for the "empty sequence" field defaults — construction sites
@@ -354,6 +374,7 @@ impl SequenceState {
             chunked_prefill_meta: None,
             cached_prefix_tokens: 0,
             cached_prefix_blocks: 0,
+            radix_held: Default::default(),
             prefix_ref_tokens: Vec::new(),
             vision_cache_key: Vec::new(),
             vision: SeqVision::default(),

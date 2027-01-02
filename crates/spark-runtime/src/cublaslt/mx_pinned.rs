@@ -160,3 +160,60 @@ pub fn fp8_gemm_mx_pinned_prepare(n: u32, k: u32, ref_m: u32, stream: u64) -> Re
     }
     result
 }
+
+/// Pin the NVFP4 W4A4 kernel of `n x k` now (load time): the fastest
+/// in-order candidate that takes every pinned height, timed at `ref_m` rows
+/// on scratch operands, kept for the run (`pinned`). A no-op once pinned.
+/// Synchronizes `stream`.
+pub fn nvfp4_gemm_pinned_prepare(n: u32, k: u32, ref_m: u32, stream: u64) -> Result<()> {
+    let ctx = ctx()?;
+    if PINNED.lock().unwrap().iter().any(|e| {
+        e.0 == (
+            n,
+            k,
+            Operands::Nvfp4 {
+                weight_sf: 0,
+                act_sf: 0,
+            }
+            .kind(),
+        )
+    }) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        ref_m > 0 && k.is_multiple_of(64),
+        "cuBLASLt NVFP4 pin: {ref_m}x{n}x{k}"
+    );
+    let rows = ref_m.div_ceil(128) as usize * 128;
+    let kpad = (k as usize / 16).div_ceil(4) * 4;
+    let n_pad = (n as usize).div_ceil(128) * 128;
+    let sizes = [
+        (ref_m as usize * k as usize / 2, 0u8), // act
+        (rows * kpad, 0x38u8),                  // act scales (1.0 in E4M3)
+        (n as usize * k as usize / 2, 0u8),     // weight
+        (n_pad * kpad, 0x38u8),                 // weight scales (1.0 in E4M3)
+        (ref_m as usize * n as usize * 2, 0u8), // out
+    ];
+    let mut bufs = [0u64; 5];
+    let result = (|| -> Result<()> {
+        for (b, &(bytes, fill)) in bufs.iter_mut().zip(&sizes) {
+            // SAFETY: allocation and fill of a fresh device buffer.
+            unsafe {
+                chk(cuMemAlloc_v2(b, bytes), "nv4 pin alloc")?;
+                chk(cuMemsetD8Async(*b, fill, bytes, stream), "nv4 pin fill")?;
+            }
+        }
+        let [act, act_sf, weight, weight_sf, out] = bufs;
+        let ops = Operands::Nvfp4 { weight_sf, act_sf };
+        pin(ctx, n, k, ops, Some(([weight, act, out], ref_m, stream)))?;
+        // SAFETY: plain stream sync before the buffers are freed.
+        unsafe { chk(cuStreamSynchronize(stream), "nv4 pin sync") }
+    })();
+    for b in bufs.into_iter().filter(|&b| b != 0) {
+        // SAFETY: allocated above, no longer in use (synchronized or failed).
+        unsafe {
+            cuMemFree_v2(b);
+        }
+    }
+    result
+}

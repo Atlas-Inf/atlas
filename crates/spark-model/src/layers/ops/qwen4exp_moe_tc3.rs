@@ -29,10 +29,10 @@ const UNITS_DOWN_TILE: u32 = 64;
 impl Qwen4ExpMoeRows {
     /// Shapes the target-compiled `qwen4_exp` MoE kernels (`C8_H`/`C8_I`,
     /// `QU_INTER`, `qwen4exp_moe_tcp`) are built for: `(2560, 640)` on
-    /// `qwen3.8-flash-next`, plus `(2048, 512)` on GB10 `qwen4-35b-a3b`.
+    /// `qwen3.8-flash-next`, plus `(2048, 512)` on `qwen4-35b-a3b`.
     /// (Enntity/atlas 0d71e9941.)
     pub fn shape_fits(h: u32, inter: u32) -> bool {
-        (h == 2560 && inter == 640) || (!cfg!(atlas_hip) && h == 2048 && inter == 512)
+        matches!((h, inter), (2560, 640) | (2048, 512))
     }
 
     /// v3's (plan, fused) handles, grid width (2 CTAs a SM), and whether the
@@ -51,7 +51,7 @@ impl Qwen4ExpMoeRows {
             },
         );
         let ctas = gpu.sm_count().unwrap_or(48).max(1) * CTAS_PER_SM;
-        let plan128 = if super::qwen4exp_w8a8::wide_fast() {
+        let plan128 = if super::qwen4exp_w8a8::wide_fast() || cfg!(atlas_hip) {
             crate::layers::try_shipped_kernel(
                 gpu,
                 "qwen4_moe_tc3_plan128",
@@ -85,7 +85,7 @@ impl Qwen4ExpMoeRows {
         static WARNED: std::sync::Once = std::sync::Once::new();
         let shape = (config.hidden_size, config.moe_intermediate_size);
         let tc_fit = config.num_experts <= 512 && matches!(shape, (2560, 640) | (2048, 512));
-        let units_fit = config.num_experts <= 512 && shape == (2560, 640);
+        let units_fit = config.num_experts <= 512 && matches!(shape, (2560, 640) | (2048, 512));
         if (tc && !tc_fit) || (!tc && units && !units_fit) {
             WARNED.call_once(|| {
                 tracing::warn!(

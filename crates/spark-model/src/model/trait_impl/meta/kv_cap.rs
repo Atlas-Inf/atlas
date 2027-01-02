@@ -76,6 +76,7 @@ impl TransformerModel {
             );
             *matched = 0;
             seq.cached_prefix_tokens = 0;
+            *seq.radix_held.get_mut() = 0;
             seq.cached_prefix_blocks = 0;
             seq.prefix_ref_tokens.clear();
             return false;
@@ -86,6 +87,7 @@ impl TransformerModel {
         }
         *matched = snap_tok;
         seq.cached_prefix_tokens = snap_tok;
+        *seq.radix_held.get_mut() = snap_tok;
         seq.cached_prefix_blocks = m2.matched_blocks.len();
         seq.prefix_ref_tokens = tokens[..snap_tok].to_vec();
         tracing::info!(

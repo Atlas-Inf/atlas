@@ -106,13 +106,17 @@ pub(crate) fn resolve_model_dir(args: &cli::ServeArgs) -> Result<std::path::Path
 /// (~0.27 s for Qwen3.8's 248K vocabulary), so the caller runs it off the
 /// critical path and hands the result to [`cap_vocab_size_to_tokenizer`].
 pub(crate) fn tokenizer_vocab_size(model_dir: &Path) -> Option<usize> {
-    let tok_path =
-        crate::tokenizer::ChatTokenizer::resolve_tokenizer_dir(model_dir).join("tokenizer.json");
-    if !tok_path.exists() {
-        return None;
+    let tok_dir = crate::tokenizer::ChatTokenizer::resolve_tokenizer_dir(model_dir);
+    let tok_path = tok_dir.join("tokenizer.json");
+    if tok_path.exists() {
+        let tok = tokenizers::Tokenizer::from_file(&tok_path).ok()?;
+        return Some(tok.get_vocab_size(true));
     }
-    let tok = tokenizers::Tokenizer::from_file(&tok_path).ok()?;
-    Some(tok.get_vocab_size(true))
+    let tekken_path = tok_dir.join("tekken.json");
+    if tekken_path.exists() {
+        return crate::tokenizer::tekken::tekken_vocab_size(&tekken_path);
+    }
+    None
 }
 
 /// Cap `config.vocab_size` to the tokenizer's (from
@@ -212,6 +216,16 @@ pub(crate) fn apply_model_default_num_drafts(
     args.num_drafts = Some(effective);
 }
 
+/// SSM snapshots are found through the prefix cache alone, so without it no
+/// request can read one: take no slots. They cost 2.4 GB on Qwen3.8-27B, and
+/// saving into them split every long prompt at its tail. Runs before the
+/// reserve preflight, which holds memory back for them.
+pub(crate) fn drop_unreachable_ssm_slots(args: &mut cli::ServeArgs) {
+    if !args.enable_prefix_caching {
+        args.ssm_cache_slots = 0;
+    }
+}
+
 /// Resolve the effective DFlash γ. An explicitly passed `--dflash-gamma`
 /// ALWAYS wins; an omitted flag falls back to the target's MODEL.toml
 /// `[dflash].gamma`, else `DEFAULT_DFLASH_GAMMA` (16, the block_size of
@@ -267,7 +281,7 @@ mod tests {
 
     use super::{
         NumDraftsSource, apply_model_default_dflash_gamma, apply_model_default_dflash_window,
-        resolve_num_drafts,
+        drop_unreachable_ssm_slots, resolve_num_drafts,
     };
     use crate::cli::{self, ServeArgs};
 
@@ -332,6 +346,23 @@ mod tests {
         let mut argv = vec!["spark", "org/m", "--dflash"];
         argv.extend_from_slice(extra);
         ServeArgs::parse_from(argv)
+    }
+
+    #[test]
+    fn snapshot_slots_need_the_prefix_cache_that_finds_them() {
+        for (flags, slots) in [
+            (&["--ssm-cache-slots", "64"][..], 0),
+            (&["--enable-prefix-caching"][..], 16),
+            (
+                &["--enable-prefix-caching", "--ssm-cache-slots", "64"][..],
+                64,
+            ),
+        ] {
+            let argv = ["spark", "org/m"].iter().chain(flags);
+            let mut args = ServeArgs::parse_from(argv);
+            drop_unreachable_ssm_slots(&mut args);
+            assert_eq!(args.ssm_cache_slots, slots, "{flags:?}");
+        }
     }
 
     /// The flag always wins — including over a MODEL.toml that pins a

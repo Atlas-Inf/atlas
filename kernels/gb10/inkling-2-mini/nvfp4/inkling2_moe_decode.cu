@@ -26,6 +26,15 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+// HIP's mask-taking warp intrinsics require a 64-bit mask type; CUDA takes
+// 32 bits. nano.cu includes this translation unit textually, so the usual
+// strix-hip mirror transform cannot rewrite these four uses.
+#ifdef __HIP_PLATFORM_AMD__
+#define INK_WARP_MASK 0xffffffffULL
+#else
+#define INK_WARP_MASK 0xffffffff
+#endif
+
 #define INK_GU_WARPS 8   // gate_up: one warp per activation (half-warps on gate and up rows)
 #define INK_DN_ROWS 32   // down: 8 warps x 4 rows, 8 lanes per row
 #define INK_MAX_SROW 256 // scale bytes of one weight row (K up to 4096 NVFP4 / 8192 MXFP8)
@@ -148,7 +157,7 @@ __device__ __forceinline__ float ink_dot(const unsigned char* __restrict__ codes
         }
     }
 #pragma unroll
-    for (int off = L / 2; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, off);
+    for (int off = L / 2; off > 0; off >>= 1) acc += __shfl_xor_sync(INK_WARP_MASK, acc, off);
     return acc;
 }
 
@@ -170,7 +179,7 @@ __device__ __forceinline__ void ink_gate_up(const __nv_bfloat16* __restrict__ A,
     const unsigned char* sc = scales + row * (K / (MX ? 32 : 16));
     __shared__ __align__(16) unsigned char srow[2 * INK_GU_WARPS][INK_MAX_SROW];
     const float d = ink_dot<MX, 16>(c, sc, MX ? 1.0f : s2[e], a, K, lane % 16, srow[threadIdx.x / 16]);
-    const float other = __shfl_sync(0xffffffff, d, 16);
+    const float other = __shfl_sync(INK_WARP_MASK, d, 16);
     if (lane == 0) {
         const float g = __bfloat162float(__float2bfloat16(d));
         const float u = __bfloat162float(__float2bfloat16(other));
@@ -290,7 +299,7 @@ __device__ __forceinline__ void ink_dot_rows(const unsigned char* __restrict__ c
 #pragma unroll
     for (int r = 0; r < INK_GR; r++)
 #pragma unroll
-        for (int off = L / 2; off > 0; off >>= 1) acc[r] += __shfl_xor_sync(0xffffffff, acc[r], off);
+        for (int off = L / 2; off > 0; off >>= 1) acc[r] += __shfl_xor_sync(INK_WARP_MASK, acc[r], off);
 }
 
 // stage rows src_row(s0 + base + r) (r < nr) of X [*, K] into smem a [nr][K]
@@ -332,7 +341,7 @@ __device__ __forceinline__ void ink_grouped_gate_up(const __nv_bfloat16* __restr
 #pragma unroll
             for (int r = 0; r < INK_GR; r++) {
                 if (r >= nr) break;
-                const float other = __shfl_sync(0xffffffff, d[r], 16);
+                const float other = __shfl_sync(INK_WARP_MASK, d[r], 16);
                 if (lane == 0) {
                     const float gg = __bfloat162float(__float2bfloat16(d[r]));
                     const float u = __bfloat162float(__float2bfloat16(other));

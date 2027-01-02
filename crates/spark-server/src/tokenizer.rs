@@ -73,6 +73,7 @@ mod large_encode;
 mod message_preprocess;
 mod py_tojson;
 pub(crate) mod qwen4;
+pub(crate) mod tekken;
 
 pub(crate) use message_preprocess::{
     autoclose_assistant_think, remap_developer_role, resolve_think_control,

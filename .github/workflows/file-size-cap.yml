@@ -30,6 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The commit this change lands on, to tell its own files apart.
+          fetch-depth: 2
 
       - name: Check no .rs file exceeds 500 lines
         shell: bash
@@ -513,7 +516,13 @@ jobs:
                   break
                 fi
               done
-              if [[ $allowed -eq 1 ]]; then
+              # Already over the cap on the commit this change lands on
+              # (HEAD^1: the base of a PR's merge commit): not this PR's doing.
+              # Without this, one oversized file on main fails every PR.
+              base_lines=$(git show "HEAD^1:$normalized" 2>/dev/null | wc -l || true)
+              if [[ $allowed -eq 0 && $base_lines -gt 500 ]]; then
+                echo "::warning file=$normalized::$lines LoC (>500), $base_lines before this change. Split it when feasible."
+              elif [[ $allowed -eq 1 ]]; then
                 echo "::warning file=$normalized::Allow-listed: $lines LoC (>500). Reduce when feasible."
               else
                 echo "::error file=$normalized::$lines LoC exceeds 500-line cap. Split into sub-modules per Atlas idiom (see crates/spark-model/src/layers/qwen3_attention/ for compute-heavy template, crates/spark-model/src/weight_loader/ for variant-dispatch template)."
@@ -536,4 +545,4 @@ jobs:
             exit 1
           fi
 
-          echo "✓ All .rs files in crates/ are ≤500 LoC (or in the allow-list)."
+          echo "✓ This change takes no .rs file in crates/ over 500 LoC."

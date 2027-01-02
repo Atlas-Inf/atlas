@@ -57,7 +57,6 @@ pub(super) const PREEMPT_IMMUNITY_TOKENS: usize = 64;
 /// preemption order.
 ///
 /// Exclusions:
-///   * grammar-active sequences (matcher state is not reconstructible);
 ///   * without spill, sequences whose tokens contain vision pads (their KV
 ///     came from image embeddings a token re-prefill cannot reproduce);
 ///   * immune sequences (just resumed — see [`PREEMPT_IMMUNITY_TOKENS`]),
@@ -70,9 +69,7 @@ pub(super) fn choose_decode_victim(
     can_spill: bool,
 ) -> Option<usize> {
     let eligible = |a: &ActiveSeq| {
-        !a.finished
-            && a.grammar_state.is_none()
-            && (can_spill || !model.tokens_contain_vision_pad(&a.seq.tokens))
+        !a.finished && (can_spill || !model.tokens_contain_vision_pad(&a.seq.tokens))
     };
     let pick = |immune_ok: bool| {
         active
@@ -179,12 +176,31 @@ fn park_victim(
         v.output_tokens.len(),
         active.len(),
     );
+    park(model, v, spill, swapped, preempted);
+}
+
+/// Save `v` to disk when there is a spill pool, else (or when the save fails)
+/// requeue it for re-prefill.
+pub(super) fn park(
+    model: &dyn Model,
+    v: ActiveSeq,
+    spill: Option<&mut KvSpillManager>,
+    swapped: &mut Vec<SwappedSeq>,
+    preempted: &mut Vec<PreemptedSeq>,
+) {
     match spill {
         Some(sp) => match spill_out_sequence(model, v, sp) {
             Ok(s) => swapped.push(s),
+            // Its image is not in its tokens, so it cannot be rebuilt from
+            // them: say so instead of going on without the image.
+            Err((mut v, spill_err)) if model.tokens_contain_vision_pad(&v.seq.tokens) => {
+                let msg = format!("preempted: saving an image request failed: {spill_err:#}");
+                tracing::error!("{msg}");
+                send_error(model, &mut v, &msg);
+            }
             Err((v, spill_err)) => {
                 tracing::warn!(
-                    "decode-preempt spill failed ({spill_err:#}); \
+                    "Swap-out failed ({spill_err:#}); \
                      requeuing victim for re-prefill instead"
                 );
                 preempted.push(preempt_requeue(model, v));
@@ -269,7 +285,7 @@ pub(super) fn spill_pool_enabled(model: &dyn Model, swap_space_gb: usize) -> boo
 /// Save a (already removed from `active`) sequence's KV+SSM image to the
 /// spill pool, free its GPU resources and build the [`SwappedSeq`].
 ///
-/// SSOT for the spill image — shared by admission-time `swap_out_sequence`
+/// SSOT for the spill image — shared by `make_room`
 /// and decode-time preemption. On a save error the untouched `ActiveSeq` is
 /// handed back so the caller can requeue it (decode path) or surface the
 /// error (admission path) instead of silently dropping the request.
@@ -279,6 +295,7 @@ pub(super) fn spill_out_sequence(
     mut a: ActiveSeq,
     spill: &mut KvSpillManager,
 ) -> Result<SwappedSeq, (ActiveSeq, anyhow::Error)> {
+    let began = Instant::now();
     let (swap_id, mut writer) = match spill.create_file() {
         Ok(v) => v,
         Err(e) => return Err((a, e)),
@@ -290,10 +307,17 @@ pub(super) fn spill_out_sequence(
     }
     drop(writer);
     spill.record_usage(swap_id);
+    tracing::info!(
+        "Swap-out: saved slot={} ({} blocks) in {} ms",
+        a.seq.slot_idx,
+        a.seq.block_table.len(),
+        began.elapsed().as_millis(),
+    );
 
     let num_blocks = a.seq.block_table.len();
     let seq_len = a.seq.seq_len;
     let tokens = a.seq.tokens.clone();
+    let vision = std::mem::take(&mut a.seq.vision);
 
     // Free GPU resources (KV blocks + SSM slot). A free failure after a
     // SUCCESSFUL save is logged, not fatal: the request's state is safely
@@ -305,78 +329,25 @@ pub(super) fn spill_out_sequence(
     }
     let _ = model.ep_broadcast_cmd_for_seq(slot_idx, 0xFFFFFFF1);
 
+    drop_step_state(&mut a);
     Ok(SwappedSeq {
+        a,
         tokens,
-        session_hash: a.session_hash,
-        adapter_slot: a.seq.adapter_slot,
-        adapter_id: a.seq.adapter_id,
         seq_len,
         num_blocks,
-        last_token: a.last_token,
-        output_tokens: a.output_tokens,
-        remaining: a.remaining,
-        min_tokens: a.min_tokens,
-        eos_ban: a.seq.eos_ban,
-        eos_tokens: a.eos_tokens,
-        sink: a.sink,
-        temperature: a.temperature,
-        top_k: a.top_k,
-        top_p: a.top_p,
-        top_n_sigma: a.top_n_sigma,
-        min_p: a.min_p,
-        repetition_penalty: a.repetition_penalty,
-        presence_penalty: a.presence_penalty,
-        frequency_penalty: a.frequency_penalty,
-        repetition_penalty_window: 256,
-        lz_penalty: DEFAULT_LZ_PENALTY,
-        dry_multiplier: a.dry_multiplier,
-        dry_base: a.dry_base,
-        dry_allowed_length: a.dry_allowed_length,
-        dry_sequence_breakers: a.dry_sequence_breakers,
-        logit_bias: a.logit_bias,
-        inside_thinking: a.inside_thinking,
-        enable_thinking: a.enable_thinking,
-        thinking_budget: a.thinking_budget,
-        repetition_detection: a.repetition_detection,
-        spontaneous_think_budget: a.spontaneous_think_budget,
-        thinking_tokens: a.thinking_tokens,
-        force_end_thinking: a.force_end_thinking,
-        think_force_closed: a.think_force_closed,
-        sentence_defer_count: a.sentence_defer_count,
-        consecutive_confident: a.consecutive_confident,
-        in_code_fence: a.in_code_fence,
-        think_end_token: a.think_end_token,
-        think_start_token: a.think_start_token,
-        think_ended: a.think_ended,
-        think_just_ended: a.think_just_ended,
-        post_think_emitted: a.post_think_emitted,
-        think_skip_count: a.think_skip_count,
-        require_tool_call: a.require_tool_call,
-        tool_request: a.tool_request,
-        tools_present: a.tools_present,
-        suppress_tool_call: a.suppress_tool_call,
-        disable_mtp: a.disable_mtp,
-        mtp_acct: a.mtp_acct,
-        content_started: a.content_started,
-        content_tokens: a.content_tokens,
-        prose_tokens_since_last_tool: a.prose_tokens_since_last_tool,
-        think_watchdog_fires: a.think_watchdog_fires,
-        loop_steers: a.loop_steers,
-        loop_steer_max: a.loop_steer_max,
-        rollback_count: a.rollback_count,
-        tool_call_start_token: a.tool_call_start_token,
-        tool_call_opened: a.tool_call_opened,
-        tool_call_end_token: a.tool_call_end_token,
-        last_token_time: a.last_token_time,
-        request_start: a.request_start,
-        decode_start: a.decode_start,
-        seed: a.seed,
-        top_logprobs: a.top_logprobs,
-        logprobs_data: a.logprobs_data,
-        timeout_at: a.timeout_at,
         swap_id,
-        cached_prompt_tokens: a.cached_prompt_tokens,
+        vision,
     })
+}
+
+/// Drop what belongs to the decode step a parked request was taken out of:
+/// drafts and speculation state do not survive the pause.
+fn drop_step_state(a: &mut ActiveSeq) {
+    a.pending_drafts.clear();
+    a.pending_draft_conf.clear();
+    let copy = std::mem::take(&mut a.spec_adapt.copy);
+    a.spec_adapt = Default::default();
+    a.spec_adapt.copy = copy.resumed();
 }
 
 /// Requeue a decode-preempted victim: free its GPU resources but retain the
@@ -396,14 +367,13 @@ pub(super) fn preempt_requeue(model: &dyn Model, mut a: ActiveSeq) -> PreemptedS
     }
     let _ = model.ep_broadcast_cmd_for_seq(slot_idx, 0xFFFFFFF1);
     // GPU-tied speculative state died with the slot; copy drafts' is host-side.
-    a.pending_drafts.clear();
-    a.pending_draft_conf.clear();
-    let copy = std::mem::take(&mut a.spec_adapt.copy);
-    a.spec_adapt = Default::default();
-    a.spec_adapt.copy = copy.resumed();
+    drop_step_state(&mut a);
     PreemptedSeq { a, tokens }
 }
 
+#[path = "preempt/make_room.rs"]
+mod make_room;
+pub(super) use make_room::*;
 #[path = "preempt/resume.rs"]
 mod resume;
 pub(super) use resume::*;

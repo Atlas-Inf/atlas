@@ -441,6 +441,13 @@ one shared fix (verify-path active-QSA support: per-row selection + indexer
 state across the K+1 verify rows, then rollback on reject), which would
 recover the n-gram lane at the same time.
 
+*Superseded:* that fix landed. `ATLAS_QSA_VERIFY_ACTIVE` serves an active QSA
+selection on the batched verify path and defaults ON on NVIDIA since
+2026-09-26 (#70) and on native HIP gfx1151 since 2026-10-28
+(`qwen3_attention/trait_impl/multi_seq/guard.rs`), so speculation keeps
+running past the bound. `ATLAS_QSA_VERIFY_ACTIVE=0` restores the decline
+described above.
+
 ### Vision
 27 blocks, hidden 1152, 16 heads, intermediate 4304, patch 16, spatial merge 2,
 temporal patch 2, out_hidden 2560, `num_position_embeddings = 2304`, and
@@ -593,7 +600,7 @@ Three things worth stating because they are not obvious from the shapes:
 | CUDA graphs | capture + replay clean; correct but roughly neutral on speed at C=1 |
 | prefix caching | correct AND faster — PLE/QSA aux rides the snapshots warm turns hit (3.9x warm TTFT) |
 | concurrency | C>1 honoured; C=2 measured at 20.5 tok/s aggregate |
-| MTP | **not implemented**. `load_mtp_weights` returns `None`, so `--speculative` is refused at pre-flight rather than half-wired |
+| MTP | **SERVES** with `--speculative`. The MTP block has its own loader (`mtp::load_qwen4exp_mtp_module`, called from `factory::build`, `crates/spark-model/src/layers/qwen4exp_mtp*.rs`); `load_mtp_weights` still returns `None` on purpose, which is what routes callers there. *(Updated 2026-12; this row said "not implemented" when written.)* |
 | stacked expert layout | **unreached** — both published releases split their trunk experts. The manifest describes it, so pre-flight would name the missing tensors rather than failing inside a kernel |
 
 Measured on a GB10 (rsafier, #754): decode 16.5 tok/s, prefill 747 tok/s at a

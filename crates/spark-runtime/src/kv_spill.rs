@@ -7,8 +7,9 @@
 //! file lifecycle and disk space enforcement.
 
 use anyhow::Result;
+use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
 /// Manages swap file creation, opening, deletion, and space limits.
@@ -16,7 +17,30 @@ pub struct KvSpillManager {
     spill_dir: PathBuf,
     next_id: u64,
     max_bytes: u64,
-    used_bytes: u64,
+    /// Bytes each complete swap file holds.
+    sizes: HashMap<u64, u64>,
+}
+
+/// A swap file that refuses to grow past what is left of the budget, so a
+/// save fails instead of filling the disk (or the memory behind a tmpfs).
+pub struct SpillFile {
+    file: fs::File,
+    left: u64,
+}
+
+impl Write for SpillFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.left {
+            return Err(io::Error::other("swap space is full (--swap-space-gb)"));
+        }
+        let n = self.file.write(buf)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 impl KvSpillManager {
@@ -40,17 +64,19 @@ impl KvSpillManager {
             spill_dir,
             next_id: 0,
             max_bytes,
-            used_bytes: 0,
+            sizes: HashMap::new(),
         })
     }
 
-    /// Create a new swap file. Returns `(id, buffered_writer)`.
-    pub fn create_file(&mut self) -> Result<(u64, BufWriter<fs::File>)> {
+    /// Create a new swap file. Returns `(id, buffered_writer)`; the writer
+    /// fails once the files together would pass the budget.
+    pub fn create_file(&mut self) -> Result<(u64, BufWriter<SpillFile>)> {
         let id = self.next_id;
         self.next_id += 1;
         let path = self.file_path(id);
         let file = fs::File::create(&path)?;
-        Ok((id, BufWriter::new(file)))
+        let left = self.max_bytes.saturating_sub(self.used_bytes());
+        Ok((id, BufWriter::new(SpillFile { file, left })))
     }
 
     /// Open an existing swap file for reading.
@@ -62,10 +88,8 @@ impl KvSpillManager {
 
     /// Remove a swap file and reclaim its disk usage.
     pub fn remove_file(&mut self, id: u64) -> Result<()> {
-        let path = self.file_path(id);
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        fs::remove_file(&path)?;
-        self.used_bytes = self.used_bytes.saturating_sub(size);
+        fs::remove_file(self.file_path(id))?;
+        self.sizes.remove(&id);
         Ok(())
     }
 
@@ -73,18 +97,13 @@ impl KvSpillManager {
     pub fn record_usage(&mut self, id: u64) {
         let path = self.file_path(id);
         if let Ok(meta) = fs::metadata(&path) {
-            self.used_bytes += meta.len();
+            self.sizes.insert(id, meta.len());
         }
-    }
-
-    /// Check if `estimated_bytes` can fit within the space budget.
-    pub fn has_space(&self, estimated_bytes: u64) -> bool {
-        self.used_bytes + estimated_bytes <= self.max_bytes
     }
 
     /// Current disk usage in bytes.
     pub fn used_bytes(&self) -> u64 {
-        self.used_bytes
+        self.sizes.values().sum()
     }
 
     fn file_path(&self, id: u64) -> PathBuf {
@@ -159,21 +178,26 @@ mod tests {
     }
 
     #[test]
-    fn test_has_space() {
+    fn a_save_past_the_budget_fails_and_gives_its_space_back() {
         let dir = temp_dir();
         let mut mgr = KvSpillManager::new(dir.clone(), 512).unwrap();
-
-        assert!(mgr.has_space(512));
-        assert!(!mgr.has_space(513));
-
-        let (id, mut writer) = mgr.create_file().unwrap();
-        writer.write_all(&[0u8; 256]).unwrap();
-        writer.flush().unwrap();
-        drop(writer);
-        mgr.record_usage(id);
-
-        assert!(mgr.has_space(256));
-        assert!(!mgr.has_space(257));
+        let save = |mgr: &mut KvSpillManager, bytes: usize| {
+            let (id, mut w) = mgr.create_file().unwrap();
+            let r = w.write_all(&vec![0u8; bytes]).and_then(|()| w.flush());
+            // As a failed save does: the file goes, buffered bytes with it.
+            drop(w);
+            match r {
+                Ok(()) => mgr.record_usage(id),
+                Err(_) => mgr.remove_file(id).unwrap(),
+            }
+            r.is_ok()
+        };
+        assert!(save(&mut mgr, 300));
+        assert!(!save(&mut mgr, 213), "300 + 213 > 512");
+        assert_eq!(mgr.used_bytes(), 300, "the failed save took nothing");
+        assert!(save(&mut mgr, 212), "exactly full");
+        mgr.remove_file(0).unwrap();
+        assert!(save(&mut mgr, 300));
 
         let _ = fs::remove_dir_all(&dir);
     }

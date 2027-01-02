@@ -92,5 +92,4 @@ if ! command -v cargo >/dev/null; then
   exit 2
 fi
 
-rm -rf "$TARGET_DIR"/release/build/atlas-kernels-* "$TARGET_DIR"/release/build/spark-storage-*
 cargo build --release -p spark-server --no-default-features --features cuda

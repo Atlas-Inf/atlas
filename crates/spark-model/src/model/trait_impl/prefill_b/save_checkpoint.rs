@@ -235,7 +235,7 @@ impl TransformerModel {
             end_token,
             seq.adapter_id,
         );
-        super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
+        super::super::super::block_mgmt::cache_acquires_refs(seq, &acquired, kv_cache);
         if let Some(old) = self.prefix_cache.insert_intermediate_snapshot(
             &boundary_key,
             boundary_blocks,

@@ -80,6 +80,10 @@ pub struct InsertAcquired {
     /// Physical KV blocks stored in radix nodes CREATED by this insert; the
     /// caller `inc_ref`s each exactly once.
     pub blocks: Vec<u32>,
+    /// How many leading tokens the inserting sequence now holds radix
+    /// references over, where this insert took some for it (0 otherwise):
+    /// what its release gives back.
+    pub held_tokens: usize,
 }
 
 /// Result of looking up a token sequence in the prefix cache.

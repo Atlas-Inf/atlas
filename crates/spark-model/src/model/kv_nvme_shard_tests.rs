@@ -142,7 +142,7 @@ fn cache_request_on(
         fill(kv, gpu, b, 0x40 + l as u8);
     }
     let acquired = tree.insert(tokens, &blocks, &[], BS, 0, 0);
-    cache_acquires_refs(&acquired, kv);
+    cache_acquires_refs(&crate::traits::SequenceState::host_only(0), &acquired, kv);
     tree.release(tokens, BS, 0);
     kv.free_blocks(&blocks);
     let bytes = blocks.iter().map(|&b| dump(kv, gpu, b)).collect();

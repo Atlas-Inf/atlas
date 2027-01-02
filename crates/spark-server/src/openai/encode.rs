@@ -123,7 +123,7 @@ pub(crate) fn encode_chat_response(
     Json(completion).into_response()
 }
 
-fn encode_logprobs(lp: crate::ir::ChoiceLogprobs) -> ChoiceLogprobs {
+pub(super) fn encode_logprobs(lp: crate::ir::ChoiceLogprobs) -> ChoiceLogprobs {
     ChoiceLogprobs {
         content: lp
             .content

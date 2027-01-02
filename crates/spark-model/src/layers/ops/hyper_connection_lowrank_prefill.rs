@@ -208,9 +208,12 @@ pub(super) fn hc_pre_gemm(
 /// be `None` (the checker runs the fold's `hc_post` itself first).
 pub(super) fn hc_slab_default(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
     debug_assert!(io.fold.is_none());
-    hc_stage(c, io, stream)?;
+    let injected = qwen4exp_prefill_hc::stage_inject_rowinv(c, io, stream)?;
+    if !injected {
+        hc_stage(c, io, stream)?;
+    }
     hc_low(c, io.ts, stream)?;
-    hc_slab_tail(c, io, stream)
+    hc_slab_tail(c, io, injected, stream)
 }
 
 /// normed = rmsnorm(highway) * norm_w, BF16, over the slab's rows.
@@ -249,8 +252,14 @@ pub(super) fn hc_low(c: &HcPrefillCall, ts: u32, stream: u64) -> Result<()> {
     hc_silu(c, ts, stream)
 }
 
-/// The default slab after `low`: up projection, injection, mix.
-pub(super) fn hc_slab_tail(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
+/// The default slab after `low`: up projection, injection (unless the stage
+/// already wrote `io.inj`), mix.
+pub(super) fn hc_slab_tail(
+    c: &HcPrefillCall,
+    io: &HcSlabIo,
+    injected: bool,
+    stream: u64,
+) -> Result<()> {
     let gpu = c.gpu;
     let (ts, hc_dim, rank) = (io.ts, c.hc_dim(), c.rank());
     let k_mix = gpu.kernel("hyper_connection", "hc_pre_mix")?;
@@ -269,14 +278,20 @@ pub(super) fn hc_slab_tail(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Res
             gpu, k_gemm, c.low, c.up_wt, c.up_pre, ts, hc_dim, rank, stream,
         )?;
     }
-    hc_inject(c, k_gemm, ts, stream)?;
+    if !injected {
+        hc_inject(c, k_gemm, ts, stream)?;
+    }
 
     KernelLaunch::new(gpu, k_mix)
         .grid([ts, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(c.normed)
         .arg_ptr(c.up_pre)
-        .arg_ptr(if c.inject { c.inj_pre } else { DevicePtr::NULL })
+        .arg_ptr(if c.inject && !injected {
+            c.inj_pre
+        } else {
+            DevicePtr::NULL
+        })
         .arg_ptr(io.y)
         .arg_ptr(io.inj)
         .arg_u32(c.hidden)

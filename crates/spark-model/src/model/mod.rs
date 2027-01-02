@@ -90,6 +90,7 @@ mod kv_nvme;
 pub(crate) mod kv_window;
 pub(crate) mod mtp_carry;
 mod native_mtp_prefix;
+pub(crate) mod nemochonk;
 pub(crate) mod pinned_pack;
 pub(crate) mod pinned_upload;
 pub(crate) mod prefix_share;

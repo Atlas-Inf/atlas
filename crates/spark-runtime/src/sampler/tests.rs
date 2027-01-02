@@ -493,3 +493,78 @@ fn tied_logits_are_drawn_in_index_order() {
         .collect();
     assert_eq!(picks, thirds);
 }
+
+/// The logits of `n` tokens at `start` after `params`' penalties over `history`.
+fn penalised(start: f32, n: usize, history: &[u32], set: impl Fn(&mut SamplingParams)) -> Vec<f32> {
+    let mut params = SamplingParams::greedy(1);
+    set(&mut params);
+    let mut logits = vec![start; n];
+    apply_penalties_and_bias(&mut logits, &params, history);
+    logits
+}
+
+#[test]
+fn repetition_penalty_applies_once_per_token() {
+    let rep = |p: &mut SamplingParams| p.repetition_penalty = 2.0;
+    assert_eq!(penalised(8.0, 4, &[1, 1, 1, 2], rep), [8.0, 4.0, 4.0, 8.0]);
+    assert_eq!(
+        penalised(-8.0, 4, &[1, 1, 1, 2], rep),
+        [-8.0, -16.0, -16.0, -8.0]
+    );
+    let windowed = |p: &mut SamplingParams| {
+        p.repetition_penalty = 2.0;
+        p.repetition_penalty_window = 1;
+    };
+    assert_eq!(
+        penalised(8.0, 4, &[1, 1, 1, 2], windowed),
+        [8.0, 8.0, 4.0, 8.0]
+    );
+}
+
+#[test]
+fn only_the_frequency_penalty_counts_occurrences() {
+    let both = |p: &mut SamplingParams| {
+        p.frequency_penalty = 0.5;
+        p.presence_penalty = 1.0;
+    };
+    assert_eq!(penalised(8.0, 3, &[1, 1, 1, 2, 9], both), [8.0, 5.5, 6.5]);
+}
+
+/// Multiplier 1, base 2: a match of `len` costs `2^(len - allowed)`.
+fn dry(history: &[u32], allowed: u32, breakers: &[u32]) -> Vec<f32> {
+    let mut logits = vec![0.0; 10];
+    apply_dry_penalty(&mut logits, history, 1.0, 2.0, allowed, breakers);
+    logits
+}
+
+#[test]
+fn dry_penalises_the_token_that_followed_the_repeat() {
+    // "1 2 3" was followed by 4: only 4 extends the repeat.
+    let mut want = vec![0.0; 10];
+    want[4] = -2.0;
+    assert_eq!(dry(&[1, 2, 3, 4, 5, 1, 2, 3], 2, &[]), want);
+    // A match of exactly the allowed length already counts, a shorter one not.
+    want[4] = -1.0;
+    assert_eq!(dry(&[1, 2, 3, 4, 5, 1, 2, 3], 3, &[]), want);
+    assert_eq!(dry(&[1, 2, 3, 4, 5, 1, 2, 3], 4, &[]), vec![0.0; 10]);
+}
+
+#[test]
+fn dry_takes_the_longest_match_once_and_stops_at_breakers() {
+    // 4 followed "1 2 3" and "2 3"; the longer match alone sets its penalty.
+    let history = [1, 2, 3, 4, 9, 2, 3, 4, 5, 1, 2, 3];
+    let mut want = vec![0.0; 10];
+    want[4] = -2.0;
+    assert_eq!(dry(&history, 2, &[]), want);
+    // A breaker inside the match cuts it to "2 3", then to "3".
+    want[4] = -1.0;
+    assert_eq!(dry(&history, 2, &[1]), want);
+    assert_eq!(dry(&history, 2, &[2]), vec![0.0; 10]);
+}
+
+/// A loop is what DRY is for: the token that continues it is hit hardest.
+#[test]
+fn dry_breaks_a_loop() {
+    let logits = dry(&[5, 6, 7, 5, 6, 7, 5, 6, 7], 2, &[]);
+    assert_eq!((logits[5], logits[6], logits[7]), (-16.0, 0.0, 0.0));
+}

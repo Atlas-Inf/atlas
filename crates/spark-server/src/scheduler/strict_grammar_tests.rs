@@ -13,6 +13,8 @@ use crate::scheduler::{
 
 #[path = "strict_grammar_tests/decode.rs"]
 mod decode;
+#[path = "strict_grammar_tests/first_token.rs"]
+mod first_token;
 #[path = "strict_grammar_tests/required_opener.rs"]
 mod required_opener;
 #[path = "strict_grammar_tests/tool_or_json.rs"]
@@ -84,7 +86,7 @@ fn response_format_grammars_are_strict_and_defer_past_an_open_think() {
 #[test]
 fn an_unarmable_response_format_is_reported_not_decoded_unconstrained() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let mut sink = ResponseSink::Blocking(Some(tx));
+    let mut sink = ResponseSink::Blocking(Some(tx.into()));
     let err = compile_grammar_state(
         &mut None,
         &Some(GrammarSpec::JsonObject),
@@ -190,7 +192,7 @@ fn a_strict_grammar_never_dispatches_speculation() {
 #[test]
 fn a_schema_too_large_to_compile_is_a_400_not_a_crash() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let mut sink = ResponseSink::Blocking(Some(tx));
+    let mut sink = ResponseSink::Blocking(Some(tx.into()));
     let schema = crate::grammar::tests::schema_limits::too_many_rules_schema();
     let err = compile_grammar_state(
         &mut engine(),
