@@ -398,7 +398,7 @@
         "recipes": [
           {
             "displayName": "Qwen4 35B A3B NVFP4 DFlash2",
-            "hfId": "nvidia/Qwen4-35B-A3B-NVFP4",
+            "hfId": "RadixArk/Qwen4-35B-A3B-NVFP4",
             "params": "35B",
             "quant": "nvfp4",
             "quantClean": "NVFP4",
@@ -410,7 +410,7 @@
           },
           {
             "displayName": "Qwen4 35B A3B NVFP4",
-            "hfId": "nvidia/Qwen4-35B-A3B-NVFP4",
+            "hfId": "RadixArk/Qwen4-35B-A3B-NVFP4",
             "params": "35B",
             "quant": "nvfp4",
             "quantClean": "NVFP4",
@@ -719,29 +719,6 @@
             "command": "sparkrun run @atlas/ling-3.2-air-spark --hosts localhost",
             "recipeStem": "ling-3.2-air-spark",
             "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/ling/ling-3.2-air-spark.yaml"
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "vendor": "OpenBMB",
-    "icon": "openbmb",
-    "subfamilies": [
-      {
-        "name": "MiniCPM-V",
-        "recipes": [
-          {
-            "displayName": "MiniCPM V 4.7 35B A3B FP8",
-            "hfId": "openbmb/MiniCPM-V-4.7-35B-A3B-FP8",
-            "params": "35B-A3B",
-            "quant": "fp8",
-            "quantClean": "FP8",
-            "topology": "single",
-            "description": "text, full-resolution images, thinking and tool calls on one GB10.",
-            "command": "sparkrun run @atlas/minicpm-v-4.7-35b-a3b-fp8 --hosts localhost",
-            "recipeStem": "minicpm-v-4.7-35b-a3b-fp8",
-            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/minicpm-v/minicpm-v-4.7-35b-a3b-fp8.yaml"
           }
         ]
       }

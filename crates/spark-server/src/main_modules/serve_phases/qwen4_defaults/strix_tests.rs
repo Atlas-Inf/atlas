@@ -4,7 +4,7 @@
 //! as `cli_tests` (real clap parsing, real `profile`), with the Windows
 //! switch and the host RAM injected so both platforms run on any box.
 
-use super::cli_tests::{FP8_ID, NVFP4_ID, Run, bare_parse, run_host, run_on};
+use super::cli_tests::{FP8_ID, NVFP4_ID, Run, run_host, run_on};
 use super::*;
 use clap::{CommandFactory, FromArgMatches};
 use std::cell::RefCell;
@@ -39,6 +39,7 @@ fn assert_strix_recipe(a: &ServeArgs) {
     assert_eq!(a.gpu_memory_utilization, 0.75);
     assert_eq!(a.kv_cache_dtype.as_deref(), Some("bf16"));
     assert_eq!(a.lm_head_dtype, "bf16");
+    assert_eq!(a.attn_proj_dtype, "bf16");
     assert_eq!(a.max_seq_len, 40960);
     assert_eq!(a.max_prefill_tokens, 4096);
     assert_eq!(a.max_batch_size, 8);
@@ -52,8 +53,11 @@ fn assert_strix_recipe(a: &ServeArgs) {
 }
 
 const SHARED_ENV: &[(&str, &str)] = &[
-    ("ATLAS_QWEN4EXP_FP8_GDN", "1"),
-    ("ATLAS_QWEN4EXP_FP8_MHC", "1"),
+    ("ATLAS_QWEN4EXP_FP8_GDN", "0"),
+    ("ATLAS_QWEN4EXP_FP8_MHC", "0"),
+    ("ATLAS_FP32_GATE", "1"),
+    ("ATLAS_QWEN4EXP_MTP_BF16_ATTN", "1"),
+    ("ATLAS_QWEN4EXP_MTP_BF16_ROUTER", "1"),
     ("ATLAS_MTP_SPEC_THINK", "1"),
     ("ATLAS_QWEN4EXP_DRAFT_HEAD_NVFP4", "1"),
     ("ATLAS_QWEN4EXP_DECODE_FUSE_MASK", "5"),
@@ -142,6 +146,8 @@ fn full_serve_amd_command_matches_the_bare_one() {
         "bf16",
         "--lm-head-dtype",
         "bf16",
+        "--attn-proj-dtype",
+        "bf16",
         "--max-batch-size",
         "8",
         "--speculative",
@@ -177,6 +183,9 @@ fn each_explicit_flag_wins_on_strix() {
             a.gpu_memory_utilization == 0.6
         }),
         (&["--lm-head-dtype", "fp8"], |a| a.lm_head_dtype == "fp8"),
+        (&["--attn-proj-dtype", "nvfp4"], |a| {
+            a.attn_proj_dtype == "nvfp4"
+        }),
         (&["--max-seq-len", "8192"], |a| a.max_seq_len == 8192),
         (&["--max-prefill-tokens", "2048"], |a| {
             a.max_prefill_tokens == 2048
@@ -219,8 +228,8 @@ fn batch_one_drops_the_batched_lanes_per_platform() {
     let r = windows(&["--max-batch-size", "1"]);
     assert!(!r.env.contains_key("ATLAS_QWEN4EXP_BATCH_SMALL"));
     assert!(!r.env.contains_key("ATLAS_QWEN4EXP_BATCH_FAST"));
-    // FP8 GDN stays on at any batch on both (see `strix` module doc).
-    assert_eq!(r.env["ATLAS_QWEN4EXP_FP8_GDN"], "1");
+    // Checkpoint-preserving GDN stays exact at any batch on both.
+    assert_eq!(r.env["ATLAS_QWEN4EXP_FP8_GDN"], "0");
 }
 
 #[test]
@@ -280,7 +289,7 @@ fn user_env_wins_on_strix() {
         .unwrap();
     let mut cli = Cli::from_arg_matches(&matches).unwrap();
     let env = RefCell::new(HashMap::from([
-        ("ATLAS_QWEN4EXP_FP8_GDN".to_string(), "0".to_string()),
+        ("ATLAS_QWEN4EXP_FP8_GDN".to_string(), "1".to_string()),
         ("ATLAS_FFN_SMALLM".to_string(), "1".to_string()),
     ]));
     let host = Host {
@@ -300,9 +309,9 @@ fn user_env_wins_on_strix() {
         },
     );
     let env = env.into_inner();
-    assert_eq!(env["ATLAS_QWEN4EXP_FP8_GDN"], "0");
+    assert_eq!(env["ATLAS_QWEN4EXP_FP8_GDN"], "1");
     assert_eq!(env["ATLAS_FFN_SMALLM"], "1");
-    assert_eq!(env["ATLAS_QWEN4EXP_FP8_MHC"], "1");
+    assert_eq!(env["ATLAS_QWEN4EXP_FP8_MHC"], "0");
     assert!(
         lines[0].contains("2 user overrides preserved"),
         "{}",
@@ -311,16 +320,75 @@ fn user_env_wins_on_strix() {
 }
 
 #[test]
-fn fp8_checkpoint_on_strix_is_untouched() {
+fn fp8_checkpoint_on_strix_gets_the_lossless_fp8_mtp_recipe() {
+    for win in [false, true] {
+        let host = Host {
+            targets_resolved: STRIX,
+            serving_mode_set: false,
+            windows: win,
+            host_mem_kb: if win { None } else { Some(BIG_HOST_KB) },
+        };
+        let r = run_host(&host, FP8_ID, &[]);
+        let a = &r.args;
+        assert_eq!(a.gpu_memory_utilization, 0.85, "win={win}");
+        assert_eq!(a.kv_cache_dtype.as_deref(), Some("bf16"), "win={win}");
+        assert_eq!(a.lm_head_dtype, "bf16", "win={win}");
+        assert_eq!(a.attn_proj_dtype, "bf16", "win={win}");
+        assert_eq!(a.max_seq_len, 40960, "win={win}");
+        assert_eq!(a.max_prefill_tokens, 4096, "win={win}");
+        assert_eq!(a.max_batch_size, 8, "win={win}");
+        assert_eq!(a.ssm_cache_slots, 8, "win={win}");
+        assert_eq!(a.ssm_checkpoint_interval, 2048, "win={win}");
+        assert!(a.enable_prefix_caching, "win={win}");
+        assert_eq!(a.request_timeout, 0, "win={win}");
+        assert!(a.speculative && !a.dflash, "win={win}");
+        assert_eq!(a.no_fast_load, win, "win={win}");
+        assert_eq!(r.env["ATLAS_QWEN4EXP_MOE_TC"], "1", "win={win}");
+        for (k, v) in [
+            ("ATLAS_QWEN4EXP_FP8_GDN", "0"),
+            ("ATLAS_QWEN4EXP_FP8_MHC", "0"),
+            ("ATLAS_FP32_GATE", "1"),
+            ("ATLAS_QWEN4EXP_MTP_BF16_ATTN", "1"),
+            ("ATLAS_QWEN4EXP_MTP_BF16_ROUTER", "1"),
+        ] {
+            assert_eq!(r.env.get(k).map(String::as_str), Some(v), "{k} win={win}");
+        }
+        assert!(
+            r.lines[0].contains("mode=fp8, spec=mtp"),
+            "win={win}: {}",
+            r.lines[0]
+        );
+        assert!(
+            r.lines[1].contains("recipe=fp8-mtp"),
+            "win={win}: {}",
+            r.lines[1]
+        );
+    }
+}
+
+#[test]
+fn fp8_strix_recipe_still_honors_explicit_attention_choice() {
     let host = Host {
         targets_resolved: STRIX,
         serving_mode_set: false,
         windows: false,
-        host_mem_kb: None,
+        host_mem_kb: Some(BIG_HOST_KB),
     };
-    let r = run_host(&host, FP8_ID, &[]);
-    assert_eq!(r.args, bare_parse(FP8_ID));
-    assert!(r.lines.is_empty() && r.env.is_empty());
+    let r = run_host(&host, FP8_ID, &["--attn-proj-dtype", "nvfp4"]);
+    assert_eq!(r.args.attn_proj_dtype, "nvfp4");
+    assert!(r.lines[1].contains("kept ["), "{}", r.lines[1]);
+}
+
+#[test]
+fn gb10_fp8_recipe_is_unchanged_by_the_strix_fp8_recipe() {
+    let r = run_on("gb10/qwen4-35b-a3b/nvfp4", FP8_ID, &[]);
+    assert_eq!(r.args.gpu_memory_utilization, 0.85);
+    assert_eq!(r.args.max_seq_len, 65536);
+    assert_eq!(r.args.ssm_cache_slots, 128);
+    assert!(!r.args.speculative && !r.args.dflash);
+    assert!(r.lines[1].contains("recipe=fp8)"), "{}", r.lines[1]);
+    assert!(!r.env.contains_key("ATLAS_QWEN4EXP_MOE_TC"));
+    assert!(!r.env.contains_key("ATLAS_QWEN4EXP_FP8_GDN"));
 }
 
 #[test]
@@ -352,7 +420,11 @@ fn every_strix_table_entry_is_a_real_serve_arg() {
         .try_get_matches_from(["spark", "serve", NVFP4_ID])
         .unwrap();
     let user_set = cli::user_set_in(&matches);
-    for (id, _) in strix::NVFP4.iter().chain(strix::NVFP4_WINDOWS) {
+    for (id, _) in strix::NVFP4
+        .iter()
+        .chain(strix::NVFP4_WINDOWS)
+        .chain(strix::FP8)
+    {
         assert!(!user_set(id), "{id}");
     }
 }
