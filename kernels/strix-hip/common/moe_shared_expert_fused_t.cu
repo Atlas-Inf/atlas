@@ -1030,7 +1030,7 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     __syncthreads();
 
     unsigned int mask = is_shared ? ((1u << num_rows) - 1u) : u_rowmask[u];
-    // Compact active rows from the CTA-uniform mask: stage and accumulate
+    // Compact active rows from the CTA-uniform mask: a large batch stages and accumulates
     // only those rows (C4/C8 decode has far fewer than ROWS selected).
     unsigned int active_rows[ROWS];
     unsigned int n_active = 0;
