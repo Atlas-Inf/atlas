@@ -181,6 +181,18 @@ async fn completion_stream_chunks(
         for event in events {
             token_tx.send(event).await.unwrap();
         }
+        let done = StreamEvent::Done {
+            finish_reason: "length".into(),
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            time_to_first_token_ms: 0.0,
+            decode_time_ms: 0.0,
+            reasoning_tokens: 0,
+            cached_prompt_tokens: 0,
+            accepted_prediction_tokens: 0,
+            guard_stop: None,
+        };
+        token_tx.send(done).await.unwrap();
     });
     let req = serde_json::from_value(json!({
         "model": "fixture", "prompt": [6], "max_tokens": 3,
@@ -196,11 +208,15 @@ async fn completion_stream_chunks(
     scheduler.await.unwrap();
     let body = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(body.ends_with("data: [DONE]\n\n"));
-    body.lines()
+    let mut chunks = body
+        .lines()
         .filter_map(|line| line.strip_prefix("data: "))
         .filter(|data| *data != "[DONE]")
         .map(|data| serde_json::from_str(data).unwrap())
-        .collect()
+        .collect::<Vec<serde_json::Value>>();
+    let end = chunks.pop().unwrap();
+    assert_eq!(end["choices"][0]["finish_reason"], "length");
+    chunks
 }
 
 #[tokio::test]

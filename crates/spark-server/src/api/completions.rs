@@ -399,7 +399,7 @@ pub(super) async fn completions_stream(
     let stops: Vec<String> = req.stop.into_iter().filter(|s| !s.is_empty()).collect();
     let hold = stops.iter().map(String::len).max().unwrap_or(1) - 1;
     let (mut stop_text, mut stop_emitted, mut stopped) = (String::new(), 0usize, false);
-    let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
+    let token_stream = stream_events(token_rx).flat_map(move |event| {
         let events: Vec<Result<Event, std::convert::Infallible>> = match event {
             // Echo + logprobs: prompt text and its logprobs, before any
             // generated token (the scheduler emits this exactly once).
