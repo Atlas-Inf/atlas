@@ -23,6 +23,7 @@ export ATLAS_SKIP_MOE_TRANSPOSE=1
 export ATLAS_HOLO_FAST_MOE_LAYERS=none
 export ATLAS_SSM_DECODE_RING=0
 export ATLAS_DISABLE_METRICS=1
+export ATLAS_QWEN4EXP_FP8_GDN="${ATLAS_QWEN4EXP_FP8_GDN:-1}"
 
 ARGS=(
     serve "$MODEL_DIR"
@@ -36,7 +37,6 @@ ARGS=(
     --kv-cache-dtype "${KV_DTYPE:-bf16}"
     --lm-head-dtype "${LM_HEAD_DTYPE:-fp8}"
     --enable-prefix-caching
-    --exact-prefix-cache
     --ssm-cache-slots "${SSM_CACHE_SLOTS:-8}"
 )
 case "$MODE" in
