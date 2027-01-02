@@ -87,7 +87,6 @@ pub fn global_gemm_bf16(act: u64, weight: u64, out: u64, m: u32, n: u32, k: u32)
     Ok(())
 }
 
-
 /// Dispatch non-transposed BF16 GEMM (`C[M,N] = A[M,K] * B[K,N]`) via Intel oneMKL XMX.
 pub fn global_gemm_bf16_n(act: u64, weight: u64, out: u64, m: u32, n: u32, k: u32) -> Result<()> {
     let raw = GLOBAL_INTEL_CTX.load(Ordering::Acquire);
@@ -95,7 +94,15 @@ pub fn global_gemm_bf16_n(act: u64, weight: u64, out: u64, m: u32, n: u32, k: u3
         bail!("IntelGpuBackend not initialized for oneMKL GEMM");
     }
     let rc = unsafe {
-        crate::intel_dispatch::atlas_intel_gemm_bf16_n(raw, act, weight, out, m.into(), n.into(), k.into())
+        crate::intel_dispatch::atlas_intel_gemm_bf16_n(
+            raw,
+            act,
+            weight,
+            out,
+            m.into(),
+            n.into(),
+            k.into(),
+        )
     };
     if rc != 0 {
         bail!("atlas_intel_gemm_bf16_n failed ({rc}) for M={m} N={n} K={k}");
@@ -248,16 +255,24 @@ impl GpuBackend for IntelGpuBackend {
     fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
         // SAFETY: `src` is valid for `src.len()` bytes; `dst` is device memory.
         let rc = unsafe { atlas_intel_h2d(self.ctx, src.as_ptr(), dst.0, src.len()) };
-        if rc == -900 { bail!("atlas_intel_h2d STREAM_CAPTURE_UNSUPPORTED (-900)"); }
-        if rc != 0 { bail!("atlas_intel_h2d failed: {rc}"); }
+        if rc == -900 {
+            bail!("atlas_intel_h2d STREAM_CAPTURE_UNSUPPORTED (-900)");
+        }
+        if rc != 0 {
+            bail!("atlas_intel_h2d failed: {rc}");
+        }
         Ok(())
     }
 
     fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
         // SAFETY: `dst` is valid for `dst.len()` bytes; `src` is device memory.
         let rc = unsafe { atlas_intel_d2h(self.ctx, src.0, dst.as_mut_ptr(), dst.len()) };
-        if rc == -900 { bail!("atlas_intel_d2h STREAM_CAPTURE_UNSUPPORTED (-900)"); }
-        if rc != 0 { bail!("atlas_intel_d2h failed: {rc}"); }
+        if rc == -900 {
+            bail!("atlas_intel_d2h STREAM_CAPTURE_UNSUPPORTED (-900)");
+        }
+        if rc != 0 {
+            bail!("atlas_intel_d2h failed: {rc}");
+        }
         Ok(())
     }
 
@@ -285,8 +300,12 @@ impl GpuBackend for IntelGpuBackend {
     fn synchronize(&self, _stream: u64) -> Result<()> {
         // SAFETY: Valid context.
         let rc = unsafe { atlas_intel_sync(self.ctx) };
-        if rc == -900 { bail!("atlas_intel_sync STREAM_CAPTURE_UNSUPPORTED (-900)"); }
-        if rc != 0 { bail!("atlas_intel_sync failed: {rc}"); }
+        if rc == -900 {
+            bail!("atlas_intel_sync STREAM_CAPTURE_UNSUPPORTED (-900)");
+        }
+        if rc != 0 {
+            bail!("atlas_intel_sync failed: {rc}");
+        }
         Ok(())
     }
 
