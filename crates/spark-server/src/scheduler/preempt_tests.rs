@@ -36,6 +36,7 @@ mod make_room;
 mod min_tokens_ban;
 mod mixed_gate;
 mod packed_prefill;
+mod paused_first;
 mod queue_first_chunk;
 mod queue_first_single_gpu;
 mod resume;
