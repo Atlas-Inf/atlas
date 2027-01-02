@@ -222,7 +222,7 @@ impl Rig {
     fn run_dots(&self, rows: usize, copy: usize) -> Result<()> {
         let kd = if rows <= 4 { self.kd4 } else { self.kd8 };
         KernelLaunch::new(&self.gpu, kd)
-            .grid([17, 16, 1])
+            .grid([5, 16, 1])
             .block([128, 1, 1])
             .arg_ptr(self.down[copy % COPIES])
             .arg_ptr(self.inject[copy % COPIES])
@@ -256,7 +256,7 @@ impl Rig {
             (self.kd8, self.km8)
         };
         KernelLaunch::new(&self.gpu, kd)
-            .grid([17, 16, 1])
+            .grid([5, 16, 1])
             .block([128, 1, 1])
             .arg_ptr(self.down[copy % COPIES])
             .arg_ptr(self.inject[copy % COPIES])
