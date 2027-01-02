@@ -951,7 +951,7 @@ extern "C" __global__ void moe_expert_union_t16(
 // Batches of more than four rows compute only the rows that picked the expert
 // (Qwen4 on gfx1151 Linux: +12% at 4 streams, +20% at 8). Smaller ones pick
 // nearly every expert with every row, and lose more to the test (-14% at one
-// stream). Windows builds lose at every batch size (-10% at 8 streams).
+// stream). Windows builds lose above four rows too (-10% at 8 streams).
 #ifdef _WIN32
 #define T_ROWS_SKIP(ROWS) (T_ROWS_INT8_ACT)
 #else
