@@ -86,3 +86,70 @@ fn the_qsa_blob_keeps_the_pooled_prefix() {
         "past ingested"
     );
 }
+
+/// A tiny final chunk of at most one block puts the tail cut strictly inside
+/// the penultimate chunk. The checkpoint row is still captured there.
+#[test]
+fn penultimate_chunk_captures_the_tail_checkpoint() {
+    let (total, chunk, bs) = (81_921usize, 16_384usize, 16usize);
+    let cut = super::super::pc_policy::tail_cut(total, bs);
+    assert_eq!(cut, 81_904);
+    for i in 0..4 {
+        let start = i * chunk;
+        assert_eq!(ckpt_row(start, chunk, cut, bs), None, "chunk {i}");
+    }
+    assert_eq!(ckpt_row(65_536, 16_384, cut, bs), Some(81_856));
+    assert_eq!(ckpt_row(81_920, 1, cut, bs), None);
+    assert_eq!(total - 81_856, 65);
+
+    let total = 32_769usize;
+    let cut = super::super::pc_policy::tail_cut(total, bs);
+    assert_eq!(ckpt_row(0, chunk, cut, bs), None);
+    assert_eq!(ckpt_row(16_384, 16_384, cut, bs), Some(32_704));
+    assert_eq!(ckpt_row(32_768, 1, cut, bs), None);
+    assert_eq!(total - 32_704, 65);
+
+    let (total, chunk) = (4_097usize, 4_096usize);
+    let cut = super::super::pc_policy::tail_cut(total, bs);
+    assert_eq!(cut, 4_080);
+    assert_eq!(ckpt_row(0, chunk, cut, bs), Some(4_032));
+    assert_eq!(ckpt_row(4_096, 1, cut, bs), None);
+    assert_eq!(total - 4_032, 65);
+}
+
+/// Every final-chunk length of one block or less after a 16K chunk boundary
+/// gets a penultimate checkpoint whose warm replay is at most 80 rows.
+#[test]
+fn every_tiny_final_chunk_gets_a_penultimate_checkpoint() {
+    let (chunk, bs) = (16_384usize, 16usize);
+    for n in 1..=bs {
+        let total = chunk + n;
+        let cut = super::super::pc_policy::tail_cut(total, bs);
+        let cp = ckpt_row(0, chunk, cut, bs).unwrap_or_else(|| panic!("total {total}"));
+        assert_eq!(cp, 16_320, "total {total}");
+        assert!(total - cp <= 80, "total {total} replays {}", total - cp);
+    }
+}
+
+#[test]
+fn tail_split_interval_is_chunk_local_and_does_not_recurse() {
+    use super::super::dispatch_with::tail_split_crosses;
+
+    // Normal case: the cut lies in the last chunk.
+    assert!(tail_split_crosses(16_016, 0, 16_046));
+    assert!(!tail_split_crosses(16_016, 16_016, 16_046));
+    assert!(!tail_split_crosses(16_016, 0, 16_016));
+
+    // Penultimate cases: one token past a chunk boundary on GB10 and Strix.
+    assert!(tail_split_crosses(81_904, 65_536, 81_920));
+    assert!(!tail_split_crosses(81_904, 81_920, 81_921));
+    assert!(tail_split_crosses(4_080, 0, 4_096));
+    assert!(!tail_split_crosses(4_080, 4_096, 4_097));
+
+    // Recursive intervals terminate: the first ends at the cut, the second
+    // starts at it.
+    for (cut, start, end) in [(81_904, 65_536, 81_920), (4_080, 0, 4_096)] {
+        assert!(!tail_split_crosses(cut, start, cut));
+        assert!(!tail_split_crosses(cut, cut, end));
+    }
+}
