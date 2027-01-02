@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Serve a model with Atlas on AMD GPUs. Verified coherent on gfx1151 / Strix
 # Halo with Qwen3.8-27B and Qwen3.6-27B. See docs/porting/amd-strix-halo-scale.md.
 #
@@ -7,6 +8,7 @@
 #   PORT=9000 MAX_SEQ_LEN=32768 ./serve-amd.sh
 #   ./serve-amd.sh openbmb/MiniCPM-V-4.7-35B-A3B-FP8       # images + text
 #   ./serve-amd.sh mistralai/NemoChonk-Nano-95B-A7B-Preview # NemoChonk Nano 95B-A7B (credit: Jason McCartney)
+#   ./serve-amd.sh meta-models/Muse-Glimmer-1.5-30B-NVFP4  # Muse Glimmer 1.5 30B NVFP4 (credit: Jason McCartney)
 #   DFLASH=1 DRAFT_MODEL=/path/to/dflash2 ./serve-amd.sh   # DFlash2 spec decode
 #   SSM_CKPT_INTERVAL=128 ./serve-amd.sh   # coarser SSM snapshots for long ctx
 #   THINKING=off ./serve-amd.sh            # engine thinking kill switch
@@ -120,6 +122,32 @@ if [ "$IS_NEMOCHONK" = 1 ]; then
   fi
   KV_DTYPE="${KV_DTYPE:-bf16}"
   LM_HEAD="${LM_HEAD:-bf16}"
+  MAX_SEQ_LEN="${MAX_SEQ_LEN:-32768}"
+  MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-2048}"
+  GPU_UTIL="${GPU_UTIL:-0.85}"
+fi
+
+# ── Muse Glimmer 1.5 defaults ────────────────────────────────────────────────
+# Dense NVFP4 text inference. There is no AMD MTP/DFlash path yet, so both
+# speculation levers are force-disabled. BF16 KV and the checkpoint-native
+# NVFP4 lm_head are the validated portable path.
+IS_MUSE_GLIMMER=0
+case "$MODEL:${MODEL_NAME:-}" in
+  *Muse-Glimmer*|*muse-glimmer*|*muse_glimmer*|*sparkglimmer*) IS_MUSE_GLIMMER=1 ;;
+esac
+if [ "$IS_MUSE_GLIMMER" = 1 ]; then
+  NUM_DRAFTS="${NUM_DRAFTS:-0}"
+  DFLASH="${DFLASH:-0}"
+  if [ "$NUM_DRAFTS" != 0 ]; then
+    echo "Muse Glimmer has no AMD MTP path; ignoring NUM_DRAFTS=$NUM_DRAFTS" >&2
+    NUM_DRAFTS=0
+  fi
+  if [ "$DFLASH" != 0 ]; then
+    echo "Muse Glimmer has no AMD DFlash path; ignoring DFLASH=$DFLASH" >&2
+    DFLASH=0
+  fi
+  KV_DTYPE="${KV_DTYPE:-bf16}"
+  LM_HEAD="${LM_HEAD:-nvfp4}"
   MAX_SEQ_LEN="${MAX_SEQ_LEN:-32768}"
   MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-2048}"
   GPU_UTIL="${GPU_UTIL:-0.85}"
@@ -265,7 +293,7 @@ fi
 # strict audit: empty ALLOW_FALLBACKS keeps the boot refusing a new
 # unresolved lookup. Every other model keeps the escape hatch above.
 ALLOW_FALLBACKS=(--dangerously-allow-unresolved-kernel-lookups)
-{ [ "$IS_QWEN4_35B" = 1 ] || [ "$IS_MINICPMV" = 1 ] || [ "$IS_NEMOCHONK" = 1 ]; } && ALLOW_FALLBACKS=()
+{ [ "$IS_QWEN4_35B" = 1 ] || [ "$IS_MINICPMV" = 1 ] || [ "$IS_NEMOCHONK" = 1 ] || [ "$IS_MUSE_GLIMMER" = 1 ]; } && ALLOW_FALLBACKS=()
 
 # --model-name only matters when MODEL is a local snapshot path and you want the
 # API to report the canonical repo id (as the benchmark configs expect).
@@ -384,9 +412,9 @@ else
     --gpu-memory-utilization "$GPU_UTIL"
     --kv-cache-dtype "${KV_DTYPE:-bf16}" --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}")
   SSM_ARGS=(--ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL")
-  # NemoChonk owns its GDP recurrent state natively and does not use the generic
-  # Marconi SSM snapshot pool; omit those model-family-specific knobs entirely.
-  if [ "$IS_NEMOCHONK" = 1 ]; then SSM_ARGS=(); fi
+  # Muse is dense attention-only; NemoChonk owns its GDP recurrent state
+  # natively. Neither uses the generic Marconi SSM snapshot pool.
+  if [ "$IS_MUSE_GLIMMER" = 1 ] || [ "$IS_NEMOCHONK" = 1 ]; then SSM_ARGS=(); fi
 fi
 exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --host "${HOST:-127.0.0.1}" --port "${PORT:-8081}" \
