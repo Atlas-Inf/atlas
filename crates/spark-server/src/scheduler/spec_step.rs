@@ -38,15 +38,17 @@ pub fn step_self_spec(
             return;
         }
     };
-    let token_0 = match model.argmax_on_device(logits, 0) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("self-spec argmax error: {e:#}");
-            a.engine_error = Some(format!("{e:#}"));
-            a.finished = true;
-            return;
-        }
-    };
+    // Picked as plain decode picks it, with the request's sampling settings.
+    let token_0 =
+        match crate::scheduler::fast_greedy::pick_row_scored(model, logits, a, verify_ctx, None) {
+            Ok((t, _)) => t,
+            Err(e) => {
+                tracing::error!("self-spec sample error: {e:#}");
+                a.engine_error = Some(format!("{e:#}"));
+                a.finished = true;
+                return;
+            }
+        };
 
     // 2. Draft phase: layer-skipping for cheap predictions
     let seq_len_before_draft = a.seq.seq_len;
@@ -76,12 +78,13 @@ pub fn step_self_spec(
     a.seq.seq_len = seq_len_before_draft;
     a.seq.tokens.truncate(tokens_before_draft);
 
+    // Emitted before the verify, whose rows are picked after it.
+    emit_token(a, token_0, None, sched);
+    if a.finished {
+        return;
+    }
     if draft_tokens.is_empty() {
-        // No drafts: emit token_0 and continue
-        emit_token(a, token_0, None, sched);
-        if !a.finished {
-            a.last_token = token_0;
-        }
+        a.last_token = token_0;
         return;
     }
 
@@ -125,11 +128,6 @@ pub fn step_self_spec(
     // 6. Compare draft vs verified, count acceptances
     let n_drafts = draft_tokens.len();
     let mut num_accepted = 0;
-
-    emit_token(a, token_0, None, sched);
-    if a.finished {
-        return;
-    }
 
     for i in 0..n_drafts {
         if draft_tokens[i] == verified[i] {

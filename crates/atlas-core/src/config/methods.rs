@@ -463,13 +463,36 @@ impl ModelConfig {
         self.num_ssm_layers() > 0 || self.aux_prefix_state()
     }
 
+    /// Whether an MLA model's prompt pass attends over the KV of the chunks
+    /// before it. The generic MLA and DeepSeek V4 prompt kernels attend only
+    /// over the tokens they are running, so those models take a prompt whole.
+    pub fn mla_prompt_reads_earlier_chunks(&self) -> bool {
+        match self.model_type.as_str() {
+            // DeepSeek V4.1 keeps a sequence's window, compressed keys and
+            // Engram history in its layers' own state, which a later chunk
+            // reads as a decode step does.
+            "deepseek_v41" => true,
+            // Ling's MLA prompt kernel reads the paged keys and values of
+            // earlier chunks. Its KDA state also persists across them.
+            "bailing_moe_v3_vl" => true,
+            "glm5_next" => self.index_kpool > 0 && self.index_topk > 0,
+            // Native models with prompt passes of their own.
+            "hy_v4_flash" | "nemochonk_nano" => true,
+            _ => false,
+        }
+    }
+
     /// Whether the radix prefix cache captures every state needed to resume
     /// this model exactly from KV blocks alone. DeepSeek V4 compression also
     /// carries a prompt-built pool and ring that are not represented by KV
     /// blocks today, DeepSeek V4.1 keeps its whole attention cache outside the
     /// KV blocks, and Inkling 2's short-conv states ride snapshots instead
-    /// ([`Self::aux_prefix_state`]).
+    /// ([`Self::aux_prefix_state`]). An MLA model that cannot read earlier
+    /// chunks cannot read a cached prefix either.
     pub fn kv_only_prefix_cache_is_safe(&self) -> bool {
+        if self.kv_lora_rank > 0 && !self.mla_prompt_reads_earlier_chunks() {
+            return false;
+        }
         match self.model_type.as_str() {
             "deepseek_v41" => false,
             "deepseek_v4" => self.compress_ratios.iter().all(|&ratio| ratio == 0),

@@ -20,11 +20,15 @@
 //!                            (mixed_forward or plain prefill_chunk).
 //!  - `run_batched_prefill` — Q12 N-stream batched-prefill step.
 //!  - `run_batched_mixed`   — Q12 Phase 5 batched mixed (decode+prefill) step.
+//!  - `advance`             — the chunk a prompt runs next and its end, shared by
+//!                            the three above.
 //!  - `prefill_waves`       — pure wave planner for `run_batched_prefill`
 //!                            (VARLEN budget capping + geometry grouping).
 //!  - `queued_first`        — a first chunk queued at admission
 //!                            (`ATLAS_PREFILL_QUEUE_FIRST_CHUNK`).
 
+#[path = "phase_continue_prefills/advance.rs"]
+mod advance;
 #[path = "phase_continue_prefills/cached_run.rs"]
 mod cached_run;
 #[path = "phase_continue_prefills/decode_share.rs"]
@@ -49,7 +53,6 @@ use std::time::Instant;
 use spark_model::traits::Model;
 
 use super::phase_promote_prefills::promote_completed_prefills;
-use super::sample_prefill_token;
 use super::types::{ActiveSeq, PrefillInProgress};
 use crate::scheduling_policy::{ActiveSeqTiming, SchedulingPolicy};
 
@@ -355,110 +358,56 @@ pub(super) fn continue_in_progress_prefills(
     // sequences, run all remaining chunks in a tight loop to minimize
     // TTFT. Otherwise, run 1 chunk and yield to decode.
     let idx = layer_yield::next(prefilling);
-    if let Some(p) = prefilling.get_mut(idx) {
-        // Two-phase SSM prefill: when the full sequence hasn't started
-        // chunking yet (chunk_offset == 0) and is longer than one chunk,
-        // use the two-phase path for better SSM state quality.
-        //
-        // Step 1 (spec blocker B3): ONLY when no decode is active. The
-        // two-phase path runs the ENTIRE prompt as one monolithic forward
-        // with no decode fused and ignoring the slice budget — on tick 1
-        // of a long prefill that starves every active decode for the whole
-        // prompt. With decodes active, force the chunked mixed path below
-        // so tick 1 also fuses decode and respects the slice budget.
-        // B3 fix is gated behind always_mixed so the flag-OFF path stays
-        // byte-identical to today (the `active.is_empty()` guard only applies
-        // when always-mixed is enabled; otherwise the original two-phase
-        // condition is preserved exactly).
-        // A queued first chunk is the inline one, run late (`queued_first`).
-        let use_twophase = p.queued_first_chunk.is_none()
-            && (!always_mixed || active.is_empty())
-            && p.chunk_offset == 0
-            && p.prompt_tokens.len() > max_prefill_tokens;
-        if use_twophase {
-            tracing::info!(
-                "Two-phase prefill: {} tokens, chunk_size={}",
-                p.prompt_tokens.len(),
-                max_prefill_tokens,
-            );
-            match model.prefill_twophase(
-                &p.prompt_tokens,
-                &mut p.seq,
-                max_prefill_tokens,
-                prefill_stream,
-            ) {
-                Ok(logits) => {
-                    p.chunk_offset = p.prompt_tokens.len();
-                    let _ = model.record_event(prefill_event, prefill_stream);
-                    let _ = model.stream_wait_event(model.default_stream(), prefill_event);
-                    match sample_prefill_token(model, logits, p, &sched.levers.sampling()) {
-                        Ok(first) => {
-                            tracing::info!("Two-phase prefill first token: {first}");
-                            completed_indices.push((idx, Some(first)));
-                        }
-                        Err(e) => {
-                            tracing::error!("Two-phase prefill sampling: {e:#}");
-                            completed_indices.push((idx, None));
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Two-phase prefill failed, falling back to chunked: {e:#}");
-                    // Fall through to the standard chunk loop below
-                }
+    if let Some(p) = prefilling.get_mut(idx)
+        && p.chunk_offset < p.prompt_tokens.len()
+    {
+        cached_run::run(|| {
+            // Cached chunks can repeat within one tick. Recheck before
+            // every chunk, then let the next sweep free this prefill.
+            if p.sink.receiver_closed() {
+                return false;
             }
-        }
-
-        // Standard chunked prefill (also used as fallback if two-phase fails)
-        if p.chunk_offset < p.prompt_tokens.len() {
-            cached_run::run(|| {
-                // Cached chunks can repeat within one tick. Recheck before
-                // every chunk, then let the next sweep free this prefill.
-                if p.sink.receiver_closed() {
-                    return false;
-                }
-                let queued = queued_first::run(
+            let queued = queued_first::run(
+                model,
+                p,
+                idx,
+                active,
+                prefill_stream,
+                prefill_event,
+                sched,
+                &mut completed_indices,
+            );
+            if !queued {
+                run_standard_chunk_loop(
                     model,
                     p,
                     idx,
                     active,
+                    max_prefill_tokens,
+                    slice_budget,
                     prefill_stream,
                     prefill_event,
+                    use_mtp,
+                    use_self_speculative,
+                    use_ngram_speculative,
+                    think_end_token,
+                    think_start_token,
+                    tool_call_start_token,
+                    tool_call_end_token,
+                    adaptive_sampling,
                     sched,
                     &mut completed_indices,
+                    &mut did_mixed_step,
+                    max_batch_tokens,
+                    spec,
+                    rode,
                 );
-                if !queued {
-                    run_standard_chunk_loop(
-                        model,
-                        p,
-                        idx,
-                        active,
-                        max_prefill_tokens,
-                        slice_budget,
-                        prefill_stream,
-                        prefill_event,
-                        use_mtp,
-                        use_self_speculative,
-                        use_ngram_speculative,
-                        think_end_token,
-                        think_start_token,
-                        tool_call_start_token,
-                        tool_call_end_token,
-                        adaptive_sampling,
-                        sched,
-                        &mut completed_indices,
-                        &mut did_mixed_step,
-                        max_batch_tokens,
-                        spec,
-                        rode,
-                    );
-                }
-                // A chunk that failed, finished the prompt or carried a
-                // decode step ends the tick like one that computed.
-                let plain = completed_indices.is_empty() && !did_mixed_step && rode.is_empty();
-                plain && cached_run::chunk_was_cached(p)
-            });
-        }
+            }
+            // A chunk that failed, finished the prompt or carried a
+            // decode step ends the tick like one that computed.
+            let plain = completed_indices.is_empty() && !did_mixed_step && rode.is_empty();
+            plain && cached_run::chunk_was_cached(p)
+        });
     }
 
     // Move completed prefills to active (or free on error).

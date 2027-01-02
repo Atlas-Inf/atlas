@@ -744,8 +744,8 @@ impl TransformerModel {
         };
 
         // GDN prefill buffers: sized for max_batch_tokens (the prefill chunk size),
-        // NOT max_seq_len. For prompts longer than this, prefill_twophase falls back
-        // to standard chunked prefill which carries h_state/conv_state between chunks.
+        // NOT max_seq_len. Longer prompts run as
+        // chunks, which carry h_state/conv_state between chunks.
         // The GDN recurrence is sequential anyway, so chunking is mathematically identical.
         let (gdn_qkv, gdn_gate_beta, gdn_out, gdn_z, gdn_buf_len) =
             super::impl_a1_init::build_gdn_prefill_buffers(

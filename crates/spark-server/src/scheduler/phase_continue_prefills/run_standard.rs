@@ -48,54 +48,18 @@ pub(super) fn run_standard_chunk_loop(
     // or the next chunk. This yield keeps fairness across pending
     // requests (Q12: avoids back-to-back chunked prefill monopolising
     // the scheduler).
-    let remaining = p.prompt_tokens.len() - p.chunk_offset;
-    // MLA correctness gate: Atlas has no `prefill_attention_paged_mla_*`
-    // kernel; the existing MLA prefill at qwen3_attention/prefill.rs:1723
-    // only attends over the current chunk's K/V, so multi-chunk prefill
-    // silently corrupts attention output. Force single-chunk until a
-    // paged-MLA prefill kernel lands. Hurts cold TTFT on long MLA
-    // prompts but preserves correctness.
-    let force_single_chunk = model.is_mla() && !model.supports_chunked_mla();
-    let effective_max = if force_single_chunk {
-        remaining
-    } else {
-        max_prefill_tokens
-    };
     // Step 2 (spec): cap the chunk to the policy's prefill slice budget so a
     // fused mixed step stays under the TBT target. With ATLAS_HOLO_ALWAYS_MIXED
     // OFF the caller passes slice_budget == max_prefill_tokens, so this `.min`
     // is a no-op and the chunk cap is unchanged (byte-identical resting path).
-    // MLA keeps its forced full-remaining chunk (correctness gate above) — the
-    // slice budget never applies there.
     let decode_chunk_cap = if p.paused.is_none() {
         super::decode_share::max_chunk_while_decoding(!active.is_empty())
     } else {
         None
     };
-    let cap = if force_single_chunk {
-        effective_max
-    } else {
-        let c = effective_max.min(slice_budget);
-        decode_chunk_cap.map_or(c, |m| c.min(m))
-    };
-    let mut chunk_len = remaining.min(cap);
-    // Land a chunk boundary on `ssm_tail_boundary` so the SSM snapshot saved
-    // there is exactly what the NEXT turn's block-floored `matched_tokens`
-    // looks up — otherwise the warm restore falls back to the coarse
-    // --ssm-checkpoint-interval grid and replays ~254 SSM tokens per turn.
-    // Suppressed when mid-chunk capture is ON (it captures in-pass, no clamp
-    // needed) and when the abandoned ATLAS_SSM_TAIL_CKPT is OFF (default).
-    if spark_runtime::ssm_tail_ckpt_enabled()
-        && !spark_runtime::ssm_tail_midchunk_enabled()
-        && let Some(bs) = model.kv_block_size()
-        && let Some(tb) = spark_runtime::ssm_tail_boundary(p.prompt_tokens.len(), bs)
-        && p.chunk_offset < tb
-        && p.chunk_offset + chunk_len > tb
-    {
-        chunk_len = tb - p.chunk_offset;
-    }
-    let (chunk_len, is_last) =
-        super::super::next_chunk(model, p.chunk_offset, p.prompt_tokens.len(), chunk_len);
+    let cap = max_prefill_tokens.min(slice_budget);
+    let cap = decode_chunk_cap.map_or(cap, |m| cap.min(m));
+    let (chunk_len, is_last) = super::advance::chunk_of(model, p, cap);
 
     // ── Mixed forward: fuse prefill chunk + decode in one pass ──
     // ATLAS_BISECT_NO_MIX=1 forces this branch to false so we can
@@ -288,20 +252,12 @@ pub(super) fn run_standard_chunk_loop(
     };
     match chunk_res {
         Ok(logits) => {
-            p.chunk_offset += chunk_len;
+            super::advance::end_chunk(model, p, chunk_len, prefill_stream);
             tracing::info!(
                 "Prefill chunk {}/{} tokens",
                 p.chunk_offset,
                 p.prompt_tokens.len(),
             );
-            // Normalize SSM states after every chunk to prevent state drift
-            // (R11 fix 4: except chunks wholly below a restored anchor).
-            if model.normalize_after_chunk(&p.seq, p.chunk_offset)
-                && let Err(e) =
-                    super::super::prefill_normalization::continuation(model, &p.seq, prefill_stream)
-            {
-                tracing::warn!("SSM state normalization failed: {e:#}");
-            }
             if is_last {
                 let _ = model.record_event(prefill_event, prefill_stream);
                 let _ = model.stream_wait_event(model.default_stream(), prefill_event);

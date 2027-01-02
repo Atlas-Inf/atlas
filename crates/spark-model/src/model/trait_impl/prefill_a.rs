@@ -184,7 +184,7 @@ impl TransformerModel {
                 // `snap_tok`, not `n`; skipping to `n` would desync SSM state
                 // from KV/positions → garbage. Then skip only to `snap_tok` so
                 // the suffix recomputes SSM over [snap_tok, n). (Mirrors the
-                // prefill_b/prefill_c warm-hit fix.)
+                // prefill_b warm-hit fix.)
                 kv_write_start = if kv_write_start >= n && snap_tok >= kv_write_start {
                     n
                 } else {

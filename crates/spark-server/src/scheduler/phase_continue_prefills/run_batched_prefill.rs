@@ -41,62 +41,10 @@ pub(super) fn run_batched_prefill_step(
     let n = prefilling.len();
     let mut chunk_lens: Vec<usize> = Vec::with_capacity(n);
     let mut is_last_flags: Vec<bool> = Vec::with_capacity(n);
-    // VARLEN batched prefill: resolved once here — it governs the wave
-    // planner below AND subsumes the codispatch shared-geometry hack (varlen
-    // admits ragged chunk-0 batches directly, so equal-length coercion is
-    // redundant; per-stream geometry is what the cu_seqlens path wants).
-    // Precedence: when both `--prefill-varlen-batch` and the codispatch env
-    // are set, varlen wins.
+    // VARLEN batched prefill governs the wave planner below.
     let varlen = spark_model::layers::ops::prefill_varlen_enabled();
-    // Co-dispatch (ATLAS_PREFILL_CODISPATCH=1): when all streams are at chunk 0
-    // and equal-length, give them ONE shared geometry so the kernel-batched path
-    // is eligible (check_kernel_batched_eligible requires identical chunk_len /
-    // chunk_start / is_last across streams). Ragged or non-chunk-0 batches keep
-    // per-stream geometry, which the dispatcher handles via per-stream fallback.
-    let shared_geom: Option<(usize, bool)> = if !varlen
-        && std::env::var("ATLAS_PREFILL_CODISPATCH")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        && !model.is_mla()
-        && n >= 2
-        && prefilling.iter().all(|p| p.chunk_offset == 0)
-        && prefilling
-            .iter()
-            .all(|p| p.prompt_tokens.len() == prefilling[0].prompt_tokens.len())
-    {
-        let total = prefilling[0].prompt_tokens.len();
-        let mut cl = total.min(max_prefill_tokens);
-        let is_last = cl >= total;
-        if !is_last && cl >= 4 {
-            cl = (cl / 4) * 4;
-        }
-        Some((cl, is_last))
-    } else {
-        None
-    };
     for p in prefilling.iter() {
-        let (chunk_len, is_last) = if let Some((cl, il)) = shared_geom {
-            (cl, il)
-        } else {
-            let remaining = p.prompt_tokens.len() - p.chunk_offset;
-            // Same MLA gate as `run_standard_chunk_loop`: an MLA model
-            // without a paged-history prompt kernel takes its prompt in one
-            // chunk; Ling and GLM-5 read earlier chunks and chunk normally.
-            let effective_max = if model.is_mla() && !model.supports_chunked_mla() {
-                remaining
-            } else {
-                max_prefill_tokens
-            };
-            let mut chunk_len = remaining.min(effective_max);
-            let is_last = p.chunk_offset + chunk_len >= p.prompt_tokens.len();
-            // Align intermediate chunks to GDN WY4 boundary (4 tokens).
-            if !is_last && chunk_len >= spark_runtime::prefill_chunk_granule() {
-                // (ATLAS_QWEN4EXP_PREFILL_ROWINV: 64, the GDN chunk.)
-                let g = spark_runtime::prefill_chunk_granule();
-                chunk_len = (chunk_len / g) * g;
-            }
-            (chunk_len, is_last)
-        };
+        let (chunk_len, is_last) = super::advance::chunk_of(model, p, max_prefill_tokens);
         chunk_lens.push(chunk_len);
         is_last_flags.push(is_last);
     }
@@ -178,6 +126,12 @@ pub(super) fn run_batched_prefill_step(
         };
         drop(slices); // release the &mut p.seq borrows so we can advance chunk_offset
 
+        for (&i, logits) in wave.iter().zip(&logits_per_stream) {
+            if logits.is_ok() {
+                super::advance::end_chunk(model, &mut prefilling[i], chunk_lens[i], prefill_stream);
+            }
+        }
+
         // Sync prefill stream → default stream so subsequent decode sees
         // the prefill writes. Mirrors the existing single-stream path.
         let _ = model.record_event(prefill_event, prefill_stream);
@@ -189,9 +143,8 @@ pub(super) fn run_batched_prefill_step(
             "prefill_batch_chunk returned wrong logit count"
         );
 
-        // Advance offsets and sample first token where the chunk just
-        // completed — BEFORE the next wave dispatches, because every wave
-        // reuses the same logits rows.
+        // Sample the first token where the prompt just completed — BEFORE the
+        // next wave dispatches, because every wave reuses the same logits rows.
         for (&i, logits) in wave.iter().zip(logits_per_stream) {
             let p = &mut prefilling[i];
             let logits = match logits {
@@ -202,7 +155,6 @@ pub(super) fn run_batched_prefill_step(
                     continue;
                 }
             };
-            p.chunk_offset += chunk_lens[i];
             if !is_last_flags[i] {
                 continue;
             }

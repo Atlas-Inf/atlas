@@ -59,7 +59,6 @@ fn isolated_with(name: &str, det: Option<&str>) -> bool {
 enum Entry {
     Full,
     Chunk,
-    TwoPhase,
 }
 
 fn invoke(f: &mut Fixture, entry: Entry) -> anyhow::Result<spark_runtime::gpu::DevicePtr> {
@@ -69,7 +68,6 @@ fn invoke(f: &mut Fixture, entry: Entry) -> anyhow::Result<spark_runtime::gpu::D
         Entry::Chunk => f
             .model
             .prefill_chunk(&tokens, &mut f.seq, 0, 4, true, CALLER),
-        Entry::TwoPhase => f.model.prefill_twophase(&tokens, &mut f.seq, 4, CALLER),
     }
 }
 
@@ -79,7 +77,7 @@ fn actual_multi_rank_entries_keep_target_capture_and_primer_on_one_stream() {
         return;
     }
     for (tp, ep, rank) in [(2, 2, 0), (2, 2, 1), (2, 1, 0), (2, 1, 1)] {
-        for entry in [Entry::Full, Entry::Chunk, Entry::TwoPhase] {
+        for entry in [Entry::Full, Entry::Chunk] {
             let mut f = Fixture::new(tp, ep, rank);
             invoke(&mut f, entry).unwrap();
             assert_eq!(
@@ -102,11 +100,7 @@ fn actual_single_rank_preserves_full_default_and_chunk_caller_streams() {
     if isolated("actual_single_rank_preserves_full_default_and_chunk_caller_streams") {
         return;
     }
-    for (entry, expected) in [
-        (Entry::Full, DEFAULT),
-        (Entry::Chunk, CALLER),
-        (Entry::TwoPhase, CALLER),
-    ] {
+    for (entry, expected) in [(Entry::Full, DEFAULT), (Entry::Chunk, CALLER)] {
         let mut f = Fixture::new(1, 1, 0);
         invoke(&mut f, entry).unwrap();
         assert_eq!(
@@ -157,7 +151,7 @@ fn actual_target_or_capture_errors_never_reach_primer() {
     if isolated("actual_target_or_capture_errors_never_reach_primer") {
         return;
     }
-    for entry in [Entry::Full, Entry::Chunk, Entry::TwoPhase] {
+    for entry in [Entry::Full, Entry::Chunk] {
         for capture_failure in [false, true] {
             let mut f = Fixture::new(2, 2, 0);
             f.fail(capture_failure);
@@ -180,7 +174,7 @@ fn actual_disabled_capture_owner_keeps_target_path_without_primer() {
     if isolated("actual_disabled_capture_owner_keeps_target_path_without_primer") {
         return;
     }
-    for entry in [Entry::Full, Entry::Chunk, Entry::TwoPhase] {
+    for entry in [Entry::Full, Entry::Chunk] {
         let mut f = Fixture::new(2, 2, 0);
         f.disable_capture();
         invoke(&mut f, entry).unwrap();

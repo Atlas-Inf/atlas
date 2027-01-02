@@ -3,7 +3,8 @@
 //! The one bounds-checked way to pack the model's pinned metadata staging
 //! buffer.
 //!
-//! Five call sites pack `PinnedMetaStaging` — `prefill_a`, `prefill_c`,
+//! Five call sites packed `PinnedMetaStaging` — `prefill_a`, `prefill_c` (since
+//! removed),
 //! `prefill_b::upload_meta`, `prefill_b::stage_batched` and `decode_b` — each
 //! with its own hand-rolled sequence of `unsafe { copy_nonoverlapping }` and its
 //! own idea of when to check the destination bound. Three checked before the

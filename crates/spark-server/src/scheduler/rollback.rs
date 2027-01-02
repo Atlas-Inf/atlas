@@ -196,8 +196,7 @@ pub fn find_last_boundary_with_snapshot(
 ///
 /// ## Hybrid-model SSM rewind
 ///
-/// When `model.has_ssm_layers()` and the sequence's decode ring is
-/// enabled, boundary selection is restricted to a boundary with a live
+/// When `model.has_ssm_layers()`, boundary selection is restricted to a boundary with a live
 /// SSM snapshot ([`find_last_boundary_with_snapshot`]); the rollback
 /// then restores the recurrent state through
 /// `Model::restore_decode_ssm_snapshot`. If no boundary has a snapshot,
@@ -236,10 +235,10 @@ pub fn rollback_to_boundary(
     };
 
     // A hybrid model needs the SSM state rewound too — restrict boundary
-    // selection to one with a live snapshot. `has_ssm_layers()` false
-    // (pure attention) keeps the original any-boundary search.
-    let hybrid = model.has_ssm_layers() && a.ssm_rollback_ring.is_enabled();
-    let (boundary_idx, ssm_slot) = if hybrid {
+    // selection to one with a live snapshot. A disabled ring (a speculative
+    // serve keeps none) has no snapshots, so it declines. `has_ssm_layers()`
+    // false (pure attention) keeps the original any-boundary search.
+    let (boundary_idx, ssm_slot) = if model.has_ssm_layers() {
         match find_last_boundary_with_snapshot(
             &a.output_tokens,
             &mask,

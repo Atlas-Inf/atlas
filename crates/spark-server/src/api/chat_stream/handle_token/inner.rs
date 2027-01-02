@@ -452,19 +452,20 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
     // `apply_stop_string_holdback` so the algorithm can be unit-tested
     // without spinning up a full `StreamCtx`.
     if !ctx.stop_strings.is_empty() && !state.stop_string_triggered {
-        delta = apply_stop_string_holdback(
+        let (emit, matched) = stop_string_holdback_matched(
             &delta,
             &ctx.stop_strings,
             ctx.stop_string_buffer_len,
             &mut state.accumulated_content,
             &mut state.stop_string_emitted_len,
-            &mut state.stop_string_triggered,
         );
-        // Entry was gated on `!triggered`, so a flip here is a GENUINE
-        // client stop-sequence match (the watchdog paths set the flag
+        delta = emit;
+        // A client stop-sequence match (the watchdog paths set the flag
         // elsewhere): record it for the wire finish_reason ("stop", per
         // OpenAI) and cancel generation.
-        if state.stop_string_triggered {
+        if let Some(stop) = matched {
+            state.stop_string_triggered = true;
+            state.matched_stop = Some(stop.to_string());
             state.note_stop_string_match();
         }
         if delta.is_empty() {

@@ -152,3 +152,55 @@ fn sanitize_id_cannot_escape_the_store_dir() {
         );
     }
 }
+
+/// A conversation continued after a restart must show the model the same
+/// history as one continued before it.
+#[test]
+fn filesystem_keeps_every_message_field() {
+    let messages: Vec<IncomingMessage> = serde_json::from_value(serde_json::json!([
+        {"role": "user", "content": [
+            {"type": "text", "text": "compare"},
+            {"type": "video_url", "video_url": {"url": "v1"}},
+            {"type": "image_url", "image_url": {"url": "i1"}},
+        ]},
+        {"role": "assistant", "content": "", "reasoning_content": "look it up",
+         "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "content": "42", "tool_call_id": "call_1", "name": "f"},
+    ]))
+    .unwrap();
+    let before = format!("{messages:?}");
+    let tmp = tempfile::tempdir().unwrap();
+    {
+        let store =
+            ResponseStore::with_filesystem(16, Duration::from_secs(60), tmp.path()).unwrap();
+        let mut e = entry("resp_1", StoredKind::Response);
+        e.messages = messages;
+        store.insert(e);
+    }
+    let store = ResponseStore::with_filesystem(16, Duration::from_secs(60), tmp.path()).unwrap();
+    let got = store.get("resp_1", StoredKind::Response).unwrap();
+    assert_eq!(format!("{:?}", got.messages), before);
+}
+
+#[test]
+fn filesystem_reloads_oldest_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ids: Vec<String> = (0..12).map(|i| format!("r{}", (i * 7) % 12)).collect();
+    {
+        let store =
+            ResponseStore::with_filesystem(16, Duration::from_secs(600), tmp.path()).unwrap();
+        for id in &ids {
+            store.insert(entry(id, StoredKind::Response));
+        }
+    }
+    let now = now_unix();
+    for (age, id) in ids.iter().rev().enumerate() {
+        let file = tmp.path().join(format!("{id}.json"));
+        let mut disk: DiskEntry = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        disk.persisted_at_unix = now - age as u64;
+        std::fs::write(&file, serde_json::to_vec(&disk).unwrap()).unwrap();
+    }
+    let store = ResponseStore::with_filesystem(16, Duration::from_secs(600), tmp.path()).unwrap();
+    let order: Vec<String> = store.inner.lock().order.iter().cloned().collect();
+    assert_eq!(order, ids);
+}

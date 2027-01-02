@@ -21,8 +21,13 @@ impl Qwen3AttentionLayer {
         kv_cache: &mut PagedKvCache,
         ctx: &ForwardContext,
         args: &MlaPrefillArgs,
-        _seq_len_start: usize,
+        seq_len_start: usize,
     ) -> Result<DevicePtr> {
+        anyhow::ensure!(
+            seq_len_start == 0,
+            "V4-Flash prefill attends only over the tokens it processes, so the \
+             {seq_len_start} before them would be dropped from attention entirely"
+        );
         let MlaPrefillArgs {
             normed,
             num_tokens: _,

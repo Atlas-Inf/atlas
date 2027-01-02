@@ -33,9 +33,9 @@ pub fn prefill_request(
     let repetition_penalty = req.repetition_penalty();
     let presence_penalty = req.presence_penalty();
     let frequency_penalty = req.frequency_penalty();
-    let _dry_multiplier = req.dry_multiplier();
-    let _dry_base = req.dry_base();
-    let _dry_allowed_length = req.dry_allowed_length();
+    let dry_multiplier = req.dry_multiplier();
+    let dry_base = req.dry_base();
+    let dry_allowed_length = req.dry_allowed_length();
     let req_lz_penalty = req.lz_penalty();
     let logit_bias = req.logit_bias().to_vec();
     let req_min_tokens = req.min_tokens();
@@ -199,9 +199,9 @@ pub fn prefill_request(
             presence_penalty,
             frequency_penalty,
             lz_penalty: req_lz_penalty,
-            dry_multiplier: DEFAULT_DRY_MULTIPLIER,
-            dry_base: DEFAULT_DRY_BASE,
-            dry_allowed_length: DEFAULT_DRY_ALLOWED_LENGTH,
+            dry_multiplier,
+            dry_base,
+            dry_allowed_length,
             dry_sequence_breakers: Vec::new(),
             logit_bias: logit_bias.clone(),
             pending_drafts: Vec::new(),
@@ -372,8 +372,10 @@ pub fn prefill_request(
             tracing::warn!("prefill_b_step: prompt-logprobs send failed");
         }
     }
+    // Only stream non-EOS tokens (OpenAI: stop seq not in output).
     if !spontaneous_think
         && max_tokens > 0
+        && !eos_tokens.contains(&first)
         && let ResponseSink::Streaming(ref tx) = sink
         && !super::mod_helpers::bounded_stream_send(
             tx,
@@ -425,9 +427,9 @@ pub fn prefill_request(
             presence_penalty,
             frequency_penalty,
             lz_penalty: req_lz_penalty,
-            dry_multiplier: DEFAULT_DRY_MULTIPLIER,
-            dry_base: DEFAULT_DRY_BASE,
-            dry_allowed_length: DEFAULT_DRY_ALLOWED_LENGTH,
+            dry_multiplier,
+            dry_base,
+            dry_allowed_length,
             dry_sequence_breakers: Vec::new(),
             logit_bias: logit_bias.clone(),
             pending_drafts: Vec::new(),
@@ -516,9 +518,9 @@ pub fn prefill_request(
         presence_penalty,
         frequency_penalty,
         lz_penalty: req_lz_penalty,
-        dry_multiplier: DEFAULT_DRY_MULTIPLIER,
-        dry_base: DEFAULT_DRY_BASE,
-        dry_allowed_length: DEFAULT_DRY_ALLOWED_LENGTH,
+        dry_multiplier,
+        dry_base,
+        dry_allowed_length,
         dry_sequence_breakers: Vec::new(),
         logit_bias,
         pending_drafts: Vec::new(),
