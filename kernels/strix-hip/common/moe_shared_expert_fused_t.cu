@@ -948,10 +948,6 @@ extern "C" __global__ void moe_expert_union_t16(
 #define ROWS_TKH TILE_KH
 #endif
 #define T_ROWS_INT8_ACT 0
-// Batches of more than four rows compute only the rows that picked the expert
-// (Qwen4 on gfx1151: +12% at 4 streams, +20% at 8). Smaller ones pick nearly
-// every expert with every row, and lose more to the test (-14% at one stream).
-#define T_ROWS_SKIP(ROWS) (T_ROWS_INT8_ACT || (ROWS) > 4)
 
 template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false, unsigned int ROW_STRIDE = MOE_MAX_K>
 __device__ __forceinline__ void gate_up_shared_t_rows_impl(
@@ -1034,15 +1030,17 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     __syncthreads();
 
     unsigned int mask = is_shared ? ((1u << num_rows) - 1u) : u_rowmask[u];
-    // Compact active rows from the CTA-uniform mask: a large batch stages and accumulates
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
+    // Compact active rows from the CTA-uniform mask: stage and accumulate
     // only those rows (C4/C8 decode has far fewer than ROWS selected).
     unsigned int active_rows[ROWS];
     unsigned int n_active = 0;
     _Pragma("unroll")
     for (unsigned int r = 0; r < ROWS; r++) {
-        if (!T_ROWS_SKIP(ROWS) || (mask & (1u << r))) active_rows[n_active++] = r;
+        if (mask & (1u << r)) active_rows[n_active++] = r;
     }
     if (n_active == 0) return;
+#endif
     if (B_packed == 0) {
         _Pragma("unroll")
         for (unsigned int c = 0; c < COLS; c++) {
@@ -1114,11 +1112,10 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
 #else
         _Pragma("unroll")
         for (unsigned int j = lane; j < ROWS * (ROWS_TKH * 2 / 8u); j += BS) {
-            const unsigned int ri = j / (ROWS_TKH * 2 / 8u);
-            if (T_ROWS_SKIP(ROWS) && ri >= n_active) break;
+            const unsigned int row = j / (ROWS_TKH * 2 / 8u);
             const unsigned int chunk = j % (ROWS_TKH * 2 / 8u);
-            *(uint4*)&s_a[buf][ri * ROWS_TKH * 2 + chunk * 8] =
-                *(const uint4*)&A[(unsigned long long)active_rows[ri] * h + tg * ROWS_TKH * 2 + chunk * 8];
+            *(uint4*)&s_a[buf][row * ROWS_TKH * 2 + chunk * 8] =
+                *(const uint4*)&A[(unsigned long long)row * h + tg * ROWS_TKH * 2 + chunk * 8];
         }
 #endif
     };
@@ -1240,10 +1237,8 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                 for (unsigned int rr4 = 0; rr4 < ROWS_TKH / 4u; rr4++) {
                     __nv_bfloat16 av[ROWS][8];
                     _Pragma("unroll")
-                    for (unsigned int r = 0; r < ROWS; r++) {
-                        if (T_ROWS_SKIP(ROWS) && r >= n_active) break;
+                    for (unsigned int r = 0; r < ROWS; r++)
                         *(uint4*)&av[r][0] = *(const uint4*)&s_a[buf][r * ROWS_TKH * 2 + rr4 * 8];
-                    }
                     _Pragma("unroll")
                     for (unsigned int j = 0; j < 4; j++) {
                         const unsigned int rr = rr4 * 4 + j;
@@ -1257,7 +1252,6 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                         }
                         _Pragma("unroll")
                         for (unsigned int r = 0; r < ROWS; r++) {
-                            if (T_ROWS_SKIP(ROWS) && r >= n_active) break;
                             const float a_lo = __bfloat162float(av[r][2 * j]);
                             const float a_hi = __bfloat162float(av[r][2 * j + 1]);
                             _Pragma("unroll")
@@ -1279,7 +1273,6 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
                     }
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        if (T_ROWS_SKIP(ROWS) && r >= n_active) break;
                         const float a_lo = __bfloat162float(s_a[buf][r * ROWS_TKH * 2 + rr * 2]);
                         const float a_hi = __bfloat162float(s_a[buf][r * ROWS_TKH * 2 + rr * 2 + 1]);
                         _Pragma("unroll")
@@ -1295,11 +1288,17 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
     _Pragma("unroll")
     for (unsigned int c = 0; c < COLS; c++) {
         if (!vc[c]) continue;
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
         _Pragma("unroll")
         for (unsigned int ri = 0; ri < ROWS; ri++) {
             if (ri >= n_active) break;
             const unsigned int r = active_rows[ri];
-            if (!T_ROWS_SKIP(ROWS) && !(mask & (1u << r))) continue;
+#else
+        _Pragma("unroll")
+        for (unsigned int r = 0; r < ROWS; r++) {
+            if (!(mask & (1u << r))) continue;
+            const unsigned int ri = r;
+#endif
             if (is_shared) { if (proj == 0) sh_gate_out[r * N + col[c]] = __float2bfloat16(acc[c][ri]);
                              else           sh_up_out[r * N + col[c]] = __float2bfloat16(acc[c][ri]); }
             else {
@@ -1314,8 +1313,8 @@ __device__ __forceinline__ void gate_up_shared_t_rows_impl(
 // silu_down over the unique routed experts of ROWS rows, COLS columns per
 // thread. The per-(row, slot) gate/up k-slice is staged in smem beside the
 // weight tile; the activation is the single-row s_act expression evaluated
-// on the staged values. Only the rows that selected the expert are
-// staged and computed. Grid: (N/(BS*COLS), u_count + 1).
+// on the staged values. An unselected row computes on its slot-0 row and is
+// never stored. Grid: (N/(BS*COLS), u_count + 1).
 template<int ROWS, int BS = 32, int COLS = 1, bool VEC = false, unsigned int ROW_STRIDE = MOE_MAX_K>
 __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     const __nv_bfloat16* __restrict__ gate_out,        // [ROWS * top_k, K]
@@ -1393,15 +1392,17 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     __syncthreads();
 
     unsigned int mask = is_shared ? ((1u << num_rows) - 1u) : u_rowmask[u];
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
     // Compact active rows (same contract as gate_up): staging computes SiLU
     // on n_active rows only, not ROWS.
     unsigned int active_rows[ROWS];
     unsigned int n_active = 0;
     _Pragma("unroll")
     for (unsigned int r = 0; r < ROWS; r++) {
-        if (!T_ROWS_SKIP(ROWS) || (mask & (1u << r))) active_rows[n_active++] = r;
+        if (mask & (1u << r)) active_rows[n_active++] = r;
     }
     if (n_active == 0) return;
+#endif
     if (B_packed == 0) {
         _Pragma("unroll")
         for (unsigned int c = 0; c < COLS; c++) {
@@ -1495,9 +1496,7 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
 #else
         _Pragma("unroll")
         for (unsigned int j = lane; j < ROWS * (SD_TKH * 2 / 8u); j += BS) {
-            const unsigned int ri = j / (SD_TKH * 2 / 8u);
-            if (T_ROWS_SKIP(ROWS) && ri >= n_active) break;
-            const unsigned int row = active_rows[ri];
+            const unsigned int row = j / (SD_TKH * 2 / 8u);
             const unsigned int chunk = j % (SD_TKH * 2 / 8u);
             const __nv_bfloat16* g8 =
                 (const __nv_bfloat16*)&g_base[row][tg * SD_TKH * 2 + chunk * 8];
@@ -1510,9 +1509,9 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                 const float uf = __bfloat162float(u8[i]);
                 a8[i] = (gf / (1.0f + __expf(-gf))) * uf;
             }
-            *(float4*)&s_act[buf][ri * SD_TKH * 2 + chunk * 8] =
+            *(float4*)&s_act[buf][row * SD_TKH * 2 + chunk * 8] =
                 make_float4(a8[0], a8[1], a8[2], a8[3]);
-            *(float4*)&s_act[buf][ri * SD_TKH * 2 + chunk * 8 + 4] =
+            *(float4*)&s_act[buf][row * SD_TKH * 2 + chunk * 8 + 4] =
                 make_float4(a8[4], a8[5], a8[6], a8[7]);
         }
 #endif
@@ -1639,7 +1638,6 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                     float a8[ROWS][8];
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        if (T_ROWS_SKIP(ROWS) && r >= n_active) break;
                         *(float4*)&a8[r][0] = *(const float4*)&s_act[buf][r * SD_TKH * 2 + rr4 * 8];
                         *(float4*)&a8[r][4] = *(const float4*)&s_act[buf][r * SD_TKH * 2 + rr4 * 8 + 4];
                     }
@@ -1656,7 +1654,6 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                         }
                         _Pragma("unroll")
                         for (unsigned int r = 0; r < ROWS; r++) {
-                            if (T_ROWS_SKIP(ROWS) && r >= n_active) break;
                             const float act0 = a8[r][2 * j];
                             const float act1 = a8[r][2 * j + 1];
                             _Pragma("unroll")
@@ -1678,7 +1675,6 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
                     }
                     _Pragma("unroll")
                     for (unsigned int r = 0; r < ROWS; r++) {
-                        if (T_ROWS_SKIP(ROWS) && r >= n_active) break;
                         const float act0 = s_act[buf][r * SD_TKH * 2 + rr * 2];
                         const float act1 = s_act[buf][r * SD_TKH * 2 + rr * 2 + 1];
                         _Pragma("unroll")
@@ -1694,11 +1690,17 @@ __device__ __forceinline__ void silu_down_shared_t_rows_impl(
     _Pragma("unroll")
     for (unsigned int c = 0; c < COLS; c++) {
         if (!vc[c]) continue;
+#if defined(__HIP_PLATFORM_AMD__) && T_ROWS_INT8_ACT
         _Pragma("unroll")
         for (unsigned int ri = 0; ri < ROWS; ri++) {
             if (ri >= n_active) break;
             const unsigned int r = active_rows[ri];
-            if (!T_ROWS_SKIP(ROWS) && !(mask & (1u << r))) continue;
+#else
+        _Pragma("unroll")
+        for (unsigned int r = 0; r < ROWS; r++) {
+            if (!(mask & (1u << r))) continue;
+            const unsigned int ri = r;
+#endif
             if (is_shared) sh_down_out[r * N + col[c]] = __float2bfloat16(acc[c][ri]);
             else {
                 unsigned int slot = u_rowslot[u * ROW_STRIDE + r];
