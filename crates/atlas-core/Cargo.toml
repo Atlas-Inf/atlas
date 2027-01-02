@@ -12,6 +12,7 @@ repository.workspace = true
 default = ["cuda"]
 cuda = ["dep:cudarc"]
 metal = []
+intel = []
 
 [dependencies]
 anyhow = { workspace = true }

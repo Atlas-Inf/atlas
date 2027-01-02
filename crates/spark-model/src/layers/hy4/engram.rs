@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
 use super::{attention::memory::Owned, weights::tensor};
 use anyhow::{Context, Result, ensure};
 use atlas_core::{

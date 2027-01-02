@@ -18,6 +18,7 @@
 //! The codebook is the tree's existing mul1 decoder
 //! (`weight_map::exl3::mul1_decode`, bit-exact with `decode_3inst<2>`).
 
+#![cfg_attr(not(any(feature = "cuda", feature = "intel")), allow(dead_code))]
 use anyhow::Result;
 use half::{bf16, f16};
 

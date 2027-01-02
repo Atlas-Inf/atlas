@@ -29,20 +29,21 @@
 //! shard past the first and, since the rows are all valid embeddings, would
 //! do it silently.
 
+#[cfg_attr(not(any(feature = "cuda", feature = "intel")), allow(unused_imports))]
 use anyhow::Context;
 use anyhow::Result;
 use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::GpuBackend;
 use spark_runtime::weights::WeightStore;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 use crate::layers::ngram_embed::NgramTable;
 use crate::layers::ple::PleLayer;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 use crate::layers::ple::{PleIdDims, PleWeights};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 use crate::weight_map::{dense, dense_keep_f32};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 use host::{bf16_or_f32_scalar, fp16_host, i64_host};
 
 /// Resident rows in the pinned arena. A forward's gather pins at most one
@@ -55,7 +56,7 @@ use host::{bf16_or_f32_scalar, fp16_host, i64_host};
 /// each other — or the span's — before the gather reads them. The old
 /// `max_batch_tokens` derivation predates the span loop and would
 /// over-provision the arena 4x at a 32K --max-prefill-tokens.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn derived_slots(scratch_tokens: usize, ngram_heads: usize) -> usize {
     (scratch_tokens
         .saturating_add(crate::layers::ple::warm_ahead_tokens(scratch_tokens))
@@ -68,7 +69,7 @@ fn derived_slots(scratch_tokens: usize, ngram_heads: usize) -> usize {
 /// `scratch * 10240 * 14` bytes — ~1.18 GB at the 8192 default — whatever the
 /// forward width: the llama.cpp ubatch discipline, applied to the one
 /// subsystem whose scratch used to scale with `--max-prefill-tokens`.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn chunk_from_env() -> usize {
     std::env::var("ATLAS_PLE_CHUNK")
         .ok()
@@ -77,7 +78,7 @@ fn chunk_from_env() -> usize {
         .unwrap_or(8192)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn slots_from_env(
     scratch_tokens: usize,
     ngram_heads: usize,
@@ -109,7 +110,7 @@ fn slots_from_env(
 /// First uploaded name that exists. EXL3 checkpoints use the nested
 /// `ngram_embedding.*` names; RadixArk NVFP4 still ships the old
 /// `ple_embedding.*` names. Missing both is the caller's error.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn first_present<'a>(store: &WeightStore, names: &[&'a str]) -> Option<&'a str> {
     names.iter().copied().find(|n| store.get(n).is_ok())
 }
@@ -117,7 +118,7 @@ fn first_present<'a>(store: &WeightStore, names: &[&'a str]) -> Option<&'a str> 
 /// EXL3 name first (`ngram_embedding.{exl3}`), then the NVFP4 name
 /// (`{nvfp4}` directly under `ple_embedding`). If neither is uploaded, return
 /// the EXL3 name so `i64_host` reports that miss.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn ple_i64_name(store: &WeightStore, lp: &str, exl3: &str, nvfp4: &str) -> String {
     let nested = format!("{lp}.ple_embedding.ngram_embedding.{exl3}");
     let flat = format!("{lp}.ple_embedding.{nvfp4}");
@@ -127,7 +128,7 @@ fn ple_i64_name(store: &WeightStore, lp: &str, exl3: &str, nvfp4: &str) -> Strin
 }
 
 /// Build the PLE layer for `layer_idx`, or `None` if this model has none.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 pub(super) fn load(
     store: &WeightStore,
     config: &ModelConfig,
@@ -430,7 +431,7 @@ pub(super) fn load(
 /// rather than return `None` (same rationale as `longcat/ngram.rs`): `None`
 /// means "this model has no PLE", and quietly answering that for a model
 /// that does have one silently drops the n-gram injection.
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "intel")))]
 pub(super) fn load(
     _store: &WeightStore,
     config: &ModelConfig,
@@ -468,7 +469,7 @@ mod slots_tests {
 /// The dense weights of one PLE site — one builder for the cached and
 /// resident branches. The three norms are **F32** — `ple_gate` is declared
 /// `const float*` — everything else is BF16.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn ple_weights(store: &WeightStore, lp: &str, gpu: &dyn GpuBackend) -> Result<PleWeights> {
     Ok(PleWeights {
         key_proj: dense(store, &format!("{lp}.key_proj.weight"))?,
@@ -483,15 +484,15 @@ fn ple_weights(store: &WeightStore, lp: &str, gpu: &dyn GpuBackend) -> Result<Pl
 }
 
 /// `ATLAS_PLE_RESIDENT=1`: the whole NVFP4 table on device (no row cache).
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 #[path = "ple_resident.rs"]
 mod resident;
 
 /// Host readback of the small resident PLE tensors.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 #[path = "ple_host.rs"]
 mod host;
 /// FP4-Local's NVFP4 n-gram table: block-scale cache and global scale.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 #[path = "ple_nvfp4.rs"]
 mod nvfp4;

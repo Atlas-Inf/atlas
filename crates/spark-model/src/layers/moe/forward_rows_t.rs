@@ -79,7 +79,7 @@ impl MoeLayer {
         };
         handles_ok
             && self.t_rows_layout_ready(
-                cfg!(atlas_hip),
+                cfg!(atlas_hip) || ctx.levers.moe_t_rows,
                 ctx.levers.qwen4exp_exact_verify
                     || (!cfg!(atlas_hip) && crate::model::qwen4exp_batch_fast::check_requested()),
             )
@@ -101,7 +101,11 @@ impl MoeLayer {
 
     /// Whether `rows >= 2` can be served by one or more `2..=max_chunk`-row
     /// [`Self::forward_rows_t`] chunks (every chunk size eligible).
-    pub(super) fn t_rows_chunks_eligible(&self, rows: usize, ctx: &ForwardContext) -> bool {
+    pub(in crate::layers) fn t_rows_chunks_eligible(
+        &self,
+        rows: usize,
+        ctx: &ForwardContext,
+    ) -> bool {
         if rows < 2 {
             return false;
         }

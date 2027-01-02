@@ -1,0 +1,7 @@
+[hardware]
+name = "intel-b70"
+vendor = "intel"
+arch = "bmg"
+description = "Intel Arc Pro B70 (Battlemage BMG-G31 / Xe2, 32 GiB GDDR6 ECC, 608 GB/s)"
+vram_gb = 32
+bandwidth_gb_s = 608

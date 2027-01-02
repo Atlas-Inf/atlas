@@ -29,6 +29,10 @@ pub fn version() -> usize {
     0
 }
 
+/// No cuBLASLt one-time cost exists without cuBLASLt; Intel and Metal GEMM
+/// dispatch already warms through their native backends.
+pub fn prewarm(_stream: u64) {}
+
 /// Mirrors `cublaslt::Bf16Epilogue`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bf16Epilogue {
@@ -49,18 +53,6 @@ pub fn bf16_gemm_act_weight_t_epi(
     anyhow::bail!("cuBLASLt is cuda-only")
 }
 
-pub fn bf16_gemm_act_weight_t_f32out(
-    _act: u64,
-    _weight: u64,
-    _out: u64,
-    _m: u32,
-    _n: u32,
-    _k: u32,
-    _stream: u64,
-) -> Result<()> {
-    unreachable!("cublaslt::bf16_gemm_act_weight_t_f32out is cuda-only (not built for metal)")
-}
-
 pub fn install_bf16_fallback(_f: Box<Bf16GemmFallback>) -> bool {
     unreachable!("cublaslt::install_bf16_fallback is cuda-only (not built for metal)")
 }
@@ -74,15 +66,23 @@ pub fn make_bf16_fallback(
 }
 
 pub fn bf16_gemm_act_weight_t(
-    _act: u64,
-    _weight: u64,
-    _out: u64,
-    _m: u32,
-    _n: u32,
-    _k: u32,
+    act: u64,
+    weight: u64,
+    out: u64,
+    m: u32,
+    n: u32,
+    k: u32,
     _stream: u64,
 ) -> Result<()> {
-    unreachable!("cublaslt::bf16_gemm_act_weight_t is cuda-only (not built for metal)")
+    #[cfg(feature = "intel")]
+    {
+        return crate::intel_backend::global_gemm_bf16(act, weight, out, m, n, k);
+    }
+    #[cfg(not(feature = "intel"))]
+    {
+        let _ = (act, weight, out, m, n, k);
+        unreachable!("cublaslt::bf16_gemm_act_weight_t is cuda-only (not built for metal)")
+    }
 }
 
 pub fn bf16_gemm_act_weight_t_f32out(
@@ -262,4 +262,78 @@ pub fn nvfp4_gemm_act_weight_t_pinned_beta(
 
 pub fn fp8_gemm_mx_prepare(_n: u32, _k: u32, _m_max: u32, _stream: u64) -> Result<()> {
     unreachable!("cublaslt::fp8_gemm_mx_prepare is cuda-only (not built for metal)")
+}
+
+pub fn available() -> bool {
+    #[cfg(feature = "intel")]
+    {
+        return crate::intel_backend::is_initialized();
+    }
+    #[cfg(not(feature = "intel"))]
+    {
+        false
+    }
+}
+
+pub fn bf16_gemm_act_weight_n(
+    act: u64,
+    weight: u64,
+    out: u64,
+    m: u32,
+    n: u32,
+    k: u32,
+    _stream: u64,
+) -> Result<()> {
+    #[cfg(feature = "intel")]
+    {
+        return crate::intel_backend::global_gemm_bf16_n(act, weight, out, m, n, k);
+    }
+    #[cfg(not(feature = "intel"))]
+    {
+        let _ = (act, weight, out, m, n, k);
+        anyhow::bail!("cublaslt::bf16_gemm_act_weight_n unavailable without cuda")
+    }
+}
+
+pub fn bf16_gemm_act_weight_t_fixed(
+    _act: u64,
+    _weight: u64,
+    _out: u64,
+    _mnk: [u32; 3],
+    _ref_m: u32,
+    _stream: u64,
+) -> Result<bool> {
+    Ok(false)
+}
+
+pub fn bf16_gemm_act_weight_t_kchain(
+    _act: u64,
+    _weight: u64,
+    _out: u64,
+    _m: u32,
+    _n: u32,
+    _k: u32,
+    _stream: u64,
+) -> Result<bool> {
+    Ok(false)
+}
+
+pub fn bf16_gemm_act_weight_t_kchain_any(
+    _act: u64,
+    _weight: u64,
+    _out: u64,
+    _mnk: [u32; 3],
+    _stream: u64,
+) -> Result<bool> {
+    Ok(false)
+}
+
+pub fn bf16_gemm_act_weight_t_in_order_no_workspace(
+    _act: u64,
+    _weight: u64,
+    _out: u64,
+    _mnk: [u32; 3],
+    _stream: u64,
+) -> Result<bool> {
+    Ok(false)
 }

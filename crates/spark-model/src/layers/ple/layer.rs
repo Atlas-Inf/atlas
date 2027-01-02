@@ -105,7 +105,7 @@ pub struct PleLayer {
     gather_done: std::sync::Mutex<u64>,
     /// Pinned staging for the slot upload: (host pointer as usize, capacity
     /// in bytes). (0, 0) until the first `Cached` gather grows it.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "intel")), allow(dead_code))]
     slots_staging: std::sync::Mutex<(usize, usize)>,
 }
 
@@ -149,7 +149,7 @@ impl PleLayer {
 
         // Fail closed when element width and gather disagree — see
         // `gather_guard`, and the bug it exists for.
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "intel"))]
         if let NgramTable::Cached(cache) = &table {
             let stride = cache.row_stride();
             let scaled = cache.scale_dev_va()?.is_some();
@@ -161,7 +161,7 @@ impl PleLayer {
                 gather_matches_element_size(stride, head_dim, scaled)?;
             }
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "intel"))]
         if let NgramTable::ResidentNvfp4 { .. } = &table {
             anyhow::ensure!(
                 nvfp4.is_some(),
@@ -170,12 +170,12 @@ impl PleLayer {
             );
         }
         let is_nvfp4 = nvfp4.is_some();
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "intel"))]
         let fp8_const_scale = match &table {
             NgramTable::ResidentFp8 { scale, .. } => Some(*scale),
             _ => None,
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "intel")))]
         let fp8_const_scale: Option<f32> = None;
         Ok(Self {
             dims,
@@ -196,7 +196,7 @@ impl PleLayer {
             // moves, so resolve it here rather than reaching back through the
             // table mutex on every gather.
             scale_va: match &table {
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "intel"))]
                 NgramTable::Cached(c) => match c.scale_dev_va()? {
                     // A segmented block-scale arena is the NVFP4 table's, not
                     // an FP8 row-scale array — it must not select the FP8 arm.
@@ -206,9 +206,9 @@ impl PleLayer {
                 _ => None,
             },
             block_scale_va: match &table {
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "intel"))]
                 NgramTable::Cached(c) => c.block_scale_dev_va()?,
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "intel"))]
                 NgramTable::ResidentNvfp4 { scales, .. } => Some(scales.0),
                 _ => None,
             },
@@ -470,7 +470,7 @@ mod gather_guard;
 pub(crate) mod ngram_nvfp4;
 #[path = "ngram_trellis.rs"]
 pub(crate) mod ngram_trellis;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 use gather_guard::gather_matches_element_size;
 
 /// `ATLAS_QWEN4EXP_PREFILL_GEMM_RASTER=1`: the key/value projections run

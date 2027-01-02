@@ -121,7 +121,7 @@ pub(super) fn load(
 /// pseudo-random rows through `batched_embed_nvfp4` on the resident buffers
 /// (slot = row id) and compares bitwise against the host NVFP4 oracle
 /// decoding the same bytes read straight from the backing files.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 #[allow(clippy::too_many_arguments)]
 fn self_check(
     shards: &[(std::path::PathBuf, u64)],
@@ -203,7 +203,7 @@ fn self_check(
 // Ported from Enntity/atlas cfcd48f87 (AGPL-3.0-only): resident FP8-E4M3
 // n-gram table path (rows + scalar `weight_scale` on device, matching
 // Qwen4-35B-A3B-NVFP4's pack) alongside the original NVFP4 U8 path.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 #[allow(clippy::too_many_arguments)]
 fn load_fp8(
     store: &WeightStore,
@@ -274,7 +274,7 @@ fn load_fp8(
     .with_context(|| format!("PLE: layer construction at {layer_idx}"))
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn fp8_e4m3_to_f32(b: u8) -> f32 {
     let s = (b >> 7) != 0;
     let e = ((b >> 3) & 0xF) as u32;
@@ -289,7 +289,7 @@ fn fp8_e4m3_to_f32(b: u8) -> f32 {
     if s { -v } else { v }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 fn f32_to_bf16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let lsb = (bits >> 16) & 1;
@@ -297,7 +297,7 @@ fn f32_to_bf16_bits(v: f32) -> u16 {
     (bits.wrapping_add(round) >> 16) as u16
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 #[allow(clippy::too_many_arguments)]
 fn self_check_fp8(
     shards: &[(std::path::PathBuf, u64)],

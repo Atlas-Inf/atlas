@@ -179,7 +179,7 @@ impl PleLayer {
         event: u64,
     ) -> Result<()> {
         gpu.event_synchronize_on_stream(event, stream)?;
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "intel"))]
         if let NgramTable::Cached(cache) = table {
             cache.end_batch();
         }

@@ -186,6 +186,12 @@ pub(crate) fn admit_lightning_dspark_build(
     if args.drafter_config.architectures.is_none() && !has_dspark_markers {
         return Ok(None);
     }
+    if args.drafter_config.is_deepspec_dspark() {
+        if target.tp_world_size > 1 {
+            bail!("a sample-from-anchor DSpark drafter is not supported with tensor parallelism");
+        }
+        return Ok(None);
+    }
     let declares_lightning =
         args.drafter_config
             .architectures
@@ -285,6 +291,7 @@ pub(crate) fn declares_exact_lightning(args: &DflashBuildArgs<'_>) -> bool {
         .architectures
         .as_ref()
         .is_some_and(|architectures| architectures.as_slice() == [LIGHTNING_MODEL_IDENTITY])
+        && !args.drafter_config.is_deepspec_dspark()
 }
 
 fn required_bool(value: Option<bool>, field: &str) -> Result<bool> {

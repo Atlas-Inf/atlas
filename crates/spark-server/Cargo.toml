@@ -31,6 +31,13 @@ metal = [
     "spark-storage/metal",
     "spark-comm/metal",
 ]
+intel = [
+    "atlas-core/intel",
+    "spark-runtime/intel",
+    "spark-model/intel",
+    "spark-storage/intel",
+    "spark-comm/intel",
+]
 
 [[bin]]
 name = "spark"

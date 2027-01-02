@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 /// Pinned staging chunk size. Small enough that a handful of chunks is cheap,
@@ -27,7 +27,7 @@ const STAGE_CHUNKS: usize = 2;
 /// Stream `shards` (each `bytes_per_shard` at its file offset) into the
 /// device buffer `dst`, packed back-to-back in shard order. All file I/O
 /// stays here (SBIO): the caller owns only the device allocation.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 pub fn load_segments_to_device(
     shards: &[(PathBuf, u64)],
     bytes_per_shard: u64,
@@ -157,7 +157,7 @@ fn dont_need(_file: &std::fs::File) -> Result<()> {
 
 /// Read `len` bytes of one shard region from disk into a Vec — the boot
 /// self-check's host oracle input (a handful of rows, direct file reads).
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "intel"))]
 pub fn read_shard_bytes(path: &PathBuf, offset: u64, len: usize) -> Result<Vec<u8>> {
     let f = std::fs::File::open(path)
         .with_context(|| format!("resident self-check: open {}", path.display()))?;

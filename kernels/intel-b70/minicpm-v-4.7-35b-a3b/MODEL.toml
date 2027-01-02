@@ -1,0 +1,427 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Intel Arc Pro B70 (Xe2) target for openbmb/MiniCPM-V-4.7-35B-A3B (`minicpmv4_7`):
+# text, vision tower and the DSpark drafter. The kernels are in libatlas_intel.so
+# (crates/spark-runtime/intel); this file is metadata.
+#
+# The official FP8 release (38 GB) does not fit 32 GB while it is requantized.
+# Serve the NVFP4 checkpoint scripts/quantize_moe_experts_nvfp4.py writes, with
+# scripts/serve-minicpmv-intel-b70.sh.
+
+[model]
+name = "minicpm-v-4.7-35b-a3b"
+hf_id = "openbmb/MiniCPM-V-4.7-35B-A3B-FP8"
+architecture = "Gated DeltaNet + Full Attention + MoE + canvas MRoPE"
+params = "35B"
+active_params = "3B"
+
+layers_total = 40
+layers_linear_attention = 30
+layers_full_attention = 10
+layer_pattern = "3:1 (linear, linear, linear, full)"
+
+moe_experts = 256
+moe_topk = 8
+moe_intermediate = 512
+shared_expert_intermediate = 512
+
+hidden_dim = 2048
+head_dim = 256
+q_heads = 16
+kv_heads = 2
+
+vocab_size = 248144
+max_position_embeddings = 262144
+rope_theta = 10000000
+partial_rotary_factor = 0.25
+attn_output_gate = true
+mrope_interleaved = true
+mrope_section = [11, 11, 10]
+
+# config.json declares one MTP layer; no checkpoint ships its tensors.
+mtp_layers = 0
+vision = true
+
+[[model_types]]
+model_type = "minicpmv4_7"
+hidden_size = 2048
+
+# DSpark drafter: 5 full-attention layers, block 15, Markov head rank 256. The
+# head predicts each row's successor, so all of the block's rows are drafts.
+[dflash]
+draft_model = "openbmb/MiniCPM-V-4.7-35B-A3B-DSpark"
+gamma = 8
+mask_token_id = 248076
+target_layer_ids = [3, 11, 19, 27, 35]
+
+# Thinking: the checkpoint's generation_config.json.
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+# Instruct mode: the model card's recommendation.
+[sampling.non_thinking]
+temperature = 0.7
+top_p = 0.95
+top_k = 100
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.03
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+# As above without the repetition penalty, which would act on the envelope's
+# own repeated tags.
+[sampling.tools]
+temperature = 0.7
+top_p = 0.95
+top_k = 100
+min_p = 0.0
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+dry_multiplier = 0.0
+top_n_sigma = 0.0
+
+[behavior]
+# The shipped template closes the reasoning block unless the request sets
+# `enable_thinking`.
+thinking_default = false
+thinking_in_tools = true
+max_thinking_budget = 8192
+# The checkpoint ships no k_scale/v_scale: an FP8 cache would clip.
+default_kv_dtype = "bf16"
+default_num_drafts = 1
+
+# ── optional probes absent from the Intel SYCL implementation ─────────────
+# These are fallback/fast-path alternatives probed with optional handles. The
+# active Intel MiniCPM-V path resolves the generic kernels; listing them makes
+# the strict audit explicit instead of silently depending on fallback behavior.
+
+[expected_absent.causal_conv1d]
+causal_conv1d_update_l2norm_f32 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:126."
+causal_conv1d_update_l2norm_f32_strided = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:120."
+causal_conv1d_update_prefill_tp = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:337."
+
+[expected_absent.dense_gemv_fp8w_batch2]
+dense_gemv_fp8w_batch2 = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/model/impl_a1.rs:161."
+
+[expected_absent.dequant_gguf_bf16]
+dequant_q2_0_gn_to_bf16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:60."
+
+[expected_absent.fp8_gemm_t_blockscaled]
+fp8_gemm_t_blockscaled = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/moe/init_optional.rs:356."
+
+[expected_absent.fused_k_norm_rope_cache]
+fused_k_norm_rope_cache_write_bf16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:424."
+fused_k_norm_rope_mrope_cache_write_bf16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:429."
+
+[expected_absent.gated_delta_rule]
+gated_delta_rule_decode_f16_norm = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:185."
+gated_delta_rule_decode_f16_strided_norm_half = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:180."
+gated_delta_rule_decode_f32 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:141."
+gated_delta_rule_decode_f32_conv_norm = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/kernel_select.rs:168."
+gated_delta_rule_decode_f32_norm = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/kernel_select.rs:168."
+gated_delta_rule_decode_f32_strided = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:160."
+gated_delta_rule_decode_f32_strided_norm = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:165."
+gated_delta_rule_decode_f32_strided_norm_half = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:170."
+gated_delta_rule_decode_f32_strided_norm_smem = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:175."
+gated_delta_rule_prefill_split4_batched = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:329."
+
+[expected_absent.gated_delta_rule_fla]
+gated_delta_rule_chunk_delta_h_ksplit = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:259."
+gated_delta_rule_chunk_delta_h_pipe = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:276."
+gated_delta_rule_chunk_delta_h_tc_vblock = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:264."
+gated_delta_rule_chunk_delta_h_tma = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:297."
+gated_delta_rule_chunk_fwd_o = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:303."
+gated_delta_rule_recompute_wu = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:254."
+
+[expected_absent.gated_delta_rule_persistent]
+gated_delta_rule_prefill_persistent = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:239."
+gated_delta_rule_prefill_persistent_batched = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:319."
+gated_delta_rule_prefill_persistent_wy4 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:244."
+gated_delta_rule_prefill_persistent_wy4_batched = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:324."
+
+[expected_absent.gated_delta_rule_regresident]
+gated_delta_rule_prefill_regresident = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:249."
+
+[expected_absent.gated_delta_rule_snap]
+gated_delta_rule_decode_f32_norm_snap = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:433."
+gated_delta_rule_decode_f32_strided_norm_snap = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:438."
+
+[expected_absent.gated_delta_rule_wy17]
+gated_delta_rule_wy17 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:451."
+
+[expected_absent.gated_delta_rule_wy2_resident]
+gated_delta_rule_wy2_resident = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:351."
+
+[expected_absent.gated_delta_rule_wy2_resident_f16]
+gated_delta_rule_wy2_resident_f16 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:380."
+
+[expected_absent.gated_delta_rule_wy3_f16]
+gated_delta_rule_wy3_f16 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:385."
+
+[expected_absent.gated_delta_rule_wy3_resident]
+gated_delta_rule_wy3_resident = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:360."
+
+[expected_absent.gated_delta_rule_wy3_resident_f16]
+gated_delta_rule_wy3_resident_f16 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:390."
+
+[expected_absent.gated_delta_rule_wy4_f16]
+gated_delta_rule_wy4_f16 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:395."
+
+[expected_absent.gated_delta_rule_wy64_prefill]
+gated_delta_rule_prefill_wy64 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:308."
+gated_delta_rule_prefill_wy64_batched = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:314."
+
+[expected_absent.gated_delta_rule_wy_f16]
+gated_delta_rule_wy2_f16 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:375."
+
+[expected_absent.gdn_verify_fused_conv_kn]
+gdn_verify_fused_conv_kn_batched = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:423."
+
+[expected_absent.gdn_verify_fused_conv_kn_f32]
+gdn_verify_fused_conv_kn_f32 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:443."
+
+[expected_absent.gdn_verify_fused_k2]
+gdn_verify_fused_conv_k2 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:404."
+gdn_verify_fused_norm_k2 = "Optional CUDA/HIP GDN variant; the resolved Intel GDN decode/prefill path covers the active shape. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:409."
+
+[expected_absent.gemm]
+dense_gemm_bf16_router = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/moe/init_router.rs:57."
+dense_gemm_f32in_f32out = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:114."
+
+[expected_absent.gemm_splitk]
+dense_gemm_splitk_partial = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:618."
+dense_gemm_splitk_reduce = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:623."
+
+[expected_absent.gemm_tc]
+dense_gemm_tc = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:628."
+
+[expected_absent.inferspark_prefill_paged_batched]
+inferspark_prefill_paged_batched = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:881."
+inferspark_prefill_paged_batched_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:896."
+
+[expected_absent.inferspark_prefill_paged_fp8_batched]
+inferspark_prefill_paged_fp8_batched = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:886."
+inferspark_prefill_paged_fp8_batched_64 = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:901."
+
+[expected_absent.inferspark_prefill_paged_nvfp4_batched]
+inferspark_prefill_paged_nvfp4_batched = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:891."
+inferspark_prefill_paged_nvfp4_batched_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:906."
+
+[expected_absent.moe]
+moe_build_tile_worklist = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:319."
+moe_permute_tokens = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:462."
+
+[expected_absent.moe_bf16_grouped_gemm]
+moe_bf16_grouped_gemm = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:362."
+
+[expected_absent.moe_decode_atomic_c4]
+moe_decode_atomic_c4_finalize = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_batched.rs:62."
+moe_decode_atomic_c4_silu_down_accum = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_batched.rs:57."
+
+[expected_absent.moe_fp8_grouped_gemm]
+moe_fp8_grouped_gemm = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/moe/init_optional.rs:312."
+
+[expected_absent.moe_gate_topk]
+moe_gate_topk_fused = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:394."
+
+[expected_absent.moe_hash_route]
+moe_hash_route = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:309."
+moe_hash_route_batched = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:310."
+
+[expected_absent.moe_persist_marker]
+moe_w4a16_k64_strides_m_tiles = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:457."
+
+[expected_absent.moe_shared_expert_fused_bf16]
+moe_expert_gate_up_shared_bf16 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:367."
+moe_expert_silu_down_shared_bf16 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:372."
+
+[expected_absent.moe_shared_expert_fused_bf16_batch2]
+moe_expert_gate_up_shared_bf16_batch2 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:377."
+moe_expert_silu_down_shared_bf16_batch2 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:382."
+
+[expected_absent.moe_shared_expert_fused_t]
+moe_expert_gate_up_shared_t_e8m0 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:259."
+moe_expert_gate_up_shared_t_rows_v3_r2_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:55."
+moe_expert_gate_up_shared_t_rows_v3_r3_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:55."
+moe_expert_gate_up_shared_t_rows_v3_r4_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:55."
+moe_expert_gate_up_shared_t_rows_v3_r5_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:55."
+moe_expert_gate_up_shared_t_rows_v3_r6_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:55."
+moe_expert_gate_up_shared_t_rows_v3_r7_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:55."
+moe_expert_gate_up_shared_t_rows_v3_r8_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:55."
+moe_expert_silu_down_shared_t_e8m0 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:264."
+moe_expert_silu_down_shared_t_rows_v3_r2_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:63."
+moe_expert_silu_down_shared_t_rows_v3_r3_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:63."
+moe_expert_silu_down_shared_t_rows_v3_r4_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:63."
+moe_expert_silu_down_shared_t_rows_v3_r5_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:63."
+moe_expert_silu_down_shared_t_rows_v3_r6_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:63."
+moe_expert_silu_down_shared_t_rows_v3_r7_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:63."
+moe_expert_silu_down_shared_t_rows_v3_r8_b256 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:63."
+moe_expert_union_t = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_t_rows.rs:48."
+
+[expected_absent.moe_silu_mul]
+silu_mul_quant_fp8 = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/moe/init_optional.rs:350."
+
+[expected_absent.moe_topk]
+moe_topk_softmax_f32 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:115."
+
+[expected_absent.moe_topk_sig]
+moe_topk_sigmoid = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:477."
+moe_topk_sigmoid_batched = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:482."
+
+[expected_absent.moe_topk_softmax_bias]
+moe_topk_softmax_bias = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:291."
+moe_topk_softmax_bias_batched = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:296."
+moe_zero_expert_add = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:301."
+
+[expected_absent.moe_topk_sqrt]
+moe_topk_sqrtsoftplus = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:277."
+moe_topk_sqrtsoftplus_batched = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:282."
+
+[expected_absent.moe_w4a16]
+moe_w4a16_down_t_k64_fp4 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:446."
+moe_w4a16_fused_gate_up_t_k64_fp4 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:303."
+
+[expected_absent.moe_w8a8_grouped_gemm]
+moe_w8a8_grouped_gemm = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:324."
+moe_w8a8_grouped_gemm_pm4 = "Optional MoE fast-path variant; the resolved Intel MoE path covers MiniCPM-V's NVFP4 experts. Probe site crates/spark-model/src/layers/moe/init_optional.rs:336."
+
+[expected_absent.norm]
+residual_add_rms_norm_gatef32 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:204."
+rms_norm_strided = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:379."
+
+[expected_absent.per_token_group_quant_fp8]
+per_token_group_quant_fp8 = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/moe/init_optional.rs:342."
+
+[expected_absent.prefill_paged_bf16k_turbo2v]
+inferspark_prefill_paged_bf16k_turbo2v_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:839."
+
+[expected_absent.prefill_paged_bf16k_turbo3v]
+inferspark_prefill_paged_bf16k_turbo3v_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:827."
+
+[expected_absent.prefill_paged_bf16k_turbo4v]
+inferspark_prefill_paged_bf16k_turbo4v_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:833."
+
+[expected_absent.prefill_paged_fp8k_turbo2v]
+inferspark_prefill_paged_fp8k_turbo2v_64 = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:856."
+
+[expected_absent.prefill_paged_fp8k_turbo3v]
+inferspark_prefill_paged_fp8k_turbo3v_64 = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:846."
+
+[expected_absent.prefill_paged_fp8k_turbo4v]
+inferspark_prefill_paged_fp8k_turbo4v_64 = "FP8 dtype/fast-path variant; this Intel NVFP4 configuration uses the resolved BF16/NVFP4 path. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:851."
+
+[expected_absent.prefill_paged_turbo2]
+inferspark_prefill_paged_turbo2 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:803."
+
+[expected_absent.prefill_paged_turbo3]
+inferspark_prefill_paged_turbo3_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:808."
+
+[expected_absent.prefill_paged_turbo3k_turbo8v]
+inferspark_prefill_paged_turbo3k_turbo8v_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:875."
+
+[expected_absent.prefill_paged_turbo4]
+inferspark_prefill_paged_turbo4 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:793."
+inferspark_prefill_paged_turbo4_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:813."
+
+[expected_absent.prefill_paged_turbo4k_turbo3v]
+inferspark_prefill_paged_turbo4k_turbo3v_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:865."
+
+[expected_absent.prefill_paged_turbo4k_turbo8v]
+inferspark_prefill_paged_turbo4k_turbo8v_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:870."
+
+[expected_absent.prefill_paged_turbo8]
+inferspark_prefill_paged_turbo8_64 = "Optional CUDA/HIP paged-prefill variant; the resolved Intel prefill attention path covers BF16 KV. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:818."
+
+[expected_absent.q2_0_gemv_vec]
+q2_0_gemv_vec = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:59."
+
+[expected_absent.reshape_and_cache]
+reshape_and_cache_flash_v_only = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:434."
+
+[expected_absent.residual_add]
+sigmoid_gate_mul_head_broadcast = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:153."
+softplus_gate_mul_head_broadcast = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:158."
+
+[expected_absent.rope]
+rope_forward_proportional = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:405."
+rope_forward_strided = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:364."
+rope_forward_yarn_interleaved = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:395."
+rope_forward_yarn_interleaved_inv = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:400."
+rope_forward_yarn_scaled = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:392."
+
+[expected_absent.rope_mrope_interleaved]
+rope_forward_mrope_interleaved = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:381."
+rope_forward_mrope_interleaved_k_only = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:386."
+
+[expected_absent.ssm_h_dtype]
+ssm_h_state_bf16_to_f32 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/model/ssm_snapshot.rs:274."
+ssm_h_state_f16_to_f32 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:190."
+ssm_h_state_f32_to_bf16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/model/impl_a1.rs:616."
+ssm_h_state_f32_to_f16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:195."
+
+[expected_absent.ssm_preprocess]
+deinterleave_qg_split_qnorm_mrope = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:914."
+
+[expected_absent.ssm_state_norm]
+ssm_state_clamp_norm_fused = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/model/impl_a1.rs:606."
+ssm_state_clamp_norm_fused_f16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/model/impl_a1.rs:609."
+
+[expected_absent.token_overlay]
+embed_overlay_routed_bf16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/ops/token_overlay.rs:48."
+embed_rowdiff_bf16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/ops/token_overlay.rs:47."
+lmhead_overlay_routed_bf16 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/ops/token_overlay.rs:49."
+lmhead_overlay_routed_f32 = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/ops/token_overlay.rs:50."
+
+[expected_absent.tq_plus_innerq_apply]
+tq_plus_innerq_apply_k = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:446."
+tq_plus_innerq_apply_q = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:441."
+
+[expected_absent.w4a16]
+w4a16_gemm_t_k64_n64_p3 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:221."
+w4a16_gemm_t_k64_p3 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:220."
+w4a16_gemm_t_m128_bf16 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:742."
+w4a16_gemm_t_p3 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:219."
+
+[expected_absent.w4a16_gemv]
+w4a16_gemv_batch4_os = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:725."
+w4a16_gemv_batch5 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/w4a16_gemv_tiers.rs:213."
+w4a16_gemv_batch6 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/w4a16_gemv_tiers.rs:213."
+w4a16_gemv_batch7 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/w4a16_gemv_tiers.rs:213."
+w4a16_gemv_batch8_os = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:730."
+w4a16_gemv_qg_batch4 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:692."
+w4a16_gemv_sw = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/moe/init_ctor.rs:82."
+
+[expected_absent.w4a4]
+w4a4_gemm_mfast = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:930."
+
+[expected_absent.w8a16_gemm_t]
+w8a16_gemm_t = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:557."
+w8a16_gemm_t_pipelined = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:233."
+
+[expected_absent.w8a16_gemm_t_m128]
+w8a16_gemm_t_m128 = "Alternate quantized GEMM/GEMV instantiation; the resolved Intel W4A16 path covers active NVFP4 weights. Probe site crates/spark-model/src/layers/qwen3_ssm/init.rs:558."
+
+[expected_absent.wht_bf16]
+wht_bf16_inplace = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:439."
+wht_bf16_inplace_inv = "Optional alternate kernel probe; the resolved Intel fallback path covers the active MiniCPM-V configuration. Probe site crates/spark-model/src/layers/qwen3_attention/init.rs:440."

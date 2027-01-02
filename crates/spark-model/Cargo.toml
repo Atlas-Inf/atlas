@@ -23,6 +23,12 @@ metal = [
     "spark-storage/metal",
     "spark-comm/metal",
 ]
+intel = [
+    "atlas-core/intel",
+    "spark-runtime/intel",
+    "spark-storage/intel",
+    "spark-comm/intel",
+]
 # Pulls in the host-side example deps (tokenizers, memmap2, safetensors).
 # Kept off the bare `metal` feature so a metal-feature library build
 # doesn't drag in the tokenizer crate.

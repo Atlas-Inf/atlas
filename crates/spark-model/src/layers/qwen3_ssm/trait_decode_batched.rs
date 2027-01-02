@@ -1513,6 +1513,18 @@ impl Qwen3SsmLayer {
                 (num_tokens * h) as u32,
                 stream,
             )?;
+        } else if self
+            .ffn
+            .try_verify_rows(normed2_base, num_tokens, ctx, stream)?
+        {
+            ops::residual_add(
+                ctx.gpu,
+                self.residual_add_k,
+                hidden,
+                ctx.buffers.moe_output(),
+                (num_tokens * h) as u32,
+                stream,
+            )?;
         } else {
             // Per-token MoE fallback for K!=2 (256-expert MoE).
             // CONCURRENT-DECODE BUG (sibling of decode_multi_seq fix at line 1102):

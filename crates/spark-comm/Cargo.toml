@@ -17,6 +17,7 @@ default = ["cuda", "nccl"]
 cuda = []
 nccl = ["cuda"]
 metal = []
+intel = []
 
 [dependencies]
 anyhow = { workspace = true }

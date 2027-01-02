@@ -48,6 +48,10 @@ pub struct ModelLevers {
     pub gdn_wy17: bool,
     /// WY-N GDN recurrence variant. Ships ON; `ATLAS_GDN_WYN=0` opts out.
     pub gdn_wyn: bool,
+    /// Wide verify on the hybrid expert layout reads each expert once for all
+    /// rows (`MoeLayer::forward_rows_t`) instead of looping over the rows.
+    /// HIP enables the tiled-row arm statically; other backends keep it off.
+    pub moe_t_rows: bool,
     /// Deferred SSM commit. Ships ON; `ATLAS_GDN_DEFERRED_COMMIT=0` opts out:
     /// wyN verify writes no per-token Hi_t snapshots nor the final H;
     /// `gated_delta_rule_commit` replays the accepted prefix from the live
@@ -315,6 +319,7 @@ impl ModelLevers {
             gdn_regresident: std::env::var("ATLAS_NO_GDN_REGRESIDENT").as_deref() != Ok("1"),
             gdn_batched_fla: opt_in("ATLAS_GDN_BATCHED_FLA"),
             gdn_fp8_decode: opt_in("ATLAS_GDN_FP8_DECODE"),
+            moe_t_rows: false,
             // Opt-OUT — these three ship ON.
             gdn_wy17: opt_out("ATLAS_GDN_WY17"),
             gdn_wyn: opt_out("ATLAS_GDN_WYN"),

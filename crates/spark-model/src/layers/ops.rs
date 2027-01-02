@@ -313,10 +313,10 @@ mod fast_argmax;
 #[cfg(test)]
 #[path = "ops/grammar_bitmask_tests.rs"]
 mod grammar_bitmask_tests;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "intel")))]
 #[path = "ops/qwen4exp_oracle_common.rs"]
 mod qwen4exp_oracle_common;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "intel")))]
 #[path = "ops/qwen4exp_oracle_tests.rs"]
 mod qwen4exp_oracle_tests;
 #[path = "ops/sampling.rs"]

@@ -110,6 +110,27 @@ pub(crate) fn init_gpu_backend(
     Ok((gpu, free_mem))
 }
 
+#[cfg(all(feature = "intel", not(feature = "cuda"), not(feature = "metal")))]
+pub(crate) fn init_gpu_backend(
+    args: &cli::ServeArgs,
+    _ptx_set: &atlas_kernels::TargetPtxSet,
+) -> Result<(Box<dyn spark_runtime::gpu::GpuBackend>, usize)> {
+    let gpu: Box<dyn spark_runtime::gpu::GpuBackend> = Box::new(
+        spark_runtime::intel_backend::IntelGpuBackend::new()
+            .context("Failed to initialize Intel oneAPI/SYCL backend")?,
+    );
+    let total_mem = gpu.total_memory()?;
+    let free_mem = gpu.free_memory()?;
+    spark_runtime::gpu::set_baseline_free_bytes(free_mem);
+    tracing::info!(
+        "Intel GPU {}: {:.1} GB total, {:.1} GB free",
+        args.gpu_ordinal,
+        total_mem as f64 / (1024.0 * 1024.0 * 1024.0),
+        free_mem as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    Ok((gpu, free_mem))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_load_memory_audit(
     args: &cli::ServeArgs,

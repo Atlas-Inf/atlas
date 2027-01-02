@@ -17,11 +17,18 @@ fn main() {
     // there; on atlas_hip we skip predequant and use the NVFP4 (w4a16 WMMA)
     // prefill instead. SCALE recompiles the PTX and keeps the FP8 prefill path.
     println!("cargo:rustc-check-cfg=cfg(atlas_hip)");
+    // `atlas_intel` marks the SYCL Intel discrete-GPU targets. Loaders use it
+    // for memory-policy branches where duplicating quantized weights for
+    // prefill would consume too much of a 32 GB dGPU.
+    println!("cargo:rustc-check-cfg=cfg(atlas_intel)");
     let hw = std::env::var("ATLAS_TARGET_HW").unwrap_or_default();
     if hw.starts_with("strix") {
         println!("cargo:rustc-cfg=atlas_scale");
     }
     if hw == "strix-hip" {
         println!("cargo:rustc-cfg=atlas_hip");
+    }
+    if hw.starts_with("intel") {
+        println!("cargo:rustc-cfg=atlas_intel");
     }
 }

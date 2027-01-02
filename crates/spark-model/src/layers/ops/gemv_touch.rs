@@ -146,7 +146,7 @@ fn settings() -> Option<(u64, u32)> {
 /// otherwise.
 pub fn native_touch(m: u32, n: u32, row_bytes: u32, grid_x: u32) -> (u32, u32) {
     match settings() {
-        Some((bytes, ctas)) if m <= 16 && spark_runtime::cuda_backend::pdl_enabled() => (
+        Some((bytes, ctas)) if m <= 16 && pdl_enabled() => (
             (bytes / u64::from(row_bytes.max(1))).min(u64::from(n)) as u32,
             ctas.min(grid_x),
         ),
@@ -192,7 +192,7 @@ static RESOLVED: OnceLock<Option<[KernelHandle; TWINS.len()]>> = OnceLock::new()
 pub fn gemv_touch_resolve(gpu: &dyn GpuBackend) {
     RESOLVED.get_or_init(|| {
         let on = settings().is_some();
-        let pdl = spark_runtime::cuda_backend::pdl_enabled();
+        let pdl = pdl_enabled();
         if on && !pdl {
             tracing::warn!("ATLAS_GLM_DECODE_GEMV_BATCH=1 ignored: it needs ATLAS_PDL=1");
         }
@@ -449,3 +449,12 @@ pub fn w4a16_pair_touch(
 #[cfg(test)]
 #[path = "gemv_touch_tests.rs"]
 mod tests;
+
+#[cfg(feature = "cuda")]
+fn pdl_enabled() -> bool {
+    spark_runtime::cuda_backend::pdl_enabled()
+}
+#[cfg(not(feature = "cuda"))]
+fn pdl_enabled() -> bool {
+    false
+}

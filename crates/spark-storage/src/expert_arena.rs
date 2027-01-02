@@ -18,7 +18,10 @@
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 
+#[cfg(feature = "cuda")]
 use crate::cuda_min::PinnedBuffer;
+#[cfg(all(not(feature = "cuda"), feature = "intel"))]
+use crate::intel_pinned::PinnedBuffer;
 
 /// A ring of pinned per-layer slabs. Slot geometry is one expert record
 /// (`record_stride`, a 4 KiB multiple so O_DIRECT / RDMA landings are aligned).

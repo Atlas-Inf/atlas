@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+#![allow(dead_code)]
 
 //! Non-cuda stubs for the high-speed-swap orchestrator surface.
 //!
@@ -105,4 +106,43 @@ pub fn install_local(
     _model: ModelDims,
 ) -> anyhow::Result<()> {
     anyhow::bail!("HighSpeedSwap unavailable: spark-storage built without cuda feature")
+}
+
+/// Non-cuda stub for `NgramRowCache` (used by DeepSeek-V4.1 Engram).
+pub struct NgramRowCache;
+
+#[allow(unused_variables)]
+impl NgramRowCache {
+    pub fn open_at(
+        _path: &std::path::Path,
+        _base_offset: u64,
+        _scale_path: Option<&std::path::Path>,
+        _rows_total: u64,
+        _row_stride: usize,
+        _slots: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::bail!("NgramRowCache unavailable: spark-storage built without cuda feature")
+    }
+
+    pub fn start_keepalive(
+        &mut self,
+        _period: std::time::Duration,
+        _idle: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn resolve(&mut self, _ids: &[u64], _slots: &mut Vec<u32>) -> anyhow::Result<()> {
+        unreachable!()
+    }
+
+    pub fn table_dev_va(&self) -> anyhow::Result<u64> {
+        unreachable!()
+    }
+
+    pub fn prefetch(&mut self, _ids: &[u64]) -> anyhow::Result<usize> {
+        unreachable!()
+    }
+
+    pub fn end_batch(&mut self) {}
 }

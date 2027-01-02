@@ -8,6 +8,7 @@ license.workspace = true
 default = ["cuda"]
 cuda = ["dep:cudarc", "atlas-core/cuda"]
 metal = ["atlas-core/metal"]
+intel = ["atlas-core/intel"]
 
 [dependencies]
 serde = { workspace = true }

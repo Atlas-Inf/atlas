@@ -33,6 +33,10 @@ pub mod gpu;
 #[path = "gpu_args.rs"]
 mod gpu_args;
 mod gpu_pitched;
+#[cfg(feature = "intel")]
+pub mod intel_backend;
+#[cfg(feature = "intel")]
+mod intel_dispatch;
 pub mod kernel_args;
 pub mod kernel_audit;
 pub mod kv_cache;

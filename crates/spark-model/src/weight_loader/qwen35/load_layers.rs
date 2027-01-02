@@ -2,6 +2,7 @@
 
 pub(crate) mod attention_arms;
 pub(crate) mod linear_attn_arms;
+pub(crate) mod linear_attn_fp8_arm;
 mod tq_plus_weight_rotation;
 
 use anyhow::Result;
@@ -311,7 +312,8 @@ pub(super) fn load_layers(
         // 40 layers ≈ 80 MB. Non-FP8 variants keep the runtime
         // NVFP4 quantize (matched-shape self-compensation with
         // the on-disk NVFP4 experts).
-        let gate_nvfp4 = if native_fp8 || per_row_fp8 {
+        let minicpmv = config.model_type == "minicpmv4_7";
+        let gate_nvfp4 = if native_fp8 || per_row_fp8 || minicpmv {
             None
         } else {
             Some(quantize_to_nvfp4(
@@ -785,7 +787,7 @@ pub(super) fn load_layers(
             // block-scaled FP8 weights + `[N/BS,K/BS] BF16` scales
             // directly off disk — no BF16→NVFP4 detour. Prefill stays
             // on single-scale FP8 via `bf16_to_fp8` + `fp8_gemm_n128`.
-            // See `linear_attn_arms::build_linear_attention_fp8` for
+            // See `linear_attn_fp8_arm::build_linear_attention_fp8` for
             // the byte-exact concat math (qkv + z along the N-block
             // axis at `(K/BS) * 2` bytes per scale row, BS=128). The
             // 2026-05-25 revert to the NVFP4 detour was a debugging
@@ -817,7 +819,7 @@ pub(super) fn load_layers(
                         variant
                     };
                 let layer = match variant {
-                    _ if native_modelopt_ssm => linear_attn_arms::build_linear_attention_fp8(
+                    _ if native_modelopt_ssm => linear_attn_fp8_arm::build_linear_attention_fp8(
                         i,
                         store,
                         &lp,
@@ -852,7 +854,7 @@ pub(super) fn load_layers(
                     Nvfp4Variant::Fp8Dequanted
                         if !(force_nvfp4_all || fp4_proj_decode) && ssm_native_fp8 =>
                     {
-                        linear_attn_arms::build_linear_attention_fp8(
+                        linear_attn_fp8_arm::build_linear_attention_fp8(
                             i,
                             store,
                             &lp,
@@ -1033,8 +1035,10 @@ fn parse_layer_ranges(spec: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// A ModelOpt checkpoint of NVFP4 experts whose attention and SSM run as BF16.
+/// MiniCPM-V 4.7's comes from `scripts/quantize_moe_experts_nvfp4.py`.
 fn is_holo_modelopt_mixed_precision(config: &ModelConfig) -> bool {
-    config.model_type == "holo3_1_moe"
+    matches!(config.model_type.as_str(), "holo3_1_moe" | "minicpmv4_7")
         && config.quantization_config.as_ref().is_some_and(|qc| {
             qc.quant_method == "modelopt" && qc.quant_algo.eq_ignore_ascii_case("MIXED_PRECISION")
         })

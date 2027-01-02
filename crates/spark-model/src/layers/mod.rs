@@ -188,6 +188,26 @@ impl FfnComponent {
         }
     }
 
+    /// A wide verify's MoE with each expert read once for all rows when the
+    /// tiled-row lever is enabled. `false`, nothing launched, where the
+    /// batched kernels do not apply: the caller keeps its per-row loop.
+    pub fn try_verify_rows(
+        &self,
+        input: DevicePtr,
+        rows: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<bool> {
+        match self {
+            Self::Moe(m)
+                if ctx.levers.moe_t_rows && rows >= 4 && m.t_rows_chunks_eligible(rows, ctx) =>
+            {
+                Ok(m.forward_rows(input, rows, None, ctx, stream)?.is_some())
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// [`Self::forward_rows`] over the first `active` of `rows` rows of a
     /// padded batch, with the padding rows' outputs zeroed: a padding row
     /// (zero hidden, dummy state, discarded logits) then injects nothing

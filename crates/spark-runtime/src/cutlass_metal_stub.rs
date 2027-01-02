@@ -143,3 +143,51 @@ pub use prequant::{
     Nvfp4Act, Nvfp4WeightSfb, nvfp4_gemm_prequant, nvfp4_quant_act_scaled,
     nvfp4_quant_swiglu_clamp, nvfp4_sf_bytes,
 };
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_tuned(
+    _act: u64,
+    _weight: u64,
+    _out: u64,
+    _m: u32,
+    _n: u32,
+    _k: u32,
+    _lda: u32,
+    _ldc: u32,
+    _config: u32,
+    _stream: u64,
+) -> Result<()> {
+    anyhow::bail!("cutlass::bf16_gemm_tuned unavailable without cuda")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_tuned_f32out(
+    _act: u64,
+    _weight: u64,
+    _out: u64,
+    _m: u32,
+    _n: u32,
+    _k: u32,
+    _lda: u32,
+    _ldc: u32,
+    _config: u32,
+    _stream: u64,
+) -> Result<()> {
+    anyhow::bail!("cutlass::bf16_gemm_tuned_f32out unavailable without cuda")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_grouped_gemm_act_weight_t(
+    _act: u64,
+    _weight: u64,
+    _out: u64,
+    _m: u32,
+    _g: u32,
+    _n: u32,
+    _k: u32,
+    _a_stride: u32,
+    _c_stride: u32,
+    _stream: u64,
+) -> Result<()> {
+    anyhow::bail!("cutlass::bf16_grouped_gemm_act_weight_t unavailable without cuda")
+}

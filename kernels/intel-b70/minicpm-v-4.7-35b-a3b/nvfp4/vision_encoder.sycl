@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tells the server this target has a vision tower. The kernels themselves are in
+// crates/spark-runtime/intel/intel_vision.cpp, compiled into libatlas_intel.so.

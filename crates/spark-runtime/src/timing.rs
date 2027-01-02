@@ -2,7 +2,9 @@
 
 //! Timing-enabled CUDA events, separate from synchronization-only events.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
+#[cfg(feature = "cuda")]
+use anyhow::ensure;
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
@@ -12,6 +14,7 @@ unsafe extern "C" {
     fn cuEventDestroy_v2(event: u64) -> i32;
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub struct Event(u64);
 
 impl Event {

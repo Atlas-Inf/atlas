@@ -89,6 +89,7 @@ pub(super) fn zero_head() -> BlockDiffusionDraftHead {
         mask_token_id: 0,
         window_size: None,
         query_causal: true,
+        sample_from_anchor: false,
         target_layer_ids: Vec::new(),
         target_hidden_size: 0,
         embed_tokens_shared: DevicePtr(0),

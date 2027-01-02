@@ -1,0 +1,120 @@
+# strix-hip (gfx1151, native HIP) target for Qwen/Qwen4-35B-A3B — hybrid
+# GDN + QSA sparse attention, 4-stream mHC, PLE n-gram injection, 256-expert
+# MoE (top-8), ViT tower, 1 MTP layer, 1M native context.
+#
+# Shares `kernel_source = "qwen3.8-flash-next"` (same `qwen4_exp` architecture
+# at H=2048, 40L, 16Q/2KV, 16K/32V GDN, hc_lowrank=256):
+#   - `hc_dim = 4 * 2048 = 8192` (32 KB LDS): fits single-pass `hc_pre_down`.
+#   - `16Q / 2KV, hd = 256`: `qsa_prefill_attn_tc2_ok` is TRUE (WMMA QSA prefill).
+#   - `hc_contract_strided` in `hyper_connection.cu` enables DFlash2 capture for
+#     `RadixArk/Qwen4-35B-A3B-Dflash2`.
+[model]
+name = "qwen4-35b-a3b"
+hf_id = "nvidia/Qwen4-35B-A3B-NVFP4"
+architecture = "GDN + QSA sparse attention + mHC + PLE n-gram + MoE"
+params = "35B"
+active_params = "3B"
+
+# 3 linear : 1 full, 40 layers (30 GDN + 10 full QSA).
+layers_total = 40
+layers_linear_attention = 30
+layers_full_attention = 10
+layer_pattern = "3:1 (linear, linear, linear, full)"
+
+moe_experts = 256
+moe_topk = 8
+moe_intermediate = 512
+shared_expert_intermediate = 512
+
+hidden_dim = 2048
+head_dim = 256
+q_heads = 16
+kv_heads = 2
+
+linear_attn_key_heads = 16
+linear_attn_key_dim = 128
+linear_attn_value_heads = 32
+linear_attn_value_dim = 128
+linear_conv_kernel = 4
+
+vocab_size = 248320
+max_position_embeddings = 1048576
+rope_theta = 10000000
+partial_rotary_factor = 0.25
+attn_output_gate = true
+mrope_interleaved = true
+mrope_section = [11, 11, 10]
+
+# Multi-hyperconnection: 4 streams x 2048 = 8192, low-rank 256.
+hc_count = 4
+hc_lowrank = 256
+
+# QSA indexer on the 10 full-attention layers.
+indexer_n_heads = 4
+indexer_head_dim = 128
+indexer_budget = 2048
+indexer_compress_ratio = 4
+
+# PLE n-gram injection at layer 2 (0-indexed layer 1): 16 heads x 128 dims = 2048.
+ngram_size = 3
+ngram_heads = 16
+ngram_dim = 128
+ngram_split_parts = 128
+ple_layer_ids = [2]
+ple_conv_kernel_size = 4
+
+mtp_layers = 1
+mtp_type = "full_attention"
+vision = true
+
+match_names = [
+    "qwen4-35b-a3b",
+    "nvidia/Qwen4-35B-A3B-NVFP4",
+    "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "Qwen/Qwen4-35B-A3B",
+]
+
+# Unique pair: qwen3.8-flash-next binds (qwen4_exp, 2560).
+[[model_types]]
+model_type = "qwen4_exp"
+hidden_size = 2048
+
+# DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 5 causal sliding-window
+# layers, block size 8, target layers [19, 23, 27, 31, 35]).
+[dflash]
+draft_model = "RadixArk/Qwen4-35B-A3B-Dflash2"
+gamma = 8
+window_size = 2048
+mask_token_id = 248077
+target_layer_ids = [19, 23, 27, 31, 35]
+
+# Sampling: matches Qwen/Qwen4-35B-A3B generation_config.json (temperature 1.0,
+# top_p 0.95, top_k 20), with min_p/top_n_sigma pinned off so generic CLI
+# defaults cannot truncate temp-1.0 thinking.
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.non_thinking]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.tools]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+top_n_sigma = 0.0
