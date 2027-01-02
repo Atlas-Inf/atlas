@@ -32,7 +32,7 @@ t0=$(date +%s)
 CK=$(hf_get nvidia/Qwen4-35B-A3B-NVFP4 "") || { log "NVFP4 DOWNLOAD FAILED: $(tail -5 "$OUT/download.log")"; exit 1; }
 log "NVFP4 ready in $(( $(date +%s) - t0 ))s at $CK"
 DF=""
-if [ "$MODE" = verify ] || [ "$MODE" = speed ] || [[ "$ARM" == *dflash2* ]]; then
+if [ "$MODE" = verify ] || [ "$MODE" = speed ]; then
   t1=$(date +%s)
   DF=$(hf_get RadixArk/Qwen4-35B-A3B-Dflash2 "") || { log "DFLASH2 DOWNLOAD FAILED: $(tail -5 "$OUT/download.log")"; exit 1; }
   log "DFlash2 ready in $(( $(date +%s) - t1 ))s at $DF"
@@ -143,6 +143,24 @@ audit_tail() { # label logfile
   err_cnt=$(grep -c " ERROR " "$logfile" 2>/dev/null || true)
   log "  [$label-health] errors=$err_cnt page_locked=$pl_warn ssm_exhausted=$ssm_warn"
 }
+
+arm() { # label env... : one server start, decode speeds only
+  local l=$1; shift
+  if start_ootb "$l" "$@"; then
+    python3 "$HERE/decode_h2h.py" $PORT "$l" 2>&1 | grep -aE "^\s+\[|Error|error" | tee -a "$RES"
+    ENGINE_DOWN
+  fi
+}
+OLD="ATLAS_QWEN4EXP_FP8_GDN=1 ATLAS_QWEN4EXP_FP8_MHC=1 ATLAS_FP32_GATE=0 ATLAS_QWEN4EXP_ROUTER_NVFP4=1 ATLAS_QWEN4EXP_MTP_BF16_ATTN=0 ATLAS_QWEN4EXP_MTP_BF16_ROUTER=0 ATTN_PROJ_DTYPE=nvfp4"
+if [ "$MODE" = levers1 ]; then
+  arm now; arm gdn ATLAS_QWEN4EXP_FP8_GDN=1; arm mhc ATLAS_QWEN4EXP_FP8_MHC=1; arm old $OLD; arm now2
+  log "DONE mode=$MODE"; exit 0
+fi
+if [ "$MODE" = levers2 ]; then
+  arm now; arm router ATLAS_FP32_GATE=0 ATLAS_QWEN4EXP_ROUTER_NVFP4=1; arm attn ATTN_PROJ_DTYPE=nvfp4
+  arm mtp ATLAS_QWEN4EXP_MTP_BF16_ATTN=0 ATLAS_QWEN4EXP_MTP_BF16_ROUTER=0; arm speed1 SPEED=1
+  log "DONE mode=$MODE"; exit 0
+fi
 
 if [ "$MODE" = verify ] || [ "$MODE" = speed ]; then
   # 1. Strict-audit OOTB MTP (LM_HEAD=bf16, VL2=0, PLE_CACHE_GB=1, SSM_CKPT_INTERVAL=2048)
