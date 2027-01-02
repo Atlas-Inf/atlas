@@ -312,6 +312,7 @@ impl StreamingToolDetector {
                     Some(p) => p,
                     None => break, // wait for more tokens
                 };
+                let name = after_tag[..args_rel].trim().to_string();
                 let json_abs_start =
                     MISTRAL_TOOL_CALLS_TAG.len() + args_rel + MISTRAL_ARGS_TAG.len();
                 // Skip leading whitespace before the JSON object.
@@ -329,25 +330,36 @@ impl StreamingToolDetector {
                 let Some(json_end_rel) = find_balanced_json_end(json_tail) else {
                     break; // wait for more tokens to close the JSON
                 };
-                let consumed = json_rel + json_end_rel;
-                // Same reading as the whole reply, so a call without arguments
-                // and a namespaced name stream as they parse there.
-                let segment = &self.buffer[MISTRAL_TOOL_CALLS_TAG.len()..consumed];
-                if let Some(tc) = parse_mistral_native_call(segment) {
-                    let idx = self.call_counter as usize;
+                // Emit ToolCallStart now (name is known).
+                let id = next_tool_call_id();
+                let idx = self.call_counter as usize;
+                if !name.is_empty() {
                     outputs.push(DetectorOutput::ToolCallStart {
-                        id: tc.id,
-                        name: tc.function.name,
+                        id: id.clone(),
+                        name: name.clone(),
                         idx,
                     });
+                }
+                // Extract and canonicalize the JSON arguments, then emit delta + end.
+                let raw_args = &json_tail[..json_end_rel];
+                let canonical = serde_json::from_str::<serde_json::Value>(raw_args)
+                    .ok()
+                    .and_then(|v| serde_json::to_string(&v).ok())
+                    .unwrap_or_else(|| "{}".to_string());
+                let args_empty = canonical == "{}" || canonical.is_empty();
+                if !name.is_empty() && !args_empty {
                     outputs.push(DetectorOutput::ToolCallDelta {
-                        args: tc.function.arguments,
+                        args: canonical,
                         idx,
                     });
                     outputs.push(DetectorOutput::ToolCallEnd { idx });
                     self.call_counter += 1;
                     self.emitted_tool_calls = true;
+                } else if !name.is_empty() {
+                    tracing::warn!("Dropping empty Mistral tool call '{name}' — args were empty");
                 }
+                // Advance the buffer past the parsed JSON.
+                let consumed = json_rel + json_end_rel;
                 self.buffer = self.buffer[consumed..].to_string();
                 continue;
             } else if let Some((start, tag_len)) = self.find_tool_opener() {
