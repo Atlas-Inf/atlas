@@ -84,7 +84,7 @@ fn assert_nvfp4_recipe(a: &ServeArgs) {
     assert_eq!(a.oom_guard_mb, 4096);
     assert_eq!(a.kv_cache_dtype.as_deref(), Some("bf16"));
     assert_eq!(a.lm_head_dtype, "fp8");
-    assert_eq!(a.max_seq_len, 131072);
+    assert_eq!(a.max_seq_len, 278528);
     assert_eq!(a.max_prefill_tokens, 16384);
     assert_eq!(a.max_num_seqs, 32);
     assert_eq!(a.max_batch_size, 32);
@@ -115,7 +115,7 @@ fn bare_argv_gets_every_recipe_value() {
         "{}",
         r.lines[0]
     );
-    assert!(r.lines[1].contains("max-seq-len=131072"), "{}", r.lines[1]);
+    assert!(r.lines[1].contains("max-seq-len=278528"), "{}", r.lines[1]);
     assert!(r.lines[1].contains("dflash=true"), "{}", r.lines[1]);
     assert!(
         r.lines[1].ends_with("user overrides kept [none]"),
@@ -141,7 +141,7 @@ fn bare_argv_with_full_recipe_is_identical() {
             "--lm-head-dtype",
             "fp8",
             "--max-seq-len",
-            "131072",
+            "278528",
             "--max-prefill-tokens",
             "16384",
             "--max-num-seqs",
@@ -219,7 +219,7 @@ fn explicit_value_equal_to_clap_default_still_wins() {
     );
     assert_eq!(r.args.max_batch_size, 8);
     assert_eq!(r.args.request_timeout, 300);
-    assert_eq!(r.args.max_seq_len, 131072);
+    assert_eq!(r.args.max_seq_len, 278528);
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn speculative_gives_mtp_and_no_dflash() {
     assert!(r.lines[0].contains("dflash=false"), "{}", r.lines[0]);
     assert!(r.lines[1].contains("speculative=true"), "{}", r.lines[1]);
     // The non-speculation recipe values still apply.
-    assert_eq!(r.args.max_seq_len, 131072);
+    assert_eq!(r.args.max_seq_len, 278528);
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn no_spec_gives_no_speculation() {
     assert!(!r.env.contains_key("ATLAS_DFLASH_HOT_VOCAB"));
     assert!(!r.env.contains_key("ATLAS_MTP_SPEC_THINK"));
     assert!(r.lines[1].contains("no-spec=true"), "{}", r.lines[1]);
-    assert_eq!(r.args.max_seq_len, 131072);
+    assert_eq!(r.args.max_seq_len, 278528);
 }
 
 #[test]
