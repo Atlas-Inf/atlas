@@ -112,7 +112,7 @@
             "quant": "nvfp4",
             "quantClean": "NVFP4",
             "topology": "single",
-            "description": "35B (A3B MoE) NVFP4 + MTP — Atlas's fastest catalogued model",
+            "description": "35B (A3B MoE) NVFP4 + MTP on a single GB10.",
             "command": "sparkrun run @atlas/qwen3.5-35b-a3b-nvfp4 --hosts localhost",
             "recipeStem": "qwen3.5-35b-a3b-nvfp4",
             "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.5/qwen3.5-35b-a3b-nvfp4.yaml"
@@ -225,10 +225,22 @@
             "quant": "nvfp4",
             "quantClean": "NVFP4",
             "topology": "single",
-            "description": "35B-A3B (nvidia modelopt NVFP4) — the DEFAULT 35B recipe. MTP",
+            "description": "35B-A3B (nvidia modelopt NVFP4) — the DEFAULT 35B MTP recipe on one",
             "command": "sparkrun run @atlas/qwen3.6-35b-a3b-nvfp4 --hosts localhost",
             "recipeStem": "qwen3.6-35b-a3b-nvfp4",
             "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.6/qwen3.6-35b-a3b-nvfp4.yaml"
+          },
+          {
+            "displayName": "Qwen3.6 35B A3B NVFP4 DFlash2",
+            "hfId": "nvidia/Qwen3.6-35B-A3B-NVFP4",
+            "params": "35B",
+            "quant": "nvfp4",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "35B-A3B (nvidia modelopt NVFP4) paired with incoai/Qwen3.6-35B-A3B-DFlash2",
+            "command": "sparkrun run @atlas/qwen3.6-35b-a3b-nvfp4-dflash2 --hosts localhost",
+            "recipeStem": "qwen3.6-35b-a3b-nvfp4-dflash2",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.6/qwen3.6-35b-a3b-nvfp4-dflash2.yaml"
           }
         ]
       },
@@ -237,43 +249,19 @@
         "recipes": [
           {
             "displayName": "Qwen3.8 27B NVFP4",
-            "hfId": "unsloth/Qwen3.8-27B-NVFP4",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4",
             "params": "27B",
             "quant": "nvfp4",
             "quantClean": "NVFP4",
             "topology": "single",
-            "description": "27B (NVFP4, dense hybrid SSM+Attn) — the default flagship",
+            "description": "09-12: this recipe now serves",
             "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4 --hosts localhost",
             "recipeStem": "qwen3.8-27b-nvfp4",
             "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4.yaml"
           },
           {
-            "displayName": "Qwen3.8 27B NVFP4 Latency",
-            "hfId": "unsloth/Qwen3.8-27B-NVFP4",
-            "params": "",
-            "quant": "NVFP4 (compressed-tensors, mixed precision)",
-            "quantClean": "NVFP4",
-            "topology": "single",
-            "description": "27B (unsloth NVFP4, dense hybrid SSM+Attn) — the LATENCY profile:",
-            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-latency --hosts localhost",
-            "recipeStem": "qwen3.8-27b-nvfp4-latency",
-            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-latency.yaml"
-          },
-          {
-            "displayName": "Qwen3.8 27B NVFP4 Throughput",
-            "hfId": "unsloth/Qwen3.8-27B-NVFP4",
-            "params": "",
-            "quant": "NVFP4 (compressed-tensors, mixed precision)",
-            "quantClean": "NVFP4",
-            "topology": "single",
-            "description": "27B (unsloth NVFP4, dense hybrid SSM+Attn) — the THROUGHPUT profile:",
-            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-throughput --hosts localhost",
-            "recipeStem": "qwen3.8-27b-nvfp4-throughput",
-            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-throughput.yaml"
-          },
-          {
             "displayName": "Qwen3.8 Flash Next NVFP4",
-            "hfId": "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+            "hfId": "nvidia/Qwen3.8-Flash-Next-NVFP4",
             "params": "180B",
             "quant": "nvfp4",
             "quantClean": "NVFP4",
@@ -284,40 +272,165 @@
             "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-flash-next-nvfp4.yaml"
           },
           {
-            "displayName": "Qwen3.8 Flash Next NVFP4 Throughput",
-            "hfId": "RadixArk/Qwen3.8-Flash-Next-NVFP4",
-            "params": "180B",
-            "quant": "nvfp4",
-            "quantClean": "NVFP4",
-            "topology": "single",
-            "description": "Flash-Next (`model_type: qwen4_exp`) — a ~180B hybrid multimodal",
-            "command": "sparkrun run @atlas/qwen3.8-flash-next-nvfp4-throughput --hosts localhost",
-            "recipeStem": "qwen3.8-flash-next-nvfp4-throughput",
-            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-flash-next-nvfp4-throughput.yaml"
-          },
-          {
-            "displayName": "Qwen3.8 27B NVFP4 Unsloth",
-            "hfId": "unsloth/Qwen3.8-27B-NVFP4",
+            "displayName": "Qwen3.8 27B NVFP4 Agentic",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4",
             "params": "27B dense hybrid (48 GDN linear-attn + 16 softmax-attn layers)",
-            "quant": "NVFP4 (mixed precision above layer 55, FP8 linear_attn projections)",
+            "quant": "NVFP4 (modelopt MIXED_PRECISION — FP8 linear_attn projections + NVFP4 MLP)",
             "quantClean": "NVFP4",
             "topology": "single",
-            "description": "27B (unsloth NVFP4, dense hybrid SSM+Attn) — the AGENTIC profile,",
-            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-unsloth --hosts localhost",
-            "recipeStem": "qwen3.8-27b-nvfp4-unsloth",
-            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-unsloth.yaml"
+            "description": "09-12: this recipe now serves",
+            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-agentic --hosts localhost",
+            "recipeStem": "qwen3.8-27b-nvfp4-agentic",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-agentic.yaml"
           },
           {
-            "displayName": "Qwen3.8 27B NVFP4 Unsloth Bfcl",
-            "hfId": "unsloth/Qwen3.8-27B-NVFP4",
+            "displayName": "Qwen3.8 27B NVFP4 Bfcl",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4",
             "params": "27B dense hybrid (48 GDN linear-attn + 16 softmax-attn layers)",
             "quant": "NVFP4 (mixed precision above layer 55)",
             "quantClean": "NVFP4",
             "topology": "single",
-            "description": "27B (unsloth NVFP4, dense hybrid SSM+Attn) — the BFCL / tool-calling",
-            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-unsloth-bfcl --hosts localhost",
-            "recipeStem": "qwen3.8-27b-nvfp4-unsloth-bfcl",
-            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-unsloth-bfcl.yaml"
+            "description": "09-12: this recipe now serves",
+            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-bfcl --hosts localhost",
+            "recipeStem": "qwen3.8-27b-nvfp4-bfcl",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-bfcl.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 27B NVFP4 Concurrency",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4",
+            "params": "",
+            "quant": "NVFP4 (compressed-tensors, mixed precision)",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "09-12: this recipe now serves",
+            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-concurrency --hosts localhost",
+            "recipeStem": "qwen3.8-27b-nvfp4-concurrency",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-concurrency.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 27B NVFP4 DFlash2",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4",
+            "params": "27B dense hybrid (48 GDN linear-attn + 16 softmax-attn layers)",
+            "quant": "NVFP4 (mixed precision — FP8 linear_attn/self_attn, NVFP4 MLP)",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "27B (nvidia NVFP4, dense hybrid SSM+Attn) with DFlash2 block-diffusion",
+            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-dflash2 --hosts localhost",
+            "recipeStem": "qwen3.8-27b-nvfp4-dflash2",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-dflash2.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 27B NVFP4 DFlash2 Batch",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4",
+            "params": "27B dense hybrid (48 GDN linear-attn + 16 softmax-attn layers)",
+            "quant": "NVFP4 (mixed precision — FP8 linear_attn/self_attn, NVFP4 MLP)",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "27B (nvidia NVFP4, dense hybrid SSM+Attn) with DFlash2 block-diffusion",
+            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-dflash2-batch --hosts localhost",
+            "recipeStem": "qwen3.8-27b-nvfp4-dflash2-batch",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-dflash2-batch.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 27B NVFP4 DFlash2 Exact",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4",
+            "params": "27B dense hybrid (48 GDN linear-attn + 16 softmax-attn layers)",
+            "quant": "NVFP4 (mixed precision — FP8 linear_attn/self_attn, NVFP4 MLP)",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "27B (nvidia NVFP4) with EXACT DFlash2 speculative decoding on one GB10,",
+            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-dflash2-exact --hosts localhost",
+            "recipeStem": "qwen3.8-27b-nvfp4-dflash2-exact",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-dflash2-exact.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 27B NVFP4 Qad",
+            "hfId": "nvidia/Qwen3.8-27B-NVFP4-QAD",
+            "params": "27B dense hybrid (48 GDN linear-attn + 16 softmax-attn layers)",
+            "quant": "NVFP4 QAD (mixed precision: NVFP4 MLP + 38 GDN layers, FP8 attention + 10 GDN layers, all served as stored)",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "27B with NVIDIA's quantization-aware-distilled NVFP4 checkpoint",
+            "command": "sparkrun run @atlas/qwen3.8-27b-nvfp4-qad --hosts localhost",
+            "recipeStem": "qwen3.8-27b-nvfp4-qad",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-27b-nvfp4-qad.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 Flash Next Fp4 Local",
+            "hfId": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
+            "params": "180B",
+            "quant": "fp4-local",
+            "quantClean": "fp4-local",
+            "topology": "single",
+            "description": "aware Qwen3.8-Flash-Next-FP4-Local (`model_type: qwen4_exp`,",
+            "command": "sparkrun run @atlas/qwen3.8-flash-next-fp4-local --hosts localhost",
+            "recipeStem": "qwen3.8-flash-next-fp4-local",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-flash-next-fp4-local.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 Flash Next Fp4 Local TP=2",
+            "hfId": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
+            "params": "180B",
+            "quant": "fp4-local",
+            "quantClean": "fp4-local",
+            "topology": "ep2",
+            "description": "aware Qwen3.8-Flash-Next-FP4-Local (`model_type: qwen4_exp`) on",
+            "command": "sparkrun run @atlas/qwen3.8-flash-next-fp4-local-tp2 --hosts <spark-1>,<spark-2>",
+            "recipeStem": "qwen3.8-flash-next-fp4-local-tp2",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-flash-next-fp4-local-tp2.yaml"
+          },
+          {
+            "displayName": "Qwen3.8 Flash Next NVFP4 TP=2",
+            "hfId": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+            "params": "180B",
+            "quant": "nvfp4",
+            "quantClean": "NVFP4",
+            "topology": "ep2",
+            "description": "Flash-Next (`model_type: qwen4_exp`) NVFP4 on TWO GB10s, TP=EP=2. The PLE",
+            "command": "sparkrun run @atlas/qwen3.8-flash-next-nvfp4-tp2 --hosts <spark-1>,<spark-2>",
+            "recipeStem": "qwen3.8-flash-next-nvfp4-tp2",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen3.8/qwen3.8-flash-next-nvfp4-tp2.yaml"
+          }
+        ]
+      },
+      {
+        "name": "Qwen4",
+        "recipes": [
+          {
+            "displayName": "Qwen4 35B A3B NVFP4 DFlash2",
+            "hfId": "RadixArk/Qwen4-35B-A3B-NVFP4",
+            "params": "35B",
+            "quant": "nvfp4",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "35B/3B hybrid GDN + QSA sparse attention +",
+            "command": "sparkrun run @atlas/qwen4-35b-a3b-nvfp4-dflash2 --hosts localhost",
+            "recipeStem": "qwen4-35b-a3b-nvfp4-dflash2",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen4/qwen4-35b-a3b-nvfp4-dflash2.yaml"
+          },
+          {
+            "displayName": "Qwen4 35B A3B NVFP4",
+            "hfId": "RadixArk/Qwen4-35B-A3B-NVFP4",
+            "params": "35B",
+            "quant": "nvfp4",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "35B/3B hybrid GDN + QSA sparse attention + 4-stream",
+            "command": "sparkrun run @atlas/qwen4-35b-a3b-nvfp4 --hosts localhost",
+            "recipeStem": "qwen4-35b-a3b-nvfp4",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen4/qwen4-35b-a3b-nvfp4.yaml"
+          },
+          {
+            "displayName": "Qwen4 35B A3B FP8",
+            "hfId": "Qwen/Qwen4-35B-A3B-FP8",
+            "params": "35B",
+            "quant": "fp8",
+            "quantClean": "FP8",
+            "topology": "single",
+            "description": "official Qwen/Qwen4-35B-A3B-FP8 (35B/3B hybrid GDN +",
+            "command": "sparkrun run @atlas/qwen4-35b-a3b-fp8 --hosts localhost",
+            "recipeStem": "qwen4-35b-a3b-fp8",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/qwen4/qwen4-35b-a3b-fp8.yaml"
           }
         ]
       }
@@ -441,6 +554,23 @@
             "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/nemotron-3.5-lightning/nemotron-3.5-lightning-30b-a3b-nvfp4-dspark.yaml"
           }
         ]
+      },
+      {
+        "name": "Nemotron-3.5 Super VL",
+        "recipes": [
+          {
+            "displayName": "Nemotron 3.5 Super VL 120B A12B NVFP4 DFlash2",
+            "hfId": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
+            "params": "120B-A12B (40 Mamba-2 + 40 LatentMoE + 8 attention)",
+            "quant": "NVFP4 experts + LM head, FP8 Mamba and attention",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "A12B (nemotron_h_omni) at NVFP4 with the",
+            "command": "sparkrun run @atlas/nemotron-3.5-super-vl-120b-a12b-nvfp4-dflash2 --hosts localhost",
+            "recipeStem": "nemotron-3.5-super-vl-120b-a12b-nvfp4-dflash2",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/nemotron-3.5-super-vl/nemotron-3.5-super-vl-120b-a12b-nvfp4-dflash2.yaml"
+          }
+        ]
       }
     ]
   },
@@ -508,6 +638,87 @@
             "command": "sparkrun run @atlas/deepseek-v4-flash-nvfp4-ep2 --hosts <spark-1>,<spark-2>",
             "recipeStem": "deepseek-v4-flash-nvfp4-ep2",
             "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/deepseek-v4/deepseek-v4-flash-nvfp4-ep2.yaml"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "vendor": "Ricursive",
+    "icon": "ricursive",
+    "subfamilies": [
+      {
+        "name": "Ripple",
+        "recipes": [
+          {
+            "displayName": "Ricursive Ripple 65B NVFP4 DFlash2",
+            "hfId": "ricursiveAI/Ripple-65B-Preview-NVFP4",
+            "params": "65B dense",
+            "quant": "NVFP4 (ModelOpt; W4A4 at the checkpoint's static input_scale on multi-row FFN)",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "65B Preview (NVFP4 ModelOpt, 80 dense layers, 4 SWA : 1 global NoPE,",
+            "command": "sparkrun run @atlas/ricursive-ripple-65b-nvfp4-dflash2 --hosts localhost",
+            "recipeStem": "ricursive-ripple-65b-nvfp4-dflash2",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/ricursive/ricursive-ripple-65b-nvfp4-dflash2.yaml"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "vendor": "Thinking Machines",
+    "icon": "thinkingmachines",
+    "subfamilies": [
+      {
+        "name": "Inkling 2",
+        "recipes": [
+          {
+            "displayName": "Inkling 2 Mini Spark",
+            "hfId": "thinkingmachines/Inkling-2-Mini",
+            "params": "26.4B-A3.4B looped MoE (24 physical layers, core 6-17 run three times = 48 visits)",
+            "quant": "NVFP4 experts L0-19 + MXFP8 experts L20-23 (checkpoint) with the Spark NVFP4 overlay over attention, lm_head and L20-23 experts",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "2.0) on one GB10 in",
+            "command": "sparkrun run @atlas/inkling-2-mini-spark --hosts localhost",
+            "recipeStem": "inkling-2-mini-spark",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/inkling2/inkling-2-mini-spark.yaml"
+          },
+          {
+            "displayName": "Inkling 2 Mini Strict",
+            "hfId": "thinkingmachines/Inkling-2-Mini",
+            "params": "26.4B-A3.4B looped MoE (24 physical layers, core 6-17 run three times = 48 visits)",
+            "quant": "As shipped: NVFP4 experts L0-19, MXFP8 experts L20-23, BF16 attention / lm_head / router",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "2.0) on one GB10 in",
+            "command": "sparkrun run @atlas/inkling-2-mini-strict --hosts localhost",
+            "recipeStem": "inkling-2-mini-strict",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/inkling2/inkling-2-mini-strict.yaml"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "vendor": "inclusionAI",
+    "icon": "inclusionai",
+    "subfamilies": [
+      {
+        "name": "Ling",
+        "recipes": [
+          {
+            "displayName": "Ling 3.2 Air Spark",
+            "hfId": "primitive-ai/Ling-3.2-air-NVFP4A16",
+            "params": "MoE, 512 routed experts top-8 (35 KDA + 7 MLA layers)",
+            "quant": "NVFP4A16 routed experts (checkpoint), BF16 elsewhere; NVFP4 decode/prefill projections built at load",
+            "quantClean": "NVFP4",
+            "topology": "single",
+            "description": "3.2-air (bailing_moe_v3_vl: 35 KDA + 7 MLA layers, 512 routed experts, top-8) on one GB10,",
+            "command": "sparkrun run @atlas/ling-3.2-air-spark --hosts localhost",
+            "recipeStem": "ling-3.2-air-spark",
+            "recipeUrl": "https://github.com/Atlas-Inf/sparkrun-recipes/blob/main/recipes/ling/ling-3.2-air-spark.yaml"
           }
         ]
       }

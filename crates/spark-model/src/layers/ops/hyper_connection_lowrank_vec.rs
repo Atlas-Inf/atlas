@@ -210,7 +210,7 @@ pub(super) fn hc_pre_vec(
             }
             let with_inj = !inj_out.is_null();
             let m_rows: u32 = if with_inj { 260 } else { 256 };
-            let m_tiles: u32 = m_rows.div_ceil(16);
+            let m_tiles: u32 = m_rows.div_ceil(64);
             let mut r0: u32 = 0;
             while r0 < num_tokens {
                 let chunk = (num_tokens - r0).min(8);
