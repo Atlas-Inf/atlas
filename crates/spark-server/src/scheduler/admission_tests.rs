@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::scheduler::test_support::test_request;
+use crate::scheduler::test_support::{RespRx, test_request};
 
 // The forensic C=128 ladder shape (2026-08-15, Qwen3.8-27B/GB10):
 // pool 102k tokens, per-request demand ~1226 tokens (prompt ~202 +
@@ -170,6 +170,49 @@ fn ep_zero_capacity_rejects_even_a_single_request() {
     let request = test_request!(Blocking, response_tx: response_tx.into(),);
     assert!(reject_oversized(vec![request], 0, 262144, 262144, 16).is_empty());
     assert!(response_rx.try_recv().unwrap().is_err());
+}
+
+/// A request with a prompt of `len` tokens, and its reply channel.
+fn blocking_prompt(len: usize) -> (InferenceRequest, RespRx) {
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let mut request = test_request!(Blocking, response_tx: response_tx.into(),);
+    if let InferenceRequest::Blocking { prompt_tokens, .. } = &mut request {
+        *prompt_tokens = std::sync::Arc::new(vec![7; len]);
+    }
+    (request, response_rx)
+}
+
+#[test]
+fn a_prompt_larger_than_the_pool_is_refused_as_a_bad_request() {
+    // 4 blocks of 16: 64 tokens fill the pool, 65 never fit.
+    let (fits, mut fits_rx) = blocking_prompt(64);
+    let (over, mut over_rx) = blocking_prompt(65);
+    let kept = refuse_prompts_over_pool(vec![over, fits], 4, 16);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].prompt_len(), 64);
+    assert!(fits_rx.try_recv().is_err(), "nothing sent to the one kept");
+    let error = over_rx.try_recv().unwrap().err().expect("refusal");
+    assert!(error.is::<crate::api::InvalidRequestError>());
+    assert!(error.to_string().contains("65 tokens"), "{error}");
+    assert!(error.to_string().contains("holds 64"), "{error}");
+}
+
+#[test]
+fn a_streamed_prompt_larger_than_the_pool_is_refused_as_a_bad_request() {
+    let (token_tx, mut token_rx) = tokio::sync::mpsc::channel(4);
+    let request = test_request!(Streaming, token_tx,
+        cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),);
+    assert!(refuse_prompts_over_pool(vec![request], 1, 2).is_empty());
+    assert!(matches!(
+        token_rx.try_recv().unwrap(),
+        StreamEvent::InvalidRequest(_)
+    ));
+}
+
+#[test]
+fn a_backend_without_a_paged_pool_refuses_nothing() {
+    let (request, _rx) = blocking_prompt(1 << 20);
+    assert_eq!(refuse_prompts_over_pool(vec![request], 0, 16).len(), 1);
 }
 
 // Vision state is per-sequence (`model::vision_cache`), so admission no
