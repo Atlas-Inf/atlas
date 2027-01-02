@@ -83,13 +83,6 @@ pub(in crate::scheduler) fn max_chunk_while_decoding(decoding: bool) -> Option<u
     })
 }
 
-/// Whether the knob is on. When it is, a new prompt's first chunk also
-/// ends the tick (as under EP), so requests that arrived during that
-/// chunk are admitted before the second one runs.
-pub(crate) fn enabled() -> bool {
-    steps_per_chunk() > 0 || time_share().is_some()
-}
-
 /// A standalone decode step (not fused into a chunk) just ran.
 pub(crate) fn note_decode_step() {
     if let Ok(mut c) = LAST_CHUNK.lock()
