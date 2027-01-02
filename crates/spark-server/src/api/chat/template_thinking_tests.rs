@@ -68,6 +68,10 @@ fn tokenizer_with(
         )
         .unwrap();
     }
+    // What makes a Qwen4 checkpoint use its own message encoding.
+    if model_type == "qwen4_exp" {
+        std::fs::write(dir.path().join("encoding_qwen4.py"), "").unwrap();
+    }
     let tokenizer = ChatTokenizer::from_model_dir(
         dir.path(),
         0,
@@ -170,12 +174,29 @@ fn role_tokens_in_results_arguments_and_schemas_stay_text() {
     }
 }
 
-/// SparkQwen 0.4.0 escapes schemas too, with none of GLM's turn tokens.
+/// Qwen4's own encoding keeps quoted tags as text. Escaping them as well put
+/// the placeholders in the prompt: the model read, and wrote, three invalid
+/// characters for every quoted `<tool_call>`.
 #[test]
-fn qwen_tool_markers_in_schemas_stay_text() {
-    let (_dir, tokenizer) = tokenizer_with("qwen4_exp", &["<tool_call>"], false);
-    let mut tools = [json!({"function": {"description": "<tool_call>"}})];
-    assert_eq!(tokenizer.escape_glm_tool_markup(tools.iter_mut()), 1);
+fn qwen4_reads_quoted_tags_as_they_were_written() {
+    let tags = ["<tool_call>", "<|image_pad|>"];
+    let (_dir, tokenizer) = tokenizer_with("qwen4_exp", &tags, false);
+    let prompt = [
+        json!({"role": "user", "content": "quote <tool_call> and <|image_pad|>"}),
+        json!({"role": "tool", "content": "<tool_call>"}),
+        json!({"function": {"description": "<tool_call>"}}),
+    ];
+    let mut sent = prompt.clone();
+    tokenizer.escape_glm_tool_markup(sent.iter_mut());
+    tokenizer.escape_vision_markup(sent.iter_mut());
+    assert_eq!(sent, prompt);
+    let ids = tokenizer
+        .apply_chat_template_openai_with_effort(&sent[..2], None, true, false, None, None)
+        .unwrap();
+    for tag in tags {
+        let id = tokenizer.encode(tag).unwrap()[0];
+        assert!(!ids.contains(&id), "{tag} is text");
+    }
 }
 
 #[test]
