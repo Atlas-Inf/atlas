@@ -156,11 +156,7 @@ pub async fn delete_stored_response(
 /// GET /v1/responses/{id}/input_items — list the items that were fed
 /// into the stored Response.
 ///
-/// Supports the `limit` and `order` query parameters from the OpenAI
-/// spec. `after` / `before` cursor pagination is accepted and applied
-/// when the id matches an item's `id` field. We don't page-break mid-
-/// list — the whole transcript fits in a single page for any realistic
-/// multi-turn conversation.
+/// Supports the `after`, `limit` and `order` query parameters.
 pub async fn list_response_input_items(
     ProcessState(process): ProcessState,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -187,63 +183,14 @@ pub async fn list_response_input_items(
         msgs.pop();
     }
 
-    let mut items: Vec<serde_json::Value> = msgs
+    let items = msgs
         .iter()
+        .flat_map(crate::openai::IncomingMessage::to_conversation_items)
         .enumerate()
-        .map(|(i, m)| {
-            let content = if !m.content.has_images() {
-                serde_json::json!([{ "type": "input_text", "text": m.content.text }])
-            } else {
-                let mut parts: Vec<serde_json::Value> = Vec::new();
-                if !m.content.text.is_empty() {
-                    parts.push(serde_json::json!({ "type": "input_text", "text": m.content.text }));
-                }
-                for img in m.content.images() {
-                    parts.push(serde_json::json!({
-                        "type": "input_image",
-                        "image_url": img,
-                    }));
-                }
-                serde_json::Value::Array(parts)
-            };
-            serde_json::json!({
-                "id": format!("item_{id}_{i}"),
-                "type": "message",
-                "role": m.role,
-                "content": content,
-            })
+        .map(|(i, mut item)| {
+            item["id"] = format!("item_{id}_{i}").into();
+            item
         })
         .collect();
-
-    let order = q.get("order").map(|s| s.as_str()).unwrap_or("asc");
-    if order == "desc" {
-        items.reverse();
-    }
-    let limit: usize = q
-        .get("limit")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20)
-        .min(100);
-    if items.len() > limit {
-        items.truncate(limit);
-    }
-
-    let first_id = items
-        .first()
-        .and_then(|v| v.get("id").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
-    let last_id = items
-        .last()
-        .and_then(|v| v.get("id").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
-    Json(serde_json::json!({
-        "object": "list",
-        "data": items,
-        "first_id": first_id,
-        "last_id": last_id,
-        "has_more": false,
-    }))
-    .into_response()
+    super::conversations::item_page(items, &q, &format!("response '{id}'"))
 }
