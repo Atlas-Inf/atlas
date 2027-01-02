@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# TEMPORARY, not for merge: Qwen4-35B-A3B on Windows through serve-amd.ps1 exactly as the README says.
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
+$out = "$env:RUNNER_TEMP\out"; New-Item -ItemType Directory -Force $out | Out-Null; $res = "$out\RESULTS.txt"
+function Say($m) { Write-Host $m; Add-Content $res $m }
+function Fetch($repo) { $m = "$env:RUNNER_TOOL_CACHE\atlas-models\$($repo -replace '/','-')"; New-Item -ItemType Directory -Force $m | Out-Null
+  foreach ($f in (Invoke-RestMethod "https://huggingface.co/api/models/${repo}?blobs=true").siblings) { $p = Join-Path $m $f.rfilename; New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null
+    if ((Test-Path $p) -and (Get-Item $p).Length -eq $f.size) { continue }
+    foreach ($try in 1..30) { curl.exe -sSfL -C - --speed-limit 100000 --speed-time 60 -o $p "https://huggingface.co/$repo/resolve/main/$($f.rfilename)"; $rc = $LASTEXITCODE
+      if ((Test-Path $p) -and (Get-Item $p).Length -eq $f.size) { break }; Write-Host "$($f.rfilename) try $try curl $rc"; if ((Test-Path $p) -and (Get-Item $p).Length -gt $f.size) { Remove-Item $p }; Start-Sleep 5 }
+    if (-not (Test-Path $p) -or (Get-Item $p).Length -ne $f.size) { throw "download $($f.rfilename)" } }; $m }
+$m = Fetch 'nvidia/Qwen4-35B-A3B-NVFP4'; $env:DRAFT_MODEL = Fetch 'RadixArk/Qwen4-35B-A3B-Dflash2'; Say 'models ready'
+$u = 'http://127.0.0.1:8097'; $bad = 0
+# main and the combined batch in turn at the machine's own memory setting. The new one runs without any override.
+foreach ($arm in 'old-dflash2-1','new-dflash2-1','new-mtp-1','old-mtp-1','new-dflash2-2','old-dflash2-2') {
+  $build, $spec, $null = $arm -split '-'
+  # The old build fails its multiplies with this machine's hipBLASLt.
+  if ($build -eq 'old') { $env:ATLAS_HIPBLASLT = '0' } else { Remove-Item Env:ATLAS_HIPBLASLT -ErrorAction SilentlyContinue }
+  $env:ATLAS_BIN = (Get-ChildItem "$env:RUNNER_TEMP\spark-$env:GITHUB_RUN_ID\$build" -Recurse -Filter spark.exe)[0].FullName
+  $log = "$out\serve-$arm.log"
+  $p = Start-Process powershell -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err" -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','serve-amd.ps1','-Model','qwen4-35b-a3b','-Spec',$spec,'-ModelDir',$m
+  $up = $false; foreach ($i in 1..240) { Start-Sleep 2; if ($p.HasExited) { break }; try { Invoke-WebRequest "$u/v1/models" -UseBasicParsing -TimeoutSec 3 | Out-Null; $up = $true; break } catch {} }
+  Say "## $arm : server up = $up"; if (-not $up) { $bad++ } else {
+    foreach ($q in 'Hi.','Write a Python function that returns the n-th Fibonacci number.','Write a Python function that merges two sorted lists.','Explain how a hash table handles collisions.','Write a Python function that returns the n-th Fibonacci number.') {
+      $b = @{model='x';temperature=0;max_tokens=600;messages=@(@{role='user';content=$q})} | ConvertTo-Json -Depth 5 -Compress; $s = Get-Date
+      $r = Invoke-RestMethod "$u/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 300; $d = ((Get-Date)-$s).TotalSeconds
+      Say ("{0} tokens in {1:n1}s = {2:n1} tok/s | {3}" -f $r.usage.completion_tokens,$d,($r.usage.completion_tokens/$d),$q); Add-Content "$out\answers-$arm.txt" "### $q`n$($r.choices[0].message.content)`n" }
+    # Scores of real text, compared between the builds afterwards.
+    $k = 0; foreach ($f in 'README.md','AGENTS.md','CONTRIBUTING.md','docs\gate-queue-protocol.md','crates\spark-server\src\scheduler\rollback.rs') { $k++
+      $x = (Get-Content $f -Raw -Encoding UTF8) -replace '[^\x20-\x7E\n]',''; $x = $x.Substring(0,[math]::Min(9000,$x.Length))
+      $b = @{model='x';prompt=$x;max_tokens=1;temperature=0;echo=$true;logprobs=5} | ConvertTo-Json -Compress
+      Invoke-WebRequest "$u/v1/completions" -Method Post -ContentType 'application/json' -Body $b -UseBasicParsing -TimeoutSec 300 -OutFile "$out\text-$arm-$k.json" }
+    Say "failed launches: $(@(Select-String -Path "$log.err",$log -Pattern 'LaunchKernel failed').Count)"
+    $o = Get-CimInstance Win32_OperatingSystem; Say "free RAM $([math]::Round($o.FreePhysicalMemory/1MB,1)) GB" }
+  Select-String -Path $log -Pattern 'selected [A-Z_]+','KV cache: .* budget' | ForEach-Object { Say $_.Matches[0].Value }
+  Get-Process spark -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:ATLAS_BIN } | Stop-Process -Force; Start-Sleep 15 }
+Say "$env:COMPUTERNAME problems: $bad"; exit $bad
