@@ -41,9 +41,9 @@ use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
 use futures::StreamExt;
 use std::sync::Arc;
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::AppState;
+use crate::api::inference_types::stream_events;
 use crate::tool_parser;
 
 use super::chat_blocking_choice::token_logprobs;
@@ -283,7 +283,7 @@ pub(crate) async fn run_chat_stream(
         );
     }
 
-    let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
+    let token_stream = stream_events(token_rx).flat_map(move |event| {
         use futures::StreamExt;
         // The handlers emit provider-neutral deltas (`ir::StreamDelta`);
         // they never touch the wire format. Encoding happens in the

@@ -65,6 +65,23 @@ async fn stream_errors_are_openai_errors_whatever_their_text() {
     }
 }
 
+/// The scheduler can die with a reply half sent. Its client must not read the
+/// closing `[DONE]` as the end of a whole reply.
+#[tokio::test]
+async fn a_reply_the_scheduler_abandoned_ends_with_an_error() {
+    let payloads = stream_payloads(StreamEvent::Token(0)).await;
+    assert_eq!(payloads.len(), 2, "{payloads:?}");
+    let last: Value = serde_json::from_str(&payloads[1]).unwrap();
+    assert_eq!(last["error"]["type"], "server_error");
+}
+
+/// Nothing follows the event that ends a reply.
+#[tokio::test]
+async fn a_finished_reply_gets_no_second_ending() {
+    let payloads = stream_payloads(StreamEvent::InvalidRequest("too long".into())).await;
+    assert_eq!(payloads.len(), 1, "{payloads:?}");
+}
+
 /// A 500 is retried by SDKs; a request that can never be served must not be.
 #[tokio::test]
 async fn a_request_that_cannot_be_served_is_400_not_500() {

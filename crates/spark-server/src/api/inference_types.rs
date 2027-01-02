@@ -425,3 +425,22 @@ pub enum StreamEvent {
     /// agent clients stop resending it (#180).
     InvalidRequest(String),
 }
+
+/// A streamed request's events. They always end with `Done` or an error: if the
+/// scheduler goes away first, the reader is told so, and never takes what it
+/// has for a finished reply.
+pub(crate) fn stream_events(
+    rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+) -> impl futures::Stream<Item = StreamEvent> + Send {
+    futures::stream::unfold(Some(rx), |rx| async {
+        let mut rx = rx?;
+        let event = rx.recv().await.unwrap_or_else(|| {
+            StreamEvent::Error("the server stopped before this reply was finished".into())
+        });
+        let last = matches!(
+            event,
+            StreamEvent::Done { .. } | StreamEvent::Error(_) | StreamEvent::InvalidRequest(_)
+        );
+        Some((event, (!last).then_some(rx)))
+    })
+}
