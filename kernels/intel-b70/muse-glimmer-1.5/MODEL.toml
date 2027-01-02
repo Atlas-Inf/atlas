@@ -124,7 +124,7 @@ w8a16_gemv_silu_input = "SiLU-input twin; same dtype gate."
 w8a16_gemm_pipelined = "Pipelined W8A16 GEMM alternate probed at qwen3_ssm/init.rs:432; dtype-gated, resolved w8a16_gemm/w4a16 arms cover the shapes it would take."
 
 [expected_absent.w8a16_gemm_t]
-w8a16_gemm_t = "Transposed FP8 attention/projection GEMM; Muse runs BF16 attention projections on Intel, so this dtype-gated handle is never dispatchable."
+w8a16_gemm_t = "Transposed FP8 attention/projection GEMM; Muse runs NVFP4 attention projections on Intel, so this dtype-gated handle is never dispatchable."
 w8a16_gemm_t_pipelined = "Pipelined transposed W8A16 GEMM alternate (attn init.rs:178); dtype-gated; resolved w8a16_gemm_t serves."
 
 # ── dense FFN: w4a16/nvfp4 alternative instantiations ──────────────────────
@@ -248,7 +248,7 @@ inferspark_prefill_paged_fp8_batched = "FP8-KV batched prefill; Muse is served w
 inferspark_prefill_paged_fp8_batched_64 = "Same family, 64-token tile."
 
 [expected_absent.inferspark_prefill_paged_nvfp4_batched]
-inferspark_prefill_paged_nvfp4_batched = "NVFP4-KV batched prefill; Muse is served with BF16 KV and max-batch-size 1."
+inferspark_prefill_paged_nvfp4_batched = "NVFP4-KV batched prefill; Muse is served with BF16 KV on Intel."
 inferspark_prefill_paged_nvfp4_batched_64 = "Same family, 64-token tile."
 
 [expected_absent.norm]
@@ -256,7 +256,7 @@ residual_add_rms_norm_gatef32 = "GLM-family fused residual/norm variant; Muse us
 rms_norm_strided = "Optional strided QK-norm fast path; the constructor falls back to the per-row resolved RMS norm path when absent."
 
 [expected_absent.per_token_group_quant_fp8]
-per_token_group_quant_fp8 = "FP8 activation quantizer for FP8 attention projection arms; Muse's Intel recipe uses BF16 attention projections."
+per_token_group_quant_fp8 = "FP8 activation quantizer for FP8 attention projection arms; Muse's Intel recipe uses NVFP4 attention projections."
 
 [expected_absent.reshape_and_cache]
 reshape_and_cache_flash_v_only = "Optional V-only cache-write fast path for compressed-KV layouts; BF16 KV uses the resolved reshape_and_cache_flash."
