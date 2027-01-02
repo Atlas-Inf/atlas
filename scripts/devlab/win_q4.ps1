@@ -9,7 +9,7 @@ function Fetch($repo) { $m = "$env:RUNNER_TOOL_CACHE\atlas-models\$($repo -repla
     foreach ($try in 1..30) { curl.exe -sSfL -C - --speed-limit 100000 --speed-time 60 -o $p "https://huggingface.co/$repo/resolve/main/$($f.rfilename)"; $rc = $LASTEXITCODE
       if ((Test-Path $p) -and (Get-Item $p).Length -eq $f.size) { break }; Write-Host "$($f.rfilename) try $try curl $rc"; if ((Test-Path $p) -and (Get-Item $p).Length -gt $f.size) { Remove-Item $p }; Start-Sleep 5 }
     if (-not (Test-Path $p) -or (Get-Item $p).Length -ne $f.size) { throw "download $($f.rfilename)" } }; $m }
-$m = Fetch 'RadixArk/Qwen4-35B-A3B-NVFP4'; $env:DRAFT_MODEL = Fetch 'RadixArk/Qwen4-35B-A3B-Dflash2'; Say 'models ready'
+$m = Fetch 'nvidia/Qwen4-35B-A3B-NVFP4'; $env:DRAFT_MODEL = Fetch 'RadixArk/Qwen4-35B-A3B-Dflash2'; Say 'models ready'
 $u = 'http://127.0.0.1:8097'; $bad = 0
 # Old and new build in turn at the machine's own memory setting. The new one runs without any override.
 foreach ($arm in 'old-dflash2-1','new-dflash2-1','new-mtp-1','old-mtp-1','new-dflash2-2','old-dflash2-2') {
