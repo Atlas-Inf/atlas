@@ -203,7 +203,7 @@ impl ChatTokenizer {
         &self,
         values: impl IntoIterator<Item = &'a mut serde_json::Value>,
     ) -> usize {
-        if !markup_as_text() {
+        if !markup_as_text() || self.encodes_text_as_data() {
             return 0;
         }
         let markup = self.vision_markup();
