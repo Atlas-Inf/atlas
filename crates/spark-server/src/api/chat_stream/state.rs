@@ -227,7 +227,7 @@ impl StreamState {
             .all(|idx| self.buffered_tool_chunks.contains_key(idx))
     }
 
-    /// Drop a call the client has not seen any of.
+    /// Drop a call the reply ended inside of.
     pub(super) fn forget_open_tool_call(&mut self) {
         if let Some(detector) = self.detector.as_mut() {
             detector.reset();

@@ -237,9 +237,14 @@ fn flush_pending_output(state: &mut StreamState, ctx: &StreamCtx, finish_reason:
         (d.in_cut_off_call(), d.has_unused_close())
     });
     let cut = state.stop_string_matched || crate::ir::is_cut_short(finish_reason);
-    if cut && cut_off && state.holds_open_tool_calls() {
-        // Nothing of it was sent, so the finish reason says it all.
+    let held = state.holds_open_tool_calls();
+    if cut && cut_off && (held || !ctx.state.tool_guard.enabled) {
         state.forget_open_tool_call();
+        if !held {
+            // Part of it is out. Its arguments stay open, and the turn ends
+            // for the reason it was cut, not as one with a call to run.
+            state.tool_calls_emitted_count = 0;
+        }
     } else if ctx.state.tool_guard.enabled
         && state.has_open_tool_call()
         && if cut { cut_off } else { !unused_close }
